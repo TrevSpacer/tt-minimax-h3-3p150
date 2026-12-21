@@ -1,0 +1,234 @@
+"""DP=2 Blackhole P150 (ttnn 0.81.1) Video VAE Encoder for MiniMax H3 (I2V anchors + Blender ref2va videos).
+
+Wraps Tenstorrent's tt_dit MiniMaxH3Encoder3d with:
+  - Automatic key translation from ComfyUI's minimax_h3_video_vae_fp16.safetensors
+    (encoder.down.i.block.j / nin_shortcut / downsample.conv -> diffusers down_blocks/resnets/conv_shortcut)
+  - Exact quant_conv -> conv_out folding (prepare_encoder_state, zero extra op)
+  - Both 1-frame (I2V anchor, temporal_taps=1) and 17-frame (Blender ref2va clip, temporal_taps=3)
+    encoders permanently resident on Cards 0,1 (~500 MiB/card total out of 18 GiB free DRAM!)
+  - DP=2 wave execution: encodes 2 spatial 256x256 tiles simultaneously across Cards 0 & 1 with ZERO CCL.
+"""
+
+from __future__ import annotations
+
+import re
+import os
+import sys
+import time
+
+import safetensors.torch as st
+import torch
+import ttnn
+
+TT_DIT_SRC = os.environ.get("TT_DIT_SRC") or os.environ.get("TT_METAL_HOME") or os.path.expanduser("~/tt-metal")
+if TT_DIT_SRC not in sys.path:
+    sys.path.insert(0, TT_DIT_SRC)
+
+from concurrent.futures import ThreadPoolExecutor
+
+from models.tt_dit.models.vae.minimax_h3.encoder_minimax_h3 import MiniMaxH3Encoder3d  # noqa: E402
+from models.tt_dit.models.vae.minimax_h3.vae_minimax_h3 import prepare_encoder_state  # noqa: E402
+from models.tt_dit.utils.conv3d import register_conv3d_configs  # noqa: E402
+
+# Tile-aligned M-block configs for b3_res0 & b5_res0 1x1x1 shortcuts (missing from upstream conv_minimax_h3.py!)
+H3_SHORTCUT_K1_BLOCKINGS = {
+    (256, 512, (1, 1, 1)): (64, 128, 1, 8, 4),
+    (512, 1024, (1, 1, 1)): (64, 128, 1, 8, 4),
+}
+register_conv3d_configs(H3_SHORTCUT_K1_BLOCKINGS)
+
+TILE_HW = 256
+IMAGE_FRAMES = 1
+IMAGE_BATCH_FRAMES = 4
+VIDEO_CLIP_FRAMES = 17
+IMAGE_TAPS = 1
+VIDEO_TAPS = 3
+IN_CHANNELS = 3
+MOMENT_CHANNELS = 48
+BLOCK_OUT_CHANNELS = (128, 256, 256, 512, 512, 1024)
+LAYERS_PER_BLOCK = 2
+SPATIAL_DOWNSAMPLE = (2, 2, 2, 2, 1, 1)
+TEMPORAL_DOWNSAMPLE = (1, 2, 2, 1, 1, 1)
+BCTHW_TO_BTHWC = (0, 2, 3, 4, 1)
+BTHWC_TO_BCTHW = (0, 4, 1, 2, 3)
+
+_RE_BLOCK = re.compile(r"^encoder\.down\.(\d+)\.block\.(\d+)\.(.+)$")
+_RE_DOWN = re.compile(r"^encoder\.down\.(\d+)\.downsample\.(.+)$")
+
+
+def _translate_comfy_encoder_state(raw_sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Translate ComfyUI minimax_h3_video_vae_fp16.safetensors keys into tt_dit/diffusers layout."""
+    out: dict[str, torch.Tensor] = {}
+    for k, v in raw_sd.items():
+        if k.startswith("quant_conv."):
+            out[k] = v.float()
+            continue
+        if not k.startswith("encoder."):
+            continue
+        m_blk = _RE_BLOCK.match(k)
+        if m_blk:
+            lvl, idx, rest = m_blk.groups()
+            rest = rest.replace("nin_shortcut.", "conv_shortcut.")
+            out[f"encoder.down_blocks.{lvl}.resnets.{idx}.{rest}"] = v.float()
+            continue
+        m_dn = _RE_DOWN.match(k)
+        if m_dn:
+            lvl, rest = m_dn.groups()
+            out[f"encoder.down_blocks.{lvl}.downsamplers.0.{rest}"] = v.float()
+            continue
+        out[k] = v.float()
+    return prepare_encoder_state(out)
+
+
+class H3FastVAEEncoder:
+    """Resident DP=2 Blackhole P150 Video VAE Encoder (1f keyframe + 17f Blender ref2va clips)."""
+
+    def __init__(
+        self,
+        ckpt: str,
+        *,
+        mesh: ttnn.MeshDevice,
+        dtype: ttnn.DataType = ttnn.bfloat16,
+        load_video_encoder: bool = True,
+        verbose: bool = True,
+    ) -> None:
+        self.ckpt = ckpt
+        self.mesh = mesh
+        self.dtype = dtype
+        self.ndev = mesh.get_num_devices()
+        self.verbose = verbose
+
+        t0 = time.perf_counter()
+        raw_sd = st.load_file(ckpt)
+        enc_state = _translate_comfy_encoder_state(raw_sd)
+        del raw_sd
+
+        # temporal_taps=1 has zero cross-frame coupling, so packing 4 tiles along T runs 8 tiles/DP=2 wave (2.5x faster)!
+        self.enc_1f = self._build(num_frames=IMAGE_BATCH_FRAMES, temporal_taps=IMAGE_TAPS)
+        self.enc_1f.load_torch_state_dict(dict(enc_state))
+
+        self.enc_17f = None
+        if load_video_encoder:
+            self.enc_17f = self._build(num_frames=VIDEO_CLIP_FRAMES, temporal_taps=VIDEO_TAPS)
+            self.enc_17f.load_torch_state_dict(dict(enc_state))
+
+        self.load_s = time.perf_counter() - t0
+        if verbose:
+            modes = "1f+17f" if self.enc_17f is not None else "1f"
+            print(f"[h7-enc-fast] resident DP={self.ndev} Video VAE Encoder ({modes}) in {self.load_s:.2f}s", flush=True)
+
+    def _build(self, *, num_frames: int, temporal_taps: int) -> MiniMaxH3Encoder3d:
+        return MiniMaxH3Encoder3d(
+            num_frames=num_frames,
+            height=TILE_HW,
+            width=TILE_HW,
+            in_channels=IN_CHANNELS,
+            out_channels=MOMENT_CHANNELS,
+            block_out_channels=BLOCK_OUT_CHANNELS,
+            layers_per_block=LAYERS_PER_BLOCK,
+            spatial_downsample_factors=SPATIAL_DOWNSAMPLE,
+            temporal_downsample_factors=TEMPORAL_DOWNSAMPLE,
+            temporal_taps=temporal_taps,
+            mesh_device=self.mesh,
+            dtype=self.dtype,
+            parallel_config=None,
+            ccl_manager=None,
+            pixel_norm=None,
+        )
+
+    def _pick_encoder(self, num_frames: int, height: int, width: int) -> MiniMaxH3Encoder3d:
+        if height != TILE_HW or width != TILE_HW:
+            raise ValueError(f"H3FastVAEEncoder expects {TILE_HW}x{TILE_HW} tiles, got {height}x{width}")
+        if num_frames == IMAGE_FRAMES:
+            return self.enc_1f
+        if num_frames == VIDEO_CLIP_FRAMES and self.enc_17f is not None:
+            return self.enc_17f
+        raise ValueError(f"H3FastVAEEncoder supports T in ({IMAGE_FRAMES}, {VIDEO_CLIP_FRAMES}), got T={num_frames}")
+
+    def _prep_wave_host(
+        self, tiles_bcthw: list[torch.Tensor], in_c: int, frames_per_card: int
+    ) -> tuple[torch.Tensor, int]:
+        """Prepare channel-padded [ndev, T_enc, H, W, in_c] BF16 wave on CPU (zero device pad op!)."""
+        n_real = len(tiles_bcthw)
+        _, c_in, t_len, h_len, w_len = tiles_bcthw[0].shape
+        out_c = max(c_in, in_c)
+        if t_len == IMAGE_FRAMES and frames_per_card > 1:
+            batch = torch.zeros((self.ndev, frames_per_card, h_len, w_len, out_c), dtype=torch.bfloat16)
+            for k, t in enumerate(tiles_bcthw):
+                d_idx = k // frames_per_card
+                f_idx = k % frames_per_card
+                batch[d_idx, f_idx, :, :, :c_in] = t[0, :, 0].permute(1, 2, 0).to(torch.bfloat16)
+            return batch, n_real
+        padded = list(tiles_bcthw)
+        while len(padded) < self.ndev:
+            padded.append(padded[-1])
+        batch = torch.zeros((self.ndev, t_len, h_len, w_len, out_c), dtype=torch.bfloat16)
+        for d_idx, t in enumerate(padded):
+            batch[d_idx, :, :, :, :c_in] = t[0].permute(1, 2, 3, 0).to(torch.bfloat16)
+        return batch, n_real
+
+    def _run_wave_host_ready(
+        self, enc: MiniMaxH3Encoder3d, batch: torch.Tensor, n_real: int, frames_per_card: int
+    ) -> list[torch.Tensor]:
+        x_dev = ttnn.from_torch(
+            batch,
+            dtype=self.dtype,
+            device=self.mesh,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+        )
+        out_dev = enc(x_dev)
+        ttnn.deallocate(x_dev)
+        devs = ttnn.get_device_tensors(out_dev)
+        results = []
+        if frames_per_card > 1:
+            n_devs_used = min(self.ndev, (n_real + frames_per_card - 1) // frames_per_card)
+            host_devs = [
+                ttnn.to_torch(devs[d_idx]).float()[..., :MOMENT_CHANNELS].permute(*BTHWC_TO_BCTHW)
+                for d_idx in range(n_devs_used)
+            ]
+            for k in range(n_real):
+                d_idx = k // frames_per_card
+                f_idx = k % frames_per_card
+                results.append(host_devs[d_idx][:, :, f_idx : f_idx + 1].contiguous())
+        else:
+            for d_idx in range(n_real):
+                t_bthwc = ttnn.to_torch(devs[d_idx]).float()
+                t_bcthw = t_bthwc[..., :MOMENT_CHANNELS].permute(*BTHWC_TO_BCTHW).contiguous()
+                results.append(t_bcthw)
+        ttnn.deallocate(out_dev)
+        return results
+
+    def encode_tiles_batch(self, tiles_bcthw: list[torch.Tensor] | torch.Tensor) -> list[torch.Tensor]:
+        """Encode normalized [1, 3, T, 256, 256] tiles (or packed [N, 3, T, 256, 256]) across Cards 0,1."""
+        if torch.is_tensor(tiles_bcthw):
+            if tiles_bcthw.shape[0] == 0:
+                return []
+            tiles_list = [tiles_bcthw[i : i + 1] for i in range(int(tiles_bcthw.shape[0]))]
+        else:
+            if not tiles_bcthw:
+                return []
+            tiles_list = tiles_bcthw
+        _, _, t_len, h_len, w_len = tiles_list[0].shape
+        enc = self._pick_encoder(t_len, h_len, w_len)
+        in_c = enc.conv_in.in_channels
+        frames_per_card = IMAGE_BATCH_FRAMES if t_len == IMAGE_FRAMES else 1
+        wave_sz = self.ndev * frames_per_card
+        waves = [tiles_list[i : i + wave_sz] for i in range(0, len(tiles_list), wave_sz)]
+        if len(waves) == 1:
+            batch, n_real = self._prep_wave_host(waves[0], in_c, frames_per_card)
+            return self._run_wave_host_ready(enc, batch, n_real, frames_per_card)
+        outputs: list[torch.Tensor] = []
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(self._prep_wave_host, waves[0], in_c, frames_per_card)
+            for w_idx in range(len(waves)):
+                batch, n_real = fut.result()
+                if w_idx + 1 < len(waves):
+                    fut = pool.submit(self._prep_wave_host, waves[w_idx + 1], in_c, frames_per_card)
+                outputs.extend(self._run_wave_host_ready(enc, batch, n_real, frames_per_card))
+        return outputs
+
+    def close(self) -> None:
+        # Modules hold device tensors that release cleanly when mesh closes
+        self.enc_1f = None
+        self.enc_17f = None

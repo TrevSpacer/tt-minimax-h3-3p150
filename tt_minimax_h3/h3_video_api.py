@@ -1,0 +1,707 @@
+#!/usr/bin/env python3
+"""Guarded loopback HTTP gateway for MiniMax H3 v3 (127.0.0.1:8197).
+
+Exposes MiniMax H3 v3 (fl2va, t2va, ref2va) to sandboxed or remote ComfyUI clients
+without exposing h6.sock, Card 2 :8198, or arbitrary ComfyUI graph execution:
+  - Validates every field against strict allow-lists and byte/count caps.
+  - Builds a hardcoded ComfyUI API graph using TTMiniMaxH3StackLoader + TTMiniMaxH3CinemaSampler.
+  - Dispatches through comfy.service (:8188)'s FIFO queue so friend renders serialize cleanly
+    behind gui's own renders with zero card collision and zero duplicate model RAM.
+  - Cleans up all staged input media and temporary output MP4 files in finally:.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from dataclasses import dataclass
+import http.server
+import json
+import os
+from pathlib import Path
+import time
+from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+DEFAULT_BIND_HOST = "127.0.0.1"
+DEFAULT_BIND_PORT = 8197
+DEFAULT_COMFY_URL = os.environ.get("H3_COMFY_URL", "http://127.0.0.1:8188")
+DEFAULT_COMFY_INPUT_DIR = os.environ.get("H3_COMFY_INPUT_DIR", "./input")
+DEFAULT_COMFY_OUTPUT_DIR = os.environ.get("H3_COMFY_OUTPUT_DIR", "./output")
+DEFAULT_READY_FILE = os.environ.get("H3_READY_FILE", "/tmp/tt_minimax_h3_h6.ready")
+
+POLL_INTERVAL_S = 1.0
+DEFAULT_JOB_TIMEOUT_S = 900.0
+HTTP_CLIENT_TIMEOUT_S = 30.0
+HEALTH_TIMEOUT_S = 5.0
+
+MAX_REQUEST_BYTES = 128 * 1024 * 1024
+MAX_PROMPT_CHARS = 16384
+MAX_IMAGE_BYTES = 24 * 1024 * 1024
+MAX_VIDEO_BYTES = 48 * 1024 * 1024
+MAX_AUDIO_BYTES = 24 * 1024 * 1024
+MAX_REF_IMAGES = 9
+MAX_REF_VIDEOS = 3
+MAX_REF_AUDIOS = 3
+
+CANVAS_MULTIPLE = 32
+MIN_DIM_PX = 256
+MAX_DIM_PX = 1920
+DEFAULT_W = 1280
+DEFAULT_H = 704
+
+FRAME_GRID_BASE = 5
+FRAME_GRID_STEP = 17
+MIN_FRAMES = 5
+MAX_FRAMES = 243
+DEFAULT_FRAMES = 141
+DEFAULT_SEED = 7919
+MAX_SEED = (1 << 63) - 1
+DEFAULT_FPS = 24.0
+MAX_STEPS_OVERRIDE = 32
+MAX_CFG_OVERRIDE = 6.0
+MIN_ETA_OVERRIDE = -1.0
+MAX_ETA_OVERRIDE = 1.0
+
+VALID_MODES = frozenset({"fl2va", "t2va", "ref2va"})
+VALID_PROFILES = frozenset({"bfp8_sparse", "bfp8_sparse_hi", "bfp8_fast", "bfp8_turbo", "pristine_bf16"})
+VALID_TIERS = frozenset(
+    {
+        "sub90_cinema_v3",
+        "sub90_exact_action",
+        "fast_guided_12",
+        "cinema_16_extreme",
+        "fast_daily_unguided",
+        "ref2va_5f_lookdev",
+    }
+)
+VALID_REF_IMAGE_SIZES = frozenset({"match", "max"})
+
+DEFAULT_PROFILE = "bfp8_sparse"
+DEFAULT_TIER = "sub90_cinema_v3"
+DEFAULT_REF_IMAGE_SIZE = "match"
+DEFAULT_NEGATIVE_PROMPT = (
+    "blurry, distorted face, extra fingers, morphing limbs, flickering, temporal jitter, "
+    "static frozen frame, oversaturated, muddy shadows, compression artifacts, text, watermark"
+)
+MODE_KEY_TO_LABEL: dict[str, str] = {
+    "fl2va": "fl2va — Image / Text / First+Last to Video (Sub-90s) [Default]",
+    "ref2va": "ref2va — Multi-Ref (<=9 pics, <=3 vids, <=3 audios) + Blender",
+}
+PROFILE_KEY_TO_LABEL: dict[str, str] = {
+    "bfp8_sparse": "bfp8_sparse — Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
+    "bfp8_sparse_hi": "bfp8_sparse_hi — Higher-Density Sparse HiFi2 (K=56)",
+    "bfp8_fast": "bfp8_fast — 100% Dense HiFi2 (Extreme Fast Action)",
+    "bfp8_turbo": "bfp8_turbo — Fast Guided Dense LoFi",
+    "pristine_bf16": "pristine_bf16 — Pure BF16 Reference (Gold Master)",
+}
+TIER_KEY_TO_LABEL: dict[str, str] = {
+    "sub90_cinema_v3": "Sub-90s Cinema Master v3 (10st res_2m, APG s>=0.98 stride=2) [Default]",
+    "sub90_exact_action": "Sub-90s Exact Action (10st res_2m, APG s>=0.98 stride=1)",
+    "fast_guided_12": "Fast Guided Cinema (12st res_2m, APG s>=0.82 stride=2)",
+    "cinema_16_extreme": "Cinema Master 16st Extreme Action (16st res_2m, APG s>=0.82 stride=1)",
+    "fast_daily_unguided": "Fast Daily Unguided (10st res_2m, BasicGuider — No Negative)",
+    "ref2va_5f_lookdev": "Ref2VA 5f Rapid Look-Dev (10st res_2m, APG s>=0.98 stride=2)",
+}
+CUSTOM_CANVAS_LABEL = "Custom (use custom_width & custom_height — snapped /32)"
+CUSTOM_DURATION_LABEL = "Custom (use custom_frames — snapped to 17k+5)"
+TEMP_PREFIX = "_h3api_"
+
+HTTP_OK = 200
+HTTP_BAD_REQUEST = 400
+HTTP_PAYLOAD_TOO_LARGE = 413
+HTTP_NOT_FOUND = 404
+HTTP_INTERNAL_ERROR = 500
+HTTP_BAD_GATEWAY = 502
+HTTP_GATEWAY_TIMEOUT = 504
+
+
+class BadRequestError(ValueError):
+    """Raised on client input validation failures (maps to HTTP 400)."""
+
+
+@dataclass(frozen=True)
+class GatewayConfig:
+    host: str
+    port: int
+    comfy_url: str
+    comfy_input_dir: Path
+    comfy_output_dir: Path
+    ready_file: Path
+    poll_interval_s: float = POLL_INTERVAL_S
+    job_timeout_s: float = DEFAULT_JOB_TIMEOUT_S
+    allow_ckpt_switch: bool = True
+
+
+@dataclass(frozen=True)
+class GenerateRequest:
+    mode: str
+    stack_mode: str
+    profile: str
+    tier: str
+    width: int
+    height: int
+    length: int
+    seed: int
+    positive_prompt: str
+    negative_prompt: str
+    ref_image_size: str
+    steps_override: int
+    cfg_video_override: float
+    eta_override: float
+    first_frame: bytes | None
+    last_frame: bytes | None
+    ref_images: tuple[bytes, ...]
+    ref_videos: tuple[bytes, ...]
+    ref_audios: tuple[bytes, ...]
+
+
+def _snap_dim(raw: Any, default: int) -> int:
+    try:
+        v = int(raw) if raw is not None else default
+    except (TypeError, ValueError) as exc:
+        raise BadRequestError(f"Invalid dimension: {raw!r}") from exc
+    v = max(MIN_DIM_PX, min(MAX_DIM_PX, v))
+    return max(MIN_DIM_PX, round(v / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+
+
+def _snap_frames(raw: Any) -> int:
+    try:
+        v = int(raw) if raw is not None else DEFAULT_FRAMES
+    except (TypeError, ValueError) as exc:
+        raise BadRequestError(f"Invalid length: {raw!r}") from exc
+    v = max(MIN_FRAMES, min(MAX_FRAMES, v))
+    rem = (v - FRAME_GRID_BASE) % FRAME_GRID_STEP
+    if rem != 0:
+        v += FRAME_GRID_STEP - rem
+    return min(MAX_FRAMES, v)
+
+
+def _decode_b64_blob(raw: Any, label: str, max_bytes: int) -> bytes:
+    if not isinstance(raw, str) or not raw.strip():
+        raise BadRequestError(f"{label} must be a non-empty base64 string")
+    try:
+        data = base64.b64decode(raw, validate=True)
+    except Exception as exc:
+        raise BadRequestError(f"Invalid base64 in {label}") from exc
+    if not data or len(data) > max_bytes:
+        raise BadRequestError(f"{label} size {len(data)} exceeds limit {max_bytes}")
+    return data
+
+
+def _check_image_magic(data: bytes, label: str) -> bytes:
+    is_png = data.startswith(b"\x89PNG\r\n\x1a\n")
+    is_jpg = data.startswith(b"\xff\xd8\xff")
+    is_webp = len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    if not (is_png or is_jpg or is_webp):
+        raise BadRequestError(f"{label} is not a valid PNG/JPEG/WebP image")
+    return data
+
+
+def _image_ext(data: bytes) -> str:
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return ".png"
+
+
+def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
+    if not isinstance(payload, dict):
+        raise BadRequestError("JSON body must be an object")
+
+    mode = str(payload.get("mode", "fl2va")).strip().lower()
+    if mode not in VALID_MODES:
+        raise BadRequestError(f"Unsupported mode {mode!r}; expected one of {sorted(VALID_MODES)}")
+
+    profile = str(payload.get("profile", DEFAULT_PROFILE)).strip()
+    if profile not in VALID_PROFILES:
+        raise BadRequestError(f"Unsupported profile {profile!r}; expected one of {sorted(VALID_PROFILES)}")
+
+    tier = str(payload.get("tier", DEFAULT_TIER)).strip()
+    if tier not in VALID_TIERS:
+        raise BadRequestError(f"Unsupported tier {tier!r}; expected one of {sorted(VALID_TIERS)}")
+
+    pos = payload.get("positive_prompt")
+    if not isinstance(pos, str) or not pos.strip():
+        raise BadRequestError("positive_prompt must be a non-empty string")
+    if len(pos) > MAX_PROMPT_CHARS:
+        raise BadRequestError(f"positive_prompt exceeds {MAX_PROMPT_CHARS} chars")
+
+    neg_raw = payload.get("negative_prompt")
+    if neg_raw is None:
+        neg = DEFAULT_NEGATIVE_PROMPT
+    elif isinstance(neg_raw, str):
+        neg = neg_raw[:MAX_PROMPT_CHARS]
+    else:
+        raise BadRequestError("negative_prompt must be a string")
+
+    ref_img_size = str(payload.get("ref_image_size", DEFAULT_REF_IMAGE_SIZE)).strip().lower()
+    if ref_img_size not in VALID_REF_IMAGE_SIZES:
+        raise BadRequestError(f"Unsupported ref_image_size {ref_img_size!r}")
+
+    try:
+        seed = max(0, min(MAX_SEED, int(payload.get("seed", DEFAULT_SEED))))
+        steps_ov = max(0, min(MAX_STEPS_OVERRIDE, int(payload.get("steps_override", 0))))
+        cfg_ov = max(0.0, min(MAX_CFG_OVERRIDE, float(payload.get("cfg_video_override", 0.0))))
+        eta_ov = max(MIN_ETA_OVERRIDE, min(MAX_ETA_OVERRIDE, float(payload.get("eta_override", -1.0))))
+    except (TypeError, ValueError) as exc:
+        raise BadRequestError(f"Invalid numeric parameter: {exc}") from exc
+
+    width = _snap_dim(payload.get("width"), DEFAULT_W)
+    height = _snap_dim(payload.get("height"), DEFAULT_H)
+    length = _snap_frames(payload.get("length"))
+
+    first_frame = (
+        _check_image_magic(_decode_b64_blob(payload["first_frame_b64"], "first_frame_b64", MAX_IMAGE_BYTES), "first_frame_b64")
+        if payload.get("first_frame_b64")
+        else None
+    )
+    last_frame = (
+        _check_image_magic(_decode_b64_blob(payload["last_frame_b64"], "last_frame_b64", MAX_IMAGE_BYTES), "last_frame_b64")
+        if payload.get("last_frame_b64")
+        else None
+    )
+
+    def _decode_list(key: str, max_count: int, max_bytes: int, is_img: bool = False) -> tuple[bytes, ...]:
+        items = payload.get(key)
+        if items is None:
+            return ()
+        if not isinstance(items, list):
+            raise BadRequestError(f"{key} must be a list")
+        if len(items) > max_count:
+            raise BadRequestError(f"{key} has {len(items)} items (max {max_count})")
+        out: list[bytes] = []
+        for idx, item in enumerate(items, 1):
+            blob = _decode_b64_blob(item, f"{key}[{idx}]", max_bytes)
+            if is_img:
+                _check_image_magic(blob, f"{key}[{idx}]")
+            out.append(blob)
+        return tuple(out)
+
+    ref_images = _decode_list("ref_images_b64", MAX_REF_IMAGES, MAX_IMAGE_BYTES, is_img=True)
+    ref_videos = _decode_list("ref_videos_b64", MAX_REF_VIDEOS, MAX_VIDEO_BYTES, is_img=False)
+    ref_audios = _decode_list("ref_audios_b64", MAX_REF_AUDIOS, MAX_AUDIO_BYTES, is_img=False)
+
+    stack_mode = "ref2va" if mode == "ref2va" else "fl2va"
+    return GenerateRequest(
+        mode=mode,
+        stack_mode=stack_mode,
+        profile=profile,
+        tier=tier,
+        width=width,
+        height=height,
+        length=length,
+        seed=seed,
+        positive_prompt=pos.strip(),
+        negative_prompt=neg.strip(),
+        ref_image_size=ref_img_size,
+        steps_override=steps_ov,
+        cfg_video_override=cfg_ov,
+        eta_override=eta_ov,
+        first_frame=first_frame,
+        last_frame=last_frame,
+        ref_images=ref_images,
+        ref_videos=ref_videos,
+        ref_audios=ref_audios,
+    )
+
+
+def build_comfy_graph(
+    req: GenerateRequest,
+    staged: dict[str, Any],
+    output_prefix: str,
+    allow_ckpt_switch: bool,
+) -> dict[str, Any]:
+    """Build a strictly hardcoded ComfyUI API graph targeting local TTMiniMaxH3 nodes."""
+    graph: dict[str, Any] = {
+        "1": {
+            "class_type": "TTMiniMaxH3StackLoader",
+            "inputs": {
+                "mode": MODE_KEY_TO_LABEL[req.stack_mode],
+                "profile": PROFILE_KEY_TO_LABEL[req.profile],
+                "canvas": CUSTOM_CANVAS_LABEL,
+                "duration": CUSTOM_DURATION_LABEL,
+                "auto_switch_ckpt": bool(allow_ckpt_switch),
+                "custom_width": req.width,
+                "custom_height": req.height,
+                "custom_frames": req.length,
+            },
+        },
+        "6": {
+            "class_type": "TTMiniMaxH3CinemaSampler",
+            "inputs": {
+                "model": ["1", 0],
+                "positive": ["4", 0],
+                "negative": ["5", 0],
+                "tier": TIER_KEY_TO_LABEL[req.tier],
+                "seed": req.seed,
+                "steps_override": req.steps_override,
+                "cfg_video_override": req.cfg_video_override,
+                "eta_override": req.eta_override,
+            },
+        },
+        "7": {
+            "class_type": "SamplerCustomAdvanced",
+            "inputs": {
+                "noise": ["6", 0],
+                "guider": ["6", 1],
+                "sampler": ["6", 2],
+                "sigmas": ["6", 3],
+                "latent_image": ["4", 1],
+            },
+        },
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["1", 2]}},
+        "9": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["7", 0], "vae": ["1", 3]}},
+        "10": {"class_type": "CreateVideo", "inputs": {"images": ["8", 0], "audio": ["9", 0], "fps": DEFAULT_FPS}},
+        "11": {
+            "class_type": "SaveVideo",
+            "inputs": {"video": ["10", 0], "filename_prefix": output_prefix, "format": "auto", "codec": "auto"},
+        },
+    }
+
+    next_id = 20
+    if req.mode == "ref2va":
+        ref_inputs: dict[str, Any] = {}
+        for idx, fname in enumerate(staged.get("ref_images", []), 1):
+            nid = str(next_id)
+            next_id += 1
+            graph[nid] = {"class_type": "LoadImage", "inputs": {"image": fname}}
+            ref_inputs[f"ref_images.ref_image_{idx}"] = [nid, 0]
+        for idx, fname in enumerate(staged.get("ref_videos", []), 1):
+            vid_id = str(next_id)
+            gvc_id = str(next_id + 1)
+            next_id += 2
+            graph[vid_id] = {"class_type": "LoadVideo", "inputs": {"file": fname}}
+            graph[gvc_id] = {"class_type": "GetVideoComponents", "inputs": {"video": [vid_id, 0]}}
+            ref_inputs[f"ref_videos.ref_video_{idx}"] = [gvc_id, 0]
+        for idx, fname in enumerate(staged.get("ref_audios", []), 1):
+            aid = str(next_id)
+            next_id += 1
+            graph[aid] = {"class_type": "LoadAudio", "inputs": {"audio": fname}}
+            ref_inputs[f"ref_audios.ref_audio_{idx}"] = [aid, 0]
+
+        for nid, prompt_txt in (("4", req.positive_prompt), ("5", req.negative_prompt)):
+            inputs = {
+                "clip": ["1", 1],
+                "vae": ["1", 2],
+                "audio_vae": ["1", 3],
+                "prompt": prompt_txt,
+                "width": ["1", 4],
+                "height": ["1", 5],
+                "length": ["1", 6],
+                "ref_image_size": req.ref_image_size,
+            }
+            inputs.update(ref_inputs)
+            graph[nid] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": inputs}
+    else:
+        kf_inputs: dict[str, Any] = {}
+        if req.mode == "fl2va" and staged.get("first_frame"):
+            nid = str(next_id)
+            next_id += 1
+            graph[nid] = {"class_type": "LoadImage", "inputs": {"image": staged["first_frame"]}}
+            kf_inputs["first_frame"] = [nid, 0]
+        if req.mode == "fl2va" and staged.get("last_frame"):
+            nid = str(next_id)
+            next_id += 1
+            graph[nid] = {"class_type": "LoadImage", "inputs": {"image": staged["last_frame"]}}
+            kf_inputs["last_frame"] = [nid, 0]
+
+        for nid, prompt_txt in (("4", req.positive_prompt), ("5", req.negative_prompt)):
+            inputs = {
+                "clip": ["1", 1],
+                "vae": ["1", 2],
+                "prompt": prompt_txt,
+                "width": ["1", 4],
+                "height": ["1", 5],
+                "length": ["1", 6],
+            }
+            inputs.update(kf_inputs)
+            graph[nid] = {"class_type": "MiniMaxH3ImageToVideo", "inputs": inputs}
+
+    return graph
+
+
+def _safe_write_staged(root_dir: Path, filename: str, data: bytes) -> Path:
+    root = root_dir.resolve()
+    target = (root / filename).resolve()
+    if not target.is_relative_to(root) or not target.name.startswith(TEMP_PREFIX):
+        raise ValueError(f"Unsafe staged path rejected: {target}")
+    target.write_bytes(data)
+    return target
+
+
+def _safe_unlink_under(root_dir: Path, subfolder: str, filename: str) -> None:
+    if not filename or not filename.startswith(TEMP_PREFIX):
+        return
+    root = root_dir.resolve()
+    candidate = (root / subfolder / filename).resolve() if subfolder else (root / filename).resolve()
+    if candidate.is_relative_to(root) and candidate.is_file():
+        try:
+            candidate.unlink()
+        except OSError:
+            pass
+
+
+def _http_get_json(url: str, timeout_s: float) -> dict[str, Any]:
+    with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _http_post_json(url: str, payload: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"ComfyUI HTTP {exc.code} at {url}: {body}") from exc
+
+
+def execute_generate(cfg: GatewayConfig, req: GenerateRequest) -> tuple[bytes, dict[str, Any]]:
+    t0 = time.perf_counter()
+    job_id = uuid.uuid4().hex[:12]
+    staged_paths: list[Path] = []
+    staged_names: dict[str, Any] = {
+        "first_frame": None,
+        "last_frame": None,
+        "ref_images": [],
+        "ref_videos": [],
+        "ref_audios": [],
+    }
+    out_subfolder = ""
+    out_filename = ""
+
+    try:
+        if req.first_frame is not None:
+            fn = f"{TEMP_PREFIX}{job_id}_kf1{_image_ext(req.first_frame)}"
+            staged_paths.append(_safe_write_staged(cfg.comfy_input_dir, fn, req.first_frame))
+            staged_names["first_frame"] = fn
+        if req.last_frame is not None:
+            fn = f"{TEMP_PREFIX}{job_id}_kf2{_image_ext(req.last_frame)}"
+            staged_paths.append(_safe_write_staged(cfg.comfy_input_dir, fn, req.last_frame))
+            staged_names["last_frame"] = fn
+        for idx, blob in enumerate(req.ref_images, 1):
+            fn = f"{TEMP_PREFIX}{job_id}_img{idx}{_image_ext(blob)}"
+            staged_paths.append(_safe_write_staged(cfg.comfy_input_dir, fn, blob))
+            staged_names["ref_images"].append(fn)
+        for idx, blob in enumerate(req.ref_videos, 1):
+            fn = f"{TEMP_PREFIX}{job_id}_vid{idx}.mp4"
+            staged_paths.append(_safe_write_staged(cfg.comfy_input_dir, fn, blob))
+            staged_names["ref_videos"].append(fn)
+        for idx, blob in enumerate(req.ref_audios, 1):
+            fn = f"{TEMP_PREFIX}{job_id}_aud{idx}.wav"
+            staged_paths.append(_safe_write_staged(cfg.comfy_input_dir, fn, blob))
+            staged_names["ref_audios"].append(fn)
+
+        output_prefix = f"video/{TEMP_PREFIX}{job_id}"
+        graph = build_comfy_graph(req, staged_names, output_prefix, cfg.allow_ckpt_switch)
+        base = cfg.comfy_url.rstrip("/")
+        queued = _http_post_json(f"{base}/prompt", {"prompt": graph}, HTTP_CLIENT_TIMEOUT_S)
+        prompt_id = queued.get("prompt_id")
+        if not prompt_id:
+            raise RuntimeError(f"ComfyUI rejected prompt: {queued}")
+
+        deadline = time.perf_counter() + cfg.job_timeout_s
+        entry: dict[str, Any] | None = None
+        while time.perf_counter() < deadline:
+            hist = _http_get_json(f"{base}/history/{urllib.parse.quote(str(prompt_id))}", HTTP_CLIENT_TIMEOUT_S)
+            if prompt_id in hist:
+                entry = hist[prompt_id]
+                break
+            time.sleep(cfg.poll_interval_s)
+
+        if entry is None:
+            raise TimeoutError(f"MiniMax H3 render timed out after {cfg.job_timeout_s:.0f}s (prompt_id={prompt_id})")
+
+        status = entry.get("status", {})
+        if status.get("status_str") != "success":
+            raise RuntimeError(f"ComfyUI H3 execution failed: {status.get(messages)}")
+
+        save_out = entry.get("outputs", {}).get("11", {})
+        items = save_out.get("images") or save_out.get("videos") or []
+        if not items:
+            raise RuntimeError(f"SaveVideo produced no output entry: {save_out}")
+        meta = items[0]
+        out_filename = str(meta["filename"])
+        out_subfolder = str(meta.get("subfolder") or "")
+        out_type = str(meta.get("type") or "output")
+
+        qs = urllib.parse.urlencode({"filename": out_filename, "subfolder": out_subfolder, "type": out_type})
+        with urllib.request.urlopen(f"{base}/view?{qs}", timeout=HTTP_CLIENT_TIMEOUT_S) as r:
+            mp4_bytes = r.read()
+
+        elapsed_s = round(time.perf_counter() - t0, 2)
+        metrics = {
+            "ok": True,
+            "job_id": job_id,
+            "mode": req.mode,
+            "profile": req.profile,
+            "tier": req.tier,
+            "width": req.width,
+            "height": req.height,
+            "length": req.length,
+            "seed": req.seed,
+            "wall_s": elapsed_s,
+            "bytes": len(mp4_bytes),
+        }
+        return mp4_bytes, metrics
+    finally:
+        for sp in staged_paths:
+            try:
+                sp.unlink()
+            except OSError:
+                pass
+        if out_filename:
+            _safe_unlink_under(cfg.comfy_output_dir, out_subfolder, out_filename)
+
+
+def get_health_info(cfg: GatewayConfig) -> dict[str, Any]:
+    base = cfg.comfy_url.rstrip("/")
+    comfy_ok = False
+    q_run = 0
+    q_pend = 0
+    try:
+        _http_get_json(f"{base}/system_stats", HEALTH_TIMEOUT_S)
+        q = _http_get_json(f"{base}/queue", HEALTH_TIMEOUT_S)
+        q_run = len(q.get("queue_running") or [])
+        q_pend = len(q.get("queue_pending") or [])
+        comfy_ok = True
+    except Exception:
+        comfy_ok = False
+
+    ready: dict[str, Any] = {}
+    if cfg.ready_file.is_file():
+        try:
+            ready = json.loads(cfg.ready_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            ready = {}
+
+    return {
+        "ok": comfy_ok and bool(ready),
+        "comfy_ok": comfy_ok,
+        "queue_running": q_run,
+        "queue_pending": q_pend,
+        "active_ckpt": Path(str(ready.get("ckpt", ""))).name if ready.get("ckpt") else None,
+        "active_profile": ready.get("profile"),
+        "dram_free_mib_per_card": ready.get("dram_free_mib_per_card"),
+        "modes": sorted(VALID_MODES),
+        "allow_ckpt_switch": cfg.allow_ckpt_switch,
+    }
+
+
+def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer:
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            print(f"[h3-video-api] {self.address_string()} - {fmt % args}", flush=True)
+
+        def _send_json(self, code: int, obj: dict[str, Any]) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                info = get_health_info(cfg)
+                self._send_json(HTTP_OK if info["ok"] else HTTP_BAD_GATEWAY, info)
+                return
+            self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
+
+        def do_POST(self) -> None:
+            if self.path != "/generate":
+                self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
+                return
+            try:
+                content_len = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid Content-Length"})
+                return
+            if content_len <= 0 or content_len > MAX_REQUEST_BYTES:
+                self._send_json(
+                    HTTP_PAYLOAD_TOO_LARGE,
+                    {"ok": False, "error": f"payload size {content_len} out of bounds (max {MAX_REQUEST_BYTES})"},
+                )
+                return
+            try:
+                raw_body = self.rfile.read(content_len)
+                payload = json.loads(raw_body.decode("utf-8"))
+                req = validate_generate_payload(payload)
+            except BadRequestError as exc:
+                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid JSON: {exc}"})
+                return
+
+            try:
+                mp4_bytes, metrics = execute_generate(cfg, req)
+            except TimeoutError as exc:
+                self._send_json(HTTP_GATEWAY_TIMEOUT, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:
+                print(f"[h3-video-api] ERROR: {exc}", flush=True)
+                self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": str(exc)})
+                return
+
+            self.send_response(HTTP_OK)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(len(mp4_bytes)))
+            self.send_header("X-H3-Metrics", json.dumps(metrics, separators=(",", ":")))
+            self.end_headers()
+            self.wfile.write(mp4_bytes)
+
+    server = http.server.ThreadingHTTPServer((cfg.host, cfg.port), _Handler)
+    server.daemon_threads = True
+    return server
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Guarded HTTP gateway for MiniMax H3 v3")
+    parser.add_argument("--host", default=os.environ.get("H3_VIDEO_API_HOST", DEFAULT_BIND_HOST))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("H3_VIDEO_API_PORT", str(DEFAULT_BIND_PORT))))
+    parser.add_argument("--comfy-url", default=os.environ.get("H3_COMFY_URL", DEFAULT_COMFY_URL))
+    parser.add_argument("--comfy-input-dir", default=os.environ.get("H3_COMFY_INPUT_DIR", DEFAULT_COMFY_INPUT_DIR))
+    parser.add_argument("--comfy-output-dir", default=os.environ.get("H3_COMFY_OUTPUT_DIR", DEFAULT_COMFY_OUTPUT_DIR))
+    parser.add_argument("--ready-file", default=os.environ.get("H3_READY_FILE", DEFAULT_READY_FILE))
+    parser.add_argument("--timeout-s", type=float, default=DEFAULT_JOB_TIMEOUT_S)
+    parser.add_argument("--no-ckpt-switch", action="store_true")
+    args = parser.parse_args()
+
+    cfg = GatewayConfig(
+        host=args.host,
+        port=args.port,
+        comfy_url=args.comfy_url,
+        comfy_input_dir=Path(args.comfy_input_dir),
+        comfy_output_dir=Path(args.comfy_output_dir),
+        ready_file=Path(args.ready_file),
+        job_timeout_s=args.timeout_s,
+        allow_ckpt_switch=not args.no_ckpt_switch,
+    )
+    srv = create_gateway_server(cfg)
+    print(
+        f"[h3-video-api] listening on http://{cfg.host}:{cfg.port} -> comfy={cfg.comfy_url} "
+        f"(allow_ckpt_switch={cfg.allow_ckpt_switch})",
+        flush=True,
+    )
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()

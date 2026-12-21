@@ -1,0 +1,343 @@
+{
+  "id": "00000000-0000-4000-8000-000000000000",
+  "revision": 0,
+  "last_node_id": 6,
+  "last_link_id": 5,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        760,
+        210
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "MarkdownNote",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "## MiniMax H3 v3 (3x Blackhole P150) \u2014 Image to Video + Audio (Sub-90s)\n\n- **Speed (`bfp8_sparse` v3):** **`89\u201392 s` (`1.5 min`)** for `1280x704x141f` (5.9s @ 24fps + synced audio) \u00b7 **`166 s` (`2.8 min`)** for `243f` (10.1s) \u00b7 **`~15 s`** for `5f` Look-Dev.\n- **Zero setup:** Runs on 2x–3x Blackhole P150s via the shared FIFO video gateway (`http://127.0.0.1:8197`) and saves straight to your ComfyUI output folder.\n- **Optional Last Frame:** Select `Optional Last Frame` and press **`Ctrl+B`** to un-bypass (keep matching lens/lighting/aspect ratio to avoid a mid-clip cut).\n- **Tip:** Write timed action beats (`0.0\u20132.0s`, `2.0\u20134.0s`, `4.0\u20135.9s`) and concrete soundscape foley; keep `auto_mid_motion = true` so frame 0 starts moving immediately."
+      ],
+      "title": "04 \u00b7 MiniMax H3 v3 FL2VA Guide"
+    },
+    {
+      "id": 2,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        290
+      ],
+      "size": [
+        340,
+        320
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            1
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "example.png",
+        "image"
+      ],
+      "title": "1. First Frame (<Picture 1>)"
+    },
+    {
+      "id": 3,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        640
+      ],
+      "size": [
+        340,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 2,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            2
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "example.png",
+        "image"
+      ],
+      "title": "Optional Last Frame (<Picture 2> \u2014 Ctrl+B)"
+    },
+    {
+      "id": 4,
+      "type": "TTMiniMaxH3PromptBuilder",
+      "pos": [
+        430,
+        290
+      ],
+      "size": [
+        460,
+        410
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "positive_prompt",
+          "type": "STRING",
+          "slot_index": 0,
+          "links": [
+            3
+          ]
+        },
+        {
+          "name": "negative_prompt",
+          "type": "STRING",
+          "slot_index": 1,
+          "links": [
+            4
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3PromptBuilder"
+      },
+      "widgets_values": [
+        "From 0.0 to 2.0 seconds, the subject in <Picture 1> moves smoothly forward as breeze lifts hair and clothing folds.\nFrom 2.0 to 4.0 seconds, natural steady step and expressive gaze shift toward the camera.\nFrom 4.0 to 5.9 seconds, settles into a composed cinematic hero pose as light shifts subtly across the scene.",
+        "The camera dollies slowly forward on 35mm anamorphic cinema film, shallow depth of field, authentic textures, soft film grain. Nobody speaks. No readable text, signs or lettering anywhere in the frame.",
+        "Gentle outdoor breeze, soft fabric rustle, natural ambient room tone. No voices, no speech.",
+        "N/A",
+        true,
+        true,
+        false,
+        "Cinema Default (Anti-Artifact + Anti-Freeze)",
+        ""
+      ],
+      "title": "2. Structured Cinema Prompt Builder"
+    },
+    {
+      "id": 5,
+      "type": "TTMiniMaxH3GenerateRemote",
+      "pos": [
+        940,
+        290
+      ],
+      "size": [
+        470,
+        460
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "first_frame",
+          "type": "IMAGE",
+          "link": 1
+        },
+        {
+          "name": "last_frame",
+          "type": "IMAGE",
+          "link": 2
+        },
+        {
+          "name": "positive_prompt",
+          "type": "STRING",
+          "link": 3,
+          "widget": {
+            "name": "positive_prompt"
+          }
+        },
+        {
+          "name": "negative_prompt",
+          "type": "STRING",
+          "link": 4,
+          "widget": {
+            "name": "negative_prompt"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "slot_index": 0,
+          "links": [
+            5
+          ]
+        },
+        {
+          "name": "metrics_json",
+          "type": "STRING",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3GenerateRemote"
+      },
+      "widgets_values": [
+        "fl2va \u2014 First / Last Frame to Video (Sub-90s) [Default]",
+        "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
+        "Sub-90s Cinema Master v3 (10st res_2m, APG s>=0.98 stride=2) [Default]",
+        "HD Widescreen 16:9 (1280x704) [Default]",
+        "5.9s Standard Cinema (141 frames, ~90s) [Default]",
+        7919,
+        "fixed",
+        "",
+        "",
+        "match",
+        1280,
+        704,
+        141,
+        0,
+        0.0,
+        -1.0,
+        "http://127.0.0.1:8197",
+        900
+      ],
+      "title": "3. MiniMax H3 v3 Generator (3x P150 \u00b7 Sub-90s)"
+    },
+    {
+      "id": 6,
+      "type": "SaveVideo",
+      "pos": [
+        1460,
+        290
+      ],
+      "size": [
+        340,
+        140
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 5
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "slot_index": 0,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SaveVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "video/h3_fl2va_sub90s",
+        "auto",
+        "auto"
+      ],
+      "title": "4. Save 24fps Video + Audio"
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      5,
+      0,
+      "IMAGE"
+    ],
+    [
+      2,
+      3,
+      0,
+      5,
+      1,
+      "IMAGE"
+    ],
+    [
+      3,
+      4,
+      0,
+      5,
+      2,
+      "STRING"
+    ],
+    [
+      4,
+      4,
+      1,
+      5,
+      3,
+      "STRING"
+    ],
+    [
+      5,
+      5,
+      0,
+      6,
+      0,
+      "VIDEO"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.78,
+      "offset": [
+        40,
+        40
+      ]
+    }
+  },
+  "version": 0.4
+}

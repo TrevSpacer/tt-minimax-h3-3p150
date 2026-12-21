@@ -1,0 +1,441 @@
+{
+  "id": "00000000-0000-4000-8000-000000000000",
+  "revision": 0,
+  "last_node_id": 8,
+  "last_link_id": 7,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        820,
+        230
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "MarkdownNote",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "## MiniMax H3 v3 \u2014 Multi-Ref (`<Picture 1..4>` + Blender `<Video 1>` + `<Audio 1>`) & 5f Look-Dev\n\n- **Auto mode switch:** Selecting `ref2va` automatically switches the shared 3-card server to `ref2va bfp8_sparse` (~55s one-time, queued safely behind any running render).\n- **Speed (`1280x704x141f`):** 4-ref + Blender **`133 s` cold / `120 s` cached re-roll** (`2.0 min`!) \u00b7 **`~20 s`** when `duration` is set to `0.2s Look-Dev Still (5 frames)`.\n- **Hero Face & Blender rules:** Put your primary character face in `Ref 1 (<Picture 1>)`. For Blender clay playblasts, export at exact **`17k+5`** frames (`22, 39, 56, 73, 141`), press **`Ctrl+B`** on `LoadVideo`, and keep `blender_anti_clay = true` (`0%` clay leakage)."
+      ],
+      "title": "06 \u00b7 MiniMax H3 v3 Ref2VA & Blender Guide"
+    },
+    {
+      "id": 2,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        300
+      ],
+      "size": [
+        300,
+        260
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            1
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "example.png",
+        "image"
+      ],
+      "title": "Ref 1 \u00b7 Hero Face (<Picture 1>)"
+    },
+    {
+      "id": 3,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        590
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 2,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            2
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "example.png",
+        "image"
+      ],
+      "title": "Ref 2 \u00b7 Costume / Style (<Picture 2> \u2014 Ctrl+B)"
+    },
+    {
+      "id": 4,
+      "type": "LoadVideo",
+      "pos": [
+        40,
+        730
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 3,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "slot_index": 0,
+          "links": [
+            3
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        ""
+      ],
+      "title": "Optional Blender Playblast (<Video 1> \u2014 Ctrl+B)"
+    },
+    {
+      "id": 5,
+      "type": "LoadAudio",
+      "pos": [
+        40,
+        870
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 4,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "slot_index": 0,
+          "links": [
+            4
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadAudio",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        ""
+      ],
+      "title": "Optional Ref Audio (<Audio 1> \u2014 Ctrl+B)"
+    },
+    {
+      "id": 6,
+      "type": "TTMiniMaxH3PromptBuilder",
+      "pos": [
+        390,
+        300
+      ],
+      "size": [
+        460,
+        410
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "positive_prompt",
+          "type": "STRING",
+          "slot_index": 0,
+          "links": [
+            5
+          ]
+        },
+        {
+          "name": "negative_prompt",
+          "type": "STRING",
+          "slot_index": 1,
+          "links": [
+            6
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3PromptBuilder"
+      },
+      "widgets_values": [
+        "<Picture 1> is the primary character face identity: preserve exact facial bone structure, features, and expression.\nFrom 0.0 to 3.0 seconds, the character moves smoothly across the frame with natural posture and cloth physics.\nFrom 3.0 to 5.9 seconds, turns toward the lens with steady natural eye contact.",
+        "Live-action 35mm anamorphic cinema footage, natural lighting, authentic skin and fabric textures, fine film grain. Nobody speaks. No readable text.",
+        "Steady natural outdoor ambiance, subtle footsteps and cloth movement. No voices, no speech.",
+        "N/A",
+        false,
+        true,
+        true,
+        "Blender Ref2VA (Anti-Clay + Cinema Default)",
+        ""
+      ],
+      "title": "2. Multi-Ref + Anti-Clay Prompt Builder"
+    },
+    {
+      "id": 7,
+      "type": "TTMiniMaxH3GenerateRemote",
+      "pos": [
+        900,
+        300
+      ],
+      "size": [
+        470,
+        500
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "ref_image_1",
+          "type": "IMAGE",
+          "link": 1
+        },
+        {
+          "name": "ref_image_2",
+          "type": "IMAGE",
+          "link": 2
+        },
+        {
+          "name": "ref_video_1",
+          "type": "VIDEO",
+          "link": 3
+        },
+        {
+          "name": "ref_audio_1",
+          "type": "AUDIO",
+          "link": 4
+        },
+        {
+          "name": "positive_prompt",
+          "type": "STRING",
+          "link": 5,
+          "widget": {
+            "name": "positive_prompt"
+          }
+        },
+        {
+          "name": "negative_prompt",
+          "type": "STRING",
+          "link": 6,
+          "widget": {
+            "name": "negative_prompt"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "slot_index": 0,
+          "links": [
+            7
+          ]
+        },
+        {
+          "name": "metrics_json",
+          "type": "STRING",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3GenerateRemote"
+      },
+      "widgets_values": [
+        "ref2va \u2014 Multi-Ref (<=9 pics + Blender video + audio)",
+        "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
+        "Ref2VA 5f Rapid Look-Dev (10st res_2m, APG s>=0.98 stride=2)",
+        "HD Widescreen 16:9 (1280x704) [Default]",
+        "0.2s Look-Dev Still (5 frames, ~20s)",
+        7919,
+        "fixed",
+        "",
+        "",
+        "match",
+        1280,
+        704,
+        141,
+        0,
+        0.0,
+        -1.0,
+        "http://127.0.0.1:8197",
+        900
+      ],
+      "title": "3. MiniMax H3 v3 Ref2VA (5f Look-Dev -> 141f Final)"
+    },
+    {
+      "id": 8,
+      "type": "SaveVideo",
+      "pos": [
+        1420,
+        300
+      ],
+      "size": [
+        340,
+        140
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "slot_index": 0,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SaveVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "video/h3_ref2va_multiref",
+        "auto",
+        "auto"
+      ],
+      "title": "4. Save 24fps Video + Audio"
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      7,
+      0,
+      "IMAGE"
+    ],
+    [
+      2,
+      3,
+      0,
+      7,
+      1,
+      "IMAGE"
+    ],
+    [
+      3,
+      4,
+      0,
+      7,
+      2,
+      "VIDEO"
+    ],
+    [
+      4,
+      5,
+      0,
+      7,
+      3,
+      "AUDIO"
+    ],
+    [
+      5,
+      6,
+      0,
+      7,
+      4,
+      "STRING"
+    ],
+    [
+      6,
+      6,
+      1,
+      7,
+      5,
+      "STRING"
+    ],
+    [
+      7,
+      7,
+      0,
+      8,
+      0,
+      "VIDEO"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.78,
+      "offset": [
+        40,
+        40
+      ]
+    }
+  },
+  "version": 0.4
+}

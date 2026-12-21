@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tt-minimax-h3-3p150"
+version = "3.0.0"
+description = "Sub-90s MiniMax H3 20.11B Audio-Video DiT runtime, 6 custom Blackhole C++ generic_op kernels, DP=2 VAE, optional 3rd-card Qwen3-VL-32B, and ComfyUI nodes for 2x Tenstorrent Blackhole P150."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "TrevSpacer" }]
+requires-python = ">=3.10,<3.11"
+keywords = ["tenstorrent", "blackhole", "p150", "ttnn", "minimax-h3", "video-generation", "diffusion", "comfyui"]
+classifiers = [
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3.10",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy<2",
+    "pillow",
+    "safetensors",
+    "tokenizers",
+]
+
+[project.urls]
+Homepage = "https://github.com/TrevSpacer/tt-minimax-h3-3p150"
+Repository = "https://github.com/TrevSpacer/tt-minimax-h3-3p150"
+Issues = "https://github.com/TrevSpacer/tt-minimax-h3-3p150/issues"
+
+[project.scripts]
+tt-minimax-h3-server = "tt_minimax_h3.h6_server_fast:main"
+tt-minimax-h3-qwen3vl = "tt_minimax_h3.h3_qwen3vl_card2:main"
+tt-minimax-h3-api = "tt_minimax_h3.h3_video_api:main"
+
+[tool.setuptools.packages.find]
+include = ["tt_minimax_h3*"]

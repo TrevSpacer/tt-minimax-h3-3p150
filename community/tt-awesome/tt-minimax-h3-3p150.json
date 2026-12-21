@@ -1,0 +1,30 @@
+{
+  "id": "tt-minimax-h3-3p150",
+  "name": "tt-minimax-h3-3p150 (MiniMax H3 20.11B Audio-Video DiT on 3x Blackhole P150)",
+  "description": "Sub-90s MiniMax H3 20.11B audio-video generation runtime (fl2va, t2va, and 9-pic + 3-video + 3-audio ref2va with 3D Blender playblasts) on 2x Tenstorrent Blackhole P150 (+ optional 3rd P150 Qwen3-VL-32B): 6 JIT-compiled Blackhole C++ generic_op kernels including Partial L1-Pinned AdaLN+RMSNorm and Adaptive-K Sparse FlashAttention-2 with O(N log K) RISC-V min-heap routing, Card TP=2 TokenRefiner, DP=2 Video VAE (~89s 141f / ~166s 243f at 416 TFLOPS / 54% MFU), plus ComfyUI custom nodes and templates.",
+  "affiliation": "community",
+  "author": "TrevSpacer",
+  "categories": [
+    "ai-models"
+  ],
+  "tags": [
+    "minimax-h3",
+    "video-generation",
+    "diffusion",
+    "sparse-attention",
+    "ttnn",
+    "generic-op",
+    "custom-kernels",
+    "multi-card",
+    "comfyui"
+  ],
+  "links": [
+    {
+      "type": "repo",
+      "url": "https://github.com/TrevSpacer/tt-minimax-h3-3p150"
+    }
+  ],
+  "hardware": [
+    "blackhole"
+  ]
+}

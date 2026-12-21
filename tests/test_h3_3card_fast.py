@@ -1,0 +1,1928 @@
+"""Card-free unit and wire-protocol parity tests for the 3-card MiniMax H3 upgrade.
+
+Verifies:
+  1. Byte-for-byte wire compatibility between h6_server_fast (_send/_recv/_send_raw/_raw_views)
+     and h6_nodes._Card (<u32 hdr><u64 blob>, 64-byte aligned raw tensor frames, pickle frames).
+  2. TTMiniMaxH3Qwen3VLCard2 / _TTCard2CLIP contract for t2va, fl2va (images=), and ref2va
+     (Blender video + image + audio ref_items with timestamps), plus loud failure on HTTP error.
+  3. TTMiniMaxH3FastVAE batched tiled_decode numerical equivalence against stock single-tile
+     tiled_decode (including post_quant_conv and exact overlap blend()).
+  4. TTMiniMaxH3ProfileSwitch no-op on active profile, file-based hot-switch ack, and red-path refusal.
+"""
+
+from __future__ import annotations
+
+import http.server
+import io
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+
+import pytest
+torch = pytest.importorskip("torch")
+
+TOOLS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "comfyui")
+ENGINE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tt_minimax_h3")
+for _p in (ENGINE_DIR, TOOLS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import h3_3card_nodes as nodes_3c  # noqa: E402
+
+WIRE_S = 13
+WIRE_D = 7
+WIRE_T_ROWS = 3
+WIRE_T_COLS = 8
+MOCK_SEQ_T2V = 12
+MOCK_SEQ_I2V = 48
+MOCK_SEQ_REF = 96
+MOCK_LM_DIM = 5120
+IMG_H = 32
+IMG_W = 48
+RGB_C = 3
+VID_FRAMES = 6
+LAT_C = 4
+LAT_T = 2
+LAT_H = 6
+LAT_W = 8
+VAE_RATIO = 16
+VAE_TILE_SIZE = 64
+VAE_OVERLAP = 16
+HTTP_OK = 200
+HTTP_ERR = 500
+THREAD_JOIN_S = 5.0
+RAW_ALIGN = 64
+APG_TEST_SHAPE = (1, 4, 2, 4, 4)
+APG_TEST_SCALE = 2.5
+APG_TEST_NORM = 1.5
+RAW_HDR_BYTES = 4
+RAW_BLOB_BYTES = 8
+BAD_HDR_LEN = 32 * 1024 * 1024
+BAD_BLOB_LEN = 16 * 1024 * 1024 * 1024
+REFINER_DIM = 16
+REFINER_SEQ_A = 6
+REFINER_SEQ_B = 4
+REFINER_SEQ_C = 5
+RLE_CORES_X = 4
+RLE_CORES_Y = 2
+RLE_TOTAL_ROWS = 25
+RLE_DOUBLE_BUF = 2
+STRIDE_TEST_STEPS = 6
+STRIDE_TWO = 2
+
+
+def _send_h6_nodes_style_raw(sock: socket.socket, header: dict, tensors: dict[str, torch.Tensor]) -> None:
+    """Exact replica of h6_nodes._Card._send_raw to lock byte-for-byte wire compatibility."""
+    import struct
+
+    tensors = {k: t.detach().contiguous() for k, t in tensors.items()}
+    spec, off = [], 0
+    for k, t in tensors.items():
+        nb = t.numel() * t.element_size()
+        spec.append([k, str(t.dtype).replace("torch.", ""), list(t.shape), off, nb])
+        off += -(-nb // RAW_ALIGN) * RAW_ALIGN
+    hb = json.dumps(dict(header, raw=spec)).encode()
+    sock.sendall(struct.pack("<I", len(hb)) + struct.pack("<Q", off) + hb)
+    for (_, _, _, _, nb), t in zip(spec, tensors.values()):
+        if nb:
+            sock.sendall(t.reshape(-1).view(torch.uint8).numpy())
+        pad = -nb % RAW_ALIGN
+        if pad:
+            sock.sendall(bytes(pad))
+
+
+def _recv_h6_nodes_style(sock: socket.socket) -> tuple[dict, dict | bytes]:
+    """Exact replica of h6_nodes._Card._recv + _raw_views."""
+    import struct
+
+    hl = struct.unpack("<I", nodes_3c._recvn(sock, RAW_HDR_BYTES))[0]
+    bl = struct.unpack("<Q", nodes_3c._recvn(sock, RAW_BLOB_BYTES))[0]
+    hdr = json.loads(nodes_3c._recvn(sock, hl))
+    if not bl:
+        return hdr, b""
+    raw_bytes = nodes_3c._recvn(sock, bl)
+    if hdr.get("raw"):
+        buf = torch.frombuffer(bytearray(raw_bytes), dtype=torch.uint8)
+        out = {}
+        for k, dt, shape, off, nb in hdr["raw"]:
+            out[k] = buf[off : off + nb].view(getattr(torch, dt)).reshape(shape) if nb else torch.empty(shape, dtype=getattr(torch, dt))
+        return hdr, out
+    return hdr, torch.load(io.BytesIO(raw_bytes), map_location="cpu", weights_only=False)
+
+
+def test_h6_server_fast_wire_matches_h6_nodes() -> None:
+    """Pin exact wire compatibility between h6_server_fast and h6_nodes._Card (pickle + 64B raw)."""
+    import importlib.util
+
+    # Import only the pure socket helpers from h6_server_fast without requiring ttnn on CPU host
+    spec = importlib.util.spec_from_file_location("_srv_src", os.path.join(ENGINE_DIR, "h6_server_fast.py"))
+    src = open(spec.origin, encoding="utf-8").read()
+    # Execute just the framing helpers block (everything before `def main`)
+    ns: dict = {"__name__": "_srv_wire_test"}
+    exec(
+        "import io, json, socket, struct, time, torch\n"
+        + src[src.index("HDR_LEN_STRUCT") : src.index("def _atomic_write_json")],
+        ns,
+    )
+
+    a, b = socket.socketpair()
+    try:
+        x = torch.randn(WIRE_S, WIRE_D, dtype=torch.bfloat16)
+        t_emb = torch.randn(WIRE_T_ROWS, WIRE_T_COLS, dtype=torch.float32)
+
+        # Client (h6_nodes style) -> Server (h6_server_fast _recv + _raw_views)
+        t_send = threading.Thread(target=_send_h6_nodes_style_raw, args=(a, {"op": "run"}, {"x": x, "t_emb": t_emb}))
+        t_send.start()
+        hdr, blob, _, _ = ns["_recv"](b)
+        t_send.join(THREAD_JOIN_S)
+        assert hdr["op"] == "run"
+        got = ns["_raw_views"](hdr["raw"], blob)
+        assert torch.equal(got["x"], x)
+        assert torch.equal(got["t_emb"], t_emb)
+
+        # Server (h6_server_fast _send_raw) -> Client (h6_nodes style _recv)
+        out_x = (x.float() * 2.0).to(torch.bfloat16)
+        t_rep = threading.Thread(target=ns["_send_raw"], args=(b, {"ok": True, "s": 1.23}, {"x": out_x}))
+        t_rep.start()
+        rhdr, rout = _recv_h6_nodes_style(a)
+        t_rep.join(THREAD_JOIN_S)
+        assert rhdr["ok"] is True
+        assert torch.equal(rout["x"], out_x)
+
+        # Pickle path round-trip via h3_3card_nodes._call_h6_pickle
+        with tempfile.TemporaryDirectory() as td:
+            sp = os.path.join(td, "test.sock")
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(sp)
+            srv.listen(1)
+
+            def _serve_one():
+                conn, _ = srv.accept()
+                try:
+                    h2, bl2, _, _ = ns["_recv"](conn)
+                    assert h2["op"] == "vae_batch"
+                    req = torch.load(io.BytesIO(bl2), map_location="cpu", weights_only=False)
+                    ns["_send"](conn, {"ok": True}, ns["_blob_of"]({"xs": [t + 1.0 for t in req["xs"]]}))
+                finally:
+                    conn.close()
+                    srv.close()
+
+            th = threading.Thread(target=_serve_one)
+            th.start()
+            t1, t2 = torch.ones(2, 4), torch.full((2, 4), 2.0)
+            rh, ro = nodes_3c._call_h6_pickle(sp, "vae_batch", {"xs": [t1, t2], "ropes": [t1, t2]})
+            th.join(THREAD_JOIN_S)
+            assert rh["ok"] is True
+            assert torch.equal(ro["xs"][0], t1 + 1.0)
+            assert torch.equal(ro["xs"][1], t2 + 1.0)
+    finally:
+        a.close()
+        b.close()
+
+
+def test_card2_clip_proxy_all_modes_and_errors() -> None:
+    """Verify TTMiniMaxH3Qwen3VLCard2 handles t2va, fl2va, ref2va (Blender video), and fails loudly on errors."""
+    captured: list[dict] = []
+
+    class _MockHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/health":
+                raw = json.dumps({"ok": True, "fidelity": "HiFi3", "vit_fp32": True, "dram": {"free_mib": 4514}}).encode()
+                self.send_response(HTTP_OK)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        def do_POST(self):
+            length = int(self.headers["Content-Length"])
+            req = torch.load(io.BytesIO(self.rfile.read(length)), map_location="cpu", weights_only=False)
+            captured.append(req)
+            if req["prompt"] == "__FAIL__":
+                raw = b'{"ok":false,"error":"forced"}'
+                self.send_response(HTTP_ERR)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            seq = MOCK_SEQ_REF if req.get("ref_items") else (MOCK_SEQ_I2V if req.get("images") else MOCK_SEQ_T2V)
+            res = {
+                "cond": torch.ones(1, seq, MOCK_LM_DIM, dtype=torch.float32),
+                "minimax_token_tags": torch.ones(seq, dtype=torch.int64),
+                "seq_len": seq,
+                "vit_s": 0.1,
+                "lm_s": 0.2,
+                "total_s": 0.3,
+            }
+            buf = io.BytesIO()
+            torch.save(res, buf)
+            out = buf.getvalue()
+            self.send_response(HTTP_OK)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        url = f"http://127.0.0.1:{port}"
+        (clip,) = nodes_3c.TTMiniMaxH3Qwen3VLCard2().load(url, timeout_s=30)
+
+        # 1. t2va
+        tok_t2v = clip.tokenize("cinematic sunset")
+        cond_t2v = clip.encode_from_tokens_scheduled(tok_t2v)
+        assert cond_t2v[0][0].shape == (1, MOCK_SEQ_T2V, MOCK_LM_DIM)
+        assert cond_t2v[0][1]["pooled_output"] is None
+        assert cond_t2v[0][1]["minimax_token_tags"].shape == (MOCK_SEQ_T2V,)
+
+        # 2. fl2va (images=)
+        img = torch.rand(1, IMG_H, IMG_W, RGB_C)
+        tok_i2v = clip.tokenize("duel scene", images=[img])
+        cond_i2v = clip.encode_from_tokens_scheduled(tok_i2v, add_dict={"extra": 1})
+        assert cond_i2v[0][0].shape == (1, MOCK_SEQ_I2V, MOCK_LM_DIM)
+        assert cond_i2v[0][1]["extra"] == 1
+        assert len(captured[-1]["images"]) == 1
+
+        # 3. ref2va (Blender video + audio marker + ref image)
+        vid = torch.rand(VID_FRAMES, IMG_H, IMG_W, RGB_C)
+        refs = [
+            {"type": "image", "data": img},
+            {"type": "audio"},
+            {"type": "video", "data": vid, "timestamps": [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]},
+        ]
+        tok_ref = clip.tokenize("follow blender camera", minimax_ref_items=refs)
+        cond_ref = clip.encode_from_tokens_scheduled(tok_ref)
+        assert cond_ref[0][0].shape == (1, MOCK_SEQ_REF, MOCK_LM_DIM)
+        assert [r["type"] for r in captured[-1]["ref_items"]] == ["image", "audio", "video"]
+        assert captured[-1]["ref_items"][2]["data"].shape == (VID_FRAMES, IMG_H, IMG_W, RGB_C)
+
+        # 4. Red path: HTTP 500 raises loudly
+        with pytest.raises(RuntimeError, match="HTTP 500"):
+            clip.encode_from_tokens_scheduled(clip.tokenize("__FAIL__"))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_profile_switch_node_noop_switch_and_red() -> None:
+    """Verify TTMiniMaxH3ProfileSwitch skips write when active, switches cleanly, and rejects invalid profiles."""
+    with tempfile.TemporaryDirectory() as td:
+        sp = os.path.join(td, "h6.sock")
+        ack_path = os.path.join(td, "h6_profile.json")
+        prof_path = os.path.join(td, "h6.profile")
+        active = ["pristine"]
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sp)
+        srv.listen(4)
+        stop = threading.Event()
+        srv.settimeout(0.1)
+
+        def _loop():
+            import struct
+
+            while not stop.is_set():
+                if os.path.exists(prof_path):
+                    want = open(prof_path, encoding="utf-8").read().strip()
+                    os.unlink(prof_path)
+                    prev = active[0]
+                    active[0] = want
+                    open(ack_path, "w", encoding="utf-8").write(json.dumps({"ok": True, "previous": prev, "applied": want}))
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                try:
+                    hl = struct.unpack("<I", nodes_3c._recvn(conn, RAW_HDR_BYTES))[0]
+                    bl = struct.unpack("<Q", nodes_3c._recvn(conn, RAW_BLOB_BYTES))[0]
+                    hdr = json.loads(nodes_3c._recvn(conn, hl))
+                    if bl:
+                        nodes_3c._recvn(conn, bl)
+                    if hdr["op"] == "stat":
+                        rh = json.dumps({"ok": True, "profile": active[0]}).encode()
+                    elif hdr["op"] == "set_profile":
+                        prev = active[0]
+                        active[0] = hdr["profile"]
+                        rh = json.dumps({"ok": True, "previous": prev, "applied": active[0]}).encode()
+                    else:
+                        rh = json.dumps({"ok": False, "error": f"unknown op {hdr['op']!r}"}).encode()
+                    conn.sendall(struct.pack("<I", len(rh)) + struct.pack("<Q", 0) + rh)
+                finally:
+                    conn.close()
+            srv.close()
+
+        th = threading.Thread(target=_loop, daemon=True)
+        th.start()
+        try:
+            node = nodes_3c.TTMiniMaxH3ProfileSwitch()
+            sentinel = object()
+            # No-op when already pristine
+            assert node.switch(sentinel, sp, "pristine") == (sentinel,)
+            assert not os.path.exists(ack_path)
+            # Switch pristine -> pristine_bf16
+            assert node.switch(sentinel, sp, "pristine_bf16") == (sentinel,)
+            assert active[0] == "pristine_bf16"
+            # Red path: invalid profile
+            with pytest.raises(ValueError, match="Unsupported profile"):
+                node.switch(sentinel, sp, "bogus")
+        finally:
+            stop.set()
+            th.join(THREAD_JOIN_S)
+
+
+def test_fast_vae_tiled_encode_matches_vendor_blend() -> None:
+    """Verify TTMiniMaxH3FastVAE.tiled_encode batches 256x256 tiles via vae_encode_batch and matches vendor blend."""
+    import struct
+
+    tile_hw = nodes_3c.VAE_ENC_TILE_HW
+    vae_ratio = VAE_RATIO
+    full_h, full_w = tile_hw + 128, tile_hw + 128
+    overlap_px = 128
+
+    class _ToyVAEModel:
+        def __init__(self):
+            self.vae_ratio = vae_ratio
+            self.tile_size = tile_hw
+            self.decoder = type("_Dec", (), {"transformer_blocks": [None] * 36})()
+            self.fallback_calls = 0
+
+        def split_tiles(self, length):
+            if length <= tile_hw:
+                return [0], [length], []
+            return [0, length - tile_hw], [tile_hw, tile_hw], [tile_hw - (length - tile_hw)]
+
+        def blend(self, a, b, blend_extent, dim):
+            blend_extent = min(a.shape[dim], b.shape[dim], blend_extent)
+            pos = torch.arange(blend_extent, dtype=b.dtype)
+            wa = (1 - pos / blend_extent).view([blend_extent if d == (dim % b.ndim) else 1 for d in range(b.ndim)])
+            wb = (pos / blend_extent).view([blend_extent if d == (dim % b.ndim) else 1 for d in range(b.ndim)])
+            sa = [slice(None)] * b.ndim
+            sb = [slice(None)] * b.ndim
+            sa[dim] = slice(-blend_extent, None)
+            sb[dim] = slice(0, blend_extent)
+            blended = a[tuple(sa)] * wa + b[tuple(sb)] * wb
+            if blend_extent < b.shape[dim]:
+                sr = [slice(None)] * b.ndim
+                sr[dim] = slice(blend_extent, None)
+                return torch.cat([blended, b[tuple(sr)]], dim=dim)
+            return blended
+
+        def _encode_moments(self, tile):
+            # Deterministic 16x spatial pool -> [1, 4, T, H/16, W/16]
+            b, c, t, h, w = tile.shape
+            return tile.reshape(b, c, t, h // vae_ratio, vae_ratio, w // vae_ratio, vae_ratio).mean(dim=(4, 6))
+
+        def tiled_encode(self, x):
+            self.fallback_calls += 1
+            y_idx, y_len, y_ov = self.split_tiles(x.shape[-2])
+            x_idx, x_len, x_ov = self.split_tiles(x.shape[-1])
+            rows = [
+                [self._encode_moments(x[..., ip : ip + il, jp : jp + jl]) for jp, jl in zip(x_idx, x_len)]
+                for ip, il in zip(y_idx, y_len)
+            ]
+            ly, lx = [o // vae_ratio for o in y_ov], [o // vae_ratio for o in x_ov]
+            out_rows = []
+            for i, row in enumerate(rows):
+                out_row = []
+                for j, tile in enumerate(row):
+                    if i > 0:
+                        tile = self.blend(rows[i - 1][j], tile, ly[i - 1], dim=-2)
+                    if j > 0:
+                        tile = self.blend(row[j - 1], tile, lx[j - 1], dim=-1)
+                    if i < len(rows) - 1:
+                        tile = tile[..., : -ly[i], :]
+                    if j < len(row) - 1:
+                        tile = tile[..., :, : -lx[j]]
+                    out_row.append(tile)
+                out_rows.append(torch.cat(out_row, dim=-1))
+            return torch.cat(out_rows, dim=-2)
+
+    ref_model = _ToyVAEModel()
+    x_bf16 = torch.randn(1, RGB_C, 1, full_h, full_w, dtype=torch.bfloat16)
+    expected = ref_model.tiled_encode(x_bf16)
+
+    with tempfile.TemporaryDirectory() as td:
+        sp = os.path.join(td, "h6.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sp)
+        srv.listen(2)
+        seen_batch = []
+
+        def _serve():
+            conn, _ = srv.accept()
+            try:
+                hdr, req_raw = _recv_h6_nodes_style(conn)
+                assert hdr["op"] == "vae_encode_batch"
+                if hdr.get("raw"):
+                    tiles_in = [req_raw[f"t{i}"] for i in range(int(hdr["n"]))]
+                else:
+                    tiles_in = req_raw["tiles"]
+                seen_batch.append(len(tiles_in))
+                moms = [ref_model._encode_moments(t) for t in tiles_in]
+                _send_h6_nodes_style_raw(conn, {"ok": True, "n": len(moms)}, {f"m{i}": m for i, m in enumerate(moms)})
+            finally:
+                conn.close()
+                srv.close()
+
+        th = threading.Thread(target=_serve)
+        th.start()
+
+        toy_wrap = type("_Wrap", (), {"first_stage_model": _ToyVAEModel()})()
+        (patched_wrap,) = nodes_3c.TTMiniMaxH3FastVAE().run(toy_wrap, sp)
+        got = patched_wrap.first_stage_model.tiled_encode(x_bf16)
+        th.join(THREAD_JOIN_S)
+        assert seen_batch == [4]
+        assert patched_wrap.first_stage_model.fallback_calls == 0
+        assert torch.allclose(got, expected, atol=1e-5, rtol=1e-5)
+
+        # Fallback path: unsupported frame count T=5 falls back cleanly to CPU tiled_encode
+        x_small = torch.randn(1, RGB_C, 5, full_h, full_w, dtype=torch.bfloat16)
+        _ = patched_wrap.first_stage_model.tiled_encode(x_small)
+        assert patched_wrap.first_stage_model.fallback_calls == 1
+        _ = overlap_px
+
+
+def test_av_guider_apg_and_cfg_math() -> None:
+    """Verify _apg_combine exact CFG, APG orthogonal projection, norm clamping, and scale=1 no-op."""
+    torch.manual_seed(0)
+    cond = torch.randn(*APG_TEST_SHAPE)
+    uncond = torch.randn(*APG_TEST_SHAPE)
+
+    # 1. scale == 1.0 returns cond identically
+    same = nodes_3c._apg_combine(cond, uncond, 1.0, "apg", 0.0, APG_TEST_NORM)
+    assert torch.equal(same, cond)
+
+    # 2. mode == "cfg" matches uncond + scale * (cond - uncond)
+    got_cfg = nodes_3c._apg_combine(cond, uncond, APG_TEST_SCALE, "cfg", 0.0, 0.0)
+    exp_cfg = uncond + APG_TEST_SCALE * (cond - uncond)
+    assert torch.allclose(got_cfg, exp_cfg, atol=1e-5, rtol=1e-5)
+
+    # 3. mode == "apg" with apg_eta=0 removes parallel component (delta orthogonal to cond!)
+    got_apg = nodes_3c._apg_combine(cond, uncond, APG_TEST_SCALE, "apg", 0.0, 0.0)
+    delta = (got_apg - cond).reshape(-1)
+    dot = float((delta * cond.reshape(-1)).sum().abs())
+    assert dot < 1e-4, f"APG eta=0 delta should be orthogonal to cond, got |dot|={dot}"
+
+    # 4. APG RMS threshold caps RMS(diff) <= norm_thresh regardless of tensor volume
+    got_clamped = nodes_3c._apg_combine(cond, uncond, APG_TEST_SCALE, "apg", 0.0, APG_TEST_NORM)
+    eff_rms = float((got_clamped - cond).reshape(-1).pow(2).mean().sqrt()) / (APG_TEST_SCALE - 1.0)
+    assert eff_rms <= APG_TEST_NORM + 1e-4
+
+
+def test_h6_server_recv_rejects_malformed_frame_lengths() -> None:
+    """Verify h6_server_fast._recv rejects zero/oversized hdr or blob lengths instead of hanging."""
+    import importlib.util
+    import struct
+
+    spec = importlib.util.spec_from_file_location("_srv_src_guard", os.path.join(ENGINE_DIR, "h6_server_fast.py"))
+    src = open(spec.origin, encoding="utf-8").read()
+    ns: dict = {"__name__": "_srv_guard_test"}
+    exec(
+        "import io, json, socket, struct, time, torch\n"
+        + src[src.index("HDR_LEN_STRUCT") : src.index("def _atomic_write_json")],
+        ns,
+    )
+
+    for payload, match in [
+        (struct.pack("<I", 0), "invalid frame header length"),
+        (struct.pack("<I", BAD_HDR_LEN), "invalid frame header length"),
+        (struct.pack("<I", RAW_HDR_BYTES) + struct.pack("<Q", BAD_BLOB_LEN), "invalid frame blob length"),
+    ]:
+        a, b = socket.socketpair()
+        try:
+            a.sendall(payload)
+            with pytest.raises(ValueError, match=match):
+                ns["_recv"](b)
+        finally:
+            a.close()
+            b.close()
+
+def test_profile_choices_include_bfp8_fast_and_turbo() -> None:
+    """Verify bfp8_fast and bfp8_turbo are exposed in PROFILE_CHOICES and TTMiniMaxH3ProfileSwitch."""
+    assert "bfp8_fast" in nodes_3c.PROFILE_CHOICES
+    assert "bfp8_turbo" in nodes_3c.PROFILE_CHOICES
+    input_spec = nodes_3c.TTMiniMaxH3ProfileSwitch.INPUT_TYPES()["required"]["profile"][0]
+    assert "bfp8_fast" in input_spec and "bfp8_turbo" in input_spec
+
+
+def test_av_guider_uncond_reuse_stride_and_reset() -> None:
+    """Verify uncond_reuse_stride=2 skips uncond on odd guided evals and resets cleanly on new clips."""
+    import types
+
+    calls: list[int] = []
+
+    class _FakeCFGGuider:
+        def __init__(self, mp):
+            self.inner_model = mp
+            self.model_options = {}
+            self.conds = {}
+            self.cfg = 1.0
+
+        def set_conds(self, pos, neg):
+            self.conds = {"positive": pos, "negative": neg}
+
+        def set_cfg(self, c):
+            self.cfg = c
+
+    def _fake_calc_cond_batch(_model, conds, x, timestep, _opts):
+        calls.append(len(conds))
+        sig = float(timestep[0].item())
+        return [x + sig + idx for idx in range(len(conds))]
+
+    def _fake_sampling_fn(_model, x, _timestep, _neg, _pos, _cfg, **_kw):
+        calls.append(0)
+        return x
+
+    fake_samplers = types.ModuleType("comfy.samplers")
+    fake_samplers.CFGGuider = _FakeCFGGuider
+    fake_samplers.calc_cond_batch = _fake_calc_cond_batch
+    fake_samplers.sampling_function = _fake_sampling_fn
+    fake_utils = types.ModuleType("comfy.utils")
+    fake_comfy = types.ModuleType("comfy")
+    fake_comfy.samplers = fake_samplers
+    fake_comfy.utils = fake_utils
+
+    saved = {k: sys.modules.get(k) for k in ("comfy", "comfy.samplers", "comfy.utils")}
+    sys.modules["comfy"] = fake_comfy
+    sys.modules["comfy.samplers"] = fake_samplers
+    sys.modules["comfy.utils"] = fake_utils
+    try:
+        guider = nodes_3c._make_av_guider(
+            object(), "pos", "neg",
+            mode="apg", cfg_video=1.6, cfg_audio=1.0,
+            sigma_min=0.80, sigma_max=1.0, apg_eta=0.0, apg_norm_threshold=0.0,
+            uncond_reuse_stride=STRIDE_TWO,
+        )
+        x = torch.zeros(1, 4)
+        # Clip 1: 6 descending guided sigmas -> calls should alternate [2, 1, 2, 1, 2, 1]
+        for step in range(STRIDE_TEST_STEPS):
+            sig = torch.tensor([1.0 - step * 0.03])
+            _ = guider.predict_noise(x, sig)
+        assert calls == [2, 1, 2, 1, 2, 1], f"unexpected call counts: {calls}"
+
+        # Clip 2: sigma resets back to 1.0 -> must recompute uncond (len=2) on first eval!
+        calls.clear()
+        _ = guider.predict_noise(x, torch.tensor([1.0]))
+        _ = guider.predict_noise(x, torch.tensor([0.97]))
+        assert calls == [2, 1], f"new clip did not reset uncond cache: {calls}"
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_h6_nodes_step_invariant_lru_cache_bit_exact() -> None:
+    """Verify _oc_install 2-entry LRU caches condition_proj, token_refiner, and rope_freqs bit-exactly."""
+    import h6_nodes  # noqa: E402
+
+    counts = {"proj": 0, "ref": 0, "rope": 0}
+
+    class _LinearLike:
+        out_features = REFINER_DIM
+
+        def __init__(self, key):
+            self._key = key
+
+        def forward(self, x, **_kw):
+            counts[self._key] += 1
+            return x * 2.0 + 1.0
+
+        def __call__(self, x, **kw):
+            return self.forward(x, **kw)
+
+    class _ToyDiT:
+        def __init__(self):
+            self.video_patch_proj = _LinearLike("proj")
+            self.audio_patch_proj = _LinearLike("proj")
+            self.final_layer = _LinearLike("proj")
+            self.condition_proj = _LinearLike("proj")
+            self.token_refiner = _LinearLike("ref")
+
+        def _forward(self, *_a, **_kw):
+            return None
+
+        def rope_freqs(self, pos_ids, device):
+            counts["rope"] += 1
+            return pos_ids + 0.5
+
+    dit = _ToyDiT()
+    h6_nodes._oc_install(dit)
+
+    ctx_pos = torch.randn(1, REFINER_SEQ_A, REFINER_DIM)
+    ctx_neg = torch.randn(1, REFINER_SEQ_B, REFINER_DIM)
+    pos_ids = torch.arange(REFINER_SEQ_A * 3, dtype=torch.float32).reshape(REFINER_SEQ_A, 3)
+
+    # Repeated views (context[0]) across 4 steps alternate pos/neg -> only 2 real computes!
+    ref_pos0 = dit.token_refiner(dit.condition_proj(ctx_pos[0]))
+    ref_neg0 = dit.token_refiner(dit.condition_proj(ctx_neg[0]))
+    rope0 = dit.rope_freqs(pos_ids, "cpu")
+    for _ in range(3):
+        assert torch.equal(dit.token_refiner(dit.condition_proj(ctx_pos[0])), ref_pos0)
+        assert torch.equal(dit.token_refiner(dit.condition_proj(ctx_neg[0])), ref_neg0)
+        assert torch.equal(dit.rope_freqs(pos_ids, "cpu"), rope0)
+    assert counts == {"proj": 2, "ref": 2, "rope": 1}
+
+    # In-place mutation bumps _version -> cache miss and exact recompute
+    ctx_pos.add_(1.0)
+    ref_pos_mut = dit.token_refiner(dit.condition_proj(ctx_pos[0]))
+    assert not torch.equal(ref_pos_mut, ref_pos0)
+    assert counts["proj"] == 3 and counts["ref"] == 3
+
+    # 3rd tensor evicts oldest entry without crashing
+    ctx_other = torch.randn(1, REFINER_SEQ_C, REFINER_DIM)
+    _ = dit.token_refiner(dit.condition_proj(ctx_other[0]))
+    assert counts["proj"] == 4
+
+
+def test_bh_kernels_rle_builder_exact() -> None:
+    """Verify H3BlackholeKernels.build_rle_rt produces exact gap-free RLE runs on TP=2 devices."""
+    import types
+
+    class _FakeCoord:
+        def __init__(self, x: int, y: int):
+            self.x = x
+            self.y = y
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.CoreCoord = _FakeCoord
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import importlib
+        import h3_bh_kernels  # noqa: E402
+        importlib.reload(h3_bh_kernels)
+
+        stub = object.__new__(h3_bh_kernels.H3BlackholeKernels)
+        stub.nx = RLE_CORES_X
+        stub.ny = RLE_CORES_Y
+        stub.ncores = RLE_CORES_X * RLE_CORES_Y
+
+        tmap = torch.tensor(
+            [
+                [0, 0, 0, 1, 1, 2, 2, 2, 2, 0, 0, 3, 3, 3, 4, 4, 4, 4, 4, 5, 5, 1, 1, 1, 1],
+                [5, 5, 5, 5, 2, 2, 0, 0, 0, 1, 1, 1, 1, 4, 4, 4, 3, 3, 3, 3, 3, 0, 0, 2, 2],
+            ],
+            dtype=torch.long,
+        )
+        assert tmap.shape == (RLE_DOUBLE_BUF, RLE_TOTAL_ROWS)
+        per_dev_rle, per_dev_w = stub.build_rle_rt(tmap)
+        for dev_i in range(RLE_DOUBLE_BUF):
+            reconstructed = [-1] * RLE_TOTAL_ROWS
+            for (_coord, rle_args), (_wcoord, w_args) in zip(per_dev_rle[dev_i], per_dev_w[dev_i]):
+                r_start, r_end, n_runs = rle_args[0], rle_args[1], rle_args[2]
+                assert w_args == [r_start, r_end]
+                assert len(rle_args) >= 3 + n_runs * RLE_DOUBLE_BUF
+                assert all(v == 0 for v in rle_args[3 + n_runs * RLE_DOUBLE_BUF :])
+                cur = r_start
+                for k in range(n_runs):
+                    seg_id = rle_args[3 + k * RLE_DOUBLE_BUF]
+                    run_end = rle_args[4 + k * RLE_DOUBLE_BUF]
+                    assert run_end > cur
+                    for r in range(cur, run_end):
+                        reconstructed[r] = seg_id
+                    cur = run_end
+                assert cur == r_end
+            assert reconstructed == tmap[dev_i].tolist()
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+def test_bh_kernels_rle_fixed_length_across_prompt_shifts() -> None:
+    """Regression: two prompts with same S_pad but shifted segment runs must yield equal per-core runtime_args lengths."""
+    import importlib
+    import types
+
+    class _FakeCoord:
+        def __init__(self, x: int, y: int):
+            self.x = x
+            self.y = y
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.CoreCoord = _FakeCoord
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import h3_bh_kernels  # noqa: E402
+        importlib.reload(h3_bh_kernels)
+
+        stub = object.__new__(h3_bh_kernels.H3BlackholeKernels)
+        stub.nx = RLE_CORES_X
+        stub.ny = RLE_CORES_Y
+        stub.ncores = RLE_CORES_X * RLE_CORES_Y
+
+        tmap_a = torch.zeros((RLE_DOUBLE_BUF, RLE_TOTAL_ROWS), dtype=torch.long)
+        tmap_b = torch.tensor(
+            [
+                [0, 1, 2, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3],
+                [5, 4, 3, 2, 1, 0, 5, 4, 3, 2, 1, 0, 5, 4, 3, 2, 1, 0, 5, 4, 3, 2, 1, 0, 5],
+            ],
+            dtype=torch.long,
+        )
+        rle_a, _ = stub.build_rle_rt(tmap_a)
+        rle_b, _ = stub.build_rle_rt(tmap_b)
+        lens_a = [len(args) for dev in rle_a for _c, args in dev]
+        lens_b = [len(args) for dev in rle_b for _c, args in dev]
+        assert len(set(lens_a)) == 1
+        assert lens_a == lens_b
+        assert lens_a[0] == 3 + h3_bh_kernels.RLE_MIN_PAD_RUNS * RLE_DOUBLE_BUF
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+def test_sparse_profiles_and_layer_adaptive_constants() -> None:
+    """Verify bfp8_sparse/bfp8_sparse_hi profile choices and layer-adaptive K constants."""
+    import importlib.util
+
+    assert "bfp8_sparse" in nodes_3c.PROFILE_CHOICES
+    assert "bfp8_sparse_hi" in nodes_3c.PROFILE_CHOICES
+    input_spec = nodes_3c.TTMiniMaxH3ProfileSwitch.INPUT_TYPES()["required"]["profile"][0]
+    assert "bfp8_sparse" in input_spec and "bfp8_sparse_hi" in input_spec
+
+    spec = importlib.util.spec_from_file_location("_stack_consts", os.path.join(ENGINE_DIR, "h6_stack_fast.py"))
+    txt = open(spec.origin, encoding="utf-8").read()
+    assert "SPARSE_SDPA_MID_K = 36" in txt
+    assert "SPARSE_SDPA_DEFAULT_K = 48" in txt
+    assert "SPARSE_SDPA_HI_K = 56" in txt
+
+def test_parse_sparse_k_bounds() -> None:
+    """Verify _parse_sparse_k accepts valid K in [16, 128] and rejects out-of-range values."""
+    import ast
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_stack_src", os.path.join(ENGINE_DIR, "h6_stack_fast.py"))
+    src_txt = open(spec.origin, encoding="utf-8").read()
+    tree = ast.parse(src_txt)
+    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_parse_sparse_k")
+    fn_src = ast.get_source_segment(src_txt, fn_node)
+    assert fn_src is not None
+    ns: dict = {"__name__": "_stack_sparse_k_test"}
+    exec(
+        "from __future__ import annotations\nimport os\n"
+        + "SPARSE_SDPA_MIN_K = 16\nSPARSE_SDPA_MAX_K = 128\n"
+        + fn_src,
+        ns,
+    )
+    old_env = os.environ.get("H6_SPARSE_K")
+    try:
+        os.environ.pop("H6_SPARSE_K", None)
+        assert ns["_parse_sparse_k"]() is None
+        os.environ["H6_SPARSE_K"] = "56"
+        assert ns["_parse_sparse_k"]() == 56
+        os.environ["H6_SPARSE_K"] = "8"
+        with pytest.raises(ValueError, match="H6_SPARSE_K"):
+            ns["_parse_sparse_k"]()
+        os.environ["H6_SPARSE_K"] = "200"
+        with pytest.raises(ValueError, match="H6_SPARSE_K"):
+            ns["_parse_sparse_k"]()
+    finally:
+        if old_env is None:
+            os.environ.pop("H6_SPARSE_K", None)
+        else:
+            os.environ["H6_SPARSE_K"] = old_env
+
+
+def test_multiref_route_plan_and_no_truncation() -> None:
+    """Red-first gate: verify hierarchical multi-ref sparse routing across fl2va, 4-ref+Blender, and 9img+3vid MAX."""
+    import importlib
+    import types
+
+    class _FakeCoord:
+        def __init__(self, x: int, y: int):
+            self.x = x
+            self.y = y
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.CoreCoord = _FakeCoord
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import h3_bh_kernels  # noqa: E402
+        importlib.reload(h3_bh_kernels)
+
+        assert h3_bh_kernels.SPARSE_MAX_CHUNKS >= 1024
+
+        # 1. fl2va (S=39490 odd, S_pad=39552): all prefix chunks forced, K=48/36, group=4
+        fl2va_kinds = [(0, 1180, "text"), (1180, 2060, "cond"), (2060, 2530, "audio"), (2530, 39490, "video")]
+        plan_fl = h3_bh_kernels.build_multiref_route_plan(s_logical=39490, s_tensor=39552, kinds=fl2va_kinds)
+        assert plan_fl["k_early"] == 48 and plan_fl["k_mid"] == 36
+        assert plan_fl["k_early"] % 4 == 0 and plan_fl["k_mid"] % 4 == 0
+        assert plan_fl["img_quota"] == 0
+        assert plan_fl["n_k"] == 155 and plan_fl["q_num_chunks"] == 155 and plan_fl["q_per_group"] == 1
+
+        # 2. 4-ref + 39f Blender video + 1 audio + 141f target (S=57273)
+        ref4_kinds = [
+            (0, 5633, "text"),
+            (5633, 6513, "ref_img"),
+            (6513, 7393, "ref_img"),
+            (7393, 8273, "ref_img"),
+            (8273, 9153, "ref_img"),
+            (9153, 9283, "ref_audio"),
+            (9283, 19843, "ref_img"),
+            (19843, 20313, "audio"),
+            (20313, 57273, "video"),
+        ]
+        plan_r4 = h3_bh_kernels.build_multiref_route_plan(s_logical=57273, s_tensor=57280, kinds=ref4_kinds)
+        assert plan_r4["k_early"] >= 56 and plan_r4["k_mid"] >= 48 and plan_r4["img_quota"] == 3
+        assert plan_r4["k_early"] % 4 == 0 and plan_r4["k_mid"] % 4 == 0
+        seg_types_r4 = [s[2] for s in plan_r4["segs"]]
+        assert seg_types_r4.count(h3_bh_kernels.SEG_REF_IMG) == 4
+        assert seg_types_r4.count(h3_bh_kernels.SEG_REF_VID) == 1
+
+        # 3. MAX-LOAD 9 images + 3x73f videos + 3 audios + 243f target (S>150k -> n_k > 512!)
+        cur = 0
+        max_kinds = []
+        max_kinds.append((cur, cur + 18975, "text")); cur += 18975
+        for _ in range(9):
+            max_kinds.append((cur, cur + 880, "ref_img")); cur += 880
+        for _ in range(3):
+            max_kinds.append((cur, cur + 235, "ref_audio")); cur += 235
+            max_kinds.append((cur, cur + 19360, "ref_img")); cur += 19360
+        max_kinds.append((cur, cur + 800, "audio")); cur += 800
+        v_start = cur
+        cur += 64240
+        max_kinds.append((v_start, cur, "video"))
+        s_max = cur
+        s_max_pad = ((s_max + 63) // 64) * 64
+        plan_max = h3_bh_kernels.build_multiref_route_plan(s_logical=s_max, s_tensor=s_max_pad, kinds=max_kinds)
+        assert plan_max["n_k"] > 512 and plan_max["n_k"] <= h3_bh_kernels.SPARSE_MAX_CHUNKS
+        assert plan_max["k_early"] % 4 == 0 and plan_max["k_mid"] % 4 == 0
+        assert plan_max["img_quota"] >= 1
+
+        scores = torch.randn(plan_max["n_k"])
+        q_mid_g = ((plan_max["v_c0"] + plan_max["v_c1"]) // 2) // plan_max["q_per_group"]
+        q_mid = q_mid_g * plan_max["q_per_group"]
+        sel = h3_bh_kernels.simulate_multiref_route_row(scores, q_mid_g, plan_max, k_active=plan_max["k_mid"])
+        assert len(sel) == plan_max["k_mid"]
+        assert len(set(sel)) == plan_max["k_mid"], "duplicate chunk indices routed!"
+        assert sel[-1] == plan_max["n_k"] - 1, "last slot must be partial tail chunk!"
+        for c0, c1, stype, _aux in plan_max["segs"]:
+            if stype == h3_bh_kernels.SEG_TEXT:
+                hits = [k for k in sel if c0 <= k < c1]
+                assert len(hits) >= 9, f"multimodal SEG_TEXT [{c0},{c1}) starved: {hits}"
+            elif stype == h3_bh_kernels.SEG_REF_IMG:
+                hits = [k for k in sel if c0 <= k < c1]
+                assert len(hits) >= plan_max["img_quota"], f"ref_img [{c0},{c1}) starved: {hits}"
+            elif stype == h3_bh_kernels.SEG_REF_VID:
+                r_ctr = c0 + ((q_mid - plan_max["v_c0"]) * (c1 - c0)) // max(1, plan_max["v_c1"] - plan_max["v_c0"])
+                assert r_ctr in sel, f"time-aligned ref_vid chunk {r_ctr} missing for [{c0},{c1})!"
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+def test_sparse_sdpa_zero_copy_odd_s_geometry() -> None:
+    """Red-first gate: verify zero-copy S_pad geometry for odd S and boundary valid_st % 8 == 0."""
+    import importlib
+    import types
+
+    fake_ttnn = types.ModuleType("ttnn")
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import h3_bh_kernels  # noqa: E402
+        importlib.reload(h3_bh_kernels)
+
+        g1 = h3_bh_kernels.sparse_sdpa_geometry(s_logical=39490, s_tensor=39552, k_active=48)
+        assert g1["tensor_st"] == 1236
+        assert g1["valid_st_logical"] == 1235
+        assert g1["n_k"] == 155
+        assert g1["sq_chunk_t"] == 8
+        assert g1["q_num_chunks"] == 155
+        assert g1["group"] == 1
+        assert g1["sk_chunk_t"] == 8
+        assert g1["k_num_super"] == 48
+        assert g1["last_valid_tiles"] == 3
+        assert g1["k_partial_col"] == 2
+        assert g1["use_padded_mask"] == 1
+
+        g2 = h3_bh_kernels.sparse_sdpa_geometry(s_logical=39650, s_tensor=39744, k_active=36)
+        assert g2["valid_st_logical"] == 1240
+        assert g2["tensor_st"] == 1242
+        assert g2["n_k"] == 155
+        assert g2["q_num_chunks"] == 156
+        assert g2["group"] == 1
+        assert g2["k_num_super"] == 36
+        assert g2["use_padded_mask"] == 1
+
+        # Verify collision-free 64-bit prog_hash across every K in [16..96] (catches old K=48 vs K=52 bit overlap!)
+        hashes = {
+            h3_bh_kernels._stable_prog_hash(("sparse_sdpa_g", 1234, 1234, 8, 28, 4, ka, 1, 0))
+            for ka in range(16, 97, 4)
+        }
+        assert len(hashes) == len(range(16, 97, 4))
+
+        # Critical boundary: last_valid_tiles == 8 AND k_partial_col > 0 MUST still set use_padded_mask=1!
+        g3 = h3_bh_kernels.sparse_sdpa_geometry(s_logical=2022, s_tensor=2048, k_active=8)
+        assert g3["last_valid_tiles"] == 8 and g3["k_partial_col"] == 6
+        assert g3["use_padded_mask"] == 1 and g3["use_lw_mask"] == 1
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+def test_fast_bong_iter_matches_exact_100_iter() -> None:
+    """Red-first gate: verify scalar-basis bong_iter matches 100-iter fixed-point solver to <1e-5."""
+    torch.manual_seed(42)
+    shape = (1, 4, 8, 8)
+    cols = 2
+    row = 1
+    row_offset = 1
+    x_init = torch.randn(row + row_offset + 1, *shape)
+    data = torch.randn(row + row_offset + 1, *shape)
+    eps = torch.randn(cols, *shape)
+    eps_prev = torch.randn(cols, *shape)
+    sigma = torch.tensor(0.85)
+    s_sub = torch.tensor([0.85, 0.72])
+    h = torch.tensor(-0.18)
+    A = torch.tensor([[0.0, 0.0], [0.5, 0.0], [0.25, 0.75]])
+    U = torch.tensor([[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]])
+
+    def _ref_bong(anchor_x0: float):
+        x_ = x_init.clone()
+        e_ = eps.clone()
+        x0 = x_[0].clone()
+        for _ in range(100):
+            x0 = x_[row + row_offset] - h * torch.einsum("i,i...->...", A[row + row_offset], e_)
+            for rr in range(row + row_offset):
+                x_[rr] = x0 + h * torch.einsum("i,i...->...", A[rr], e_)
+            for rr in range(row + row_offset):
+                ea = (x0 - data[rr]) / sigma
+                eu = (x_[rr] - data[rr]) / s_sub[rr]
+                e = eu + anchor_x0 * (ea - eu)
+                d = x0 - sigma * e
+                e_[rr] = d - x0
+        return x0, x_, e_
+
+    for anchor in (0.0, 0.5, 1.0):
+        rx0, rx_, re_ = _ref_bong(anchor)
+        gx0, gx_, ge_ = nodes_3c._solve_bong_iter_basis(
+            x_init.clone(), eps.clone(), eps_prev, data, sigma, s_sub, h,
+            A=A, B=None, U=U, V=None, rows=3, cols=cols,
+            row=row, row_offset=row_offset, linear_anchor_x0=anchor, exp2lin=False,
+        )
+        assert (rx0 - gx0).abs().max().item() < 1e-5
+        assert (rx_ - gx_).abs().max().item() < 1e-5
+        assert (re_ - ge_).abs().max().item() < 1e-5
+
+
+def test_async_pipelined_decode_temporal_exact() -> None:
+    """Red-first gate: verify async CPU-overlapped decode_temporal matches stock sequential decode_temporal."""
+    torch.manual_seed(7)
+
+    class _ToyTemporalVAE:
+        def __init__(self):
+            self.tokens_chunk_size = 5
+            self.token_overlap = 2
+            self.token_drop = 3
+            self.vae_ratio_t = 4
+            self.frame_pre_padding = 3
+            self.frame_overlap = 5
+            self.calls = 0
+
+        def decode_output_shape(self, z_shape):
+            return (z_shape[0], 3, 41, z_shape[3] * 2, z_shape[4] * 2)
+
+        def _decode_temporal_chunks(self, z_len):
+            return 0, 3
+
+        def _adaptive_decode(self, clip_z):
+            self.calls += 1
+            return clip_z[:, :3].repeat_interleave(4, dim=2).repeat_interleave(2, dim=3).repeat_interleave(2, dim=4)
+
+        def blend(self, a, b, ext, dim):
+            ext = min(a.shape[dim], b.shape[dim], ext)
+            pos = torch.arange(ext, dtype=b.dtype)
+            wa = (1 - pos / ext).view([ext if d == (dim % b.ndim) else 1 for d in range(b.ndim)])
+            wb = (pos / ext).view([ext if d == (dim % b.ndim) else 1 for d in range(b.ndim)])
+            sa = [slice(None)] * b.ndim; sb = [slice(None)] * b.ndim
+            sa[dim] = slice(-ext, None); sb[dim] = slice(0, ext)
+            bl = a[tuple(sa)] * wa + b[tuple(sb)] * wb
+            if ext < b.shape[dim]:
+                sr = [slice(None)] * b.ndim; sr[dim] = slice(ext, None)
+                return torch.cat([bl, b[tuple(sr)]], dim=dim)
+            return bl
+
+        def _finalize_pixels(self, x):
+            return (x * 0.5 + 0.5).clamp(0.0, 1.0)
+
+    z = torch.randn(1, 4, 17, 4, 6, dtype=torch.float32)
+    m_seq = _ToyTemporalVAE()
+    ref = nodes_3c._decode_temporal_pipelined(m_seq, z, sync_mode=True)
+    m_async = _ToyTemporalVAE()
+    got = nodes_3c._decode_temporal_pipelined(m_async, z, sync_mode=False)
+    assert m_async.calls == 3
+    assert torch.allclose(got, ref, atol=1e-6, rtol=1e-6)
+    with torch.inference_mode():
+        m_inf = _ToyTemporalVAE()
+        buf_inf = torch.empty(m_inf.decode_output_shape(z.shape), dtype=torch.float32)
+        got_inf = nodes_3c._decode_temporal_pipelined(m_inf, z, output_buffer=buf_inf, sync_mode=False)
+        assert torch.allclose(got_inf, ref, atol=1e-6, rtol=1e-6)
+
+
+def test_sparse_qk_subblock_and_fallback():
+    """Guard against QK subblock 1x8 regression (3.15M prefix drift) and verify oncard=off prefix preservation."""
+    import h3_bh_kernels as bk
+
+    assert bk.SPARSE_QK_SB_H == 2 and bk.SPARSE_QK_SB_W == 4
+    # oncard=off fallback (kinds=None) must preserve full <=20-chunk prefix via force-all SEG_AUDIO(aux=1)
+    plan_fb = bk.build_multiref_route_plan(
+        39488, 39488, kinds=None, mod_segments=[(0, 1178, 1), (1178, 2058, 6), (2058, 2528, 5), (2528, 39488, 0)]
+    )
+    row = bk.simulate_multiref_route_row(torch.zeros(plan_fb["n_k"], dtype=torch.bfloat16), 50, plan_fb, 48)
+    for c in range(10):
+        assert c in row, f"missing prefix chunk {c} in oncard=off fallback"
+
+
+def test_ref_conditioning_parallel_batch_and_lru_cache() -> None:
+    """Red-first gate: verify 3-way parallel ref2va conditioning, batched image/video VAE enc, and content-hashed LRU."""
+    import time
+
+    nodes_3c.clear_ref_conditioning_caches()
+
+    tile_hw = nodes_3c.VAE_ENC_TILE_HW
+    vae_ratio = VAE_RATIO
+    img_h, img_w = tile_hw, tile_hw + 128  # 256x384 -> 2 tiles/image
+    vid_frames = 22  # 2 clips of 17f -> 2 * 2 = 4 video tiles
+
+    class _ToyEncModel:
+        def __init__(self, sock_path: str):
+            self.vae_ratio = vae_ratio
+            self.tile_size = tile_hw
+            self.tiling = True
+            self.clip_length = 17
+            self.token_drop = 3
+            self.latents_mean = torch.zeros(24)
+            self.latents_std = torch.ones(24)
+            self.pixel_mean = torch.full((1, 3, 1, 1, 1), 0.5)
+            self.pixel_std = torch.full((1, 3, 1, 1, 1), 0.5)
+            self._h3_fast_sock = sock_path
+            self._h3_fast_patched = True
+
+        def _normalize_pixels(self, x):
+            return x.add(1.0).mul_(0.5).sub_(self.pixel_mean.to(x)).div_(self.pixel_std.to(x))
+
+        def split_tiles(self, length):
+            if length <= tile_hw:
+                return [0], [length], []
+            return [0, length - tile_hw], [tile_hw, tile_hw], [tile_hw - (length - tile_hw)]
+
+        def blend(self, a, b, blend_extent, dim):
+            blend_extent = min(a.shape[dim], b.shape[dim], blend_extent)
+            pos = torch.arange(blend_extent, dtype=b.dtype)
+            wa = (1 - pos / blend_extent).view([blend_extent if d == (dim % b.ndim) else 1 for d in range(b.ndim)])
+            wb = (pos / blend_extent).view([blend_extent if d == (dim % b.ndim) else 1 for d in range(b.ndim)])
+            sa = [slice(None)] * b.ndim
+            sb = [slice(None)] * b.ndim
+            sa[dim] = slice(-blend_extent, None)
+            sb[dim] = slice(0, blend_extent)
+            blended = a[tuple(sa)] * wa + b[tuple(sb)] * wb
+            if blend_extent < b.shape[dim]:
+                sr = [slice(None)] * b.ndim
+                sr[dim] = slice(blend_extent, None)
+                return torch.cat([blended, b[tuple(sr)]], dim=dim)
+            return blended
+
+        def _mock_moments(self, tile):
+            b, _c, t, h, w = tile.shape
+            t_out = 1 if t == 1 else 5
+            base = tile.float().mean(dim=(1, 2), keepdim=False)
+            pooled = base.reshape(b, h // vae_ratio, vae_ratio, w // vae_ratio, vae_ratio).mean(dim=(2, 4))
+            return pooled.unsqueeze(1).unsqueeze(2).expand(b, 48, t_out, h // vae_ratio, w // vae_ratio).contiguous()
+
+    class _ToyVAEWrapper:
+        def __init__(self, sock_path: str):
+            self.first_stage_model = _ToyEncModel(sock_path)
+            self.vae_dtype = torch.float32
+            self.device = torch.device("cpu")
+            self.output_device = torch.device("cpu")
+            self.format_encoded = None
+            self.serial_calls = 0
+
+        def process_input(self, x):
+            return x * 2.0 - 1.0
+
+        def vae_output_dtype(self):
+            return torch.float32
+
+        def encode(self, pixel_samples):
+            self.serial_calls += 1
+            x = pixel_samples.movedim(-1, 1).movedim(1, 0).unsqueeze(0)
+            x = self.first_stage_model._normalize_pixels(self.process_input(x))
+            m = self.first_stage_model._mock_moments(x[..., :tile_hw, :tile_hw])
+            return torch.chunk(m.float(), 2, dim=1)[0]
+
+    class _ToyAudioVAE:
+        def __init__(self):
+            self.audio_sample_rate = 32000
+            self.calls = 0
+
+        def encode(self, wav):
+            self.calls += 1
+            time.sleep(0.12)
+            t_out = max(1, wav.shape[1] // 800)
+            return torch.full((1, 32, 2, t_out), float(wav.mean().item()))
+
+    qwen_calls = [0]
+
+    class _MockCard2Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers["Content-Length"])
+            req = torch.load(io.BytesIO(self.rfile.read(length)), map_location="cpu", weights_only=False)
+            qwen_calls[0] += 1
+            time.sleep(0.18)
+            if req["prompt"] == "__BOOM__":
+                raw = b'{"ok":false,"error":"boom"}'
+                self.send_response(HTTP_ERR)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            seq = 16 + len(req["prompt"])
+            res = {
+                "cond": torch.full((1, seq, MOCK_LM_DIM), float(len(req["prompt"])), dtype=torch.float32),
+                "minimax_token_tags": torch.ones(seq, dtype=torch.int64),
+                "seq_len": seq,
+                "vit_s": 0.05,
+                "lm_s": 0.13,
+                "total_s": 0.18,
+            }
+            buf = io.BytesIO()
+            torch.save(res, buf)
+            out = buf.getvalue()
+            self.send_response(HTTP_OK)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    rpc_batches: list[tuple[int, int]] = []
+    with tempfile.TemporaryDirectory() as td:
+        sp = os.path.join(td, "h6.sock")
+        srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv_sock.bind(sp)
+        srv_sock.listen(8)
+        stop_ev = threading.Event()
+        srv_sock.settimeout(0.05)
+        toy_m = _ToyEncModel(sp)
+
+        def _serve_h6():
+            while not stop_ev.is_set():
+                try:
+                    conn, _ = srv_sock.accept()
+                except socket.timeout:
+                    continue
+                try:
+                    hdr, req_raw = _recv_h6_nodes_style(conn)
+                    assert hdr["op"] == "vae_encode_batch"
+                    tiles_in = [req_raw[f"t{i}"] for i in range(int(hdr["n"]))]
+                    t_fr = int(tiles_in[0].shape[2])
+                    rpc_batches.append((len(tiles_in), t_fr))
+                    time.sleep(0.09)
+                    moms = [toy_m._mock_moments(t) for t in tiles_in]
+                    _send_h6_nodes_style_raw(conn, {"ok": True, "n": len(moms)}, {f"m{i}": m for i, m in enumerate(moms)})
+                finally:
+                    conn.close()
+            srv_sock.close()
+
+        http_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockCard2Handler)
+        http_port = http_srv.server_address[1]
+        th_h6 = threading.Thread(target=_serve_h6, daemon=True)
+        th_http = threading.Thread(target=http_srv.serve_forever, daemon=True)
+        th_h6.start()
+        th_http.start()
+        try:
+            clip = nodes_3c._TTCard2CLIP(f"http://127.0.0.1:{http_port}", timeout_s=30)
+            vae = _ToyVAEWrapper(sp)
+            aud_vae = _ToyAudioVAE()
+
+            torch.manual_seed(11)
+            imgs = [torch.rand(1, img_h, img_w, RGB_C) for _ in range(4)]
+            vid = torch.rand(vid_frames, img_h, img_w, RGB_C)
+            aud1 = {"waveform": torch.randn(1, 2, 16000), "sample_rate": 32000}
+            aud2 = {"waveform": torch.randn(1, 2, 16000), "sample_rate": 32000}
+
+            ref_items = (
+                [{"type": "image", "data": im} for im in imgs]
+                + [{"type": "audio"}, {"type": "video", "data": vid[::12], "timestamps": [0.0, 0.5]}]
+                + [{"type": "audio"}]
+            )
+            img_specs = [(im, img_h, img_w) for im in imgs]
+            vid_specs = [(vid, img_h, img_w, aud1)]
+            aud_specs = [aud2]
+
+            t0 = time.perf_counter()
+            cond1, blocks1 = nodes_3c._run_ref2va_conditioning_parallel(
+                clip, vae, aud_vae, "prompt A", ref_items, img_specs, vid_specs, aud_specs
+            )
+            dt_cold = time.perf_counter() - t0
+            assert dt_cold < 0.48, f"expected parallel overlap (<0.48s), got {dt_cold:.3f}s"
+            assert rpc_batches == [(8, 1), (4, 17)], f"expected 1 image batch + 1 video batch, got {rpc_batches}"
+            assert vae.serial_calls == 0
+            assert aud_vae.calls == 2
+            assert qwen_calls[0] == 1
+            assert [b["kind"] for b in blocks1] == ["image", "image", "image", "image", "video_audio", "audio"]
+            assert blocks1[4]["latent_t"] == 7  # 2*5 - 3 token_drop = 7
+
+            cond2, blocks2 = nodes_3c._run_ref2va_conditioning_parallel(
+                clip, vae, aud_vae, "prompt B edited", ref_items, img_specs, vid_specs, aud_specs
+            )
+            assert len(rpc_batches) == 2, f"expected 0 new VAE RPCs on prompt edit, got {rpc_batches}"
+            assert aud_vae.calls == 2
+            assert qwen_calls[0] == 2
+            assert torch.equal(blocks1[0]["latent"], blocks2[0]["latent"])
+            assert torch.equal(blocks1[4]["latent"], blocks2[4]["latent"])
+
+            cond3, blocks3 = nodes_3c._run_ref2va_conditioning_parallel(
+                clip, vae, aud_vae, "prompt B edited", ref_items, img_specs, vid_specs, aud_specs
+            )
+            assert len(rpc_batches) == 2
+            assert aud_vae.calls == 2
+            assert qwen_calls[0] == 2
+            assert torch.equal(cond2[0][0], cond3[0][0])
+
+            imgs_mut = [imgs[0].clone()] + imgs[1:]
+            imgs_mut[0][0, 0, 0, 0] = 1.0 - imgs_mut[0][0, 0, 0, 0]
+            ref_items_mut = [{"type": "image", "data": im} for im in imgs_mut] + ref_items[4:]
+            _, blocks4 = nodes_3c._run_ref2va_conditioning_parallel(
+                clip, vae, aud_vae, "prompt B edited", ref_items_mut, [(im, img_h, img_w) for im in imgs_mut], vid_specs, aud_specs
+            )
+            assert rpc_batches[-1] == (2, 1), f"expected only 1 mutated image (2 tiles) re-encoded, got {rpc_batches}"
+            assert qwen_calls[0] == 3
+            assert torch.equal(blocks1[1]["latent"], blocks4[1]["latent"])
+
+            with pytest.raises(RuntimeError, match="HTTP 500"):
+                nodes_3c._run_ref2va_conditioning_parallel(
+                    clip, vae, aud_vae, "__BOOM__", ref_items, img_specs, vid_specs, aud_specs
+                )
+        finally:
+            stop_ev.set()
+            http_srv.shutdown()
+            http_srv.server_close()
+            th_h6.join(THREAD_JOIN_S)
+            nodes_3c.clear_ref_conditioning_caches()
+
+
+def test_multiref_hero_face_picture1_priority() -> None:
+    """Red-first gate: when >=5 ref images compete, <Picture 1> gets dedicated hero quota (>=4 chunks) without starving others."""
+    import importlib
+    import types
+
+    class _FakeCoord:
+        def __init__(self, x: int, y: int):
+            self.x = x
+            self.y = y
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.CoreCoord = _FakeCoord
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import h3_bh_kernels  # noqa: E402
+        importlib.reload(h3_bh_kernels)
+
+        # Build B2-like max-load layout: text + 9 ref images (4 chunks each) + 3 ref vids + audio + target video
+        cur = 0
+        kinds = [(cur, cur + 10240, "text")]; cur += 10240
+        img_ranges = []
+        for _ in range(9):
+            img_ranges.append((cur // 256, (cur + 880 + 255) // 256))
+            kinds.append((cur, cur + 880, "ref_img")); cur += 880
+        for _ in range(3):
+            kinds.append((cur, cur + 128, "ref_audio")); cur += 128
+            kinds.append((cur, cur + 3840, "ref_img")); cur += 3840
+        kinds.append((cur, cur + 470, "audio")); cur += 470
+        v0 = cur
+        cur += 36960
+        kinds.append((v0, cur, "video"))
+        s_pad = ((cur + 63) // 64) * 64
+
+        plan = h3_bh_kernels.build_multiref_route_plan(s_logical=cur, s_tensor=s_pad, kinds=kinds)
+        img_segs = [s for s in plan["segs"] if s[2] == h3_bh_kernels.SEG_REF_IMG]
+        assert len(img_segs) == 9
+        # Hero image (<Picture 1>) carries elevated per-segment quota in aux (>=4)
+        txt_segs = [s for s in plan["segs"] if s[2] == h3_bh_kernels.SEG_TEXT]
+        assert txt_segs and txt_segs[0][3] == h3_bh_kernels.TEXT_HEAD_FORCE_HERO
+        assert img_segs[0][3] >= 4, f"expected <Picture 1> hero aux >= 4, got {img_segs[0]}"
+        assert all(s[3] == 0 for s in img_segs[1:]), f"secondary imgs should keep default img_quota: {img_segs[1:]}"
+
+        # Adversarial scores: give <Picture 2> huge scores and <Picture 1> low scores; hero MUST still get all 4 chunks!
+        scores = torch.zeros(plan["n_k"], dtype=torch.bfloat16)
+        p1_c0, p1_c1 = img_segs[0][0], img_segs[0][1]
+        p2_c0, p2_c1 = img_segs[1][0], img_segs[1][1]
+        scores[p1_c0:p1_c1] = -5.0
+        scores[p2_c0:p2_c1] = 10.0
+
+        q_mid_g = ((plan["v_c0"] + plan["v_c1"]) // 2) // plan["q_per_group"]
+        sel = h3_bh_kernels.simulate_multiref_route_row(scores, q_mid_g, plan, k_active=plan["k_mid"])
+        assert len(sel) == plan["k_mid"]
+        assert len(set(sel)) == plan["k_mid"]
+        assert sel[-1] == plan["n_k"] - 1
+        p1_hits = [c for c in sel if p1_c0 <= c < p1_c1]
+        assert len(p1_hits) == (p1_c1 - p1_c0), f"<Picture 1> must be 100% locked ({p1_c1 - p1_c0} chunks), got {p1_hits}"
+        # Secondary images & videos must remain unstarved
+        for seg in img_segs[1:]:
+            hits = [c for c in sel if seg[0] <= c < seg[1]]
+            assert len(hits) >= plan["img_quota"], f"secondary ref_img {seg} starved: {hits}"
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+def test_fast_vae_batch_z_packed_decode_and_fallback() -> None:
+    """Verify vae_batch_z folded z_packed decode matches legacy vae_batch and falls back cleanly on unknown op."""
+    import types
+
+    vae_ratio = 2
+    tile_hw = 4
+    n_reg = 4
+    c_in = 6
+    d_model = 8
+    out_c = 3
+    pt, ph, pw = 2, 2, 2
+    out_dim = out_c * pt * ph * pw
+
+    fake_vae_mod = types.ModuleType("comfy.ldm.minimax.vae")
+
+    def _fake_token_ids(shape, device, dtype):
+        lt, lh, lw = shape
+        n = lt * lh * lw
+        return torch.arange(n * 3, device=device, dtype=dtype).reshape(1, n, 3)
+
+    fake_vae_mod.create_token_ids = _fake_token_ids
+    fake_ops = types.ModuleType("comfy.ops")
+    fake_ops.cast_to_input = lambda t, ref: t.to(device=ref.device, dtype=ref.dtype)
+
+    fake_comfy = types.ModuleType("comfy")
+    fake_ldm = types.ModuleType("comfy.ldm")
+    fake_mm = types.ModuleType("comfy.ldm.minimax")
+    fake_comfy.ops = fake_ops
+    fake_comfy.ldm = fake_ldm
+    fake_ldm.minimax = fake_mm
+    fake_mm.vae = fake_vae_mod
+
+    saved = {k: sys.modules.get(k) for k in ("comfy", "comfy.ops", "comfy.ldm", "comfy.ldm.minimax", "comfy.ldm.minimax.vae")}
+    sys.modules.update({
+        "comfy": fake_comfy,
+        "comfy.ops": fake_ops,
+        "comfy.ldm": fake_ldm,
+        "comfy.ldm.minimax": fake_mm,
+        "comfy.ldm.minimax.vae": fake_vae_mod,
+    })
+
+    torch.manual_seed(42)
+    pqc = torch.nn.Conv3d(c_in, c_in, kernel_size=1)
+    xe = torch.nn.Linear(c_in, d_model)
+    proj = torch.nn.Linear(d_model, out_dim)
+    reg_tok = torch.randn(1, n_reg, d_model)
+    fold_w = (xe.weight.double() @ pqc.weight.double().reshape(c_in, c_in)).float()
+    fold_b = (xe.weight.double() @ pqc.bias.double() + xe.bias.double()).float()
+
+    class _ToyDec:
+        def __init__(self):
+            self.x_embedder = xe
+            self.register_tokens = reg_tok
+            self.num_register_tokens = n_reg
+            self.out_channels = out_c
+            self.patch_size_t = pt
+            self.patch_size = ph
+            self.transformer_blocks = [None] * 2
+
+        def pos_embed(self, ids):
+            return ids.float() * 0.01
+
+    class _ToyModel:
+        def __init__(self):
+            self.vae_ratio = vae_ratio
+            self.tile_size = tile_hw
+            self.post_quant_conv = pqc
+            self.decoder = _ToyDec()
+
+        def split_tiles(self, length):
+            if length <= tile_hw:
+                return [0], [length], []
+            return [0, length - tile_hw], [tile_hw, tile_hw], [tile_hw - (length - tile_hw)]
+
+        def blend(self, a, b, ext, dim):
+            ext = min(a.shape[dim], b.shape[dim], ext)
+            pos = torch.arange(ext, dtype=b.dtype)
+            wa = (1 - pos / ext).view([ext if d == (dim % b.ndim) else 1 for d in range(b.ndim)])
+            wb = (pos / ext).view([ext if d == (dim % b.ndim) else 1 for d in range(b.ndim)])
+            sa = [slice(None)] * b.ndim
+            sb = [slice(None)] * b.ndim
+            sa[dim] = slice(-ext, None)
+            sb[dim] = slice(0, ext)
+            blended = a[tuple(sa)] * wa + b[tuple(sb)] * wb
+            if ext < b.shape[dim]:
+                sr = [slice(None)] * b.ndim
+                sr[dim] = slice(ext, None)
+                return torch.cat([blended, b[tuple(sr)]], dim=dim)
+            return blended
+
+        def tiled_encode(self, x):
+            return x
+
+    try:
+        z_in = torch.randn(1, c_in, 2, 3, 3, dtype=torch.float32)
+        seen_ops: list[str] = []
+
+        def _run_with_server(support_batch_z: bool) -> torch.Tensor:
+            with tempfile.TemporaryDirectory() as td:
+                sp = os.path.join(td, "h6.sock")
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                srv.bind(sp)
+                srv.listen(4)
+                stop = threading.Event()
+                srv.settimeout(0.05)
+
+                def _loop():
+                    while not stop.is_set():
+                        try:
+                            conn, _ = srv.accept()
+                        except socket.timeout:
+                            continue
+                        try:
+                            hdr, raw = _recv_h6_nodes_style(conn)
+                            seen_ops.append(hdr["op"])
+                            if hdr["op"] == "vae_batch_z":
+                                if not support_batch_z:
+                                    _send_h6_nodes_style_raw(conn, {"ok": False, "error": "unknown op 'vae_batch_z'"}, {})
+                                else:
+                                    zp = raw["z_packed"]
+                                    h = torch.nn.functional.linear(zp.float(), fold_w, fold_b).to(torch.bfloat16)
+                                    out_p = proj(h.float()).to(torch.bfloat16)
+                                    _send_h6_nodes_style_raw(conn, {"ok": True, "n": int(zp.shape[0])}, {"o_packed": out_p})
+                            elif hdr["op"] == "vae_batch":
+                                n_t = int(hdr["n"])
+                                outs = {}
+                                for i in range(n_t):
+                                    xh = raw[f"x{i}"]
+                                    outs[f"o{i}"] = proj(xh.float()).to(torch.bfloat16)
+                                _send_h6_nodes_style_raw(conn, {"ok": True, "n": n_t}, outs)
+                        finally:
+                            conn.close()
+                    srv.close()
+
+                th = threading.Thread(target=_loop, daemon=True)
+                th.start()
+                try:
+                    wrap = type("_Wrap", (), {"first_stage_model": _ToyModel()})()
+                    (patched,) = nodes_3c.TTMiniMaxH3FastVAE().run(wrap, sp, tile_size=tile_hw)
+                    return patched.first_stage_model.tiled_decode(z_in)
+                finally:
+                    stop.set()
+                    th.join(THREAD_JOIN_S)
+
+        out_packed = _run_with_server(support_batch_z=True)
+        out_legacy = _run_with_server(support_batch_z=False)
+        assert seen_ops == ["vae_batch_z", "vae_batch_z", "vae_batch"], f"unexpected ops: {seen_ops}"
+        assert out_packed.shape == out_legacy.shape
+        assert torch.allclose(out_packed, out_legacy, atol=2e-2, rtol=2e-2)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_fast_audio_vae_snake_kaiser_and_par3_exact() -> None:
+    """Verify SnakeBeta cache, Kaiser filter cache, and PAR-3RES BigVGAN match stock FP32 under inference_mode."""
+    import types
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    class _SnakeBeta(nn.Module):
+        def __init__(self, ch):
+            super().__init__()
+            self.alpha = nn.Parameter(torch.randn(ch) * 0.2)
+            self.beta = nn.Parameter(torch.randn(ch) * 0.2)
+
+        def forward(self, x):
+            a = torch.exp(self.alpha.to(device=x.device, dtype=x.dtype)).view(1, -1, 1)
+            b = torch.exp(self.beta.to(device=x.device, dtype=x.dtype)).view(1, -1, 1)
+            t = torch.sin(a * x)
+            return t.mul_(t).mul_((b + 1e-9).reciprocal()).add_(x)
+
+    class _UpSample1d(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.ratio = 2
+            self.stride = 2
+            self.pad = 5
+            self.pad_left = 15
+            self.pad_right = 15
+            self.register_buffer("filter", torch.ones(1, 1, 12) / 12.0)
+
+        def forward(self, x):
+            _, c, _ = x.shape
+            x = F.pad(x, (self.pad, self.pad), mode="replicate")
+            x = F.conv_transpose1d(x, self.filter.to(x).expand(c, -1, -1), stride=self.stride, groups=c).mul_(self.ratio)
+            return x[..., self.pad_left : -self.pad_right]
+
+    class _LowPassFilter1d(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.pad_left = 5
+            self.pad_right = 6
+            self.stride = 2
+            self.register_buffer("filter", torch.ones(1, 1, 12) / 12.0)
+
+        def forward(self, x):
+            _, c, _ = x.shape
+            x = F.pad(x, (self.pad_left, self.pad_right), mode="replicate")
+            return F.conv1d(x, self.filter.to(x).expand(c, -1, -1), stride=self.stride, groups=c)
+
+    class _ResBlock(nn.Module):
+        def __init__(self, ch, k):
+            super().__init__()
+            self.up = _UpSample1d()
+            self.act = _SnakeBeta(ch)
+            self.lp = _LowPassFilter1d()
+            self.conv = nn.Conv1d(ch, ch, k, padding=k // 2)
+
+        def forward(self, x):
+            return self.conv(self.lp(self.act(self.up(x)))) + x
+
+    class _BigVGAN(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.num_upsamples = 2
+            self.num_kernels = 3
+            self.conv_pre = nn.Conv1d(8, 16, 3, padding=1)
+            self.ups = nn.ModuleList([
+                nn.ModuleList([nn.ConvTranspose1d(16, 8, 4, stride=2, padding=1)]),
+                nn.ModuleList([nn.ConvTranspose1d(8, 4, 4, stride=2, padding=1)]),
+            ])
+            self.resblocks = nn.ModuleList(
+                [_ResBlock(8, k) for k in (3, 5, 7)] + [_ResBlock(4, k) for k in (3, 5, 7)]
+            )
+            self.activation_post = _SnakeBeta(4)
+            self.conv_post = nn.Conv1d(4, 1, 3, padding=1, bias=False)
+
+        def forward(self, x):
+            x = self.conv_pre(x)
+            for i in range(self.num_upsamples):
+                for u in self.ups[i]:
+                    x = u(x)
+                xs = None
+                for j in range(self.num_kernels):
+                    r = self.resblocks[i * self.num_kernels + j](x)
+                    xs = r if xs is None else (xs + r)
+                x = xs.div_(self.num_kernels)
+            return self.conv_post(self.activation_post(x)).clamp_(-1.0, 1.0)
+
+    torch.manual_seed(7)
+    x = torch.randn(2, 8, 32)
+    bv = _BigVGAN().eval()
+    with torch.inference_mode(True):
+        ref = bv(x).clone()
+
+    fake_mod = types.SimpleNamespace(
+        SnakeBeta=_SnakeBeta,
+        UpSample1d=_UpSample1d,
+        LowPassFilter1d=_LowPassFilter1d,
+        BigVGAN=_BigVGAN,
+    )
+    assert nodes_3c._patch_audio_vae_module_classes(fake_mod) is True
+    assert nodes_3c._patch_audio_vae_module_classes(fake_mod) is False  # idempotent!
+
+    with torch.inference_mode(True):
+        got1 = bv(x).clone()
+        got2 = bv(x).clone()  # hits SnakeBeta & Kaiser caches!
+    with torch.no_grad():
+        got3 = bv(x).clone()  # works outside inference_mode after caching inside inference_mode!
+    assert (got1 - ref).abs().max().item() < 1e-5
+    assert (got2 - ref).abs().max().item() < 1e-5
+    assert (got3 - ref).abs().max().item() < 1e-5
+
+    # In-place weight mutation invalidates cached SnakeBeta params cleanly
+    with torch.no_grad():
+        bv.activation_post.alpha.add_(0.5)
+        got_mut = bv(x).clone()
+    assert (got_mut - got1).abs().max().item() > 1e-4
+
+
+def test_adaptive_k_router_preserves_anchors_and_prunes_tail() -> None:
+    """Verify adaptive-K router keeps 100% of forced anchors + max_k, prunes low-score tail, and honors k_min floor."""
+    import importlib
+    import types
+
+    class _FakeCoord:
+        def __init__(self, x: int, y: int):
+            self.x = x
+            self.y = y
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.CoreCoord = _FakeCoord
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import h3_bh_kernels  # noqa: E402
+        importlib.reload(h3_bh_kernels)
+
+        fl2va_kinds = [(0, 1180, "text"), (1180, 2060, "cond"), (2060, 2530, "audio"), (2530, 39488, "video")]
+        plan = h3_bh_kernels.build_multiref_route_plan(s_logical=39488, s_tensor=39552, kinds=fl2va_kinds)
+        n_k = plan["n_k"]
+        k_max = 48
+        k_min = h3_bh_kernels.adaptive_k_min_for_plan(plan, k_max)
+        assert k_min == h3_bh_kernels.SPARSE_ADAPTIVE_K_MIN_FL2VA
+        delta_raw = 2.0 * h3_bh_kernels.SPARSE_HDIM_SQRT
+
+        # 1. Sharp local head: peak at q_mid=80 (+120.0), everything else low (0.0) -> prunes cleanly to k_min!
+        sc_sharp = torch.zeros(n_k, dtype=torch.bfloat16)
+        sc_sharp[80] = 120.0
+        sc_sharp[81] = 115.0
+        sel_sharp = h3_bh_kernels.simulate_multiref_route_row(
+            sc_sharp, 80, plan, k_active=k_max, adaptive_k_min=k_min, adaptive_delta_raw=delta_raw
+        )
+        assert len(sel_sharp) == k_min, f"expected sharp head to prune to k_min={k_min}, got {len(sel_sharp)}"
+        assert len(set(sel_sharp)) == len(sel_sharp)
+        assert sel_sharp[-1] == n_k - 1
+        # Forced prefix [0..10) & local neighbors {76,77,79,80,81,83,84} MUST all remain present!
+        for req in list(range(10)) + [76, 77, 79, 80, 81, 83, 84]:
+            assert req in sel_sharp, f"forced anchor {req} dropped by adaptive-K!"
+
+        # 2. Global flat-entropy head: all scores within delta_raw of max -> keeps full k_max!
+        sc_flat = torch.full((n_k,), 50.0, dtype=torch.bfloat16)
+        sc_flat[40] = 55.0
+        sel_flat = h3_bh_kernels.simulate_multiref_route_row(
+            sc_flat, 80, plan, k_active=k_max, adaptive_k_min=k_min, adaptive_delta_raw=delta_raw
+        )
+        assert len(sel_flat) == k_max, f"expected flat head to keep full k_max={k_max}, got {len(sel_flat)}"
+        assert sel_flat[-1] == n_k - 1
+
+        # 3. Verify ord <-> f32 roundtrip exactness across negative, zero, and positive BF16 scores
+        for val in (-120.0, -3.5, -0.0, 0.0, 1.0, 42.5, 250.0):
+            bf = torch.tensor(val, dtype=torch.bfloat16).item()
+            o = h3_bh_kernels._f32_to_ord(bf)
+            rt = h3_bh_kernels._ord_to_f32(o)
+            assert rt == bf, f"BF16 ord roundtrip mismatch for {val}: {rt} != {bf}"
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+def test_partial_pin_db_l1_budget_and_kernel_cta_alignment() -> None:
+    """Verify Partial L1-Pinned db (PIN_T=120, IO=8) stays strictly under Blackhole 1,506,816 B L1 ceiling."""
+    import importlib
+    import types
+
+    class _FakeCoord:
+        def __init__(self, x: int, y: int):
+            self.x = x
+            self.y = y
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.CoreCoord = _FakeCoord
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import h3_bh_kernels as bk  # noqa: E402
+        importlib.reload(bk)
+
+        assert bk.FUSED_PIN_DB_TILES == 120
+        assert bk.FUSED_PIN_MAX_WT == 168
+        assert bk.FUSED_PIN_DB_TILES % bk.FUSED_BATCH == 0
+        assert bk.V_SPLIT_CHUNK == 8
+        # Verify C++ CTA offsets match reader (PIN_T at CTA 9 -> TensorAccessorArgs<10>) and compute (PIN_T at CTA 17)
+        assert "get_compile_time_arg_val(9)" in bk._FUSED_ACMRMS_PIN_READER_CPP
+        assert "TensorAccessorArgs<10>()" in bk._FUSED_ACMRMS_PIN_READER_CPP
+        assert "get_compile_time_arg_val(17)" in bk._FUSED_ACMRMS_PIN_COMPUTE_CPP
+        assert "cb_push_back(cb_b, PIN_T)" in bk._FUSED_ACMRMS_PIN_READER_CPP
+        assert "for (uint32_t c = PIN_T; c < W_t; c += BATCH)" in bk._FUSED_ACMRMS_PIN_READER_CPP
+
+        # Exact CB byte footprint at w_t=168 (HID=5376), BFP8 p & out_h, IO=8 double buffering
+        w_t = 168
+        pin_t = bk.FUSED_PIN_DB_TILES
+        io_p = bk.FUSED_IO_PAGES
+        cb_bytes = (
+            (w_t * 3 + pin_t + io_p * 2) * bk.BF16_TILE_BYTES
+            + (io_p * 2) * bk.BFP8_TILE_BYTES
+            + (5 + 2 * bk.FUSED_BATCH) * bk.FP32_TILE_BYTES
+        )
+        # Blackhole runtime+FABRIC_1D+l1_small_size=65536 ceiling leaves ~1,395 KiB usable for CBs (total <= 1,506,816 B)
+        assert cb_bytes == 1_381_376, f"unexpected CB footprint: {cb_bytes}"
+        assert cb_bytes + 112_000 < 1_506_816
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+def test_long_seq_inner_bookend_constants_and_isolation() -> None:
+    """Verify long-sequence inner bookends activate ONLY at S >= 48,000, leaving 141f fl2va 4-bookend dense."""
+    p_stack = os.path.join(ENGINE_DIR, "h6_stack_fast.py")
+    src = open(p_stack, "r", encoding="utf-8").read()
+    assert "SPARSE_LONG_SEQ_INNER_MIN_S = 48000" in src
+    assert "SPARSE_LONG_SEQ_INNER_K = 88" in src
+    assert "is_long_inner_bk = use_long_inner_bk and (i == 1 or i == self.nblocks - 2)" in src
+    assert "and (not is_long_inner_bk)" in src
+
+
+def test_card2_qwen3vl_vit_host_cache_lru_and_exactness() -> None:
+    """Verify Card 2 Qwen3-VL 0-DRAM host-RAM ViT LRU cache keys by content+grid, evicts LRU, and is bit-exact."""
+    from collections import OrderedDict
+    import importlib
+    import types
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.bfloat8_b = "bfp8_b"
+    fake_ttnn.bfloat16 = "bf16"
+    saved_ttnn = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import h3_qwen3vl_card2 as q2  # noqa: E402
+        importlib.reload(q2)
+
+        assert q2.VIT_HOST_CACHE_MAX == 64
+        g1 = torch.tensor([[1, 4, 4]], dtype=torch.long)
+        f1 = torch.randn(16, 1536, dtype=torch.float32)
+        f2 = f1.clone()
+        f2[0, 0] += 1e-3
+        g2 = torch.tensor([[1, 2, 8]], dtype=torch.long)
+
+        k1 = q2.OnCardMiniMaxQwen3VL._vit_block_cache_key(f1, g1)
+        k1_same = q2.OnCardMiniMaxQwen3VL._vit_block_cache_key(f1.clone(), g1.clone())
+        k2 = q2.OnCardMiniMaxQwen3VL._vit_block_cache_key(f2, g1)
+        k3 = q2.OnCardMiniMaxQwen3VL._vit_block_cache_key(f1, g2)
+        assert k1 == k1_same
+        assert k1 != k2
+        assert k1 != k3
+
+        # Verify cache hit short-circuits encode_vision_block with zero ttnn calls
+        stub = q2.OnCardMiniMaxQwen3VL.__new__(q2.OnCardMiniMaxQwen3VL)
+        stub._vit_host_cache = OrderedDict()
+        stub._vit_cache_hits = 0
+        stub._vit_cache_misses = 0
+        m_ref = torch.randn(4, 5120, dtype=torch.bfloat16)
+        ds_ref = [torch.randn(4, 5120, dtype=torch.bfloat16) for _ in range(3)]
+        stub._vit_host_cache[k1] = (m_ref, ds_ref)
+        m_got, ds_got = stub.encode_vision_block(f1, g1)
+        assert torch.equal(m_got, m_ref)
+        assert all(torch.equal(a, b) for a, b in zip(ds_got, ds_ref))
+        assert stub._vit_cache_hits == 1
+        assert stub._vit_cache_misses == 0
+    finally:
+        if saved_ttnn is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved_ttnn
+
+
+def test_server_and_audio_vae_thread_partition_no_oversubscription() -> None:
+    """Verify h6_server_fast + Video VAE stitch + Audio PAR-3RES stay cleanly within EPYC physical core budget."""
+    srv_src = open(os.path.join(ENGINE_DIR, "h6_server_fast.py"), "r", encoding="utf-8").read()
+    vae_src = open(os.path.join(ENGINE_DIR, "h7_vae_fast.py"), "r", encoding="utf-8").read()
+    h6n_src = open(os.path.join(TOOLS_DIR, "h6_nodes.py"), "r", encoding="utf-8").read()
+    assert "SERVER_TORCH_CPU_THREADS = 8" in srv_src
+    assert "torch.set_num_threads(SERVER_TORCH_CPU_THREADS)" in srv_src
+    assert "x_both = torch.empty(self.tp, b_card, self.S_pad, VAE_DIM, dtype=torch.bfloat16)" in vae_src
+    assert "def _fast_both_fwd(" in h6n_src
+    assert 'S = int(_OC["cap"].get("S", h.shape[0]))' in h6n_src
+    total_threads = (
+        8
+        + nodes_3c.VAE_DECODE_CPU_THREADS
+        + nodes_3c.AUDIO_VAE_RESBLOCK_WORKERS * nodes_3c.AUDIO_VAE_RESBLOCK_OMP_THREADS
+    )
+    assert total_threads <= 32, f"thread budget too high for concurrent decode: {total_threads}"
+
+
+def test_card_token_refiner_rpc_and_content_hashed_lru(monkeypatch) -> None:
+    """Verify preprocess_text_embeds dispatches to Cards 0,1 refine_text RPC, caches by content hash, and falls back."""
+    import types
+    import h6_nodes
+
+    class _FakeDiT:
+        def __init__(self):
+            self.hidden_size = 5376
+            self.cpu_calls = 0
+            self.video_patch_proj = types.SimpleNamespace(forward=lambda r: r, out_features=5376)
+            self.audio_patch_proj = types.SimpleNamespace(forward=lambda r: r, out_features=5376)
+            self.final_layer = types.SimpleNamespace(forward=lambda *a, **k: a)
+            self.condition_proj = types.SimpleNamespace(forward=lambda r: r)
+            self.token_refiner = types.SimpleNamespace(forward=lambda r, **k: r)
+
+        def _forward(self, *a, **k):
+            return a
+
+        def preprocess_text_embeds(self, text_states):
+            self.cpu_calls += 1
+            return torch.full((1, text_states.shape[1], self.hidden_size), 3.0, dtype=text_states.dtype)
+
+    dit = _FakeDiT()
+    rpc_calls = []
+    monkeypatch.setitem(h6_nodes._OC, "sock", "/tmp/fake_tr.sock")
+    monkeypatch.setattr(h6_nodes._Card, "connect", classmethod(lambda cls, p, timeout_s=1800: None))
+    monkeypatch.setattr(h6_nodes._Card, "srv_token_refiner", True)
+
+    def _fake_call(cls, path, op, payload=None, hdr=None):
+        rpc_calls.append((op, tuple(payload["x"].shape)))
+        return {"ok": True}, {"x": torch.full((payload["x"].shape[0], 5376), 7.0, dtype=torch.bfloat16)}
+
+    monkeypatch.setattr(h6_nodes._Card, "call", classmethod(_fake_call))
+    h6_nodes._oc_install(dit)
+
+    x1 = torch.randn(1, 37, 5120, dtype=torch.bfloat16)
+    x1_clone = x1.clone()  # distinct storage, identical bytes!
+    y1 = dit.preprocess_text_embeds(x1)
+    y2 = dit.preprocess_text_embeds(x1_clone)
+    assert y1.shape == (1, 37, 5376) and float(y1[0, 0, 0]) == 7.0
+    assert torch.equal(y1, y2)
+    assert len(rpc_calls) == 1 and rpc_calls[0] == ("refine_text", (37, 5120))
+    assert dit.cpu_calls == 0
+
+    # Already-refined input bypasses RPC & CPU completely
+    y_skip = dit.preprocess_text_embeds(y1)
+    assert y_skip is y1 and len(rpc_calls) == 1
+
+    # Server without token_refiner falls back cleanly to CPU and still caches by content hash
+    monkeypatch.setattr(h6_nodes._Card, "srv_token_refiner", False)
+    x2 = torch.randn(1, 19, 5120, dtype=torch.bfloat16)
+    y3 = dit.preprocess_text_embeds(x2)
+    y4 = dit.preprocess_text_embeds(x2.clone())
+    assert float(y3[0, 0, 0]) == 3.0 and torch.equal(y3, y4)
+    assert dit.cpu_calls == 1
+
+
+def test_audio_vae_caches_survive_inference_mode_parameters() -> None:
+    """ComfyUI VAELoader creates parameters/buffers inside torch.inference_mode(); ._version must not crash."""
+    import torch.nn as nn
+
+    class _FakeSnake(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.alpha = nn.Parameter(torch.zeros(4), requires_grad=False)
+            self.beta = nn.Parameter(torch.zeros(4), requires_grad=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    class _FakeUp(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("filter", torch.ones(1, 1, 3))
+            self.stride = 2
+            self.ratio = 2
+            self.pad = 1
+            self.pad_left = 1
+            self.pad_right = 1
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    class _FakeLP(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("filter", torch.ones(1, 1, 3))
+            self.stride = 1
+            self.pad_left = 1
+            self.pad_right = 1
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    class _FakeMod:
+        SnakeBeta = _FakeSnake
+        UpSample1d = _FakeUp
+        LowPassFilter1d = _FakeLP
+
+    assert nodes_3c._patch_audio_vae_module_classes(_FakeMod) is True
+    with torch.inference_mode():
+        sb = _FakeSnake().eval()
+        up = _FakeUp().eval()
+        lp = _FakeLP().eval()
+        x = torch.randn(1, 4, 8)
+        y1 = sb(x)
+        y2 = up(y1)
+        y3 = lp(y2)
+        assert y1.shape == x.shape
+        assert y3.shape[1] == 4

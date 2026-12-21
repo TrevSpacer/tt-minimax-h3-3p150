@@ -1,0 +1,567 @@
+{
+  "id": "00000000-0000-4000-8000-000000000000",
+  "revision": 0,
+  "last_node_id": 10,
+  "last_link_id": 9,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        820,
+        200
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "MarkdownNote",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "## 07 MASTER PIPELINE \u2014 FLUX 3 Ultra-v2 4-Ref (`:8199`) -> MiniMax H3 v3 (`127.0.0.1:8197`)\n\n1. **Stage 1 (FLUX 3 Ultra-v2, ~5\u20139 s):** Generate your hero 2K keyframe via FLUX 3 (`direct10` for ~5.3s drafts -> `ultra` for ~9.2s finals). Select any of **Ref 1..4** on the left and press **`Ctrl+B`** to enable 1\u20134 ref Face + Trait + Dual-Style composition (`Auto \u2014 Smart Safe` ref area).\n2. **Stage 2 (MiniMax H3 v3, ~90 s):** Automatically animates your FLUX 3 hero keyframe at 24fps + synced audio (`1280x704x141f`, or `243f` for 10.1s) and saves directly to your ComfyUI output folder!"
+      ],
+      "title": "07 \u00b7 FLUX 3 -> MiniMax H3 v3 Master Pipeline"
+    },
+    {
+      "id": 2,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        280
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 1,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            1
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "example.png",
+        "image"
+      ],
+      "title": "Optional FLUX 3 Ref 1 \u00b7 Face (Ctrl+B)"
+    },
+    {
+      "id": 3,
+      "type": "TTFlux3Generate",
+      "pos": [
+        380,
+        280
+      ],
+      "size": [
+        470,
+        500
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "ref_image_1",
+          "type": "IMAGE",
+          "link": 1
+        },
+        {
+          "name": "ref_image_2",
+          "type": "IMAGE",
+          "link": 7
+        },
+        {
+          "name": "ref_image_3",
+          "type": "IMAGE",
+          "link": 8
+        },
+        {
+          "name": "ref_image_4",
+          "type": "IMAGE",
+          "link": 9
+        }
+      ],
+      "outputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            2,
+            3
+          ]
+        },
+        {
+          "name": "used_prompt",
+          "type": "STRING",
+          "slot_index": 1,
+          "links": []
+        },
+        {
+          "name": "metrics_json",
+          "type": "STRING",
+          "slot_index": 2,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTFlux3Generate"
+      },
+      "widgets_values": [
+        "ONE single continuous live-action cinema still photograph. A traveler in a dark wool coat stands on a wet basalt cliff overlooking an overcast Atlantic cove at blue hour, sea mist drifting in the wind. Cool steel-blue sky meets a warm distant harbor lantern glow. Full-frame 35mm anamorphic lens at f/2.8, natural skin grain, authentic wet stone and wool fabric texture.",
+        "ultra \u2014 Best Quality (16 steps, ~9.2s 2K) [Default]",
+        "2K Widescreen 16:9 (2048x1120) [Default]",
+        9130,
+        "fixed",
+        false,
+        2048,
+        1120,
+        512,
+        "Auto \u2014 Smart Safe (768\u00b2 for 1-4 square, 512\u00b2 for 5+ or wide) [Default]",
+        "http://127.0.0.1:8199",
+        180
+      ],
+      "title": "Stage 1 \u00b7 FLUX 3 Ultra-v2 Keyframe (:8199)"
+    },
+    {
+      "id": 4,
+      "type": "SaveImage",
+      "pos": [
+        380,
+        820
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 2
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "FLUX3_HERO_KEYFRAME"
+      ],
+      "title": "Save 2K Keyframe"
+    },
+    {
+      "id": 5,
+      "type": "TTMiniMaxH3PromptBuilder",
+      "pos": [
+        900,
+        280
+      ],
+      "size": [
+        450,
+        410
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "positive_prompt",
+          "type": "STRING",
+          "slot_index": 0,
+          "links": [
+            4
+          ]
+        },
+        {
+          "name": "negative_prompt",
+          "type": "STRING",
+          "slot_index": 1,
+          "links": [
+            5
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3PromptBuilder"
+      },
+      "widgets_values": [
+        "From 0.0 to 2.5 seconds, the traveler in <Picture 1> strides smoothly along the wet basalt cliff as coastal wind whips his wool coat and hair.\nFrom 2.5 to 5.9 seconds, he pauses at the cliff edge and gazes across the stormy Atlantic cove as sea mist drifts past the warm harbor light.",
+        "The camera tracks smoothly alongside him in a low cinematic arc on 35mm anamorphic film, shallow depth of field, authentic rain droplets and fine film grain. Nobody speaks. No readable text.",
+        "Rushing Atlantic coastal wind, heavy wool coat rippling, wet boots on dark stone, distant surf breaking below. No voices, no speech.",
+        "N/A",
+        true,
+        true,
+        false,
+        "Cinema Default (Anti-Artifact + Anti-Freeze)",
+        ""
+      ],
+      "title": "Stage 2 \u00b7 H3 Cinema Prompt Builder"
+    },
+    {
+      "id": 6,
+      "type": "TTMiniMaxH3GenerateRemote",
+      "pos": [
+        1400,
+        280
+      ],
+      "size": [
+        470,
+        460
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "first_frame",
+          "type": "IMAGE",
+          "link": 3
+        },
+        {
+          "name": "positive_prompt",
+          "type": "STRING",
+          "link": 4,
+          "widget": {
+            "name": "positive_prompt"
+          }
+        },
+        {
+          "name": "negative_prompt",
+          "type": "STRING",
+          "link": 5,
+          "widget": {
+            "name": "negative_prompt"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "slot_index": 0,
+          "links": [
+            6
+          ]
+        },
+        {
+          "name": "metrics_json",
+          "type": "STRING",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3GenerateRemote"
+      },
+      "widgets_values": [
+        "fl2va \u2014 First / Last Frame to Video (Sub-90s) [Default]",
+        "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
+        "Sub-90s Cinema Master v3 (10st res_2m, APG s>=0.98 stride=2) [Default]",
+        "HD Widescreen 16:9 (1280x704) [Default]",
+        "5.9s Standard Cinema (141 frames, ~90s) [Default]",
+        7919,
+        "fixed",
+        "",
+        "",
+        "match",
+        1280,
+        704,
+        141,
+        0,
+        0.0,
+        -1.0,
+        "http://127.0.0.1:8197",
+        900
+      ],
+      "title": "Stage 2 \u00b7 MiniMax H3 v3 Generator (Sub-90s)"
+    },
+    {
+      "id": 7,
+      "type": "SaveVideo",
+      "pos": [
+        1920,
+        280
+      ],
+      "size": [
+        340,
+        140
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 6
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "slot_index": 0,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SaveVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "video/master_flux3_to_h3_v3",
+        "auto",
+        "auto"
+      ],
+      "title": "Save 24fps Cinema Video + Audio"
+    },
+    {
+      "id": 8,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        410
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 8,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            7
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "example.png",
+        "image"
+      ],
+      "title": "Optional FLUX 3 Ref 2 \u00b7 Traits (Ctrl+B)"
+    },
+    {
+      "id": 9,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        540
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 9,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            8
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "example.png",
+        "image"
+      ],
+      "title": "Optional FLUX 3 Ref 3 \u00b7 Style 1 (Ctrl+B)"
+    },
+    {
+      "id": 10,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        670
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 10,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            9
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "example.png",
+        "image"
+      ],
+      "title": "Optional FLUX 3 Ref 4 \u00b7 Style 2 (Ctrl+B)"
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      3,
+      0,
+      "IMAGE"
+    ],
+    [
+      2,
+      3,
+      0,
+      4,
+      0,
+      "IMAGE"
+    ],
+    [
+      3,
+      3,
+      0,
+      6,
+      0,
+      "IMAGE"
+    ],
+    [
+      4,
+      5,
+      0,
+      6,
+      1,
+      "STRING"
+    ],
+    [
+      5,
+      5,
+      1,
+      6,
+      2,
+      "STRING"
+    ],
+    [
+      6,
+      6,
+      0,
+      7,
+      0,
+      "VIDEO"
+    ],
+    [
+      7,
+      8,
+      0,
+      3,
+      1,
+      "IMAGE"
+    ],
+    [
+      8,
+      9,
+      0,
+      3,
+      2,
+      "IMAGE"
+    ],
+    [
+      9,
+      10,
+      0,
+      3,
+      3,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.78,
+      "offset": [
+        40,
+        40
+      ]
+    }
+  },
+  "version": 0.4
+}

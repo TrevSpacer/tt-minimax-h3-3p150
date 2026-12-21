@@ -1,0 +1,1753 @@
+"""Blackhole P150 (ttnn 0.81.1) 50-block resident TP=2 engine for MiniMax H3 (fl2va / ref2va / t2va).
+
+Drop-in replacement for h6_stack.H3TPStack on native ttnn 0.81.1 (2x P150b, FABRIC_1D):
+  - Fused AdaLN + RMSNorm + static-weight fold via dit_fused_distributed_rmsnorm + tilerow_remap (SRAM table)
+  - Fused per-head QK-norm + head-split + interleaved 96/128 RoPE + BFP8 cast (weight-load rotary perm)
+  - 8-tile DST minimal_matmul_split(3) (QKV), minimal_matmul(fuse_swiglu=True) (FC1), to_out, FC2
+  - Plain SDPA with output_concat_heads=True, exact S_TILE alignment (zero head-stride shift)
+  - BF16 residual stream (zero residual BFP8 noise) + BFP8 8-link AG + 6-link RS
+  - On-device BF16 -> BFP8 weight conversion (~20 s load vs 214 s host packing; 9.5 GiB/card)
+
+Profiles:
+  pristine      : BFP8 weights (R-H9-BFP8-EYE), HiFi2 matmuls + HiFi2 SDPA, BF16 residuals
+  pristine_bf16 : BF16 weights (18.0 GiB/card), HiFi2 everywhere, BF16 residuals
+  bfp8_fast     : BFP8 weights + SRAM-packed LoFi matmuls (blks 2..47) + 100% dense HiFi2 SDPA + Blackhole C++ L1 fused kernels + BFP8 8-link RS
+  bfp8_turbo    : bfp8_fast + load-time 1.0525x scale-compensated LoFi SDPA on middle blks 8..41 (S >= 8192; HiFi2 fallback on short clips)
+"""
+
+from __future__ import annotations
+
+import json
+import mmap
+import os
+import struct
+import sys
+import time
+
+import torch
+import torch.nn.functional as F
+import ttnn
+
+TT_DIT_SRC = os.environ.get("TT_DIT_SRC") or os.environ.get("TT_METAL_HOME") or os.path.expanduser("~/tt-metal")
+if TT_DIT_SRC not in sys.path:
+    sys.path.insert(0, TT_DIT_SRC)
+
+from models.tt_dit.models.transformers.minimax_h3.adaln_tilerow import tilerow_remap
+from models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3 import (
+    prepare_rope_tables,
+    rope_channel_permutation,
+)
+from models.tt_dit.utils.mochi import get_rot_transformation_mat
+from models.tt_dit.utils.tensor import prepare_for_fused_swiglu
+from h3_bh_kernels import (
+    H3BlackholeKernels,
+    SPARSE_ADAPTIVE_DELTA_LOGIT,
+    SPARSE_HDIM_SQRT,
+    adaptive_k_min_for_plan,
+    build_multiref_route_plan,
+)
+
+# Model geometry (MiniMax H3 fl2va / ref2va 20.11B)
+HID = 5376
+HEADS = 56
+HDIM = 128
+INNER = HEADS * HDIM
+FFN = 14336
+ROT = 96
+HALF = 48
+EPS = 1e-5
+TILE = 32
+MOD_CHUNKS = 6
+MODALITY_NUM = 3
+QKV_CHUNKS = 3
+MOD_SH_MSA, MOD_SC_MSA, MOD_GA_MSA, MOD_SH_MLP, MOD_SC_MLP, MOD_GM_MLP = range(MOD_CHUNKS)
+NORM_SLOTS_PER_BLK = 4
+NORM_SLOT_SC1, NORM_SLOT_SH1, NORM_SLOT_SC2, NORM_SLOT_SH2 = range(NORM_SLOTS_PER_BLK)
+
+# Blackhole 0.81.1 hardware tuning constants
+L1_SMALL_BYTES = 65536
+FABRIC_PKT_BYTES_BF16 = 8192
+FABRIC_PKT_BYTES_BFP8 = 4352
+DEFAULT_RS_NUM_LINKS = 6
+DEFAULT_MAX_MIXED_TILES = 64
+SDPA_Q_CHUNK_MAX = 256
+SDPA_K_CHUNK_MAX = 1024
+ST_HDR_BYTES = 8
+PROGRESS_LOG_STEP = 10
+ONCARD_MODES = ("off", "final", "both")
+ONCARD_BIAS_COLS = 2
+TOKEN_REFINER_NUM_LAYERS = 2
+TOKEN_REFINER_TEXT_DIM = 5120
+TOKEN_REFINER_SDPA_CHUNK = 256
+TOKEN_REFINER_BUCKETS = (1024, 2048, 4096, 8192, 12288, 16384)
+ONCARD_FINAL_CHUNKS = 2
+CTX_CACHE_MAX = 4
+
+# Swept 8-tile DST MinimalMatmul blockings on 11x10 Blackhole P150 (task-848)
+MM_CFG_BF16_QKV = (12, 8, 8, 4, 2)
+MM_CFG_BF16_OUT = (12, 8, 8, 4, 2)
+MM_CFG_BF16_FC1 = (8, 12, 8, 4, 2)
+MM_CFG_BF16_FC2 = (8, 8, 12, 4, 2)
+
+MM_CFG_BFP8_QKV = (8, 8, 8, 1, 8)
+MM_CFG_BFP8_OUT = (8, 14, 8, 2, 4)
+MM_CFG_BFP8_FC1 = (8, 8, 8, 1, 8)
+MM_CFG_BFP8_FC2 = (16, 8, 8, 2, 4)
+
+# Swept Blackhole P150 SRAM-packed BFP8 LoFi blockings (exact Stage 6F precision & l1_small_size=65536 safe)
+MM_CFG_LOFI_QKV = (16, 8, 8, 2, 4)
+MM_CFG_LOFI_OUT = (8, 14, 8, 2, 4)
+MM_CFG_LOFI_FC1 = (12, 16, 12, 4, 2)
+MM_CFG_LOFI_FC2 = (16, 8, 8, 2, 4)
+
+LOFI_MM_BLK_START = 2
+LOFI_MM_BLK_END = 47
+LOFI_SDPA_BLK_START = 8
+LOFI_SDPA_BLK_END = 41
+LOFI_SDPA_SCALE_COMP = 1.0525
+LOFI_SDPA_MIN_SEQ = 8192
+SPARSE_SDPA_BLK_START = 2
+SPARSE_SDPA_BLK_END = 47
+SPARSE_SDPA_MID_START = 10
+SPARSE_SDPA_MID_END = 41
+SPARSE_SDPA_DEFAULT_K = 48
+SPARSE_SDPA_MID_K = 36
+SPARSE_SDPA_HI_K = 56
+SPARSE_SDPA_MIN_K = 16
+SPARSE_SDPA_MAX_K = 128
+SPARSE_SDPA_MIN_SEQ = 8192
+SPARSE_BLK_TOKS = 256
+SPARSE_MAX_CHUNKS = 1024
+SPARSE_DEFAULT_BOOKENDS = 2
+SPARSE_LONG_SEQ_INNER_MIN_S = 48000
+SPARSE_LONG_SEQ_INNER_K = 88
+SPARSE_DEFAULT_ROUTE_REUSE_STRIDE = 1
+SPARSE_HD_SEQ_THRESH = 24000
+SPARSE_FRAME_STRIDE_HD = (3, 4)
+SPARSE_FRAME_STRIDE_SD = (1, 2)
+RS_BFP8_NUM_LINKS = 8
+BH_FAST_PROFILES = ("bfp8_fast", "bfp8_turbo", "bfp8_sparse", "bfp8_sparse_hi")
+
+MM_CFG_MOD_GATHER = (8, 1, 8, 2, 4)
+MM_CFG_SMALL_FALLBACK = (4, 8, 8, 2, 4)
+SMALL_M_THRESHOLD = 1024
+
+PROFILES = ("pristine", "pristine_bf16", "bfp8_fast", "bfp8_turbo", "bfp8_sparse", "bfp8_sparse_hi")
+_DTYPE_MAP = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32}
+
+
+def _kclass(kind: str) -> str:
+    return "t" if kind == "text" else ("v" if kind in ("cond", "ref_img", "video") else "a")
+
+
+def oncard_kinds(kinds, s_expect: int | None = None) -> list[tuple[int, int, str]]:
+    parsed = [(int(a), int(b), str(k)) for a, b, k in kinds]
+    if not parsed or parsed[0][0] != 0 or parsed[0][2] != "text":
+        raise ValueError("oncard: layout must start with its text segment at row 0")
+    for (_, b0, _), (a1, _, _) in zip(parsed, parsed[1:]):
+        if a1 != b0:
+            raise ValueError("oncard: layout segments are not contiguous")
+    if sum(1 for _, _, k in parsed if k == "text") != 1 or [k for _, _, k in parsed[-2:]] != ["audio", "video"]:
+        raise ValueError("oncard: expected one text segment and audio, video as the last two")
+    if s_expect is not None and parsed[-1][1] != int(s_expect):
+        raise ValueError(f"oncard: layout covers {parsed[-1][1]} rows but S={s_expect}")
+    return parsed
+
+
+def _check_oncard_rows(kinds: list[tuple[int, int, str]], v: torch.Tensor, a: torch.Tensor, txt: torch.Tensor | None = None) -> None:
+    nv = sum(e - s for s, e, k in kinds if _kclass(k) == "v")
+    na = sum(e - s for s, e, k in kinds if _kclass(k) == "a")
+    if (nv, na) != (v.shape[0], a.shape[0]):
+        raise ValueError(f"oncard: layout consumes {nv} video / {na} audio rows, got {v.shape[0]} / {a.shape[0]}")
+    if txt is not None and txt.shape[0] != kinds[0][1]:
+        raise ValueError(f"oncard: layout has {kinds[0][1]} text rows, got {txt.shape[0]}")
+
+
+def oncard_pack(kinds: list[tuple[int, int, str]], v: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
+    """Pack video+audio patch_proj inputs into one [S-T, K] fp32 matrix for single-matmul on-card embedding."""
+    _check_oncard_rows(kinds, v, a)
+    t_rows, s_tot = kinds[0][1], kinds[-1][1]
+    dv, da = int(v.shape[1]), int(a.shape[1])
+    k_pad = _align_up(dv + da + ONCARD_BIAS_COLS, TILE)
+    r_mat = torch.zeros(s_tot - t_rows, k_pad, dtype=torch.float32)
+    voff = aoff = 0
+    for s_idx, e_idx, kind in kinds[1:]:
+        n = e_idx - s_idx
+        if _kclass(kind) == "v":
+            r_mat[s_idx - t_rows : e_idx - t_rows, :dv] = v[voff : voff + n]
+            r_mat[s_idx - t_rows : e_idx - t_rows, dv + da] = 1.0
+            voff += n
+        else:
+            r_mat[s_idx - t_rows : e_idx - t_rows, dv : dv + da] = a[aoff : aoff + n]
+            r_mat[s_idx - t_rows : e_idx - t_rows, dv + da + 1] = 1.0
+            aoff += n
+    return r_mat
+
+
+class SafetensorsMmap:
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.f = open(path, "rb")
+        n = struct.unpack("<Q", self.f.read(ST_HDR_BYTES))[0]
+        self.h = json.loads(self.f.read(n))
+        self.d0 = ST_HDR_BYTES + n
+        self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
+
+    def get(self, key: str) -> torch.Tensor:
+        e = self.h[key]
+        a, b = e["data_offsets"]
+        return torch.frombuffer(
+            memoryview(self.mm)[self.d0 + a : self.d0 + b],
+            dtype=_DTYPE_MAP[e["dtype"]],
+        ).reshape(e["shape"])
+
+    def has(self, key: str) -> bool:
+        return key in self.h
+
+    def close(self) -> None:
+        self.mm.close()
+        self.f.close()
+
+
+def _parse_lofi_sdpa_range() -> tuple[int, int]:
+    raw = (os.environ.get("H6_SDPA_LOFI_RANGE") or "").strip()
+    if not raw:
+        return LOFI_SDPA_BLK_START, LOFI_SDPA_BLK_END
+    parts = [int(p.strip()) for p in raw.split(",")]
+    if len(parts) != 2 or parts[0] > parts[1]:
+        raise ValueError(f"H6_SDPA_LOFI_RANGE must be 'start,end', got {raw!r}")
+    return parts[0], parts[1]
+
+
+def _parse_sparse_k() -> int | None:
+    raw = (os.environ.get("H6_SPARSE_K") or "").strip()
+    if not raw:
+        return None
+    val = int(raw)
+    if val < SPARSE_SDPA_MIN_K or val > SPARSE_SDPA_MAX_K:
+        raise ValueError(f"H6_SPARSE_K must be in [{SPARSE_SDPA_MIN_K}, {SPARSE_SDPA_MAX_K}], got {val}")
+    return val
+
+
+def _parse_sparse_bookends() -> int:
+    raw = (os.environ.get("H6_SPARSE_BOOKENDS") or "").strip()
+    if not raw:
+        return SPARSE_DEFAULT_BOOKENDS
+    val = int(raw)
+    if val < 1 or val > 4:
+        raise ValueError(f"H6_SPARSE_BOOKENDS must be in [1, 4], got {val}")
+    return val
+
+
+def _parse_route_reuse_stride() -> int:
+    raw = (os.environ.get("H6_ROUTE_REUSE_STRIDE") or "").strip()
+    if not raw:
+        return SPARSE_DEFAULT_ROUTE_REUSE_STRIDE
+    val = int(raw)
+    if val < 1 or val > 4:
+        raise ValueError(f"H6_ROUTE_REUSE_STRIDE must be in [1, 4], got {val}")
+    return val
+
+
+def _align_up(n: int, m: int) -> int:
+    return ((n + m - 1) // m) * m
+
+
+def _mm_cfg(grid: ttnn.CoreCoord, tup: tuple[int, int, int, int, int]) -> ttnn.MinimalMatmulConfig:
+    mb, kb, nb, sh, sw = tup
+    return ttnn.MinimalMatmulConfig(
+        M_block_size=mb,
+        K_block_size=kb,
+        N_block_size=nb,
+        subblock_h=sh,
+        subblock_w=sw,
+        compute_with_storage_grid_size=grid,
+    )
+
+
+def _select_sdpa_chunks(s_logical: int, q_override: int | None, k_override: int | None) -> tuple[int, int]:
+    max_tile_s = max(TILE, (s_logical // TILE) * TILE)
+    qc = q_override if q_override is not None else min(SDPA_Q_CHUNK_MAX, max_tile_s)
+    kc = k_override if k_override is not None else min(SDPA_K_CHUNK_MAX, max_tile_s)
+    qc = max(TILE, min(qc, max_tile_s))
+    kc = max(TILE, min(kc, max_tile_s))
+    qc = (qc // TILE) * TILE
+    kc = (kc // TILE) * TILE
+    return qc, kc
+
+
+class H3FastStack:
+    """50-block resident TP=2 Blackhole 0.81.1 engine for MiniMax H3."""
+
+    def __init__(
+        self,
+        ckpt: str,
+        *,
+        tp: int = 2,
+        blocks: int = 50,
+        profile: str = "pristine",
+        rs_num_links: int = DEFAULT_RS_NUM_LINKS,
+        l1_small_size: int = L1_SMALL_BYTES,
+        sdpa_q_chunk: int | None = None,
+        sdpa_k_chunk: int | None = None,
+        oncard: str = "both",
+        lora=None,
+        mesh: ttnn.MeshDevice | None = None,
+        verbose: bool = True,
+    ) -> None:
+        if profile not in PROFILES:
+            raise ValueError(f"profile must be one of {PROFILES}, got {profile!r}")
+        if oncard not in ONCARD_MODES:
+            raise ValueError(f"oncard must be one of {ONCARD_MODES}, got {oncard!r}")
+        if tp != 2:
+            raise ValueError(f"H3FastStack targets tp=2 P150b pair, got tp={tp}")
+
+        self.ckpt = ckpt
+        self.tp = tp
+        self.nblocks = blocks
+        self.profile = profile
+        self.oc_level = oncard
+        self.rs_num_links = rs_num_links
+        self.sdpa_q_override = sdpa_q_chunk
+        self.sdpa_k_override = sdpa_k_chunk
+        self.lora = lora
+        self.lora_applied = 0
+        self.verbose = verbose
+
+        # Wire/protocol compatibility attributes read by h6_server_fast / h6_nodes
+        self.wire = "bf16"
+        self.readback = "dev0"
+        self.seq_par = "rows"
+        self.layout_v2 = "fused_081"
+        self.qkv_arm = "bfp8_b"
+        self.fidelity = "HiFi2"
+        self.fp32_acc = False
+
+        self.w_dt = ttnn.bfloat16 if profile == "pristine_bf16" else ttnn.bfloat8_b
+        self.is_bfp8 = self.w_dt == ttnn.bfloat8_b
+        self.hc = HEADS // tp
+        self.hd_c = self.hc * HDIM
+        self.ffn_c = FFN // tp
+
+        self._own_mesh = mesh is None
+        if mesh is None:
+            rc = ttnn.FabricRouterConfig()
+            rc.max_packet_payload_size_bytes = FABRIC_PKT_BYTES_BFP8
+            ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D, router_config=rc)
+            mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, tp), l1_small_size=l1_small_size)
+        self.mesh = mesh
+        self.grid = mesh.compute_with_storage_grid_size()
+
+        self.ck_hifi2 = ttnn.init_device_compute_kernel_config(
+            mesh.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_approx_mode=False,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=True,
+        )
+        self.ck_hifi4 = ttnn.init_device_compute_kernel_config(
+            mesh.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
+        self.ck_lofi = ttnn.init_device_compute_kernel_config(
+            mesh.arch(),
+            math_fidelity=ttnn.MathFidelity.LoFi,
+            math_approx_mode=False,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=True,
+        )
+
+        # Pre-built matmul configs
+        if self.is_bfp8:
+            self.cfg_qkv = _mm_cfg(self.grid, MM_CFG_BFP8_QKV)
+            self.cfg_out = _mm_cfg(self.grid, MM_CFG_BFP8_OUT)
+            self.cfg_fc1 = _mm_cfg(self.grid, MM_CFG_BFP8_FC1)
+            self.cfg_fc2 = _mm_cfg(self.grid, MM_CFG_BFP8_FC2)
+            self.cfg_qkv_lofi = _mm_cfg(self.grid, MM_CFG_LOFI_QKV)
+            self.cfg_out_lofi = _mm_cfg(self.grid, MM_CFG_LOFI_OUT)
+            self.cfg_fc1_lofi = _mm_cfg(self.grid, MM_CFG_LOFI_FC1)
+            self.cfg_fc2_lofi = _mm_cfg(self.grid, MM_CFG_LOFI_FC2)
+            self.bh_kernels: H3BlackholeKernels | None = H3BlackholeKernels(self.mesh, dim=HID, eps=EPS)
+        else:
+            self.cfg_qkv = _mm_cfg(self.grid, MM_CFG_BF16_QKV)
+            self.cfg_out = _mm_cfg(self.grid, MM_CFG_BF16_OUT)
+            self.cfg_fc1 = _mm_cfg(self.grid, MM_CFG_BF16_FC1)
+            self.cfg_fc2 = _mm_cfg(self.grid, MM_CFG_BF16_FC2)
+            self.cfg_qkv_lofi = self.cfg_qkv
+            self.cfg_out_lofi = self.cfg_out
+            self.cfg_fc1_lofi = self.cfg_fc1
+            self.cfg_fc2_lofi = self.cfg_fc2
+            self.bh_kernels = None
+        self.lofi_sdpa_start, self.lofi_sdpa_end = _parse_lofi_sdpa_range()
+        self.sparse_k_override = _parse_sparse_k()
+        self.sparse_bookends = _parse_sparse_bookends()
+        _inner_k_env = (os.environ.get("H6_SPARSE_LONG_INNER_K") or "").strip()
+        self.sparse_long_inner_k = int(_inner_k_env) if _inner_k_env else SPARSE_LONG_SEQ_INNER_K
+        self.route_reuse_stride = _parse_route_reuse_stride()
+        self.adaptive_k_enabled = os.environ.get("H6_ADAPTIVE_K", "1").strip() != "0"
+        self.adaptive_delta_logit = float(os.environ.get("H6_ADAPTIVE_DELTA_LOGIT", str(SPARSE_ADAPTIVE_DELTA_LOGIT)))
+        _ak_min_env = os.environ.get("H6_ADAPTIVE_K_MIN", "").strip()
+        self.adaptive_k_min_override: int | None = int(_ak_min_env) if _ak_min_env else None
+        self._route_cache: dict[int, ttnn.Tensor] = {}
+        self._route_cache_key: tuple | None = None
+        self._route_step_idx = 0
+        self._out_lofi_loaded = False
+        self.cfg_small = _mm_cfg(self.grid, MM_CFG_SMALL_FALLBACK)
+        self.cfg_mod = _mm_cfg(self.grid, MM_CFG_MOD_GATHER)
+
+        # Interleaved 32x32 rotary transformation matrix for dit_fused_distributed_rmsnorm
+        self.tmat_tt = self._rep(get_rot_transformation_mat(), ttnn.bfloat16)
+
+        # Geometry context state (2-entry LRU cache per (S, n_rows, mod_segments) for zero-cost CFG pos/neg switching)
+        self._ctx_cache: dict[tuple, dict] = {}
+        self._sig = None
+        self.S = 0
+        self.S_tile = 0
+        self.S_pad = 0
+        self.S_half = 0
+        self.n_rows = 0
+        self.npad = 0
+        self.sparse_plan: dict | None = None
+        self._last_mod_segments: list[tuple[int, int, int]] = []
+        self.sparse_f_lo, self.sparse_f_hi = SPARSE_FRAME_STRIDE_HD
+        self.use_tilerow = False
+        self.n_tilerows = 0
+        self.exp_onehot_sp: ttnn.Tensor | None = None
+        self.tmap_tt: ttnn.Tensor | None = None
+        self.rle_pair: tuple[list, list] | None = None
+        self.sel_sp: ttnn.Tensor | None = None
+        self.cos_tt: ttnn.Tensor | None = None
+        self.sin_tt: ttnn.Tensor | None = None
+        self.cos_pad_tt: ttnn.Tensor | None = None
+        self.sin_pad_tt: ttnn.Tensor | None = None
+        self.pc_sdpa: ttnn.SDPAProgramConfig | None = None
+        self.sdpa_chunks = (SDPA_Q_CHUNK_MAX, SDPA_K_CHUNK_MAX)
+
+        # Resident block weights + host-side AdaLN & static norm vectors (for folding into dynamic norm tables)
+        self.W: list[dict[str, ttnn.Tensor]] = []
+        self.adaln: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self.norm1_host: list[torch.Tensor] = []
+        self.norm2_host: list[torch.Tensor] = []
+        self.st = SafetensorsMmap(ckpt)
+        self._load_blocks()
+        self.oc_kinds: list[tuple[int, int, str]] | None = None
+        self.oc_ref_meta: list[dict] | None = None
+        self.oc_vseg: tuple[int, int, int] | None = None
+        self.oc_aseg: tuple[int, int, int] | None = None
+        self.oc_w: dict[str, torch.Tensor] = {}
+        self.oc_dev: dict[str, ttnn.Tensor] = {}
+        if self.oc_level != "off":
+            self._load_oncard_weights()
+        self.tr_w: dict[str, object] = {}
+        if (
+            os.environ.get("H6_CARD_TOKEN_REFINER", "1").strip() != "0"
+            and "condition_proj.weight" in self.st.h
+            and "token_refiner.final_norm.weight" in self.st.h
+        ):
+            self._load_token_refiner()
+
+    def _load_oncard_weights(self) -> None:
+        """Load FP32 patch_proj + final_layer weights onto Cards 0,1 (<12 MiB DRAM; cuts wire traffic 30-45x!)."""
+        f32 = ttnn.float32
+        g = lambda k: self.st.get(k).float().clone()
+        w = {
+            "norm_w": g("final_layer.norm.weight"),
+            "ad_w": g("final_layer.adaln_proj.linear.weight"),
+            "ad_b": g("final_layer.adaln_proj.linear.bias"),
+            "vw": g("final_layer.video_out.weight"),
+            "vb": g("final_layer.video_out.bias"),
+            "aw": g("final_layer.audio_out.weight"),
+            "ab": g("final_layer.audio_out.bias"),
+            "pv_w": g("video_patch_proj.weight"),
+            "pv_b": g("video_patch_proj.bias"),
+            "pa_w": g("audio_patch_proj.weight"),
+            "pa_b": g("audio_patch_proj.bias"),
+        }
+        self.oc_w = w
+        dv, da = int(w["pv_w"].shape[1]), int(w["pa_w"].shape[1])
+        k_pad = _align_up(dv + da + ONCARD_BIAS_COLS, TILE)
+        wcat = torch.zeros(k_pad, HID, dtype=torch.float32)
+        wcat[:dv] = w["pv_w"].t()
+        wcat[dv : dv + da] = w["pa_w"].t()
+        wcat[dv + da] = w["pv_b"]
+        wcat[dv + da + 1] = w["pa_b"]
+        self.oc_dev = {
+            "nw": self._rep(w["norm_w"].reshape(1, 1, 1, HID), f32),
+            "vw": self._rep(w["vw"].t().contiguous().reshape(1, 1, HID, -1), f32),
+            "vb": self._rep(w["vb"].reshape(1, 1, 1, -1), f32),
+            "aw": self._rep(w["aw"].t().contiguous().reshape(1, 1, HID, -1), f32),
+            "ab": self._rep(w["ab"].reshape(1, 1, 1, -1), f32),
+            "wcat": self._rep(wcat.reshape(1, 1, k_pad, HID), f32),
+        }
+
+    def _load_token_refiner(self) -> None:
+        """Load condition_proj + 2-layer TokenRefiner in pure BF16 (TP=2, ~788 MiB/card; 80-200x faster than Zen3 CPU)."""
+        t0 = time.perf_counter()
+        tp, hd_c, ffn_c = self.tp, self.hd_c, self.ffn_c
+        cw = self.st.get("condition_proj.weight").t().contiguous().reshape(1, 1, TOKEN_REFINER_TEXT_DIM, HID)
+        cb = self.st.get("condition_proj.bias").reshape(1, 1, 1, HID)
+        fn = self.st.get("token_refiner.final_norm.weight").reshape(1, 1, 1, HID)
+        blocks: list[dict[str, ttnn.Tensor]] = []
+        for bi in range(TOKEN_REFINER_NUM_LAYERS):
+            pref = f"token_refiner.blocks.{bi}."
+            wq, wk, wv = self.st.get(pref + "attn.qkv_proj.weight").split(INNER, dim=0)
+            qkv_parts = [
+                torch.cat(
+                    [
+                        wq[c * hd_c : (c + 1) * hd_c],
+                        wk[c * hd_c : (c + 1) * hd_c],
+                        wv[c * hd_c : (c + 1) * hd_c],
+                    ],
+                    dim=0,
+                )
+                .t()
+                .contiguous()
+                for c in range(tp)
+            ]
+            wo = self.st.get(pref + "attn.out_proj.weight")
+            out_parts = [wo[:, c * hd_c : (c + 1) * hd_c].t().contiguous() for c in range(tp)]
+            wg, wu = self.st.get(pref + "mlp.fc1.weight").split(FFN, dim=0)
+            fc1_parts = [
+                prepare_for_fused_swiglu(
+                    torch.cat([wg[c * ffn_c : (c + 1) * ffn_c], wu[c * ffn_c : (c + 1) * ffn_c]], dim=0)
+                    .t()
+                    .contiguous(),
+                    ndev=1,
+                    gate_is_first=True,
+                )
+                for c in range(tp)
+            ]
+            wf2 = self.st.get(pref + "mlp.fc2.weight")
+            fc2_parts = [wf2[:, c * ffn_c : (c + 1) * ffn_c].t().contiguous() for c in range(tp)]
+            blocks.append(
+                {
+                    "n1": self._rep(self.st.get(pref + "norm1.weight").reshape(1, 1, 1, HID), ttnn.bfloat16),
+                    "n2": self._rep(self.st.get(pref + "norm2.weight").reshape(1, 1, 1, HID), ttnn.bfloat16),
+                    "qn": self._rep(self.st.get(pref + "attn.q_norm.weight").reshape(1, 1, 1, HDIM), ttnn.bfloat16),
+                    "kn": self._rep(self.st.get(pref + "attn.k_norm.weight").reshape(1, 1, 1, HDIM), ttnn.bfloat16),
+                    "qkv": self._shard(qkv_parts, ttnn.bfloat16),
+                    "out": self._shard(out_parts, ttnn.bfloat16),
+                    "fc1": self._shard(fc1_parts, ttnn.bfloat16),
+                    "fc2": self._shard(fc2_parts, ttnn.bfloat16),
+                }
+            )
+        self.tr_w = {
+            "cond_w": self._rep(cw, ttnn.bfloat16),
+            "cond_b": self._rep(cb, ttnn.bfloat16),
+            "final_n": self._rep(fn, ttnn.bfloat16),
+            "blocks": blocks,
+        }
+        print(
+            f"[h3-fast] loaded TP={tp} BF16 TokenRefiner ({TOKEN_REFINER_NUM_LAYERS} blocks) in "
+            f"{time.perf_counter() - t0:.2f}s",
+            flush=True,
+        )
+
+    def refine_text(self, x_torch: torch.Tensor) -> torch.Tensor:
+        """Run condition_proj + 2-layer TokenRefiner on Cards 0,1 (BF16 HiFi4+fp32acc, bucketed cu_window_seqlens)."""
+        if not self.tr_w:
+            raise RuntimeError("card TokenRefiner weights are not loaded")
+        x2d = x_torch[0] if x_torch.ndim == 3 else x_torch
+        if x2d.ndim != 2 or int(x2d.shape[-1]) != TOKEN_REFINER_TEXT_DIM:
+            raise ValueError(f"refine_text expects [L, {TOKEN_REFINER_TEXT_DIM}], got {tuple(x_torch.shape)}")
+        seq_l = int(x2d.shape[0])
+        if seq_l == 0:
+            return torch.empty((0, HID), dtype=torch.bfloat16)
+        # Bucket padded sequence length so all prompts in a size tier share one cached program (0 ms JIT compile).
+        # Strictly l_pad > seq_l ensures cu_window_seqlens=[0, seq_l, l_pad] always has 2 non-empty windows.
+        l_pad = next(
+            (b for b in TOKEN_REFINER_BUCKETS if b > seq_l),
+            _align_up(seq_l + 1, self.tp * TILE),
+        )
+        l_half = l_pad // self.tp
+
+        x_pad = torch.zeros((1, 1, l_pad, TOKEN_REFINER_TEXT_DIM), dtype=torch.bfloat16)
+        x_pad[0, 0, :seq_l] = x2d.detach().cpu().to(torch.bfloat16)
+        x_in = ttnn.from_torch(
+            x_pad,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=2),
+        )
+        x_sp = ttnn.linear(
+            x_in,
+            self.tr_w["cond_w"],
+            bias=self.tr_w["cond_b"],
+            dtype=ttnn.bfloat16,
+            compute_kernel_config=self.ck_hifi4,
+        )
+        ttnn.deallocate(x_in)
+
+        cu_t = ttnn.from_torch(
+            torch.tensor([0, seq_l, l_pad], dtype=torch.int32),
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+        )
+        pc_tr = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=self.grid,
+            q_chunk_size=TOKEN_REFINER_SDPA_CHUNK,
+            k_chunk_size=TOKEN_REFINER_SDPA_CHUNK,
+            exp_approx_mode=False,
+        )
+        hd_c = self.hd_c
+
+        try:
+            for b in self.tr_w["blocks"]:
+                h1_sp = ttnn.rms_norm(x_sp, weight=b["n1"], epsilon=EPS, compute_kernel_config=self.ck_hifi4)
+                h1 = ttnn.all_gather(h1_sp, 2, cluster_axis=1)
+                ttnn.deallocate(h1_sp)
+
+                qkv = ttnn.experimental.minimal_matmul(
+                    h1, b["qkv"], dtype=ttnn.bfloat16, compute_kernel_config=self.ck_hifi4
+                )
+                ttnn.deallocate(h1)
+
+                q_1 = ttnn.slice(qkv, (0, 0, 0, 0), (1, 1, l_pad, hd_c))
+                k_1 = ttnn.slice(qkv, (0, 0, 0, hd_c), (1, 1, l_pad, 2 * hd_c))
+                v_1 = ttnn.slice(qkv, (0, 0, 0, 2 * hd_c), (1, 1, l_pad, 3 * hd_c))
+                ttnn.deallocate(qkv)
+
+                q_h, _, _ = ttnn.experimental.nlp_create_qkv_heads(
+                    q_1, num_heads=self.hc, num_kv_heads=0, transpose_k_heads=False, memory_config=ttnn.DRAM_MEMORY_CONFIG
+                )
+                ttnn.deallocate(q_1)
+                k_h, _, _ = ttnn.experimental.nlp_create_qkv_heads(
+                    k_1, num_heads=self.hc, num_kv_heads=0, transpose_k_heads=False, memory_config=ttnn.DRAM_MEMORY_CONFIG
+                )
+                ttnn.deallocate(k_1)
+                v_h, _, _ = ttnn.experimental.nlp_create_qkv_heads(
+                    v_1, num_heads=self.hc, num_kv_heads=0, transpose_k_heads=False, memory_config=ttnn.DRAM_MEMORY_CONFIG
+                )
+                ttnn.deallocate(v_1)
+
+                q_n = ttnn.rms_norm(q_h, weight=b["qn"], epsilon=EPS, compute_kernel_config=self.ck_hifi4)
+                ttnn.deallocate(q_h)
+                k_n = ttnn.rms_norm(k_h, weight=b["kn"], epsilon=EPS, compute_kernel_config=self.ck_hifi4)
+                ttnn.deallocate(k_h)
+
+                at_h = ttnn.transformer.scaled_dot_product_attention(
+                    q_n, k_n, v_h, is_causal=False, cu_window_seqlens=cu_t,
+                    program_config=pc_tr, compute_kernel_config=self.ck_hifi4,
+                )
+                ttnn.deallocate(q_n)
+                ttnn.deallocate(k_n)
+                ttnn.deallocate(v_h)
+                at = ttnn.experimental.nlp_concat_heads(at_h, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(at_h)
+
+                at_p = ttnn.experimental.minimal_matmul(
+                    at, b["out"], dtype=ttnn.bfloat16, compute_kernel_config=self.ck_hifi4
+                )
+                ttnn.deallocate(at)
+                at_rs = ttnn.reduce_scatter(at_p, 2, cluster_axis=1, num_links=self.rs_num_links)
+                ttnn.deallocate(at_p)
+
+                y_sp = ttnn.add(x_sp, at_rs)
+                ttnn.deallocate(x_sp)
+                ttnn.deallocate(at_rs)
+                x_sp = y_sp
+
+                h2_sp = ttnn.rms_norm(x_sp, weight=b["n2"], epsilon=EPS, compute_kernel_config=self.ck_hifi4)
+                h2 = ttnn.all_gather(h2_sp, 2, cluster_axis=1)
+                ttnn.deallocate(h2_sp)
+                f1 = ttnn.experimental.minimal_matmul(
+                    h2, b["fc1"], dtype=ttnn.bfloat16, compute_kernel_config=self.ck_hifi4, fuse_swiglu=True
+                )
+                ttnn.deallocate(h2)
+                f2 = ttnn.experimental.minimal_matmul(
+                    f1, b["fc2"], dtype=ttnn.bfloat16, compute_kernel_config=self.ck_hifi4
+                )
+                ttnn.deallocate(f1)
+                f2_rs = ttnn.reduce_scatter(f2, 2, cluster_axis=1, num_links=self.rs_num_links)
+                ttnn.deallocate(f2)
+
+                z_sp = ttnn.add(x_sp, f2_rs)
+                ttnn.deallocate(x_sp)
+                ttnn.deallocate(f2_rs)
+                x_sp = z_sp
+
+            out_sp = ttnn.rms_norm(x_sp, weight=self.tr_w["final_n"], epsilon=EPS, compute_kernel_config=self.ck_hifi4)
+            ttnn.synchronize_device(self.mesh)
+            parts = [ttnn.to_torch(d).reshape(l_half, HID) for d in ttnn.get_device_tensors(out_sp)]
+            ttnn.deallocate(out_sp)
+            return torch.cat(parts, dim=0)[:seq_l].contiguous()
+        finally:
+            ttnn.deallocate(cu_t)
+            ttnn.deallocate(x_sp)
+
+    def _free_route_cache(self) -> None:
+        for t in self._route_cache.values():
+            ttnn.deallocate(t)
+        self._route_cache.clear()
+        self._route_cache_key = None
+        self._route_step_idx = 0
+
+    def _rebuild_sparse_plan(self) -> None:
+        if self.S <= 0:
+            self.sparse_plan = None
+            return
+        kinds_match = self.oc_kinds if (self.oc_kinds and self.oc_kinds[-1][1] == self.S) else None
+        meta_match = self.oc_ref_meta if kinds_match is not None else None
+        self.sparse_plan = build_multiref_route_plan(
+            self.S,
+            self.S_pad,
+            kinds=kinds_match,
+            mod_segments=self._last_mod_segments,
+            ref_meta=meta_match,
+            k_override=self.sparse_k_override,
+            is_hi=(self.profile == "bfp8_sparse_hi"),
+        )
+        self.sparse_f_lo = int(self.sparse_plan["f_lo"])
+        self.sparse_f_hi = int(self.sparse_plan["f_hi"])
+
+    def set_oncard(self, info: dict, s_expect: int) -> None:
+        if self.oc_level == "off":
+            raise ValueError("server started with --oncard off")
+        kinds = oncard_kinds(info["kinds"], s_expect)
+        v_seg, a_seg = [tuple(int(x) for x in seg) for seg in info["final"]]
+        if (v_seg[0], v_seg[1]) != kinds[-1][:2] or (a_seg[0], a_seg[1]) != kinds[-2][:2]:
+            raise ValueError(f"oncard: final segs {v_seg} / {a_seg} disagree with layout tail {kinds[-2:]}")
+        self.oc_kinds, self.oc_vseg, self.oc_aseg = kinds, v_seg, a_seg
+        raw_meta = info.get("ref_meta")
+        self.oc_ref_meta = list(raw_meta) if isinstance(raw_meta, list) else None
+        self._free_route_cache()
+        self._rebuild_sparse_plan()
+
+    def _ensure_out_lofi(self) -> None:
+        """Load 1.0525x scale-compensated out_proj weights for middle LoFi SDPA blocks (zero runtime cost)."""
+        if self._out_lofi_loaded or not self.is_bfp8:
+            return
+        t0 = time.perf_counter()
+        tp, hd_c = self.tp, self.hd_c
+        n_loaded = 0
+        for i in range(self.nblocks):
+            if self.lofi_sdpa_start <= i <= self.lofi_sdpa_end:
+                wo = self._w_getter(f"blocks.{i}.")("attn.out_proj.weight").float() * LOFI_SDPA_SCALE_COMP
+                out_parts = [wo[:, c * hd_c : (c + 1) * hd_c].t().contiguous() for c in range(tp)]
+                self.W[i]["out_lofi"] = self._shard(out_parts, self.w_dt)
+                n_loaded += 1
+        self._out_lofi_loaded = True
+        if self.verbose:
+            print(
+                f"  [h3-fast] loaded {n_loaded} scale-compensated ({LOFI_SDPA_SCALE_COMP}x) out_lofi weights "
+                f"for blks {self.lofi_sdpa_start}..{self.lofi_sdpa_end} in {time.perf_counter() - t0:.1f}s",
+                flush=True,
+            )
+
+    def set_profile(self, profile: str) -> None:
+        if profile not in PROFILES:
+            raise ValueError(f"Supported profiles: {PROFILES}, got {profile!r}")
+        if profile == self.profile:
+            return
+        if (profile == "pristine_bf16") != (self.profile == "pristine_bf16"):
+            raise ValueError(
+                f"Cannot runtime-switch {self.profile!r} -> {profile!r} (different weight dtype); "
+                "relaunch server with --profile"
+            )
+        if profile == "bfp8_turbo":
+            self._ensure_out_lofi()
+        self.profile = profile
+        self._free_route_cache()
+        self._rebuild_sparse_plan()
+
+    def _rep(self, t: torch.Tensor, dt: ttnn.DataType = ttnn.bfloat16) -> ttnn.Tensor:
+        tt = ttnn.from_torch(
+            t.to(torch.bfloat16) if dt != ttnn.float32 else t.float(),
+            dtype=ttnn.bfloat16 if dt == ttnn.bfloat8_b else dt,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+        )
+        if dt == ttnn.bfloat8_b:
+            t8 = ttnn.typecast(tt, ttnn.bfloat8_b)
+            ttnn.deallocate(tt)
+            return t8
+        return tt
+
+    def _shard(self, parts: list[torch.Tensor], dt: ttnn.DataType = ttnn.bfloat16) -> ttnn.Tensor:
+        tt = ttnn.from_torch(
+            torch.stack([p.to(torch.bfloat16) for p in parts], dim=0),
+            dtype=ttnn.bfloat16 if dt == ttnn.bfloat8_b else dt,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+        )
+        if dt == ttnn.bfloat8_b:
+            t8 = ttnn.typecast(tt, ttnn.bfloat8_b)
+            ttnn.deallocate(tt)
+            return t8
+        return tt
+
+    def _w_getter(self, prefix: str):
+        if self.lora is None:
+            return lambda n: self.st.get(prefix + n)
+
+        def _get(n: str) -> torch.Tensor:
+            t = self.st.get(prefix + n).float()
+            d = self.lora.delta_for(prefix + n)
+            if d is None:
+                return t
+            self.lora_applied += 1
+            return (t + d).to(torch.bfloat16)
+
+        return _get
+
+    def _load_blocks(self) -> None:
+        t0 = time.perf_counter()
+        perm = rope_channel_permutation(HDIM, ROT)
+        tp, hd_c, ffn_c = self.tp, self.hd_c, self.ffn_c
+
+        for i in range(self.nblocks):
+            prefix = f"blocks.{i}."
+            g = self._w_getter(prefix)
+
+            # Permute Q and K rotary channels at load time so fused RoPE is an exact identity on q.k
+            wq, wk, wv = g("attn.qkv_proj.weight").split(INNER, dim=0)
+            wq_p = wq.view(HEADS, HDIM, HID).index_select(1, perm).reshape(INNER, HID)
+            wk_p = wk.view(HEADS, HDIM, HID).index_select(1, perm).reshape(INNER, HID)
+            qkv_parts = [
+                torch.cat(
+                    [
+                        wq_p[c * hd_c : (c + 1) * hd_c],
+                        wk_p[c * hd_c : (c + 1) * hd_c],
+                        wv[c * hd_c : (c + 1) * hd_c],
+                    ],
+                    dim=0,
+                )
+                .t()
+                .contiguous()
+                for c in range(tp)
+            ]
+
+            wo = g("attn.out_proj.weight")
+            out_parts = [wo[:, c * hd_c : (c + 1) * hd_c].t().contiguous() for c in range(tp)]
+
+            # H3 safetensors stores mlp.fc1 as [gate | up]; interleave tile pairs [gate_t0, up_t0, ...]
+            wg, wu = g("mlp.fc1.weight").split(FFN, dim=0)
+            fc1_parts = [
+                prepare_for_fused_swiglu(
+                    torch.cat([wg[c * ffn_c : (c + 1) * ffn_c], wu[c * ffn_c : (c + 1) * ffn_c]], dim=0)
+                    .t()
+                    .contiguous(),
+                    ndev=1,
+                    gate_is_first=True,
+                )
+                for c in range(tp)
+            ]
+
+            wf2 = g("mlp.fc2.weight")
+            fc2_parts = [wf2[:, c * ffn_c : (c + 1) * ffn_c].t().contiguous() for c in range(tp)]
+
+            n1 = g("norm1.weight").float().clone()
+            n2 = g("norm2.weight").float().clone()
+            qn_p = g("attn.q_norm.weight").float()[perm].repeat(self.hc).reshape(1, 1, 1, hd_c)
+            kn_p = g("attn.k_norm.weight").float()[perm].repeat(self.hc).reshape(1, 1, 1, hd_c)
+
+            self.norm1_host.append(n1)
+            self.norm2_host.append(n2)
+            self.adaln.append(
+                (g("adaln_proj.linear.weight").float().clone(), g("adaln_proj.linear.bias").float().clone())
+            )
+            self.W.append(
+                {
+                    "n1": self._rep(n1.reshape(1, 1, 1, HID), ttnn.bfloat16),
+                    "n2": self._rep(n2.reshape(1, 1, 1, HID), ttnn.bfloat16),
+                    "qn": self._rep(qn_p, ttnn.bfloat16),
+                    "kn": self._rep(kn_p, ttnn.bfloat16),
+                    "qkv": self._shard(qkv_parts, self.w_dt),
+                    "out": self._shard(out_parts, self.w_dt),
+                    "fc1": self._shard(fc1_parts, self.w_dt),
+                    "fc2": self._shard(fc2_parts, self.w_dt),
+                }
+            )
+            if self.verbose and (i + 1) % PROGRESS_LOG_STEP == 0:
+                print(
+                    f"  [h3-fast] resident: {i + 1}/{self.nblocks} blocks "
+                    f"({self.profile}, {time.perf_counter() - t0:.1f}s)",
+                    flush=True,
+                )
+        if self.profile == "bfp8_turbo":
+            self._ensure_out_lofi()
+
+    def _free_ctx_entry(self, entry: dict) -> None:
+        seen_ids: set[int] = set()
+        for attr in ("exp_onehot_sp", "tmap_tt", "sel_sp", "cos_tt", "sin_tt", "cos_pad_tt", "sin_pad_tt"):
+            t = entry.get(attr)
+            if t is not None and id(t) not in seen_ids:
+                seen_ids.add(id(t))
+                ttnn.deallocate(t)
+
+    def _free_ctx_tensors(self) -> None:
+        self._free_route_cache()
+        for entry in self._ctx_cache.values():
+            self._free_ctx_entry(entry)
+        self._ctx_cache.clear()
+        self._sig = None
+        for attr in ("exp_onehot_sp", "tmap_tt", "rle_pair", "sel_sp", "cos_tt", "sin_tt", "cos_pad_tt", "sin_pad_tt"):
+            setattr(self, attr, None)
+
+    def _apply_ctx_entry(self, entry: dict) -> None:
+        for k, v in entry.items():
+            setattr(self, k, v)
+
+    def set_context(
+        self, rope_table: torch.Tensor | None, mod_segments: list[tuple[int, int, int]], n_rows: int, S: int
+    ) -> None:
+        sig = (int(S), int(n_rows), tuple((int(a), int(b), int(r)) for a, b, r in mod_segments))
+        if sig == self._sig:
+            return
+        if sig in self._ctx_cache:
+            entry = self._ctx_cache.pop(sig)
+            self._ctx_cache[sig] = entry
+            self._sig = sig
+            self._apply_ctx_entry(entry)
+            self._rebuild_sparse_plan()
+            return
+        if rope_table is None:
+            raise ValueError(f"ctx cache miss for sig S={S}, n_rows={n_rows} with rope_table=None")
+        while len(self._ctx_cache) >= CTX_CACHE_MAX:
+            _old_sig, old_entry = self._ctx_cache.popitem() if False else next(iter(self._ctx_cache.items()))
+            del self._ctx_cache[_old_sig]
+            self._free_ctx_entry(old_entry)
+        self._sig = sig
+
+        S = int(S)
+        n_rows = int(n_rows)
+        self.S = S
+        self.S_tile = _align_up(S, TILE)
+        self.S_pad = _align_up(S, self.tp * TILE)
+        self.S_half = self.S_pad // self.tp
+        self.n_rows = n_rows
+        # Reserve row `n_rows` as an all-zero modulation slot for padding rows [S..S_pad).
+        # Keeping pad rows identically 0.0 across all 50 blocks unlocks 64-aligned S_pad LoFi SDPA
+        # for 100% of prompt lengths at zero runtime cost.
+        eff_rows = n_rows + 1 if self.S_pad > S else n_rows
+        self.npad = _align_up(max(1, eff_rows), TILE)
+
+        # Interleaved FP32 RoPE tables at S_tile (and S_pad when S_pad > S_tile for 64-aligned LoFi SDPA)
+        r = rope_table.float()
+        c_base = r[0, :, 0, :, 0, 0]  # [S, HALF]
+        s_base = r[0, :, 0, :, 1, 0]  # [S, HALF]
+        c_raw = (
+            torch.cat([c_base, torch.ones(self.S_tile - S, HALF, dtype=c_base.dtype)], dim=0)
+            if self.S_tile > S
+            else c_base
+        )
+        s_raw = (
+            torch.cat([s_base, torch.zeros(self.S_tile - S, HALF, dtype=s_base.dtype)], dim=0)
+            if self.S_tile > S
+            else s_base
+        )
+        cos_int, sin_int = prepare_rope_tables(
+            torch.cat([c_raw, c_raw], dim=-1),
+            torch.cat([s_raw, s_raw], dim=-1),
+            HDIM,
+        )
+        self.cos_tt = self._rep(cos_int.reshape(1, 1, self.S_tile, HDIM), ttnn.float32)
+        self.sin_tt = self._rep(sin_int.reshape(1, 1, self.S_tile, HDIM), ttnn.float32)
+        if self.S_pad > self.S_tile:
+            c_pad = torch.cat([c_base, torch.ones(self.S_pad - S, HALF, dtype=c_base.dtype)], dim=0)
+            s_pad = torch.cat([s_base, torch.zeros(self.S_pad - S, HALF, dtype=s_base.dtype)], dim=0)
+            cos_p, sin_p = prepare_rope_tables(
+                torch.cat([c_pad, c_pad], dim=-1),
+                torch.cat([s_pad, s_pad], dim=-1),
+                HDIM,
+            )
+            self.cos_pad_tt = self._rep(cos_p.reshape(1, 1, self.S_pad, HDIM), ttnn.float32)
+            self.sin_pad_tt = self._rep(sin_p.reshape(1, 1, self.S_pad, HDIM), ttnn.float32)
+        else:
+            self.cos_pad_tt = self.cos_tt
+            self.sin_pad_tt = self.sin_tt
+
+        # Per-token AdaLN segment index array [S_pad] (padding rows [S..S_pad) -> all-zero row `n_rows`)
+        adaln_idx = torch.full((self.S_pad,), n_rows if self.S_pad > S else 0, dtype=torch.int32)
+        for a, b, row_id in mod_segments:
+            adaln_idx[int(a) : int(b)] = int(row_id)
+
+        # One-hot selector sharded along rows for residual gate gathers (ga, gm) and fallback
+        sel_host = torch.zeros(self.S_pad, self.npad, dtype=torch.bfloat16)
+        sel_host[torch.arange(self.S_pad), adaln_idx.long()] = 1.0
+        self.sel_sp = ttnn.from_torch(
+            sel_host.reshape(1, 1, self.S_pad, self.npad),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=2),
+        )
+
+        # Build tight SRAM tile-row remap + tiny on-device one-hot expander (avoids multi-GB CPU staging!)
+        self.use_tilerow = False
+        self.n_tilerows = 0
+        self.exp_onehot_sp = None
+        self.tmap_tt = None
+        self.rle_pair = None
+        try:
+            tiles_idx = adaln_idx.reshape(self.tp, -1, TILE)
+            actual_mixed = int((tiles_idx != tiles_idx[..., :1]).any(dim=-1).sum(dim=-1).max())
+            if actual_mixed > DEFAULT_MAX_MIXED_TILES:
+                raise ValueError(f"{actual_mixed} mixed tiles > {DEFAULT_MAX_MIXED_TILES}")
+            n_mixed = max(1, actual_mixed)
+            tmap_h, exp_idx_h = tilerow_remap(
+                adaln_idx,
+                num_rows=eff_rows,
+                sp_factor=self.tp,
+                max_mixed_tiles=n_mixed,
+            )
+            self.n_tilerows = eff_rows + n_mixed
+            exp_rows = self.n_tilerows * TILE
+            exp_idx_2 = exp_idx_h.reshape(self.tp, exp_rows).long()
+            exp_oh = torch.zeros(self.tp, 1, exp_rows, self.npad, dtype=torch.bfloat16)
+            row_arange = torch.arange(exp_rows)
+            for d in range(self.tp):
+                exp_oh[d, 0, row_arange, exp_idx_2[d]] = 1.0
+            self.exp_onehot_sp = ttnn.from_torch(
+                exp_oh,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh,
+                mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+            )
+            self.tmap_tt = ttnn.from_torch(
+                tmap_h.reshape(self.tp, 1, 1, -1),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh,
+                mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+            )
+            if self.bh_kernels is not None:
+                self.rle_pair = self.bh_kernels.build_rle_rt(tmap_h.reshape(self.tp, -1).long())
+            self.use_tilerow = True
+        except ValueError as exc:
+            if self.verbose:
+                print(f"[h3-fast] tilerow fallback to one-hot gather: {exc}", flush=True)
+
+        qc, kc = _select_sdpa_chunks(S, self.sdpa_q_override, self.sdpa_k_override)
+        self.sdpa_chunks = (qc, kc)
+        self._last_mod_segments = [(int(a), int(b), int(r)) for a, b, r in mod_segments]
+        self._rebuild_sparse_plan()
+        self.pc_sdpa = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=self.grid,
+            q_chunk_size=qc,
+            k_chunk_size=kc,
+            exp_approx_mode=False,
+        )
+        self._ctx_cache[sig] = {
+            "S": self.S,
+            "S_tile": self.S_tile,
+            "S_pad": self.S_pad,
+            "S_half": self.S_half,
+            "n_rows": self.n_rows,
+            "npad": self.npad,
+            "_last_mod_segments": self._last_mod_segments,
+            "sparse_f_lo": self.sparse_f_lo,
+            "sparse_f_hi": self.sparse_f_hi,
+            "use_tilerow": self.use_tilerow,
+            "n_tilerows": self.n_tilerows,
+            "exp_onehot_sp": self.exp_onehot_sp,
+            "tmap_tt": self.tmap_tt,
+            "rle_pair": self.rle_pair,
+            "sel_sp": self.sel_sp,
+            "cos_tt": self.cos_tt,
+            "sin_tt": self.sin_tt,
+            "cos_pad_tt": self.cos_pad_tt,
+            "sin_pad_tt": self.sin_pad_tt,
+            "pc_sdpa": self.pc_sdpa,
+            "sdpa_chunks": self.sdpa_chunks,
+        }
+
+    def _stage_step_mods(self, t_emb: torch.Tensor) -> ttnn.Tensor:
+        """Compute all 50 blocks' tiny [n_rows, HID] AdaLN tables on CPU and upload in ONE ~98 MB transfer.
+
+        When use_tilerow is active, static norm1/norm2 weights are folded into slots MOD_SC_MSA/MOD_SC_MLP
+        in FP32 before the single bf16 upload, and each block expands its tiny tile-row table on device via
+        exp_onehot_sp @ slab (~0.04 ms in SRAM, eliminating 10 GB/step of host staging + PCIe traffic).
+        """
+        nb, npad = self.nblocks, self.npad
+        t_f = t_emb.float()
+        all_buf = torch.zeros(nb * MOD_CHUNKS * npad, HID, dtype=torch.bfloat16)
+        fold = self.use_tilerow
+        for i in range(nb):
+            ad_w, ad_b = self.adaln[i]
+            chunks = (
+                F.linear(t_f, ad_w, ad_b)
+                .reshape(t_f.shape[0] * MODALITY_NUM, MOD_CHUNKS * HID)
+                .chunk(MOD_CHUNKS, dim=-1)
+            )
+            n_avail = min(self.n_rows, chunks[0].shape[0])
+            base = i * MOD_CHUNKS * npad
+            all_buf[base + MOD_SH_MSA * npad : base + MOD_SH_MSA * npad + n_avail] = chunks[MOD_SH_MSA][:n_avail].to(torch.bfloat16)
+            sc1 = 1.0 + chunks[MOD_SC_MSA][:n_avail]
+            if fold:
+                sc1 = sc1 * self.norm1_host[i].unsqueeze(0)
+            all_buf[base + MOD_SC_MSA * npad : base + MOD_SC_MSA * npad + n_avail] = sc1.to(torch.bfloat16)
+            all_buf[base + MOD_GA_MSA * npad : base + MOD_GA_MSA * npad + n_avail] = chunks[MOD_GA_MSA][:n_avail].to(torch.bfloat16)
+            all_buf[base + MOD_SH_MLP * npad : base + MOD_SH_MLP * npad + n_avail] = chunks[MOD_SH_MLP][:n_avail].to(torch.bfloat16)
+            sc2 = 1.0 + chunks[MOD_SC_MLP][:n_avail]
+            if fold:
+                sc2 = sc2 * self.norm2_host[i].unsqueeze(0)
+            all_buf[base + MOD_SC_MLP * npad : base + MOD_SC_MLP * npad + n_avail] = sc2.to(torch.bfloat16)
+            all_buf[base + MOD_GM_MLP * npad : base + MOD_GM_MLP * npad + n_avail] = chunks[MOD_GM_MLP][:n_avail].to(torch.bfloat16)
+        return self._rep(all_buf.reshape(1, 1, nb * MOD_CHUNKS * npad, HID), ttnn.bfloat16)
+
+    def _sdpa_compute_cfg(self):
+        return self.ck_hifi2
+
+    def _block(self, x_sp: ttnn.Tensor, i: int, mod_dev: ttnn.Tensor) -> ttnn.Tensor:
+        w = self.W[i]
+        S, S_tile, S_pad = self.S, self.S_tile, self.S_pad
+        npad = self.npad
+        ba = i * MOD_CHUNKS * npad
+        use_small = S_tile < SMALL_M_THRESHOLD
+        c_qkv = self.cfg_small if use_small else self.cfg_qkv
+        c_out = self.cfg_small if use_small else self.cfg_out
+        c_fc1 = self.cfg_small if use_small else self.cfg_fc1
+        c_fc2 = self.cfg_small if use_small else self.cfg_fc2
+        ck_sdpa = self._sdpa_compute_cfg()
+
+        # 1. Pre-attention AdaLN + RMSNorm -> direct self.w_dt
+        r_sh1 = ttnn.slice(mod_dev, (0, 0, ba + MOD_SH_MSA * npad, 0), (1, 1, ba + (MOD_SH_MSA + 1) * npad, HID))
+        r_sc1 = ttnn.slice(mod_dev, (0, 0, ba + MOD_SC_MSA * npad, 0), (1, 1, ba + (MOD_SC_MSA + 1) * npad, HID))
+        if self.use_tilerow:
+            dw1 = ttnn.experimental.minimal_matmul(self.exp_onehot_sp, r_sc1, compute_kernel_config=self.ck_hifi2)
+            db1 = ttnn.experimental.minimal_matmul(self.exp_onehot_sp, r_sh1, compute_kernel_config=self.ck_hifi2)
+            ttnn.deallocate(r_sc1)
+            ttnn.deallocate(r_sh1)
+            h = ttnn.experimental.dit_fused_distributed_rmsnorm(
+                x_sp, None, self.mesh, [],
+                topology=ttnn.Topology.Linear, epsilon=EPS,
+                weight=dw1, bias=db1, affine_tile_row_map=self.tmap_tt,
+                dtype=self.w_dt, compute_kernel_config=self.ck_hifi4,
+            )
+            ttnn.deallocate(dw1)
+            ttnn.deallocate(db1)
+        else:
+            sc = ttnn.experimental.minimal_matmul(self.sel_sp, r_sc1, config=self.cfg_mod, compute_kernel_config=self.ck_hifi2)
+            sh = ttnn.experimental.minimal_matmul(self.sel_sp, r_sh1, config=self.cfg_mod, compute_kernel_config=self.ck_hifi2)
+            ttnn.deallocate(r_sc1)
+            ttnn.deallocate(r_sh1)
+            rn = ttnn.rms_norm(x_sp, weight=w["n1"], epsilon=EPS)
+            h_m = ttnn.mul(rn, sc)
+            ttnn.deallocate(rn)
+            ttnn.deallocate(sc)
+            h = ttnn.add(h_m, sh, dtype=self.w_dt)
+            ttnn.deallocate(h_m)
+            ttnn.deallocate(sh)
+
+        # 2. AG (BFP8 1.61ms / BF16 3.73ms) + exact S_tile slice (eliminates head-stride shift!)
+        hf_pad = ttnn.all_gather(h, 2, cluster_axis=1)
+        ttnn.deallocate(h)
+        if S_pad > S_tile:
+            hf = ttnn.slice(hf_pad, (0, 0, 0, 0), (1, 1, S_tile, HID))
+            ttnn.deallocate(hf_pad)
+        else:
+            hf = hf_pad
+
+        # 3. Fused QKV split3 (emits BF16 for dit_fused_distributed_rmsnorm)
+        q_1, k_1, v_1 = ttnn.experimental.minimal_matmul_split(
+            hf, w["qkv"], chunks=QKV_CHUNKS, dim=-1, config=c_qkv,
+            dtype=ttnn.bfloat16, compute_kernel_config=self.ck_hifi2,
+        )
+        ttnn.deallocate(hf)
+
+        # 4. Fused per-head QK-norm + head-split + interleaved 96/128 RoPE -> direct BFP8!
+        q = ttnn.experimental.dit_fused_distributed_rmsnorm(
+            q_1, None, self.mesh, [],
+            topology=ttnn.Topology.Linear, epsilon=EPS, weight=w["qn"],
+            num_heads_per_device=self.hc, per_head_norm=True,
+            transformation_mat=self.tmat_tt, rope_cos=self.cos_tt, rope_sin=self.sin_tt,
+            dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+        )
+        k = ttnn.experimental.dit_fused_distributed_rmsnorm(
+            k_1, None, self.mesh, [],
+            topology=ttnn.Topology.Linear, epsilon=EPS, weight=w["kn"],
+            num_heads_per_device=self.hc, per_head_norm=True,
+            transformation_mat=self.tmat_tt, rope_cos=self.cos_tt, rope_sin=self.sin_tt,
+            dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+        )
+        ttnn.deallocate(q_1)
+        ttnn.deallocate(k_1)
+        v_h, _, _ = ttnn.experimental.nlp_create_qkv_heads(
+            v_1, num_heads=self.hc, num_kv_heads=0, transpose_k_heads=False,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        ttnn.deallocate(v_1)
+        v = ttnn.typecast(v_h, ttnn.bfloat8_b)
+        ttnn.deallocate(v_h)
+
+        # 5. SDPA with exact logical S (padded == S_tile == ceil(S/32)*32) + output_concat_heads=True
+        if S < S_tile:
+            log_s = ttnn.Shape([1, self.hc, S, HDIM])
+            pad_s = ttnn.Shape([1, self.hc, S_tile, HDIM])
+            qv = ttnn.reshape(q, log_s, pad_s)
+            kv = ttnn.reshape(k, log_s, pad_s)
+            vv = ttnn.reshape(v, log_s, pad_s)
+        else:
+            qv, kv, vv = q, k, v
+        at = ttnn.transformer.scaled_dot_product_attention(
+            qv, kv, vv, is_causal=False, program_config=self.pc_sdpa,
+            compute_kernel_config=ck_sdpa, output_concat_heads=True,
+        )
+        ttnn.deallocate(q)
+        ttnn.deallocate(k)
+        ttnn.deallocate(v)
+        if at.dtype != self.w_dt:
+            at_in = ttnn.typecast(at, self.w_dt)
+            ttnn.deallocate(at)
+        else:
+            at_in = at
+
+        # 6. to_out (emits BF16 directly -> BF16 RS -> BF16 residual, zero residual quantization noise!)
+        at_p = ttnn.experimental.minimal_matmul(
+            at_in, w["out"], config=c_out, dtype=ttnn.bfloat16, compute_kernel_config=self.ck_hifi2,
+        )
+        ttnn.deallocate(at_in)
+        if S_pad > S:
+            at_pad = ttnn.pad(at_p, padding=[(0, 0), (0, 0), (0, S_pad - S), (0, 0)], value=0.0)
+            if at_p.buffer_address() != at_pad.buffer_address():
+                ttnn.deallocate(at_p)
+        else:
+            at_pad = at_p
+        at_rs = ttnn.reduce_scatter(at_pad, 2, cluster_axis=1, num_links=self.rs_num_links)
+        ttnn.deallocate(at_pad)
+
+        # 7. Residual addcmul (attention)
+        r_ga = ttnn.slice(mod_dev, (0, 0, ba + MOD_GA_MSA * npad, 0), (1, 1, ba + (MOD_GA_MSA + 1) * npad, HID))
+        ga = ttnn.experimental.minimal_matmul(self.sel_sp, r_ga, config=self.cfg_mod, compute_kernel_config=self.ck_hifi2)
+        ttnn.deallocate(r_ga)
+        y = ttnn.addcmul(x_sp, at_rs, ga)
+        ttnn.deallocate(at_rs)
+        ttnn.deallocate(ga)
+
+        # 8. Pre-FFN AdaLN + RMSNorm -> direct self.w_dt
+        r_sh2 = ttnn.slice(mod_dev, (0, 0, ba + MOD_SH_MLP * npad, 0), (1, 1, ba + (MOD_SH_MLP + 1) * npad, HID))
+        r_sc2 = ttnn.slice(mod_dev, (0, 0, ba + MOD_SC_MLP * npad, 0), (1, 1, ba + (MOD_SC_MLP + 1) * npad, HID))
+        if self.use_tilerow:
+            dw2 = ttnn.experimental.minimal_matmul(self.exp_onehot_sp, r_sc2, compute_kernel_config=self.ck_hifi2)
+            db2 = ttnn.experimental.minimal_matmul(self.exp_onehot_sp, r_sh2, compute_kernel_config=self.ck_hifi2)
+            ttnn.deallocate(r_sc2)
+            ttnn.deallocate(r_sh2)
+            h2 = ttnn.experimental.dit_fused_distributed_rmsnorm(
+                y, None, self.mesh, [],
+                topology=ttnn.Topology.Linear, epsilon=EPS,
+                weight=dw2, bias=db2, affine_tile_row_map=self.tmap_tt,
+                dtype=self.w_dt, compute_kernel_config=self.ck_hifi4,
+            )
+            ttnn.deallocate(dw2)
+            ttnn.deallocate(db2)
+        else:
+            sc2 = ttnn.experimental.minimal_matmul(self.sel_sp, r_sc2, config=self.cfg_mod, compute_kernel_config=self.ck_hifi2)
+            sh2 = ttnn.experimental.minimal_matmul(self.sel_sp, r_sh2, config=self.cfg_mod, compute_kernel_config=self.ck_hifi2)
+            ttnn.deallocate(r_sc2)
+            ttnn.deallocate(r_sh2)
+            rn2 = ttnn.rms_norm(y, weight=w["n2"], epsilon=EPS)
+            h2_m = ttnn.mul(rn2, sc2)
+            ttnn.deallocate(rn2)
+            ttnn.deallocate(sc2)
+            h2 = ttnn.add(h2_m, sh2, dtype=self.w_dt)
+            ttnn.deallocate(h2_m)
+            ttnn.deallocate(sh2)
+
+        # 9. AG -> Fused SwiGLU fc1 -> fc2 (BF16 out) -> RS (BF16) -> addcmul
+        hf2 = ttnn.all_gather(h2, 2, cluster_axis=1)
+        ttnn.deallocate(h2)
+        f1 = ttnn.experimental.minimal_matmul(
+            hf2, w["fc1"], config=c_fc1, dtype=self.w_dt,
+            compute_kernel_config=self.ck_hifi2, fuse_swiglu=True,
+        )
+        ttnn.deallocate(hf2)
+        f2 = ttnn.experimental.minimal_matmul(
+            f1, w["fc2"], config=c_fc2, dtype=ttnn.bfloat16, compute_kernel_config=self.ck_hifi2,
+        )
+        ttnn.deallocate(f1)
+        f2_rs = ttnn.reduce_scatter(f2, 2, cluster_axis=1, num_links=self.rs_num_links)
+        ttnn.deallocate(f2)
+
+        r_gm = ttnn.slice(mod_dev, (0, 0, ba + MOD_GM_MLP * npad, 0), (1, 1, ba + (MOD_GM_MLP + 1) * npad, HID))
+        gm = ttnn.experimental.minimal_matmul(self.sel_sp, r_gm, config=self.cfg_mod, compute_kernel_config=self.ck_hifi2)
+        ttnn.deallocate(r_gm)
+        z = ttnn.addcmul(y, f2_rs, gm)
+        ttnn.deallocate(f2_rs)
+        ttnn.deallocate(gm)
+        ttnn.deallocate(y)
+        return z
+
+    def _expand_mod_row(self, mod_dev: ttnn.Tensor, block_idx: int, slot: int) -> ttnn.Tensor:
+        npad = self.npad
+        off = (block_idx * MOD_CHUNKS + slot) * npad
+        r_slice = ttnn.slice(mod_dev, (0, 0, off, 0), (1, 1, off + npad, HID))
+        tbl = ttnn.experimental.minimal_matmul(self.exp_onehot_sp, r_slice, compute_kernel_config=self.ck_hifi2)
+        ttnn.deallocate(r_slice)
+        return tbl
+
+    def _run_blocks_bh_fast(self, x_sp: ttnn.Tensor, mod_dev: ttnn.Tensor) -> ttnn.Tensor:
+        """Execute all blocks via Blackhole C++ L1 SRAM fused kernels + BFP8 8-link RS + LoFi SRAM matmuls."""
+        assert self.bh_kernels is not None and self.rle_pair is not None
+        S, S_tile, S_pad = self.S, self.S_tile, self.S_pad
+        bh = self.bh_kernels
+        rle = self.rle_pair
+        # Blackhole 0.81.1 LoFi SDPA requires S % 64 == 0 (verified 7/7); S_pad is always % 64 == 0,
+        # and rows [S..S_pad) are identically 0.0 via the zero-pad modulation slot `n_rows`.
+        turbo = self.profile == "bfp8_turbo" and S >= LOFI_SDPA_MIN_SEQ
+        plan = self.sparse_plan
+        is_sparse_prof = self.profile in ("bfp8_sparse", "bfp8_sparse_hi")
+        n_k_chunks = int(plan["n_k"]) if plan is not None else ((S_tile + SPARSE_BLK_TOKS - 1) // SPARSE_BLK_TOKS)
+        k_early = int(plan["k_early"]) if plan is not None else SPARSE_SDPA_DEFAULT_K
+        k_mid = int(plan["k_mid"]) if plan is not None else SPARSE_SDPA_MID_K
+        use_sparse_profile = (
+            is_sparse_prof
+            and plan is not None
+            and S >= SPARSE_SDPA_MIN_SEQ
+            and n_k_chunks <= SPARSE_MAX_CHUNKS
+            and k_early < n_k_chunks
+        )
+        sp_blk_start = self.sparse_bookends
+        sp_blk_end = self.nblocks - 1 - self.sparse_bookends
+        use_long_inner_bk = (
+            use_sparse_profile
+            and self.profile == "bfp8_sparse"
+            and self.sparse_bookends == SPARSE_DEFAULT_BOOKENDS
+            and self.sparse_k_override is None
+            and self.sparse_long_inner_k > 0
+            and S >= SPARSE_LONG_SEQ_INNER_MIN_S
+            and self.sparse_long_inner_k < n_k_chunks
+        )
+
+        # Optional cross-step route reuse (H6_ROUTE_REUSE_STRIDE > 1): reuse per-block idx_tbl across adjacent evals
+        reuse_routes = False
+        refresh_routes = False
+        if use_sparse_profile and self.route_reuse_stride > 1:
+            rc_key = (self.S, self.S_pad, self.profile, k_early, k_mid, len(plan["segs"]))
+            if self._route_cache_key != rc_key:
+                self._free_route_cache()
+                self._route_cache_key = rc_key
+            if (self._route_step_idx % self.route_reuse_stride) == 0 or not self._route_cache:
+                refresh_routes = True
+                for t in self._route_cache.values():
+                    ttnn.deallocate(t)
+                self._route_cache.clear()
+            else:
+                reuse_routes = True
+            self._route_step_idx += 1
+
+        dw1 = self._expand_mod_row(mod_dev, 0, MOD_SC_MSA)
+        db1 = self._expand_mod_row(mod_dev, 0, MOD_SH_MSA)
+        h = ttnn.experimental.dit_fused_distributed_rmsnorm(
+            x_sp, None, self.mesh, [],
+            topology=ttnn.Topology.Linear, epsilon=EPS,
+            weight=dw1, bias=db1, affine_tile_row_map=self.tmap_tt,
+            dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+        )
+        ttnn.deallocate(dw1)
+        ttnn.deallocate(db1)
+
+        try:
+            for i in range(self.nblocks):
+                w = self.W[i]
+                use_lofi_mm = LOFI_MM_BLK_START <= i <= LOFI_MM_BLK_END
+                ck_mm = self.ck_lofi if use_lofi_mm else self.ck_hifi2
+                c_qkv = self.cfg_qkv_lofi if use_lofi_mm else self.cfg_qkv
+                c_out = self.cfg_out_lofi if use_lofi_mm else self.cfg_out
+                c_fc1 = self.cfg_fc1_lofi if use_lofi_mm else self.cfg_fc1
+                c_fc2 = self.cfg_fc2_lofi if use_lofi_mm else self.cfg_fc2
+                use_lofi_sdpa = turbo and (self.lofi_sdpa_start <= i <= self.lofi_sdpa_end) and ("out_lofi" in w)
+                is_long_inner_bk = use_long_inner_bk and (i == 1 or i == self.nblocks - 2)
+                use_sparse_blk = (use_sparse_profile and (sp_blk_start <= i <= sp_blk_end)) or is_long_inner_bk
+                keep_s_pad = use_lofi_sdpa or use_sparse_blk
+                ck_sdpa = self.ck_lofi if use_lofi_sdpa else self.ck_hifi2
+                w_out = w["out_lofi"] if use_lofi_sdpa else w["out"]
+
+                # 1. AG (BFP8); sparse & LoFi SDPA both operate zero-copy at 64-aligned S_pad (zero odd-S slice/pad!)
+                hf_pad = ttnn.all_gather(h, 2, cluster_axis=1)
+                ttnn.deallocate(h)
+                h = None
+                if (not keep_s_pad) and S_pad > S_tile:
+                    hf = ttnn.slice(hf_pad, (0, 0, 0, 0), (1, 1, S_tile, HID))
+                    ttnn.deallocate(hf_pad)
+                    cos_use, sin_use = self.cos_tt, self.sin_tt
+                else:
+                    hf = hf_pad
+                    cos_use, sin_use = (self.cos_pad_tt, self.sin_pad_tt) if keep_s_pad else (self.cos_tt, self.sin_tt)
+
+                # 2. QKV split3 + fused Q/K norm+RoPE -> BFP8 + C++ v_split_bfp8 (deletes v_h DRAM buffer!)
+                q_1, k_1, v_1 = ttnn.experimental.minimal_matmul_split(
+                    hf, w["qkv"], chunks=QKV_CHUNKS, dim=-1, config=c_qkv,
+                    dtype=ttnn.bfloat16, compute_kernel_config=ck_mm,
+                )
+                ttnn.deallocate(hf)
+                q = ttnn.experimental.dit_fused_distributed_rmsnorm(
+                    q_1, None, self.mesh, [],
+                    topology=ttnn.Topology.Linear, epsilon=EPS, weight=w["qn"],
+                    num_heads_per_device=self.hc, per_head_norm=True,
+                    transformation_mat=self.tmat_tt, rope_cos=cos_use, rope_sin=sin_use,
+                    dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+                )
+                k = ttnn.experimental.dit_fused_distributed_rmsnorm(
+                    k_1, None, self.mesh, [],
+                    topology=ttnn.Topology.Linear, epsilon=EPS, weight=w["kn"],
+                    num_heads_per_device=self.hc, per_head_norm=True,
+                    transformation_mat=self.tmat_tt, rope_cos=cos_use, rope_sin=sin_use,
+                    dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+                )
+                ttnn.deallocate(q_1)
+                ttnn.deallocate(k_1)
+                v = bh.v_split_bfp8(v_1, self.hc)
+                ttnn.deallocate(v_1)
+
+                # 3. Attention: grouped Sq=512 Sk=512 multi-ref sparse HiFi2 SDPA, 64-aligned LoFi SDPA, or dense HiFi2
+                if use_sparse_blk:
+                    if is_long_inner_bk:
+                        blk_k = max(k_early, min(self.sparse_long_inner_k, n_k_chunks - 1))
+                    elif (
+                        self.profile == "bfp8_sparse"
+                        and self.sparse_k_override is None
+                        and SPARSE_SDPA_MID_START <= i <= SPARSE_SDPA_MID_END
+                    ):
+                        blk_k = k_mid
+                    else:
+                        blk_k = k_early
+                    use_adapt_blk = (
+                        self.adaptive_k_enabled
+                        and (not is_long_inner_bk)
+                        and self.profile == "bfp8_sparse"
+                        and self.sparse_k_override is None
+                    )
+                    ak_min = (
+                        min(blk_k, self.adaptive_k_min_override)
+                        if (use_adapt_blk and self.adaptive_k_min_override is not None)
+                        else (adaptive_k_min_for_plan(plan, blk_k) if use_adapt_blk else None)
+                    )
+                    ak_delta = (self.adaptive_delta_logit * SPARSE_HDIM_SQRT) if use_adapt_blk else None
+                    if reuse_routes and i in self._route_cache:
+                        at_in = bh.sparse_sdpa_hifi2(
+                            q, k, v, self._route_cache[i], s_logical=S, k_active=blk_k, adaptive_k=use_adapt_blk
+                        )
+                    elif refresh_routes:
+                        idx_tt = bh.route_sparse_indices(
+                            q, k, plan, k_active=blk_k, ck_lofi=self.ck_lofi,
+                            adaptive_k_min=ak_min, adaptive_delta_raw=ak_delta,
+                        )
+                        self._route_cache[i] = idx_tt
+                        at_in = bh.sparse_sdpa_hifi2(
+                            q, k, v, idx_tt, s_logical=S, k_active=blk_k, adaptive_k=use_adapt_blk
+                        )
+                    else:
+                        at_in = bh.route_and_sparse_sdpa(
+                            q,
+                            k,
+                            v,
+                            s_logical=S,
+                            k_active=blk_k,
+                            ck_lofi=self.ck_lofi,
+                            plan=plan,
+                            adaptive_k_min=ak_min,
+                            adaptive_delta_raw=ak_delta,
+                        )
+                    ttnn.deallocate(q)
+                    ttnn.deallocate(k)
+                    ttnn.deallocate(v)
+                else:
+                    if (not use_lofi_sdpa) and S < S_tile:
+                        log_s = ttnn.Shape([1, self.hc, S, HDIM])
+                        pad_s = ttnn.Shape([1, self.hc, S_tile, HDIM])
+                        qv = ttnn.reshape(q, log_s, pad_s)
+                        kv = ttnn.reshape(k, log_s, pad_s)
+                        vv = ttnn.reshape(v, log_s, pad_s)
+                    else:
+                        qv, kv, vv = q, k, v
+                    at = ttnn.transformer.scaled_dot_product_attention(
+                        qv, kv, vv, is_causal=False, program_config=self.pc_sdpa,
+                        compute_kernel_config=ck_sdpa, output_concat_heads=True,
+                    )
+                    ttnn.deallocate(q)
+                    ttnn.deallocate(k)
+                    ttnn.deallocate(v)
+                    if at.dtype != ttnn.bfloat8_b:
+                        at_in = ttnn.typecast(at, ttnn.bfloat8_b)
+                        ttnn.deallocate(at)
+                    else:
+                        at_in = at
+
+                # 4. to_out -> direct BFP8 -> 8-link BFP8 reduce_scatter
+                at_p = ttnn.experimental.minimal_matmul(
+                    at_in, w_out, config=c_out, dtype=ttnn.bfloat8_b, compute_kernel_config=ck_mm,
+                )
+                ttnn.deallocate(at_in)
+                cur_s = int(at_p.shape[-2])
+                if (not keep_s_pad) and S_pad > cur_s:
+                    at_pad = ttnn.pad(at_p, padding=[(0, 0), (0, 0), (0, S_pad - cur_s), (0, 0)], value=0.0)
+                    if at_p.buffer_address() != at_pad.buffer_address():
+                        ttnn.deallocate(at_p)
+                else:
+                    at_pad = at_p
+                at_rs = ttnn.reduce_scatter(at_pad, 2, cluster_axis=1, num_links=RS_BFP8_NUM_LINKS)
+                ttnn.deallocate(at_pad)
+
+                # 5. Fused Blackhole C++ L1 SRAM (1140 KiB): addcmul + Full-FP32 RMSNorm + AdaLN -> BFP8
+                dg = self._expand_mod_row(mod_dev, i, MOD_GA_MSA)
+                dw2 = self._expand_mod_row(mod_dev, i, MOD_SC_MLP)
+                db2 = self._expand_mod_row(mod_dev, i, MOD_SH_MLP)
+                y, h2 = bh.addcmul_rmsnorm_tilerow(x_sp, at_rs, dg, dw2, db2, rle, ttnn.bfloat8_b)
+                ttnn.deallocate(at_rs)
+                ttnn.deallocate(dg)
+                ttnn.deallocate(dw2)
+                ttnn.deallocate(db2)
+                ttnn.deallocate(x_sp)
+                x_sp = y
+
+                # 6. AG(BFP8) -> fused SwiGLU fc1 -> fc2 (BFP8) -> 8-link BFP8 RS
+                hf2 = ttnn.all_gather(h2, 2, cluster_axis=1)
+                ttnn.deallocate(h2)
+                f1 = ttnn.experimental.minimal_matmul(
+                    hf2, w["fc1"], config=c_fc1, dtype=ttnn.bfloat8_b,
+                    compute_kernel_config=ck_mm, fuse_swiglu=True,
+                )
+                ttnn.deallocate(hf2)
+                f2 = ttnn.experimental.minimal_matmul(
+                    f1, w["fc2"], config=c_fc2, dtype=ttnn.bfloat8_b, compute_kernel_config=ck_mm,
+                )
+                ttnn.deallocate(f1)
+                f2_rs = ttnn.reduce_scatter(f2, 2, cluster_axis=1, num_links=RS_BFP8_NUM_LINKS)
+                ttnn.deallocate(f2)
+
+                # 7. Cross-block fused L1 SRAM addcmul + next block pre-attn RMSNorm (or final addcmul)
+                dgm = self._expand_mod_row(mod_dev, i, MOD_GM_MLP)
+                if i + 1 < self.nblocks:
+                    dw1_n = self._expand_mod_row(mod_dev, i + 1, MOD_SC_MSA)
+                    db1_n = self._expand_mod_row(mod_dev, i + 1, MOD_SH_MSA)
+                    z, h = bh.addcmul_rmsnorm_tilerow(x_sp, f2_rs, dgm, dw1_n, db1_n, rle, ttnn.bfloat8_b)
+                    ttnn.deallocate(dw1_n)
+                    ttnn.deallocate(db1_n)
+                else:
+                    z = bh.addcmul_tilerow(x_sp, f2_rs, dgm, rle)
+                    h = None
+                ttnn.deallocate(f2_rs)
+                ttnn.deallocate(dgm)
+                ttnn.deallocate(x_sp)
+                x_sp = z
+        finally:
+            if h is not None:
+                ttnn.deallocate(h)
+        return x_sp
+
+    def _run_all_blocks(self, x_sp: ttnn.Tensor, mod_dev: ttnn.Tensor) -> ttnn.Tensor:
+        if (
+            self.profile in BH_FAST_PROFILES
+            and self.bh_kernels is not None
+            and self.use_tilerow
+            and self.rle_pair is not None
+            and self.S_tile >= SMALL_M_THRESHOLD
+        ):
+            return self._run_blocks_bh_fast(x_sp, mod_dev)
+        for i in range(self.nblocks):
+            z = self._block(x_sp, i, mod_dev)
+            ttnn.deallocate(x_sp)
+            x_sp = z
+        return x_sp
+
+    def _run_final_dev(self, x_sp: ttnn.Tensor, t_emb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact FP32 + HiFi4 FinalLayer on device after 50 blocks; reads back only [Nv, 96] + [Na, 32] (~14 MiB!)."""
+        assert self.oc_vseg is not None and self.oc_aseg is not None
+        f32 = ttnn.float32
+        x_full = ttnn.all_gather(x_sp, 2, cluster_axis=1)
+        shift, scale = F.linear(t_emb.float(), self.oc_w["ad_w"], self.oc_w["ad_b"]).chunk(ONCARD_FINAL_CHUNKS, dim=-1)
+        outs: list[torch.Tensor] = []
+        try:
+            for (a_i, b_i, row_i), w_k, b_k in (
+                (self.oc_vseg, "vw", "vb"),
+                (self.oc_aseg, "aw", "ab"),
+            ):
+                xs_bf = ttnn.slice(x_full, (0, 0, a_i, 0), (1, 1, b_i, HID))
+                xs = ttnn.typecast(xs_bf, f32)
+                ttnn.deallocate(xs_bf)
+                n_out = ttnn.rms_norm(xs, weight=self.oc_dev["nw"], epsilon=EPS, compute_kernel_config=self.ck_hifi4)
+                ttnn.deallocate(xs)
+                sc1 = self._rep((1.0 + scale[row_i]).reshape(1, 1, 1, HID), f32)
+                sh1 = self._rep(shift[row_i].reshape(1, 1, 1, HID), f32)
+                m_mul = ttnn.mul(n_out, sc1)
+                ttnn.deallocate(n_out)
+                ttnn.deallocate(sc1)
+                m_out = ttnn.add(m_mul, sh1)
+                ttnn.deallocate(m_mul)
+                ttnn.deallocate(sh1)
+                y_dev = ttnn.linear(m_out, self.oc_dev[w_k], bias=self.oc_dev[b_k], compute_kernel_config=self.ck_hifi4)
+                ttnn.deallocate(m_out)
+                w_out_c = int(self.oc_w[w_k].shape[0])
+                outs.append(
+                    ttnn.to_torch(ttnn.get_device_tensors(y_dev)[0]).reshape(-1, w_out_c)[: b_i - a_i].float().contiguous()
+                )
+                ttnn.deallocate(y_dev)
+        finally:
+            ttnn.deallocate(x_full)
+        return outs[0], outs[1]
+
+    def run_io(self, d: dict[str, torch.Tensor], io_mode: str) -> dict[str, torch.Tensor]:
+        """On-card IO execution (`final` or `both`): skips host patch_proj & final_layer + cuts wire 30-45x!"""
+        if io_mode not in ("final", "both"):
+            raise ValueError(f"Unsupported io_mode {io_mode!r}")
+        if self.oc_level == "off" or (io_mode == "both" and self.oc_level != "both"):
+            raise ValueError(f"io_mode {io_mode!r} not served by oncard={self.oc_level!r}")
+        if self.oc_kinds is None:
+            raise ValueError("oncard: no octx received before run_io")
+        S, S_pad, S_half = self.S, self.S_pad, self.S_half
+        if self.oc_kinds[-1][1] != S:
+            raise ValueError(f"oncard: octx covers {self.oc_kinds[-1][1]} rows, ctx S={S}")
+
+        t0 = time.perf_counter()
+        t_emb = d["t_emb"]
+        if io_mode == "both":
+            t_rows = self.oc_kinds[0][1]
+            _check_oncard_rows(self.oc_kinds, d["v"], d["a"], d["txt"])
+            r_mat = oncard_pack(self.oc_kinds, d["v"], d["a"])
+            k_pad = int(r_mat.shape[1])
+            # Zero rows [0..t_rows) and [S..S_pad) -> exact 0.0 after bias-folded linear @ wcat!
+            r_full = torch.zeros(1, 1, S_pad, k_pad, dtype=torch.float32)
+            r_full[0, 0, t_rows:S] = r_mat
+            r_dev = ttnn.from_torch(
+                r_full,
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh,
+                mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=2),
+            )
+            e_fp32 = ttnn.linear(r_dev, self.oc_dev["wcat"], compute_kernel_config=self.ck_hifi4)
+            ttnn.deallocate(r_dev)
+            e_bf16 = ttnn.typecast(e_fp32, ttnn.bfloat16)
+            ttnn.deallocate(e_fp32)
+            t_tile = _align_up(max(1, t_rows), TILE)
+            if t_tile <= S_half:
+                # Upload ONLY t_tile rows (~0.5-12 MiB) -> symmetric tile-aligned pad -> exact add into [0..t_rows)
+                txt_2 = torch.zeros(self.tp, 1, t_tile, HID, dtype=torch.bfloat16)
+                txt_2[0, 0, :t_rows] = d["txt"].to(torch.bfloat16)
+                txt_tiny = ttnn.from_torch(
+                    txt_2,
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.mesh,
+                    mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+                )
+                if S_half > t_tile:
+                    txt_sp = ttnn.pad(txt_tiny, padding=[(0, 0), (0, 0), (0, S_half - t_tile), (0, 0)], value=0.0)
+                    ttnn.deallocate(txt_tiny)
+                else:
+                    txt_sp = txt_tiny
+            else:
+                txt_full = torch.zeros(1, 1, S_pad, HID, dtype=torch.bfloat16)
+                txt_full[0, 0, :t_rows] = d["txt"].to(torch.bfloat16)
+                txt_sp = ttnn.from_torch(
+                    txt_full,
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.mesh,
+                    mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=2),
+                )
+            x_sp = ttnn.add(e_bf16, txt_sp)
+            ttnn.deallocate(e_bf16)
+            ttnn.deallocate(txt_sp)
+        else:
+            x_in = d["x"].reshape(1, 1, S, HID).to(torch.bfloat16)
+            if S_pad > S:
+                x_in = torch.cat([x_in, torch.zeros(1, 1, S_pad - S, HID, dtype=torch.bfloat16)], dim=2)
+            x_sp = ttnn.from_torch(
+                x_in,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh,
+                mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=2),
+            )
+
+        mod_dev = self._stage_step_mods(t_emb)
+        t_stage = time.perf_counter() - t0
+        try:
+            t1 = time.perf_counter()
+            x_sp = self._run_all_blocks(x_sp, mod_dev)
+            ttnn.synchronize_device(self.mesh)
+            t_blks = time.perf_counter() - t1
+            t2 = time.perf_counter()
+            v_out, a_out = self._run_final_dev(x_sp, t_emb)
+            t_fin = time.perf_counter() - t2
+            if self.verbose:
+                print(
+                    f"  [h3-fast oncard={io_mode}] stage+emb={t_stage:.2f}s blks={t_blks:.2f}s "
+                    f"({t_blks*1000/self.nblocks:.1f}ms/blk) final+rd={t_fin:.2f}s",
+                    flush=True,
+                )
+        finally:
+            ttnn.deallocate(x_sp)
+            ttnn.deallocate(mod_dev)
+        return {"v": v_out, "a": a_out}
+
+    def run(self, x_torch: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
+        """Execute all 50 DiT blocks on cards 0,1 with ONE upload and ONE readback."""
+        S, S_pad = self.S, self.S_pad
+        t0 = time.perf_counter()
+        x_in = x_torch.reshape(1, 1, S, HID).to(torch.bfloat16)
+        if S_pad > S:
+            x_in = torch.cat([x_in, torch.zeros(1, 1, S_pad - S, HID, dtype=torch.bfloat16)], dim=2)
+        x_sp = ttnn.from_torch(
+            x_in,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=2),
+        )
+        mod_dev = self._stage_step_mods(t_emb)
+        t_stage = time.perf_counter() - t0
+        try:
+            t1 = time.perf_counter()
+            x_sp = self._run_all_blocks(x_sp, mod_dev)
+            ttnn.synchronize_device(self.mesh)
+            t_blks = time.perf_counter() - t1
+            t2 = time.perf_counter()
+            parts = [ttnn.to_torch(d).reshape(self.S_half, HID) for d in ttnn.get_device_tensors(x_sp)]
+            out = torch.cat(parts, dim=0)[:S].contiguous()
+            t_rd = time.perf_counter() - t2
+            if self.verbose:
+                print(
+                    f"  [h3-fast] stage={t_stage:.2f}s blks={t_blks:.2f}s ({t_blks*1000/self.nblocks:.1f}ms/blk) "
+                    f"readback={t_rd:.2f}s",
+                    flush=True,
+                )
+        finally:
+            ttnn.deallocate(x_sp)
+            ttnn.deallocate(mod_dev)
+        return out
+
+    def dram_free_mib(self) -> float:
+        mv = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
+        return (mv.num_banks * mv.total_bytes_free_per_bank) / (1024 * 1024)
+
+    def close(self) -> None:
+        self._free_ctx_tensors()
+        if hasattr(self, "tmat_tt") and self.tmat_tt is not None:
+            ttnn.deallocate(self.tmat_tt)
+            self.tmat_tt = None
+        if hasattr(self, "bh_kernels") and self.bh_kernels is not None:
+            self.bh_kernels.close()
+            ttnn.deallocate(self.bh_kernels.sc_dev)
+            ttnn.deallocate(self.bh_kernels.eps_dev)
+            ttnn.deallocate(self.bh_kernels.sc_pool256_dev)
+            self.bh_kernels = None
+        for t in self.oc_dev.values():
+            ttnn.deallocate(t)
+        self.oc_dev.clear()
+        if self.tr_w:
+            for k in ("cond_w", "cond_b", "final_n"):
+                if k in self.tr_w:
+                    ttnn.deallocate(self.tr_w[k])
+            for b in self.tr_w.get("blocks", []):
+                for t in b.values():
+                    ttnn.deallocate(t)
+            self.tr_w.clear()
+        for w in self.W:
+            for t in w.values():
+                ttnn.deallocate(t)
+        self.W.clear()
+        self.st.close()
+        if self._own_mesh:
+            ttnn.close_mesh_device(self.mesh)

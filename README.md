@@ -1,2 +1,145 @@
-# tt-minimax-h3-3p150
-Sub-90s MiniMax H3 20.11B Audio-Video DiT runtime (fl2va, t2va, 9-ref + Blender ref2va), 6 custom Blackhole C++ generic_op kernels, DP=2 VAE &amp; ComfyUI nodes on 2x Tenstorrent Blackhole P150 (~89s 141f / ~166s 243f)
+# tt-minimax-h3-3p150 — MiniMax H3 20.11B Audio-Video DiT on 3× Tenstorrent Blackhole P150 (2× DiT/VAE + 1× Qwen3-VL)
+
+**Created by [TrevSpacer](https://github.com/TrevSpacer)** · Licensed under [Apache-2.0](LICENSE) · Target Hardware: **2× Tenstorrent Blackhole P150 (`MeshShape(1, 2)`, QSFP-DD `TP=2`)** *(+ optional 3rd P150 for resident Qwen3-VL-32B)*
+
+Run **MiniMax H3 (`fl2va`, `t2va`, and full multi-reference `ref2va` + 3D Blender playblasts)** with synchronized 24fps video and 32 kHz stereo audio natively on **2× Tenstorrent Blackhole P150 cards** — built directly on stock `ttnn==0.81.1` + unmodified `tt-metal v0.81.1` with **zero wheel rebuilds** and **zero edits to upstream `tt_dit`**:
+
+- **`89.0–91.7 s` (`1.48–1.53 min`)** for `1280×704 × 141 frames` (5.9 s @ 24fps + stereo audio) — **`4.95×` faster** than `pristine_bf16` gold (`440.9 s`), **`~63 s`** in unguided daily tier
+- **`166.1 s` (`2.77 min`)** for `1280×704 × 243 frames` (10.1 s cinema clip + audio)
+- **`133.2 s` cold / `119.9 s` cached** on full **`ref2va` Multi-Ref + 39f Blender clay playblast + ref audio** (`0%` clay leakage, `0` temporal spikes, `2.61×–2.90×` faster than `348.2 s` BF16 gold)
+- **`185–189 s` cold / `169.3 s` cached** at **max multi-ref load (`9` pictures + `3` videos + `3` audios, `S = 66,366`)**
+- **`416 TFLOPS` sustained end-to-end across 2× P150b** (**`54.0%`** precision-weighted MFU of 100% zero-overhead FPU peak @ `1140 MHz` `135 W` cap; **`74.5%`** FPU utilization on `FC1+SwiGLU`, **`72.2%`** on Dense SDPA) with **`18.4–19.0 GiB/card` FREE DRAM**
+- Includes **6 JIT-compiled Blackhole C++ `ttnn.generic_op` kernels**, **Card `TP=2` BF16 `TokenRefiner`**, **`DP=2` Video VAE Encoder & Decoder (`56.14 dB`)**, optional **Card 2 resident Qwen3-VL-32B HTTP server** (`0 GiB` host RAM, `0.55 s` `fl2va`), drop-in **ComfyUI custom nodes + native templates**, and **`41/41` card-free unit tests**
+
+| `fl2va` Close-Up Face (`141f`, Gold `440.9 s` vs v3 `89.0 s`, 1:1 Crops) | `ref2va` 4-Ref + 39f Blender Clay (`141f`, Gold `348.2 s` vs v3 `133 s`, `0%` Clay) |
+|---|---|
+| ![FL2VA Face 1:1 Comparison](assets/compare_v3_fl2va_face_141f.jpg) | ![Ref2VA Blender 1:1 Comparison](assets/compare_v3_ref2va_blender.jpg) |
+
+![FL2VA 2D Anime Action 1:1 Comparison](assets/compare_v3_fl2va_anime_141f.jpg)
+
+---
+
+## Architecture — 2× Blackhole P150 Core (+ Optional 3rd P150 for Qwen3-VL-32B)
+
+| Component | Cards | Precision & Key Optimizations | DRAM / Card | Warm Latency | Fidelity |
+|---|---|---|---|---:|---|
+| **50-Block MiniMax H3 20.11B DiT** (`h6_stack_fast.py`) | **Cards 0+1** (`TP=2`, `11×10` grid) | BFP8 weights + LoFi matmuls (blks `2..47`), HiFi2 bookends (`0,1,48,49`), BF16 residual stream, 8-link BFP8 AG+RS, **Partial L1-Pinned `addcmul_rmsnorm_tilerow` (`120/168` tiles = `1,493/1,507 KiB`)**, **Adaptive-K Sparse `HiFi2` FlashAttention-2** (`QK_SB=2×4`) + $O(N \log K)$ min-heap multi-ref router | `~10.8 GiB` (`18.4–19.0 GiB` FREE) | **`4.96–5.25 s/eval`** (`141f`) · **`9.25–9.48 s/eval`** (`243f`) | 1:1 native-crop parity vs `440.9 s` BF16 gold (`0` spikes) |
+| **Card `TokenRefiner`** (`h6_stack_fast.py`) | **Cards 0+1** (`TP=2`) | BF16 `HiFi4 + fp32_dest_acc_en=True`, fixed power-of-2 bucketed `cu_window_seqlens` `(1024..16384)` -> `0 ms` per-prompt JIT + 16-entry BLAKE2b LRU | `~788 MiB` | **`22.8–50.7 ms`** (`fl2va`) · **`359.6 ms`** (`seq=10,306`, **`~70×`** vs Zen 3 CPU) | **`0.99997` PCC** vs FP32 CPU |
+| **Video VAE Decoder** (`h7_vae_fast.py`) | **Cards 0+1** (`DP=2`) | Packed `vae_batch_z` `B=14` BFP8, `Conv3d`, custom `add_rmsnorm_bfp8` L1 fusion, FP64-folded `post_quant_conv`, async CPU-overlapped temporal stitch + `PAR-3RES` Audio VAE | resident | **`10.1–11.2 s`** (`141f`, incl. overlapped audio) · **`20.7 s`** (`243f`) | **`56.14 dB` PSNR** vs CPU |
+| **Video VAE Encoder** (`h7_vae_enc_fast.py`) | **Cards 0+1** (`DP=2`) | `Conv3d`, overlapped wave staging, `IMAGE_BATCH_FRAMES=4` multi-ref image batching | resident | **`0.33 s`** (`28×1f`) · **`2.34 s`** (`232×1f`, `10.1 ms/tile`) · **`2.45 s`** (`12×17f`) | **`0.999979` PCC** vs CPU |
+| **Qwen3-VL-32B Text/Vision Encoder** *(optional)* (`h3_qwen3vl_card2.py`) | **Card 2** (`TP=1`, optional — or CPU on 2-card rigs) | 50L LM + 27L FP32-residual ViT + 3 DeepStack mergers + **0-DRAM host-RAM BLAKE2b ViT LRU (`64` entries)** (`0 GiB` host RAM on 3-card rigs) | `~27.5 GiB` (`4.51 GiB` FREE) | **`0.55–0.63 s`** (`fl2va`) · **`15.6 s`** cold / **`7.2 s`** cached (`seq=10,064`) | Exact `cond` parity vs CPU |
+
+---
+
+## Silicon-Verified Speed Progression (`1280×704`, 24fps + Stereo Audio, Seed `7919`)
+
+All measurements taken on **2× Blackhole P150b (`110` active Tensix cores/card = `220` cores total, `fw 19.15.0.0`, `135 W` TDP cap → `1140 MHz` sustained `AICLK`, `55 °C`)** + optional Card 2 `p150a` for Qwen3-VL-32B:
+
+| Profile / Tier | Workload & Sampler | Evals | Hot s/eval | **Total Wall** | Speedup vs Gold | 1:1 Visual Gate |
+|---|---|---:|---:|---:|---:|---|
+| `pristine_bf16` Gold | `fl2va` `141f`, `res_2m` 16st `eta=0.25`, APG `σ≥0.82` `stride=1` | 29 | `~13.9 s` | `440.2–440.9 s` (`7.35 min`) | `1.00×` | Pure BF16 reference master |
+| `bfp8_fast` Dense `HiFi2` | `fl2va` `141f`, `res_2m` 16st `eta=0.25`, APG `σ≥0.82` `stride=1` | 29 | `9.88 s` | `354.6 s` (`5.91 min`) | `1.24×` | 100% dense `HiFi2` SDPA + L1 SRAM ops |
+| `bfp8_turbo` Guided | `fl2va` `141f`, `res_2m` 12st `eta=0.25`, APG `σ≥0.82` `stride=2` | 19 | `9.0–9.2 s` | `215.4 s` (`3.59 min`) | `2.05×` | 64-aligned `LoFi` SDPA blks `8..41` |
+| **`bfp8_sparse` v3 (Default)** | **`fl2va` `141f`, `res_2m` 10st `eta=0.25`, APG `cfg_v=1.6` `σ≥0.98` `stride=2`** | **15** | **`4.96–5.25 s`** | **`89.0–91.7 s` (`1.48–1.53 min`)** | **`4.80×–4.95×`** | Face `89.0 s` (`ewarp 0.00735`), Anime `90.2 s` (`0` phantom), Torches `91.7 s` (`0` spk) |
+| **`bfp8_sparse` v3 `243f` (10.1 s)** | **`fl2va` `243f`, `res_2m` 10st `eta=0.25`, APG `σ≥0.98` `stride=2`** | **15** | **`9.25–9.48 s`** | **`166.1 s` (`2.77 min`)** | **`3.17×` (vs S2) / `~5.8×` (APG)** | `den 145.4 s`, `dec 20.7 s`, `shTail 0.958`, sharper than `526 s` BF16 gold at `f=242` |
+| **`ref2va` B1 Multi-Ref + Blender** | **`4` imgs + `39f` Blender clay + `1` audio (`141f`, `S=50,842`)** | **15** | **`7.20–7.53 s`** | **`133.2 s` cold / `119.9 s` cached** | **`2.61×–2.90×`** | vs `348.2 s` gold: `0` spk, `ewarp 0.00666` (`-27.7%`), `0%` clay leakage |
+| **`ref2va` B2 MAX-LOAD** | **`9` imgs + `3` vids (`39f+22f+22f`) + `3` audios (`141f`, `S=66,366`)** | **15** | **`10.45–10.94 s`** | **`185–189 s` cold / `169.3 s` cached** | — | 3-way parallel cond `21.0 s` cold / `8.0 s` prompt-edit / `0.94 s` cached; `0%` clay |
+
+### Per-Op Silicon Utilization (`141f`, `S = 39,488`, 2× P150b @ `1140 MHz` `135 W` cap)
+
+| 50-Block Stage | Time / Eval | Share | Sustained TFLOPS | % of `1140 MHz` FPU Peak |
+|---|---:|---:|---:|---:|
+| **Matmuls** (`46` LoFi + `4` HiFi2) | `2,237 ms` | `44.6%` | `650–766 TFLOPS` | **`63.3%–74.5%`** (`FC1` `74.5%`) |
+| **Sparse SDPA** (`46` blks HiFi2) | `1,403 ms` | `28.0%` | `277 TFLOPS` | **`54.0%`** |
+| **Dense SDPA** (`4` bookend blks) | `482 ms` | `9.6%` | `371 TFLOPS` | **`72.2%`** |
+| **All Non-FPU Glue Combined** | `891 ms` | `17.8%` | — | `5.5%` 8-link CCL · `4.7%` QK/RoPE/v · `4.4%` L1 Norm · `1.8%` mods · `1.3%` router |
+
+- **Whole-model achieved throughput:** **`416 TFLOPS`** (`208 TFLOPS/card`) = **`54.0%` precision-weighted MFU** of the zero-overhead 100%-FPU floor (`2.73 s/eval` @ `1140 MHz`). Python enqueue time (`0.356 s`) is 100% hidden behind `ttnn`'s async C++ command queue.
+
+---
+
+## Key Blackhole Engineering Innovations
+
+1. **6 JIT-Compiled Blackhole C++ `ttnn.generic_op` Kernels** ([`tt_minimax_h3/h3_bh_kernels.py`](tt_minimax_h3/h3_bh_kernels.py)):
+   - **`addcmul_rmsnorm_tilerow` (Partial L1-Pinning):** Under `l1_small_size=65536` (`1,506,816 B` L1 ceiling), pins `db[0..120)` in `cb_b` (`1,493,120 B`) and streams only `[120..168)` through an idle CB — cutting `db` DRAM reads **`-71.4%`** (`-14.6 to -24.6 GB/eval`) bit-identically (`dx=0, dh=0`) and directly recovering `AICLK` headroom under the `135 W` TDP cap.
+   - **`topk_route_multiref_u32` (On-Device RISC-V Multi-Ref Router):** Replaces $O(N \cdot K)$ insertion scans with an **$O(N \log K)$ binary min-heap** + 110-core strided writer (`0.327 ms`), supporting `SPARSE_MAX_CHUNKS=1024`, 24 semantic segments, Hero `<Picture 1>` 4:1 priority + `TEXT_HEAD_FORCE_HERO=3`, time-aligned `<Video 1..3>` lookup + semantic Top-1, and 3D video temporal neighbors (`±1, ±3, ±4`).
+   - **`sparse_sdpa_hifi2` (Adaptive-K Sparse FlashAttention-2):** Zero-copy odd-`S` `S_pad` `sdpa_standard_v2` (`HiFi2`) with per-(head, q-chunk) `windowed_narrowing`, Long-Seq Inner Bookends (`K=88` on blocks `1, 48` for `S >= 48k`), locked **`SPARSE_QK_SB_H=2, W=4`** stability invariant, `RLE_MIN_PAD_RUNS=16` `ProgramCache` guard, and 64-bit BLAKE2b `_stable_prog_hash`.
+   - **`v_split_bfp8` (`V_SPLIT_CHUNK=8`)**, **`addcmul_tilerow`**, **`add_rmsnorm_bfp8`** (VAE L1 fusion), and **LoFi `pool_qk_256`**.
+2. **Card `TP=2` BF16 `TokenRefiner`** (`h6_stack_fast.py`): Eliminates the Zen 3 EPYC BF16/FP32 bottleneck (`2.3–25 s` CPU → **`23–360 ms`** on Cards 0+1, `PCC 0.99997`) with fixed power-of-2 bucketed `cu_window_seqlens` (`0 ms` per-prompt JIT).
+3. **Host / Accelerator Co-Design** (`comfyui/h3_3card_nodes.py`): 3-way parallel `ref2va` conditioning (Card 2 Qwen3-VL `||` Cards 0+1 `DP=2` batched Video VAE Enc `||` CPU Audio Enc), zero-DRAM host-RAM BLAKE2b LRU caches (`VIT_HOST_CACHE_MAX=64`, `REF_LATENT_CACHE_MAX_ITEMS=64`), zero-copy `_fast_both_fwd`, and EPYC OpenMP thread partitioning (`h6_server=8`, `Video stitch=6`, `Audio PAR-3RES=12`).
+4. **Full Engineering Record & Verified Dead Ends:** See [`docs/ENGINEERING_NOTES.md`](docs/ENGINEERING_NOTES.md) and [`docs/STEERING_24FPS_PLAYBOOK.md`](docs/STEERING_24FPS_PLAYBOOK.md).
+
+---
+
+## Quickstart
+
+### 1. Prerequisites
+- **Hardware:** **2× Tenstorrent Blackhole P150** linked via QSFP-DD (`MeshShape(1, 2)`), `1 GiB` hugepages (`>= 1 × 1 GiB` per card on `/dev/hugepages`), `64+ GiB` host RAM (`128 GiB` recommended if running Qwen3-VL on CPU). *(Optional: 3rd Blackhole P150 for resident Qwen3-VL-32B with `0 GiB` host RAM.)*
+- **Verified Software Stack:**
+  - Python **3.10**
+  - `ttnn==0.81.1` wheel + unmodified [`tenstorrent/tt-metal`](https://github.com/tenstorrent/tt-metal) checked out at **`v0.81.1`**
+  - CPU PyTorch (`torch==2.7.0+`), `safetensors`, `numpy<2`, `pillow`, `transformers`, `tokenizers`
+  - ComfyUI with MiniMax H3 support + `RES4LYF` (`ClownSampler_Beta` `multistep/res_2m`, `eta=0.25`, `beta57`)
+- **Model Weights (download separately — not redistributed here):**
+  - `minimax_h3_fl2va_pruned_bf16.safetensors` (and optionally `minimax_h3_ref2va_pruned_bf16.safetensors`)
+  - `minimax_h3_video_vae_fp16.safetensors` & `minimax_h3_audio_vae_fp16.safetensors`
+  - `qwen3vl_32b_minimax_h3_bf16.safetensors`
+
+### 2. Start the 2-Card Resident Inference Daemon (Cards 0+1)
+
+```bash
+export TT_METAL_HOME=/path/to/tt-metal   # v0.81.1 checkout
+export TT_VISIBLE_DEVICES=0,1
+export OMP_NUM_THREADS=8
+
+python tt_minimax_h3/h6_server_fast.py \
+  --ckpt /path/to/minimax_h3_fl2va_pruned_bf16.safetensors \
+  --vae-ckpt /path/to/minimax_h3_video_vae_fp16.safetensors \
+  --profile bfp8_sparse \
+  --sock /tmp/tt_minimax_h3_h6.sock \
+  --ready /tmp/tt_minimax_h3_h6.ready
+```
+
+### 3. *(Optional)* Start the 3rd-Card Qwen3-VL-32B Encoder (Card 2, `0 GiB` Host RAM)
+
+If you have a 3rd P150, run Qwen3-VL-32B resident on Card 2 (`0.55 s` `fl2va` conditioning):
+
+```bash
+export TT_VISIBLE_DEVICES=2
+python tt_minimax_h3/h3_qwen3vl_card2.py \
+  --ckpt /path/to/qwen3vl_32b_minimax_h3_bf16.safetensors \
+  --tokenizer-dir /path/to/qwen25_tokenizer \
+  --host 127.0.0.1 --port 8198
+```
+
+On a **2-card rig** (no Card 2), simply leave `card2_url` empty (`""` or `"cpu"`) in `TTMiniMaxH3StackLoader` and wire ComfyUI's stock `CLIPLoader` (`qwen3vl_32b_minimax_h3_bf16.safetensors`, type `minimax_h3`) into the conditioning node's `clip` input.
+
+### 4. Install ComfyUI Custom Nodes & Templates
+
+```bash
+cp comfyui/h3_3card_nodes.py comfyui/h6_nodes.py /path/to/ComfyUI/custom_nodes/
+cp -r comfyui/tt_minimax_h3 /path/to/ComfyUI/custom_nodes/
+```
+
+Restart ComfyUI and open **Workflow → Browse Templates → `tt_minimax_h3`**:
+1. `01-H3-3Card-FL2VA-Sub90s-Cinema-APG.json` — Sub-90s Cinema Master I2V (`89–92 s` `141f`, `166 s` `243f`)
+2. `02-H3-3Card-T2VA-Sub90s-Cinema-APG.json` — Sub-90s Text-to-Video + Synchronized Audio
+3. `03-H3-3Card-Ref2VA-MultiRef-and-Blender.json` — Multi-Ref (`<=9` pics, `<=3` Blender/ref vids, `<=3` audios) + `5f` Look-Dev (`~20 s`)
+4. `04-MASTER-FLUX3-4Ref-to-H3-Sub90s-APG.json` — 2-Stage Pipeline: [`tt-flux3-1p150`](https://github.com/TrevSpacer/tt-flux3-1p150) (`:8199`) → MiniMax H3 Sub-90s APG
+
+*(Optional multi-user sandboxed serving: run `tt_minimax_h3/h3_video_api.py` on `127.0.0.1:8197` and use `TTMiniMaxH3GenerateRemote` + `comfyui/tt_minimax_h3/remote_workflows/`.)*
+
+### 5. Run Card-Free Unit Tests
+
+```bash
+pytest -q tests/
+```
+
+---
+
+## Upstream Tenstorrent (`tt-metal`) Silicon Findings Included
+
+1. **`sdpa_standard_v2` `fp32_dest_acc_en=False` subblock drift:** `1×8` QK subblocks accumulate `3.15M` prefix-sink drift over 50 blocks (causing green phantoms); `2×4` (`SPARSE_QK_SB_H=2, SPARSE_QK_SB_W=4`) restores bit-exact `0.0000` parity (`ALL/VID PCC = 1.0000000`).
+2. **`ProgramCache` RLE args & hash safety:** Padding variable per-core RLE runtime args to `RLE_MIN_PAD_RUNS=16` prevents `TT_FATAL: Index N is larger than runtime args size N`, and 64-bit BLAKE2b `_stable_prog_hash(key)` prevents 32-bit salted hash collisions across `K_active`.
+3. **2-card `FABRIC_1D` Line vs Ring CCL boundaries (`ttnn 0.81.1`):** `reduce_scatter_minimal_direct` is Ring-only (`TT_FATAL` on 2-card Line), `high_bw_all_gather` requires 2D mesh, and Galaxy `dim=3` strided matmul-CCLs do not match `dim=2` sequence-parallel `TP=2`.
+4. **1 GiB hugepage binding (`KMD 2.13.1` + `IOMMU`):** UMD binds `1 × 1 GiB` per P150 via `/dev/hugepages` (`hugepages-1048576kB`) and ignores `2 MiB` `vm.nr_hugepages`.

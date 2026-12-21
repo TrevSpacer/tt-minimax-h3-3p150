@@ -1,0 +1,468 @@
+"""Unit and workflow-schema tests for the tt_minimax_h3 ComfyUI custom-node pack."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+TOOLS_DIR = Path(__file__).resolve().parent.parent / "comfyui"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import tt_minimax_h3.nodes as h3_pack  # noqa: E402
+
+DIM_HD_W = 1280
+DIM_HD_H = 704
+DIM_ODD_IN_W = 1270
+DIM_ODD_IN_H = 710
+DIM_SNAPPED_W = 1280
+DIM_SNAPPED_H = 704
+FRAMES_5 = 5
+FRAMES_39 = 39
+FRAMES_141 = 141
+FRAMES_243 = 243
+FRAMES_ILLEGAL_100 = 100
+FRAMES_SNAPPED_107 = 107
+SEED_DEFAULT = 7919
+STEPS_V3 = 10
+STEPS_16 = 16
+CFG_V3 = 1.6
+ETA_V3 = 0.25
+SIGMA_V3 = 0.98
+SIGMA_CINEMA = 0.82
+STRIDE_TWO = 2
+STRIDE_ONE = 1
+EXPECTED_TEMPLATE_COUNT = 4
+
+
+class _FakeNodeOutput:
+    """Mimics ComfyUI V3 io.NodeOutput (exposes .result tuple, no __len__ or __getitem__)."""
+
+    def __init__(self, *items):
+        self.result = tuple(items)
+
+
+class _FakeModel:
+    def __init__(self, name: str):
+        self.name = name
+        self.clones = 0
+        self.patches: list[str] = []
+
+    def clone(self):
+        self.clones += 1
+        c = _FakeModel(f"{self.name}#clone{self.clones}")
+        c.patches = list(self.patches)
+        return c
+
+
+def test_resolve_mode_and_profile_labels_and_raw_keys() -> None:
+    assert h3_pack.resolve_mode_key(h3_pack.DEFAULT_MODE_LABEL) == "fl2va"
+    assert h3_pack.resolve_mode_key("fl2va") == "fl2va"
+    assert h3_pack.resolve_mode_key("ref2va") == "ref2va"
+    with pytest.raises(ValueError, match="mode"):
+        h3_pack.resolve_mode_key("invalid_mode")
+
+    assert h3_pack.resolve_profile_key(h3_pack.DEFAULT_PROFILE_LABEL) == "bfp8_sparse"
+    assert h3_pack.resolve_profile_key("bfp8_sparse") == "bfp8_sparse"
+    assert h3_pack.resolve_profile_key("pristine") == "pristine"
+    assert h3_pack.resolve_profile_key("pristine_bf16") == "pristine_bf16"
+    with pytest.raises(ValueError, match="profile"):
+        h3_pack.resolve_profile_key("bogus_profile")
+
+
+def test_resolve_canvas_and_duration_snapping() -> None:
+    assert h3_pack.resolve_canvas(h3_pack.DEFAULT_CANVAS_LABEL, DIM_ODD_IN_W, DIM_ODD_IN_H) == (
+        DIM_HD_W,
+        DIM_HD_H,
+    )
+    assert h3_pack.resolve_canvas(
+        h3_pack.CUSTOM_CANVAS_LABEL, DIM_ODD_IN_W, DIM_ODD_IN_H
+    ) == (DIM_SNAPPED_W, DIM_SNAPPED_H)
+    for label, dims in h3_pack.CANVAS_PRESETS.items():
+        if dims is not None:
+            w, h = h3_pack.resolve_canvas(label, DIM_HD_W, DIM_HD_H)
+            assert w % h3_pack.CANVAS_MULTIPLE == 0
+            assert h % h3_pack.CANVAS_MULTIPLE == 0
+
+    assert h3_pack.resolve_duration(h3_pack.DEFAULT_DURATION_LABEL, FRAMES_39) == FRAMES_141
+    assert h3_pack.resolve_duration(h3_pack.CUSTOM_DURATION_LABEL, FRAMES_5) == FRAMES_5
+    assert h3_pack.resolve_duration(h3_pack.CUSTOM_DURATION_LABEL, FRAMES_ILLEGAL_100) == FRAMES_SNAPPED_107
+    assert h3_pack.resolve_duration(h3_pack.CUSTOM_DURATION_LABEL, FRAMES_243) == FRAMES_243
+    for label, frames in h3_pack.DURATION_PRESETS.items():
+        if frames is not None:
+            got = h3_pack.resolve_duration(label, FRAMES_141)
+            assert (got - FRAMES_5) % h3_pack.FRAME_GRID_STEP == 0
+
+
+def test_prompt_builder_formats_structured_schema_and_anti_clay() -> None:
+    node = h3_pack.TTMiniMaxH3PromptBuilder()
+    pos, neg = node.build(
+        action_and_scene="A warrior steps forward through drifting rain and lifts his iron sword.",
+        camera_and_style="Slow dolly-in, 35mm anamorphic film grain.",
+        soundscape="Steady rain on wet stone and distant wind. No voices.",
+        music="N/A",
+        first_frame_anchor=True,
+        auto_mid_motion=True,
+        blender_anti_clay=False,
+        negative_preset=h3_pack.DEFAULT_NEGATIVE_LABEL,
+        extra_negative="watermark",
+    )
+    assert pos.startswith("For the target video, at 0.00 seconds into the target video, <Picture 1>")
+    assert "integrated_multimodal_description:" in pos
+    assert "[Shot 1] Already in continuous motion at 0.00 seconds" in pos
+    assert "overall_soundscape:\nSteady rain on wet stone" in pos
+    assert "non_diegetic_music:\nN/A" in pos
+    assert "watermark" in neg and "temporal jitter" in neg
+
+    # Idempotent when user already provides full structured headers
+    pos_idem, _ = node.build(
+        action_and_scene=pos,
+        camera_and_style="",
+        soundscape="",
+        music="N/A",
+        first_frame_anchor=True,
+        auto_mid_motion=True,
+        blender_anti_clay=False,
+        negative_preset=h3_pack.DEFAULT_NEGATIVE_LABEL,
+    )
+    assert pos_idem.count("integrated_multimodal_description:") == 1
+    assert pos_idem.count("Already in continuous motion") == 1
+
+    # Blender anti-clay mode adds both positive transformation guard and clay negatives
+    pos_clay, neg_clay = node.build(
+        action_and_scene="<Picture 1> warrior orbits smoothly following <Video 1>.",
+        camera_and_style="Live-action 35mm film.",
+        soundscape="Footsteps on gravel.",
+        music="N/A",
+        first_frame_anchor=False,
+        auto_mid_motion=True,
+        blender_anti_clay=True,
+        negative_preset=h3_pack.BLENDER_NEGATIVE_LABEL,
+    )
+    assert "Do NOT render grey clay" in pos_clay
+    assert "gray clay render" in neg_clay and "viewport wireframe" in neg_clay
+
+
+def test_unwrap_node_output_handles_v3_and_v1() -> None:
+    v3 = _FakeNodeOutput("alpha", "beta")
+    assert h3_pack.unwrap_node_output(v3) == ("alpha", "beta")
+    assert h3_pack.unwrap_node_output(("gamma",)) == ("gamma",)
+
+
+def test_stack_loader_scopes_skip_caches_and_autoswitches(monkeypatch, tmp_path) -> None:
+    h3_pack.clear_stack_cache()
+    sock_path = str(tmp_path / "h6.sock")
+    ready_path = tmp_path / "h6.ready"
+    ready_path.write_text(
+        json.dumps(
+            {
+                "ckpt": "/models/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
+                "profile": "bfp8_sparse",
+                "dram_free_mib_per_card": 19020.7,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    observed_bw_modes: list[str] = []
+    unet_loads: list[str] = []
+    switched_ckpts: list[tuple[str, str]] = []
+    switched_profiles: list[str] = []
+    pool_resets: list[str] = []
+
+    def fake_load_unet(ckpt_name: str):
+        observed_bw_modes.append(os.environ.get("H3_BLOCK_WEIGHTS", ""))
+        unet_loads.append(ckpt_name)
+        return _FakeModel(ckpt_name)
+
+    def fake_load_vae(vae_name: str):
+        return SimpleNamespace(name=vae_name)
+
+    def fake_wrap_dit(model, sock: str):
+        m = model.clone()
+        m.patches.append(f"dit:{sock}")
+        return m
+
+    def fake_switch_profile(model, sock: str, profile: str):
+        switched_profiles.append(profile)
+        m = model.clone()
+        m.patches.append(f"prof:{profile}")
+        return m
+
+    def fake_sigma_shift(model, shift_v: float, shift_a: float):
+        m = model.clone()
+        m.patches.append(f"shift:{shift_v}/{shift_a}")
+        return m
+
+    def fake_wrap_vae(vae, sock: str, tile_size: int):
+        return SimpleNamespace(name=vae.name, sock=sock, tile_size=tile_size)
+
+    def fake_load_clip(url: str, timeout_s: int):
+        return SimpleNamespace(url=url, timeout_s=timeout_s)
+
+    def fake_server_stat(sock: str):
+        return json.loads(ready_path.read_text(encoding="utf-8"))
+
+    def fake_switch_ckpt(mode: str, profile: str):
+        switched_ckpts.append((mode, profile))
+        ckpt = h3_pack.MODE_CKPT_FILES[mode]
+        ready_path.write_text(
+            json.dumps({"ckpt": f"/models/diffusion_models/{ckpt}", "profile": profile}),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setenv("H3_BLOCK_WEIGHTS", "load")
+    monkeypatch.setattr(
+        h3_pack,
+        "_RUNTIME_HOOKS",
+        h3_pack._StackHooks(
+            load_unet=fake_load_unet,
+            load_vae=fake_load_vae,
+            wrap_dit=fake_wrap_dit,
+            switch_profile=fake_switch_profile,
+            sigma_shift=fake_sigma_shift,
+            wrap_vae=fake_wrap_vae,
+            load_clip=fake_load_clip,
+            server_stat=fake_server_stat,
+            switch_ckpt=fake_switch_ckpt,
+            reset_sock_pool=lambda s: pool_resets.append(s),
+        ),
+    )
+
+    loader = h3_pack.TTMiniMaxH3StackLoader()
+    # First call: fl2va already live -> 0 ckpt switches, H3_BLOCK_WEIGHTS=skip scoped & restored
+    m1, clip1, vvae1, avae1, w1, h1, l1, info1 = loader.load(
+        mode=h3_pack.DEFAULT_MODE_LABEL,
+        profile=h3_pack.DEFAULT_PROFILE_LABEL,
+        canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+        duration=h3_pack.DEFAULT_DURATION_LABEL,
+        auto_switch_ckpt=True,
+        h6_sock=sock_path,
+    )
+    assert os.environ.get("H3_BLOCK_WEIGHTS") == "load"
+    assert observed_bw_modes == ["skip"]
+    assert switched_ckpts == []
+    assert switched_profiles == ["bfp8_sparse"]
+    assert (w1, h1, l1) == (DIM_HD_W, DIM_HD_H, FRAMES_141)
+    assert "fl2va" in info1 and "bfp8_sparse" in info1
+    assert clip1.url == h3_pack.DEFAULT_CARD2_URL
+    assert vvae1.tile_size == h3_pack.DEFAULT_VAE_TILE_SIZE
+    assert avae1.name == h3_pack.DEFAULT_AUDIO_VAE
+
+    # Second identical call hits host shell cache (no second UNETLoader read!)
+    loader.load(
+        mode=h3_pack.DEFAULT_MODE_LABEL,
+        profile=h3_pack.DEFAULT_PROFILE_LABEL,
+        canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+        duration=h3_pack.DEFAULT_DURATION_LABEL,
+        auto_switch_ckpt=True,
+        h6_sock=sock_path,
+    )
+    assert len(unet_loads) == 1
+
+    # Mismatch with auto_switch_ckpt=False must refuse loudly
+    with pytest.raises(RuntimeError, match="ref2va bfp8_sparse"):
+        loader.load(
+            mode="ref2va",
+            profile="bfp8_sparse",
+            canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+            duration=h3_pack.DEFAULT_DURATION_LABEL,
+            auto_switch_ckpt=False,
+            h6_sock=sock_path,
+        )
+
+    # Mismatch with auto_switch_ckpt=True triggers h3-ckpt and resets socket pool
+    _, _, _, _, _, _, _, info2 = loader.load(
+        mode="ref2va",
+        profile="bfp8_sparse",
+        canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+        duration=h3_pack.DEFAULT_DURATION_LABEL,
+        auto_switch_ckpt=True,
+        h6_sock=sock_path,
+    )
+    assert switched_ckpts == [("ref2va", "bfp8_sparse")]
+    assert pool_resets == [sock_path]
+    assert "ref2va" in info2
+    assert len(unet_loads) == 2
+
+
+def test_cinema_sampler_wires_locked_tiers_and_handles_optional_negative(monkeypatch) -> None:
+    calls: dict[str, tuple] = {}
+
+    def fake_build_noise(seed: int):
+        calls["noise"] = (seed,)
+        return f"NOISE:{seed}"
+
+    def fake_build_sigmas(model, scheduler: str, steps: int):
+        calls["sigmas"] = (scheduler, steps)
+        return f"SIGMAS:{scheduler}:{steps}"
+
+    def fake_build_sampler(eta: float, sampler_name: str, seed: int):
+        calls["sampler"] = (eta, sampler_name, seed)
+        return f"SAMPLER:{sampler_name}:{eta}:{seed}"
+
+    def fake_build_av_guider(model, pos, neg, mode, cfg_v, cfg_a, smin, smax, apg_eta, apg_norm, stride):
+        calls["av_guider"] = (mode, cfg_v, cfg_a, smin, smax, stride, neg)
+        return "AV_GUIDER"
+
+    def fake_build_basic_guider(model, pos):
+        calls["basic_guider"] = (pos,)
+        return "BASIC_GUIDER"
+
+    def fake_zero_out(pos):
+        calls["zero_out"] = (pos,)
+        return "ZERO_NEG"
+
+    monkeypatch.setattr(
+        h3_pack,
+        "_SAMPLER_HOOKS",
+        h3_pack._SamplerHooks(
+            build_noise=fake_build_noise,
+            build_sigmas=fake_build_sigmas,
+            build_sampler=fake_build_sampler,
+            build_av_guider=fake_build_av_guider,
+            build_basic_guider=fake_build_basic_guider,
+            zero_out_cond=fake_zero_out,
+        ),
+    )
+
+    node = h3_pack.TTMiniMaxH3CinemaSampler()
+    noise, guider, sampler, sigmas = node.setup(
+        model="M",
+        positive="POS",
+        tier=h3_pack.DEFAULT_TIER_LABEL,
+        seed=SEED_DEFAULT,
+        negative=None,
+    )
+    assert noise == f"NOISE:{SEED_DEFAULT}"
+    assert guider == "AV_GUIDER"
+    assert sampler == f"SAMPLER:multistep/res_2m:{ETA_V3}:{SEED_DEFAULT}"
+    assert sigmas == f"SIGMAS:beta57:{STEPS_V3}"
+    assert calls["zero_out"] == ("POS",)
+    assert calls["av_guider"] == ("apg", CFG_V3, 1.0, SIGMA_V3, 1.0, STRIDE_TWO, "ZERO_NEG")
+
+    # Unguided daily tier skips AV guider and uses BasicGuider
+    calls.clear()
+    _, guider_u, _, sigmas_u = node.setup(
+        model="M",
+        positive="POS",
+        tier=h3_pack.UNGUIDED_TIER_LABEL,
+        seed=SEED_DEFAULT,
+        negative="NEG",
+    )
+    assert guider_u == "BASIC_GUIDER"
+    assert sigmas_u == f"SIGMAS:beta57:{STEPS_V3}"
+    assert "av_guider" not in calls
+
+    # Extreme Action 16-step tier uses sigma_min=0.82 and stride=1
+    calls.clear()
+    _, guider_e, _, sigmas_e = node.setup(
+        model="M",
+        positive="POS",
+        tier=h3_pack.EXTREME_ACTION_TIER_LABEL,
+        seed=SEED_DEFAULT,
+        negative="NEG",
+    )
+    assert guider_e == "AV_GUIDER"
+    assert sigmas_e == f"SIGMAS:beta57:{STEPS_16}"
+    assert calls["av_guider"] == ("apg", CFG_V3, 1.0, SIGMA_CINEMA, 1.0, STRIDE_ONE, "NEG")
+
+
+def test_example_workflows_valid_schema() -> None:
+    wf_dir = TOOLS_DIR / "tt_minimax_h3" / "example_workflows"
+    files = sorted(wf_dir.glob("*.json"))
+    assert len(files) >= EXPECTED_TEMPLATE_COUNT, f"Expected >= {EXPECTED_TEMPLATE_COUNT} templates in {wf_dir}"
+    for path in files:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert "nodes" in data and "links" in data, f"{path.name}: missing nodes/links"
+        nodes_by_id = {n["id"]: n for n in data["nodes"]}
+        assert len(nodes_by_id) == len(data["nodes"]), f"{path.name}: duplicate node IDs"
+        node_types = {n["type"] for n in data["nodes"]}
+        assert "TTMiniMaxH3StackLoader" in node_types, f"{path.name}: missing TTMiniMaxH3StackLoader"
+        assert "TTMiniMaxH3CinemaSampler" in node_types, f"{path.name}: missing TTMiniMaxH3CinemaSampler"
+        assert "SamplerCustomAdvanced" in node_types, f"{path.name}: missing SamplerCustomAdvanced"
+        assert "SaveVideo" in node_types, f"{path.name}: missing SaveVideo"
+        for link in data["links"]:
+            link_id, src_id, src_slot, dst_id, dst_slot, link_type = link
+            assert src_id in nodes_by_id, f"{path.name}: link {link_id} unknown src {src_id}"
+            assert dst_id in nodes_by_id, f"{path.name}: link {link_id} unknown dst {dst_id}"
+            assert isinstance(link_type, str) and link_type, f"{path.name}: link {link_id} bad type"
+            assert src_slot >= 0 and dst_slot >= 0
+
+
+def test_remote_generator_payload_encoding_and_response(monkeypatch) -> None:
+    import io
+    import numpy as np
+
+    captured: dict[str, object] = {}
+
+    def fake_post(url: str, payload: dict, timeout_s: int):
+        captured["url"] = url
+        captured["payload"] = payload
+        captured["timeout_s"] = timeout_s
+        return b"FAKE_MP4_BYTES", '{"ok":true,"wall_s":12.3}'
+
+    monkeypatch.setattr(h3_pack, "_REMOTE_POST_FN", fake_post)
+    monkeypatch.setattr(h3_pack, "_REMOTE_VIDEO_WRAP_FN", lambda b: ("WRAPPED_VIDEO", len(b)))
+
+    node = h3_pack.TTMiniMaxH3GenerateRemote()
+    img = np.zeros((1, 16, 16, 3), dtype=np.float32)
+    vid = SimpleNamespace(get_stream_source=lambda: io.BytesIO(b"FAKE_VID_STREAM"))
+    aud = {"waveform": np.zeros((1, 2, 160), dtype=np.float32), "sample_rate": 32000}
+
+    out_vid, out_metrics = node.generate(
+        mode=h3_pack.REMOTE_MODE_LABELS[2],
+        profile=h3_pack.DEFAULT_PROFILE_LABEL,
+        tier=h3_pack.DEFAULT_TIER_LABEL,
+        canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+        duration=h3_pack.DURATION_LABELS[4],
+        seed=SEED_DEFAULT,
+        positive_prompt="<Picture 1> moves like <Video 1>",
+        negative_prompt="gray clay render",
+        ref_image_1=img,
+        ref_video_1=vid,
+        ref_audio_1=aud,
+        server_url="http://127.0.0.1:8197",
+        timeout_s=600,
+    )
+    assert out_vid == ("WRAPPED_VIDEO", len(b"FAKE_MP4_BYTES"))
+    assert "wall_s" in out_metrics
+    pl = captured["payload"]
+    assert pl["mode"] == "ref2va"
+    assert pl["profile"] == "bfp8_sparse"
+    assert pl["tier"] == "sub90_cinema_v3"
+    assert (pl["width"], pl["height"], pl["length"]) == (DIM_HD_W, DIM_HD_H, FRAMES_5)
+    assert len(pl["ref_images_b64"]) == 1
+    assert len(pl["ref_videos_b64"]) == 1
+    assert len(pl["ref_audios_b64"]) == 1
+
+
+def test_remote_workflows_valid_schema() -> None:
+    rem_dir = TOOLS_DIR / "tt_minimax_h3" / "remote_workflows"
+    files = sorted(rem_dir.glob("*.json"))
+    assert len(files) >= EXPECTED_TEMPLATE_COUNT
+    for path in files:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        nodes_by_id = {n["id"]: n for n in data["nodes"]}
+        node_types = {n["type"] for n in data["nodes"]}
+        assert "TTMiniMaxH3GenerateRemote" in node_types, f"{path.name}: missing TTMiniMaxH3GenerateRemote"
+        assert "TTMiniMaxH3PromptBuilder" in node_types, f"{path.name}: missing TTMiniMaxH3PromptBuilder"
+        assert "SaveVideo" in node_types, f"{path.name}: missing SaveVideo"
+        for link in data["links"]:
+            link_id, src_id, src_slot, dst_id, dst_slot, link_type = link
+            assert src_id in nodes_by_id and dst_id in nodes_by_id
+            assert src_slot >= 0 and dst_slot >= 0 and link_type
+    master_wf = json.loads((rem_dir / "07-MASTER-FLUX3-to-H3-Sub90s-Video.json").read_text(encoding="utf-8"))
+    flux_nodes = [n for n in master_wf["nodes"] if n["type"] == "TTFlux3Generate"]
+    assert len(flux_nodes) == 1
+    assert [inp["name"] for inp in flux_nodes[0]["inputs"]] == [
+        "ref_image_1",
+        "ref_image_2",
+        "ref_image_3",
+        "ref_image_4",
+    ]

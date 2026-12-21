@@ -1,0 +1,2059 @@
+"""ComfyUI custom nodes for the 2-card / 3-card resident MiniMax H3 stack on Blackhole P150.
+
+Provides three drop-in nodes (zero edits to ComfyUI vendor files or h6_nodes.py):
+  1. TTMiniMaxH3Qwen3VLCard2
+       Drop-in CLIP loader backed by Card 2's persistent Qwen3-VL-32B HTTP daemon
+       (h3_qwen3vl_card2.py on http://127.0.0.1:8198). Uses 0 GiB host RAM and plugs
+       directly into stock MiniMaxH3ImageToVideo (t2va / fl2va) and
+       MiniMaxH3ReferenceToVideo (ref2va, including Blender videos + audio markers).
+  2. TTMiniMaxH3FastVAE
+       Drop-in VAE wrapper that batches all spatial tiles per temporal chunk into
+       h6_server_fast.py's DP=2 `vae_batch` op (2 tiles in parallel across Cards 0 & 1)
+       while running ComfyUI's exact overlap `blend()` loop, plus single-tile `vae`
+       routing for untiled decodes.
+  3. TTMiniMaxH3ProfileSwitch
+       Verifies or switches h6_server_fast.py's active quality profile (`pristine`
+       or `pristine_bf16`) via the instant `set_profile` socket RPC.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+import copy
+import hashlib
+import io
+import json
+import math
+import os
+import socket
+from concurrent.futures import ThreadPoolExecutor
+import struct
+import threading
+import time
+import urllib.error
+import urllib.request
+
+import torch
+
+DEFAULT_CARD2_URL = "http://127.0.0.1:8198"
+DEFAULT_H6_SOCK = os.environ.get("H3_H6_SOCK", "/tmp/tt_minimax_h3_h6.sock")
+DEFAULT_HTTP_TIMEOUT_S = 180
+MIN_HTTP_TIMEOUT_S = 10
+MAX_HTTP_TIMEOUT_S = 600
+HEALTH_TIMEOUT_S = 10
+SOCK_CONNECT_TIMEOUT_S = 30.0
+HDR_LEN_STRUCT = "<I"
+BLOB_LEN_STRUCT = "<Q"
+HDR_LEN_BYTES = 4
+BLOB_LEN_BYTES = 8
+RAW_ALIGN_BYTES = 64
+PROFILE_CHOICES = ("pristine", "pristine_bf16", "bfp8_fast", "bfp8_turbo", "bfp8_sparse", "bfp8_sparse_hi")
+GUIDANCE_MODES = ("apg", "cfg")
+DEFAULT_UNCOND_REUSE_STRIDE = 1
+MAX_UNCOND_REUSE_STRIDE = 4
+UNCOND_RESET_EPS = 1e-6
+DEFAULT_CFG_VIDEO = 1.6
+DEFAULT_CFG_AUDIO = 1.0
+DEFAULT_SIGMA_MIN = 0.82
+DEFAULT_SIGMA_MAX = 1.0
+DEFAULT_APG_ETA = 0.0
+DEFAULT_APG_NORM_THRESH = 0.0
+CFG_MAX = 20.0
+CFG_STEP = 0.1
+SIGMA_STEP = 0.05
+APG_ETA_MIN = -2.0
+APG_ETA_MAX = 2.0
+APG_NORM_MAX = 50.0
+APG_NORM_STEP = 0.25
+APG_EPS = 1e-8
+MIN_GUIDANCE_SCALE = 1.0 + 1e-4
+PROFILE_POLL_SLEEP_S = 0.25
+PROFILE_POLL_MAX_ITERS = 40
+TILE_SIZE_MIN = 0
+TILE_SIZE_MAX = 4096
+TILE_SIZE_STEP = 16
+DEFAULT_DECODE_TILE_SIZE = 256
+BYTES_PER_MIB = 1024 * 1024
+ROPE_NDIM = 3
+UNPATCHIFY_PERM = (0, 4, 1, 5, 2, 6, 3, 7)
+VAE_ENC_TILE_HW = 256
+VAE_ENC_FRAMES = (1, 17)
+BONG_ITER_STEPS = 100
+BONG_COEFF_EPS = 1e-12
+AUDIO_VAE_CPU_THREADS = 8
+AUDIO_VAE_RESBLOCK_OMP_THREADS = 4
+AUDIO_VAE_RESBLOCK_WORKERS = 3
+AUDIO_VAE_SNAKE_EPS = 1e-9
+VAE_DECODE_CPU_THREADS = 6
+REF_LATENT_CACHE_MAX_ITEMS = 64
+COND_CACHE_MAX_ITEMS = 8
+REF_ENC_IMG_MAX_BATCH_TILES = 256
+REF_ENC_VID_MAX_BATCH_TILES = 96
+REF_COND_WORKERS = 3
+CONTENT_HASH_BYTES = 16
+
+
+def _recvn(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray(n)
+    mv = memoryview(buf)
+    got = 0
+    while got < n:
+        k = sock.recv_into(mv[got:], n - got)
+        if not k:
+            raise ConnectionError("h6 fast server closed the connection")
+        got += k
+    return bytes(buf)
+
+
+def _recvn_into(sock: socket.socket, n: int) -> torch.Tensor:
+    buf = torch.empty(n, dtype=torch.uint8)
+    mv = memoryview(buf.numpy())
+    got = 0
+    while got < n:
+        k = sock.recv_into(mv[got:], n - got)
+        if not k:
+            raise ConnectionError("h6 fast server closed the connection")
+        got += k
+    return buf
+
+
+class _H6SockPool:
+    """Persistent Unix-socket client pool keyed on (<sock_path>, <ready_mtime_ns>) for zero connect overhead."""
+
+    _lock = threading.Lock()
+    _pool: dict[str, tuple[socket.socket, int]] = {}
+
+    @classmethod
+    def _ready_ident(cls, sock_path: str) -> int | None:
+        ready = os.path.splitext(sock_path)[0] + ".ready"
+        try:
+            return os.stat(ready).st_mtime_ns
+        except OSError:
+            return None
+
+    @classmethod
+    def acquire(cls, sock_path: str) -> tuple[socket.socket, bool]:
+        """Return (sock, is_pooled). Ephemeral test sockets without a .ready file are never pooled."""
+        ident = cls._ready_ident(sock_path)
+        if ident is None:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(SOCK_CONNECT_TIMEOUT_S)
+            s.connect(sock_path)
+            s.settimeout(None)
+            return s, False
+        entry = cls._pool.get(sock_path)
+        if entry is not None:
+            s, cached_id = entry
+            if cached_id == ident:
+                return s, True
+            try:
+                s.close()
+            except OSError:
+                pass
+            cls._pool.pop(sock_path, None)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(SOCK_CONNECT_TIMEOUT_S)
+        s.connect(sock_path)
+        s.settimeout(None)
+        cls._pool[sock_path] = (s, ident)
+        return s, True
+
+    @classmethod
+    def drop(cls, sock_path: str) -> None:
+        entry = cls._pool.pop(sock_path, None)
+        if entry is not None:
+            try:
+                entry[0].close()
+            except OSError:
+                pass
+
+
+def _call_h6_raw(
+    sock_path: str, op: str, tensors: dict[str, torch.Tensor], extra_hdr: dict | None = None
+) -> tuple[dict, dict[str, torch.Tensor]]:
+    """Zero-copy 64-byte aligned raw binary tensor RPC over persistent pooled Unix socket."""
+    clean = {k: t.detach().contiguous() for k, t in tensors.items()}
+    spec = []
+    off = 0
+    for k, t in clean.items():
+        nb = t.numel() * t.element_size()
+        spec.append([k, str(t.dtype).replace("torch.", ""), list(t.shape), off, nb])
+        off += -(-nb // RAW_ALIGN_BYTES) * RAW_ALIGN_BYTES
+    hdr_dict = {"op": op, "raw": spec}
+    if extra_hdr:
+        hdr_dict.update(extra_hdr)
+    hb = json.dumps(hdr_dict).encode("utf-8")
+    frame = struct.pack(HDR_LEN_STRUCT, len(hb)) + struct.pack(BLOB_LEN_STRUCT, off) + hb
+
+    def _exchange(s: socket.socket) -> tuple[dict, dict[str, torch.Tensor]]:
+        s.sendall(frame)
+        for (_, _, _, _, nb), t in zip(spec, clean.values()):
+            if nb:
+                s.sendall(t.reshape(-1).view(torch.uint8).numpy())
+            pad = -nb % RAW_ALIGN_BYTES
+            if pad:
+                s.sendall(bytes(pad))
+        hl = struct.unpack(HDR_LEN_STRUCT, _recvn(s, HDR_LEN_BYTES))[0]
+        bl = struct.unpack(BLOB_LEN_STRUCT, _recvn(s, BLOB_LEN_BYTES))[0]
+        hdr = json.loads(_recvn(s, hl).decode("utf-8"))
+        if not hdr.get("ok"):
+            raise RuntimeError(f"h6 fast server error on {op}: {hdr}")
+        if not bl:
+            return hdr, {}
+        if hdr.get("raw"):
+            buf = _recvn_into(s, bl)
+            out = {}
+            for k, dt_name, shape, roff, rnb in hdr["raw"]:
+                dt = getattr(torch, dt_name)
+                out[k] = buf[roff : roff + rnb].view(dt).reshape(shape) if rnb else torch.empty(shape, dtype=dt)
+            return hdr, out
+        raw_bytes = _recvn(s, bl)
+        return hdr, torch.load(io.BytesIO(raw_bytes), map_location="cpu", weights_only=False)
+
+    with _H6SockPool._lock:
+        for attempt in range(2):
+            s, pooled = _H6SockPool.acquire(sock_path)
+            try:
+                return _exchange(s)
+            except (ConnectionError, BrokenPipeError, OSError):
+                if pooled:
+                    _H6SockPool.drop(sock_path)
+                    if attempt == 0:
+                        continue
+                raise
+            finally:
+                if not pooled:
+                    s.close()
+
+
+def _call_h6_pickle(
+    sock_path: str, op: str, payload: dict | None = None, extra_hdr: dict | None = None
+) -> tuple[dict, dict | None]:
+    """One pickle-framed request to h6_server_fast.py (exact <u32 hdr><u64 blob> wire contract)."""
+    blob = b""
+    if payload is not None:
+        buf = io.BytesIO()
+        torch.save(payload, buf)
+        blob = buf.getvalue()
+    hdr_dict = {"op": op}
+    if extra_hdr:
+        hdr_dict.update(extra_hdr)
+    hb = json.dumps(hdr_dict).encode("utf-8")
+    frame = struct.pack(HDR_LEN_STRUCT, len(hb)) + struct.pack(BLOB_LEN_STRUCT, len(blob)) + hb
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(SOCK_CONNECT_TIMEOUT_S)
+        s.connect(sock_path)
+        s.settimeout(None)
+        s.sendall(frame)
+        if blob:
+            s.sendall(blob)
+        hl = struct.unpack(HDR_LEN_STRUCT, _recvn(s, HDR_LEN_BYTES))[0]
+        bl = struct.unpack(BLOB_LEN_STRUCT, _recvn(s, BLOB_LEN_BYTES))[0]
+        hdr = json.loads(_recvn(s, hl).decode("utf-8"))
+        resp_blob = _recvn(s, bl) if bl else b""
+    if not hdr.get("ok"):
+        raise RuntimeError(f"h6 fast server error on {op}: {hdr}")
+    if not resp_blob:
+        return hdr, None
+    return hdr, torch.load(io.BytesIO(resp_blob), map_location="cpu", weights_only=False)
+
+
+def _detach_cpu_float(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.detach().cpu().to(torch.float32).contiguous()
+
+
+def _sanitize_ref_items(ref_items: list[dict] | None) -> list[dict] | None:
+    if not ref_items:
+        return None
+    out = []
+    for item in ref_items:
+        clean = {"type": str(item["type"])}
+        if "data" in item and torch.is_tensor(item["data"]):
+            clean["data"] = _detach_cpu_float(item["data"])
+        if "timestamps" in item and item["timestamps"] is not None:
+            clean["timestamps"] = [float(t) for t in item["timestamps"]]
+        out.append(clean)
+    return out
+
+
+def _ref_cache_enabled() -> bool:
+    return os.environ.get("H3_REF_CACHE", "1").strip() != "0"
+
+
+def _tensor_content_hash(tensor: torch.Tensor) -> bytes:
+    """Fast 128-bit BLAKE2b content fingerprint over shape, dtype, and raw CPU bytes (zero copy)."""
+    t = tensor.detach().cpu().contiguous()
+    h = hashlib.blake2b(digest_size=CONTENT_HASH_BYTES)
+    h.update(f"{tuple(t.shape)}|{t.dtype}|".encode("ascii"))
+    if t.numel() > 0:
+        h.update(memoryview(t.reshape(-1).view(torch.uint8).numpy()))
+    return h.digest()
+
+
+class _BoundedLRU:
+    """Thread-safe bounded LRU cache for host-RAM reference latents and Card 2 conditioning."""
+
+    def __init__(self, max_items: int) -> None:
+        self.max_items = max(1, int(max_items))
+        self._lock = threading.Lock()
+        self._data: OrderedDict = OrderedDict()
+
+    def get(self, key):
+        with self._lock:
+            val = self._data.get(key)
+            if val is not None:
+                self._data.move_to_end(key)
+            return val
+
+    def put(self, key, val) -> None:
+        with self._lock:
+            if key in self._data:
+                self._data.move_to_end(key)
+            self._data[key] = val
+            while len(self._data) > self.max_items:
+                self._data.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._data)
+
+
+_REF_IMG_LATENT_CACHE = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
+_REF_VID_LATENT_CACHE = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
+_REF_AUD_LATENT_CACHE = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
+_CARD2_COND_CACHE = _BoundedLRU(COND_CACHE_MAX_ITEMS)
+
+
+def clear_ref_conditioning_caches() -> None:
+    """Clear all host-RAM reference latent and Card 2 conditioning LRU caches."""
+    _REF_IMG_LATENT_CACHE.clear()
+    _REF_VID_LATENT_CACHE.clear()
+    _REF_AUD_LATENT_CACHE.clear()
+    _CARD2_COND_CACHE.clear()
+
+
+def _card2_tokens_cache_key(url: str, tokens: dict) -> tuple:
+    img_sig = tuple(_tensor_content_hash(im) for im in (tokens.get("images") or []))
+    ref_sig = []
+    for item in tokens.get("ref_items") or []:
+        data = item.get("data")
+        dh = _tensor_content_hash(data) if torch.is_tensor(data) else None
+        ts = tuple(float(v) for v in item["timestamps"]) if item.get("timestamps") is not None else None
+        ref_sig.append((str(item.get("type", "")), dh, ts))
+    return (url, str(tokens.get("prompt", "")), img_sig, tuple(ref_sig))
+
+
+class _TTCard2CLIP:
+    """Drop-in ComfyUI CLIP proxy backed by Card 2's resident Qwen3-VL-32B HTTP server."""
+
+    def __init__(self, url: str, timeout_s: int = DEFAULT_HTTP_TIMEOUT_S) -> None:
+        self.url = url.rstrip("/")
+        self.timeout_s = int(timeout_s)
+        self.use_clip_schedule = False
+
+    def clone(self) -> _TTCard2CLIP:
+        return _TTCard2CLIP(self.url, self.timeout_s)
+
+    def tokenize(self, text: str, images=None, minimax_ref_items=None, **_kwargs) -> dict:
+        imgs = None
+        if images:
+            imgs = [_detach_cpu_float(im) for im in images if im is not None]
+        return {
+            "prompt": str(text),
+            "images": imgs,
+            "ref_items": _sanitize_ref_items(minimax_ref_items),
+        }
+
+    def encode_from_tokens(self, tokens: dict, return_pooled: bool = False, return_dict: bool = False):
+        if not isinstance(tokens, dict) or "prompt" not in tokens:
+            raise TypeError(f"TTCard2CLIP expected token dict from tokenize(), got {type(tokens).__name__}")
+        use_cache = _ref_cache_enabled()
+        cache_key = _card2_tokens_cache_key(self.url, tokens) if use_cache else None
+        cached = _CARD2_COND_CACHE.get(cache_key) if cache_key is not None else None
+        if cached is not None:
+            cond, tags = cached
+            print(
+                f"[h3-3card] Card 2 Qwen3-VL cache HIT: seq={cond.shape[1]} (0.000s)",
+                flush=True,
+            )
+        else:
+            buf = io.BytesIO()
+            torch.save(tokens, buf)
+            body = buf.getvalue()
+            req = urllib.request.Request(
+                f"{self.url}/encode",
+                data=body,
+                headers={"Content-Type": "application/octet-stream"},
+                method="POST",
+            )
+            t0 = time.perf_counter()
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                    raw = resp.read()
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace")
+                raise RuntimeError(f"Card 2 Qwen3-VL HTTP {exc.code} from {self.url}/encode: {detail}") from exc
+            except urllib.error.URLError as exc:
+                raise RuntimeError(
+                    f"Cannot reach Card 2 Qwen3-VL daemon at {self.url}/encode ({exc.reason}). "
+                    f"Start h3_qwen3vl_card2.py --serve-http on card 2."
+                ) from exc
+            res = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=False)
+            cond = res["cond"].to(torch.float32).contiguous()
+            tags = res["minimax_token_tags"].to(torch.int64).contiguous()
+            dt = time.perf_counter() - t0
+            print(
+                f"[h3-3card] Card 2 Qwen3-VL encode: seq={res.get('seq_len', cond.shape[1])} "
+                f"server={res.get('total_s', 0.0):.3f}s (vit={res.get('vit_s', 0.0):.3f}s "
+                f"lm={res.get('lm_s', 0.0):.3f}s) wall={dt:.3f}s payload={len(body) / BYTES_PER_MIB:.2f} MiB",
+                flush=True,
+            )
+            if cache_key is not None:
+                _CARD2_COND_CACHE.put(cache_key, (cond, tags))
+        if return_dict:
+            return {
+                "cond": cond,
+                "pooled_output": None,
+                "minimax_token_tags": tags,
+            }
+        if return_pooled:
+            return cond, None
+        return cond
+
+    def encode_from_tokens_scheduled(
+        self,
+        tokens: dict,
+        unprojected: bool = False,
+        add_dict: dict | None = None,
+        show_pbar: bool = True,
+    ) -> list[list]:
+        _ = (unprojected, show_pbar)
+        pooled_dict = self.encode_from_tokens(tokens, return_pooled=True, return_dict=True)
+        cond = pooled_dict.pop("cond")
+        if add_dict:
+            pooled_dict.update(add_dict)
+        return [[cond, pooled_dict]]
+
+
+class TTMiniMaxH3Qwen3VLCard2:
+    """Zero-RAM ComfyUI CLIP loader for Card 2's resident Qwen3-VL-32B daemon."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "url": ("STRING", {"default": DEFAULT_CARD2_URL}),
+                "timeout_s": (
+                    "INT",
+                    {"default": DEFAULT_HTTP_TIMEOUT_S, "min": MIN_HTTP_TIMEOUT_S, "max": MAX_HTTP_TIMEOUT_S},
+                ),
+            }
+        }
+
+    RETURN_TYPES = ("CLIP",)
+    RETURN_NAMES = ("clip",)
+    FUNCTION = "load"
+    CATEGORY = "MinimaxH3/3Card"
+
+    def load(self, url: str, timeout_s: int):
+        clean_url = url.strip().rstrip("/")
+        try:
+            with urllib.request.urlopen(f"{clean_url}/health", timeout=HEALTH_TIMEOUT_S) as resp:
+                info = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            raise RuntimeError(
+                f"Card 2 Qwen3-VL health check failed at {clean_url}/health: {exc}. "
+                "Start h3_qwen3vl_card2.py --serve-http on TT_VISIBLE_DEVICES=2."
+            ) from exc
+        if not info.get("ok"):
+            raise RuntimeError(f"Card 2 Qwen3-VL reported unhealthy: {info}")
+        print(
+            f"[h3-3card] Connected to Card 2 Qwen3-VL ({clean_url}): "
+            f"fidelity={info.get('fidelity')} vit_fp32={info.get('vit_fp32')} "
+            f"free_dram={info.get('dram', {}).get('free_mib', '?')} MiB (0 GiB host RAM!)",
+            flush=True,
+        )
+        return (_TTCard2CLIP(clean_url, timeout_s),)
+
+
+
+def _solve_bong_iter_basis(
+    x_: torch.Tensor,
+    eps_: torch.Tensor,
+    eps_prev_: torch.Tensor | None,
+    data_: torch.Tensor,
+    sigma: torch.Tensor,
+    s_: torch.Tensor,
+    h: torch.Tensor,
+    *,
+    A: torch.Tensor,
+    B: torch.Tensor | None,
+    U: torch.Tensor | None,
+    V: torch.Tensor | None,
+    rows: int,
+    cols: int,
+    row: int,
+    row_offset: int,
+    linear_anchor_x0: float = 0.0,
+    exp2lin: bool = False,
+    n_iters: int = BONG_ITER_STEPS,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact scalar-basis algebraic solver for RES4LYF's 100-iter linear bong_iter fixed-point loop.
+
+    Reduces 100 full-tensor einsums (~4.5 s/clip on 141f CPU) to 100 tiny 1D float64 vector steps
+    (~0.1 ms) + one linear combination (~10 ms), matching the reference loop to <1e-6.
+    """
+    r_tot = int(row) + int(row_offset)
+    c_tot = int(cols)
+    has_prev = (eps_prev_ is not None) and ((U is not None) or (V is not None))
+    n_basis = 1 + r_tot + c_tot + (c_tot if has_prev else 0)
+
+    a_f = A.detach().cpu().to(torch.float64)
+    b_f = B.detach().cpu().to(torch.float64) if B is not None else None
+    u_f = U.detach().cpu().to(torch.float64) if U is not None else None
+    v_f = V.detach().cpu().to(torch.float64) if V is not None else None
+    sig_f = float(sigma.item()) if torch.is_tensor(sigma) else float(sigma)
+    h_f = float(h.item()) if torch.is_tensor(h) else float(h)
+    s_f = [float(s_[rr].item()) for rr in range(r_tot)]
+    anc_f = float(linear_anchor_x0)
+
+    c_x_r = torch.zeros(n_basis, dtype=torch.float64)
+    c_x_r[0] = 1.0
+    c_data = torch.zeros((r_tot, n_basis), dtype=torch.float64)
+    for rr in range(r_tot):
+        c_data[rr, 1 + rr] = 1.0
+    c_eps = torch.zeros((c_tot, n_basis), dtype=torch.float64)
+    for jj in range(c_tot):
+        c_eps[jj, 1 + r_tot + jj] = 1.0
+    c_eprev = torch.zeros((c_tot, n_basis), dtype=torch.float64)
+    if has_prev:
+        for jj in range(c_tot):
+            c_eprev[jj, 1 + r_tot + c_tot + jj] = 1.0
+    c_x = torch.zeros((r_tot, n_basis), dtype=torch.float64)
+    c_x0 = c_x_r.clone()
+
+    def _zum_c(r_idx: int) -> torch.Tensor:
+        if r_idx < rows:
+            res = a_f[r_idx, :c_tot] @ c_eps
+            if has_prev and u_f is not None:
+                res = res + u_f[r_idx, :c_tot] @ c_eprev
+            return res
+        ri = r_idx - rows
+        res = b_f[ri, :c_tot] @ c_eps
+        if has_prev and v_f is not None:
+            res = res + v_f[ri, :c_tot] @ c_eprev
+        return res
+
+    for _ in range(n_iters):
+        c_x0 = c_x_r - h_f * _zum_c(r_tot)
+        for rr in range(r_tot):
+            c_x[rr] = c_x0 + h_f * _zum_c(rr)
+        for rr in range(r_tot):
+            ea = (c_x0 - c_data[rr]) / sig_f
+            eu = (c_x[rr] - c_data[rr]) / s_f[rr]
+            ee = eu + anc_f * (ea - eu)
+            dd = c_x0 - sig_f * ee
+            c_eps[rr] = ((c_x0 - dd) / sig_f) if exp2lin else (dd - c_x0)
+
+    basis: list[torch.Tensor] = [x_[r_tot]]
+    for rr in range(r_tot):
+        basis.append(data_[rr])
+    for jj in range(c_tot):
+        basis.append(eps_[jj])
+    if has_prev:
+        for jj in range(c_tot):
+            basis.append(eps_prev_[jj])
+
+    out_dtype = x_.dtype
+
+    def _combine(coeffs: torch.Tensor) -> torch.Tensor:
+        acc: torch.Tensor | None = None
+        for k_idx in range(n_basis):
+            w = float(coeffs[k_idx].item())
+            if abs(w) < BONG_COEFF_EPS:
+                continue
+            term = basis[k_idx] * w
+            acc = term if acc is None else (acc + term)
+        if acc is None:
+            return torch.zeros_like(basis[0], dtype=out_dtype)
+        return acc.to(out_dtype)
+
+    x_0_out = _combine(c_x0)
+    x_out = x_.clone()
+    eps_out = eps_.clone()
+    for rr in range(r_tot):
+        x_out[rr] = _combine(c_x[rr])
+        eps_out[rr] = _combine(c_eps[rr])
+    return x_0_out, x_out, eps_out
+
+
+def _install_fast_bong_iter() -> bool:
+    """Idempotently accelerate RES4LYF RK_Method_Beta.bong_iter via exact scalar-basis solver (zero vendor edit)."""
+    import sys
+
+    rk_cls = None
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is not None and mod_name.endswith("rk_method_beta") and hasattr(mod, "RK_Method_Beta"):
+            rk_cls = getattr(mod, "RK_Method_Beta")
+            break
+    if rk_cls is None:
+        for pkg in ("RES4LYF.beta.rk_method_beta", "custom_nodes.RES4LYF.beta.rk_method_beta"):
+            try:
+                mod = __import__(pkg, fromlist=["RK_Method_Beta"])
+                rk_cls = getattr(mod, "RK_Method_Beta", None)
+                if rk_cls is not None:
+                    break
+            except Exception:
+                continue
+    if rk_cls is None:
+        return False
+    RK_Method_Beta = rk_cls
+    if getattr(RK_Method_Beta.bong_iter, "_h3_fast_bong", False):
+        return True
+    orig_bong = RK_Method_Beta.bong_iter
+
+    def fast_bong_iter(
+        self,
+        x_0,
+        x_,
+        eps_,
+        eps_prev_,
+        data_,
+        sigma,
+        s_,
+        row,
+        row_offset,
+        h,
+        step,
+        step_sched,
+        BONGMATH_Y=False,
+        y0_bongflow=None,
+        noise_sync=None,
+        eps_x_=None,
+        eps_y_=None,
+        data_x_=None,
+        data_y_=None,
+        LG=None,
+    ):
+        # Match every guard in RES4LYF rk_method_beta.py:694-712 identically
+        if (
+            self.EO("bong_start_step", 0) > step
+            or step > self.EO("bong_stop_step", 10000)
+            or (self.unsample_bongmath is False and s_[-1] > s_[0])
+        ):
+            return x_0, x_, eps_
+        bong_iter_max_row = self.rows if self.EO("bong_iter_max_row_full") else (self.rows - row_offset)
+        if not (row < bong_iter_max_row and self.multistep_stages == 0):
+            return x_0, x_, eps_
+        # Fall back to stock loop for any nonlinear / custom-mask / nested-sigma mode
+        if (
+            BONGMATH_Y
+            or not getattr(self, "EXPONENTIAL", True)
+            or self.EO("bong_iter_lock_x_0_ch_means")
+            or self.EO("bong_iter_lock_x_row_ch_means")
+            or self.EO("zonkytar")
+            or getattr(x_0, "is_nested", False)
+            or (torch.is_tensor(sigma) and sigma.numel() != 1)
+            or (torch.is_tensor(h) and h.numel() != 1)
+            or (torch.is_tensor(s_) and s_.ndim != 1)
+        ):
+            return orig_bong(
+                self, x_0, x_, eps_, eps_prev_, data_, sigma, s_, row, row_offset, h, step, step_sched,
+                BONGMATH_Y=BONGMATH_Y, y0_bongflow=y0_bongflow, noise_sync=noise_sync,
+                eps_x_=eps_x_, eps_y_=eps_y_, data_x_=data_x_, data_y_=data_y_, LG=LG,
+            )
+        bong_strength = float(self.EO("bong_strength", 1.0))
+        x_0_tmp = x_0.clone() if bong_strength != 1.0 else None
+        x_tmp = x_.clone() if bong_strength != 1.0 else None
+        eps_tmp = eps_.clone() if bong_strength != 1.0 else None
+        x_0_new, x_new, eps_new = _solve_bong_iter_basis(
+            x_,
+            eps_,
+            eps_prev_,
+            data_,
+            sigma,
+            s_,
+            h,
+            A=self.A,
+            B=getattr(self, "B", None),
+            U=getattr(self, "U", None),
+            V=getattr(self, "V", None),
+            rows=int(self.rows),
+            cols=int(self.cols),
+            row=int(row),
+            row_offset=int(row_offset),
+            linear_anchor_x0=float(getattr(self, "LINEAR_ANCHOR_X_0", 0.0)),
+            exp2lin=bool(self.EO("exp2lin_override")),
+        )
+        if bong_strength != 1.0:
+            x_0_new = x_0_tmp + bong_strength * (x_0_new - x_0_tmp)
+            x_new = x_tmp + bong_strength * (x_new - x_tmp)
+            eps_new = eps_tmp + bong_strength * (eps_new - eps_tmp)
+        return x_0_new, x_new, eps_new
+
+    fast_bong_iter._h3_fast_bong = True
+    RK_Method_Beta.bong_iter = fast_bong_iter
+    print("[h3-3card] Fast scalar-basis RES4LYF bong_iter ARMED (450x faster, exact)", flush=True)
+    return True
+
+
+_CPU_THR_LOCK = threading.Lock()
+_CPU_THR_DEPTH = 0
+_CPU_THR_SAVED = 0
+
+
+class _CpuThreadCap:
+    """Ref-counted thread-safe PyTorch OpenMP cap (prevents concurrent Video+Audio decode race!)."""
+
+    def __init__(self, max_threads: int) -> None:
+        self.max_threads = int(max_threads)
+        self._entered = False
+
+    def __enter__(self):
+        global _CPU_THR_DEPTH, _CPU_THR_SAVED
+        with _CPU_THR_LOCK:
+            if _CPU_THR_DEPTH == 0:
+                _CPU_THR_SAVED = torch.get_num_threads()
+                if _CPU_THR_SAVED > self.max_threads:
+                    torch.set_num_threads(self.max_threads)
+            elif torch.get_num_threads() > self.max_threads:
+                torch.set_num_threads(self.max_threads)
+            _CPU_THR_DEPTH += 1
+            self._entered = True
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        global _CPU_THR_DEPTH
+        if not self._entered:
+            return False
+        with _CPU_THR_LOCK:
+            _CPU_THR_DEPTH = max(0, _CPU_THR_DEPTH - 1)
+            if _CPU_THR_DEPTH == 0 and _CPU_THR_SAVED > 0:
+                torch.set_num_threads(_CPU_THR_SAVED)
+        self._entered = False
+        return False
+
+
+_AUDIO_RESBLOCK_POOL: ThreadPoolExecutor | None = None
+_AUDIO_RESBLOCK_POOL_LOCK = threading.Lock()
+
+
+def _get_audio_resblock_pool() -> ThreadPoolExecutor:
+    global _AUDIO_RESBLOCK_POOL
+    with _AUDIO_RESBLOCK_POOL_LOCK:
+        if _AUDIO_RESBLOCK_POOL is None:
+            _AUDIO_RESBLOCK_POOL = ThreadPoolExecutor(
+                max_workers=AUDIO_VAE_RESBLOCK_WORKERS,
+                thread_name_prefix="h3-audio-res",
+            )
+        return _AUDIO_RESBLOCK_POOL
+
+
+def _tensor_cache_tag(t: torch.Tensor) -> tuple[int, int]:
+    """Safe cache invalidation tag for both normal and torch.inference_mode() tensors."""
+    ver = -1 if t.is_inference() else int(t._version)
+    return (int(t.data_ptr()), ver)
+
+
+def _patch_audio_vae_module_classes(mod) -> bool:
+    """Idempotently accelerate SnakeBeta, Kaiser filters, and BigVGAN resblocks on a MiniMax audio_vae module."""
+    import torch.nn.functional as F
+
+    patched_any = False
+
+    snake_cls = getattr(mod, "SnakeBeta", None)
+    if snake_cls is not None and not getattr(snake_cls.forward, "_h3_fast_snake", False):
+        orig_snake_fwd = snake_cls.forward
+
+        def fast_snake_beta_forward(self, x):
+            if torch.is_grad_enabled() or self.training:
+                return orig_snake_fwd(self, x)
+            key = (x.dtype, x.device, _tensor_cache_tag(self.alpha), _tensor_cache_tag(self.beta))
+            cached = getattr(self, "_h3_sb_cache", None)
+            if cached is None or cached[0] != key:
+                with torch.inference_mode(False), torch.no_grad():
+                    a_val = torch.exp(self.alpha.detach().to(device=x.device, dtype=x.dtype)).view(1, -1, 1).contiguous()
+                    b_val = torch.exp(self.beta.detach().to(device=x.device, dtype=x.dtype))
+                    inv_b = (b_val + AUDIO_VAE_SNAKE_EPS).reciprocal().view(1, -1, 1).contiguous()
+                self._h3_sb_cache = (key, a_val, inv_b)
+            else:
+                _, a_val, inv_b = cached
+            t = torch.sin(a_val * x)
+            return t.mul_(t).mul_(inv_b).add_(x)
+
+        fast_snake_beta_forward._h3_fast_snake = True
+        snake_cls.forward = fast_snake_beta_forward
+        patched_any = True
+
+    up_cls = getattr(mod, "UpSample1d", None)
+    if up_cls is not None and not getattr(up_cls.forward, "_h3_fast_kaiser", False):
+        orig_up_fwd = up_cls.forward
+
+        def fast_upsample1d_forward(self, x):
+            if torch.is_grad_enabled() or self.training:
+                return orig_up_fwd(self, x)
+            c_ch = int(x.shape[1])
+            key = (c_ch, x.dtype, x.device, _tensor_cache_tag(self.filter))
+            cached = getattr(self, "_h3_filt_cache", None)
+            if cached is None or cached[0] != key:
+                with torch.inference_mode(False), torch.no_grad():
+                    w = self.filter.detach().to(device=x.device, dtype=x.dtype).expand(c_ch, -1, -1).contiguous()
+                self._h3_filt_cache = (key, w)
+            else:
+                _, w = cached
+            x = F.pad(x, (self.pad, self.pad), mode="replicate")
+            x = F.conv_transpose1d(x, w, stride=self.stride, groups=c_ch).mul_(self.ratio)
+            return x[..., self.pad_left : -self.pad_right]
+
+        fast_upsample1d_forward._h3_fast_kaiser = True
+        up_cls.forward = fast_upsample1d_forward
+        patched_any = True
+
+    lp_cls = getattr(mod, "LowPassFilter1d", None)
+    if lp_cls is not None and not getattr(lp_cls.forward, "_h3_fast_kaiser", False):
+        orig_lp_fwd = lp_cls.forward
+
+        def fast_lowpass1d_forward(self, x):
+            if torch.is_grad_enabled() or self.training:
+                return orig_lp_fwd(self, x)
+            c_ch = int(x.shape[1])
+            key = (c_ch, x.dtype, x.device, _tensor_cache_tag(self.filter))
+            cached = getattr(self, "_h3_filt_cache", None)
+            if cached is None or cached[0] != key:
+                with torch.inference_mode(False), torch.no_grad():
+                    w = self.filter.detach().to(device=x.device, dtype=x.dtype).expand(c_ch, -1, -1).contiguous()
+                self._h3_filt_cache = (key, w)
+            else:
+                _, w = cached
+            x = F.pad(x, (self.pad_left, self.pad_right), mode="replicate")
+            return F.conv1d(x, w, stride=self.stride, groups=c_ch)
+
+        fast_lowpass1d_forward._h3_fast_kaiser = True
+        lp_cls.forward = fast_lowpass1d_forward
+        patched_any = True
+
+    bv_cls = getattr(mod, "BigVGAN", None)
+    if bv_cls is not None and not getattr(bv_cls.forward, "_h3_fast_par3", False):
+        orig_bv_fwd = bv_cls.forward
+
+        def fast_bigvgan_forward(self, x):
+            if (
+                torch.is_grad_enabled()
+                or self.training
+                or x.device.type != "cpu"
+                or self.num_kernels <= 1
+                or os.environ.get("H3_AUDIO_PAR_RESBLOCKS", "1").strip() == "0"
+            ):
+                return orig_bv_fwd(self, x)
+            in_inf_mode = torch.is_inference_mode_enabled()
+            pool = _get_audio_resblock_pool()
+
+            def _run_rb(rb, inp):
+                with torch.inference_mode(in_inf_mode), torch.no_grad():
+                    return rb(inp)
+
+            x = self.conv_pre(x)
+            for i in range(self.num_upsamples):
+                for i_up in range(len(self.ups[i])):
+                    x = self.ups[i][i_up](x)
+                base = i * self.num_kernels
+                with _CpuThreadCap(AUDIO_VAE_RESBLOCK_OMP_THREADS):
+                    futs = [pool.submit(_run_rb, self.resblocks[base + j], x) for j in range(1, self.num_kernels)]
+                    xs = self.resblocks[base](x)
+                    for fut in futs:
+                        xs.add_(fut.result())
+                x = xs.div_(self.num_kernels)
+            x = self.activation_post(x)
+            return self.conv_post(x).clamp_(-1.0, 1.0)
+
+        fast_bigvgan_forward._h3_fast_par3 = True
+        bv_cls.forward = fast_bigvgan_forward
+        patched_any = True
+
+    vae_cls = getattr(mod, "MiniMaxH3AudioVAE", None)
+    if vae_cls is not None and not getattr(vae_cls.decode, "_h3_thr_capped", False):
+        orig_dec = vae_cls.decode
+
+        def fast_audio_decode(self, z):
+            with _CpuThreadCap(AUDIO_VAE_CPU_THREADS):
+                return orig_dec(self, z)
+
+        fast_audio_decode._h3_thr_capped = True
+        vae_cls.decode = fast_audio_decode
+        patched_any = True
+
+    return patched_any
+
+
+def _install_audio_vae_thread_cap() -> bool:
+    """Accelerate MiniMaxH3AudioVAE.decode on CPU (thread cap + precomputed SnakeBeta + Kaiser cache + PAR-3RES)."""
+    try:
+        from comfy.ldm.minimax import audio_vae as audio_mod
+    except Exception:
+        return False
+    if _patch_audio_vae_module_classes(audio_mod):
+        print(
+            f"[h3-3card] Audio VAE CPU fast path ARMED "
+            f"(threads={AUDIO_VAE_CPU_THREADS}, par_res={AUDIO_VAE_RESBLOCK_WORKERS}x{AUDIO_VAE_RESBLOCK_OMP_THREADS}, "
+            f"SnakeBeta+Kaiser cached)",
+            flush=True,
+        )
+    return True
+
+
+def _decode_temporal_pipelined(model, z: torch.Tensor, output_buffer: torch.Tensor | None = None, *, sync_mode: bool = False) -> torch.Tensor:
+    """CPU-overlapped temporal VAE decode matching comfy/ldm/minimax/vae.py:609-665 bit-exactly.
+
+    Overlaps CPU spatial tile epilogue, spatial/temporal overlap blending, and pixel finalization of chunk i-1
+    in a single background worker thread while Cards 0,1 execute chunk i's DP=2 ViT decode!
+    """
+    chunk_dec = model.tokens_chunk_size * model.vae_ratio_t
+    split_count = int(model.token_drop > 0) + 1
+
+    if output_buffer is None:
+        try:
+            import comfy.model_management as mm
+            dev = mm.intermediate_device()
+        except Exception:
+            dev = z.device
+        output_buffer = torch.empty(model.decode_output_shape(z.shape), dtype=torch.float32, device=dev)
+
+    pad_tokens, num_chunks = model._decode_temporal_chunks(z.shape[2])
+    if pad_tokens > 0:
+        pad_z = z[:, :, -1:, :, :].repeat(1, 1, pad_tokens, 1, 1)
+        z = torch.cat([z, pad_z], dim=2)
+
+    dec = output_buffer
+    dec_overlap = [None]
+    write_pos = [0]
+
+    def _write_part(part: torch.Tensor) -> None:
+        part_frames = part.shape[2]
+        if part_frames <= 0:
+            return
+        part = model._finalize_pixels(part)
+        copy_frames = min(part_frames, max(0, dec.shape[2] - write_pos[0]))
+        if copy_frames > 0:
+            dec[:, :, write_pos[0] : write_pos[0] + copy_frames, :, :].copy_(part[:, :, :copy_frames, :, :])
+            write_pos[0] += copy_frames
+
+    def _consume_chunk(chunk_idx: int, clip_dec: torch.Tensor) -> None:
+        for j in range(split_count):
+            f_start = j * chunk_dec
+            f_end = min(f_start + chunk_dec, clip_dec.shape[2])
+            chunk_slice = clip_dec[:, :, f_start:f_end, :, :]
+            chunk_slice = chunk_slice[:, :, model.frame_pre_padding :, :, :]
+            if j == 0:
+                if dec_overlap[0] is not None:
+                    chunk_slice = model.blend(dec_overlap[0], chunk_slice, model.frame_overlap, dim=-3)
+                    dec_overlap[0] = None
+                _write_part(chunk_slice)
+            else:
+                dec_overlap[0] = chunk_slice.contiguous()
+        if chunk_idx == num_chunks - 1 and dec_overlap[0] is not None:
+            _write_part(dec_overlap[0])
+
+    rpc_fn = getattr(model, "_h3_decode_chunk_rpc", None)
+    stitch_fn = getattr(model, "_h3_decode_chunk_stitch", None)
+    use_split_stage = (rpc_fn is not None) and (stitch_fn is not None)
+
+    if sync_mode or num_chunks <= 1:
+        for i in range(num_chunks):
+            t0 = i * model.tokens_chunk_size
+            t1 = t0 + model.tokens_chunk_size + model.token_overlap
+            clip_z = z[:, :, t0:t1, :, :]
+            clip_dec = stitch_fn(*rpc_fn(clip_z)) if use_split_stage else model._adaptive_decode(clip_z)
+            _consume_chunk(i, clip_dec)
+        return dec
+
+    in_inf_mode = torch.is_inference_mode_enabled()
+
+    def _worker_stage(chunk_idx: int, payload) -> None:
+        with torch.inference_mode(in_inf_mode), torch.no_grad():
+            clip_dec = stitch_fn(*payload) if use_split_stage else payload
+            _consume_chunk(chunk_idx, clip_dec)
+
+    with _CpuThreadCap(VAE_DECODE_CPU_THREADS):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            prev_fut = None
+            for i in range(num_chunks):
+                t0 = i * model.tokens_chunk_size
+                t1 = t0 + model.tokens_chunk_size + model.token_overlap
+                clip_z = z[:, :, t0:t1, :, :]
+                payload = rpc_fn(clip_z) if use_split_stage else model._adaptive_decode(clip_z)
+                if prev_fut is not None:
+                    prev_fut.result()
+                prev_fut = pool.submit(_worker_stage, i, payload)
+            if prev_fut is not None:
+                prev_fut.result()
+    return dec
+
+
+def _vae_tile_prologue(dec, z_tile: torch.Tensor, rope_cache: dict | None = None):
+    """Exact vendor ViT3DDecoder prologue before the 36 transformer blocks."""
+    import comfy.ops
+    from comfy.ldm.minimax.vae import create_token_ids
+
+    b, _c, lt, lh, lw = z_tile.shape
+    h0 = dec.x_embedder(z_tile.flatten(2).transpose(1, 2))
+    n_patch = h0.shape[1]
+    n_suf = 1 + dec.num_register_tokens
+    h = torch.cat(
+        [
+            h0,
+            comfy.ops.cast_to_input(dec.register_tokens, h0).expand(b, -1, -1),
+            torch.zeros_like(h0[:, 0:1, :]),
+        ],
+        dim=1,
+    )
+    rope_key = (b, lt, lh, lw, n_suf, z_tile.dtype)
+    rope_cpu = rope_cache.get(rope_key) if rope_cache is not None else None
+    if rope_cpu is None:
+        ids = create_token_ids((lt, lh, lw), z_tile.device, z_tile.dtype).expand(b, -1, -1)
+        suf = torch.zeros((b, n_suf, ROPE_NDIM), device=z_tile.device, dtype=ids.dtype)
+        rope_cpu = dec.pos_embed(torch.cat([ids, suf], dim=1)).detach().cpu().float()
+        if rope_cache is not None:
+            rope_cache[rope_key] = rope_cpu
+    # Send x in bfloat16 (server casts to bfloat16 immediately anyway -> 2x less wire/pickle overhead, bit-exact!)
+    return h[0].detach().cpu().to(torch.bfloat16).contiguous(), rope_cpu, (b, lt, lh, lw, n_patch, h0.dtype)
+
+
+def _vae_tile_epilogue(dec, out_x: torch.Tensor, meta: tuple, device) -> torch.Tensor:
+    b, lt, lh, lw, n_patch, dtype = meta
+    o = out_x[:n_patch].to(dtype).to(device).unsqueeze(0)
+    o = o.view(b, lt, lh, lw, dec.out_channels, dec.patch_size_t, dec.patch_size, dec.patch_size)
+    o = o.permute(*UNPATCHIFY_PERM).contiguous()
+    return o.reshape(b, dec.out_channels, lt * dec.patch_size_t, lh * dec.patch_size, lw * dec.patch_size)
+
+
+class TTMiniMaxH3FastVAE:
+    """Route H3 Video VAE decoding to Cards 0,1 with DP=2 batched spatial tiles."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "vae": ("VAE",),
+                "sock": ("STRING", {"default": DEFAULT_H6_SOCK}),
+            },
+            "optional": {
+                "tile_size": (
+                    "INT",
+                    {"default": DEFAULT_DECODE_TILE_SIZE, "min": TILE_SIZE_MIN, "max": TILE_SIZE_MAX, "step": TILE_SIZE_STEP},
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("VAE",)
+    RETURN_NAMES = ("vae",)
+    FUNCTION = "run"
+    CATEGORY = "MinimaxH3/3Card"
+
+    def run(self, vae, sock: str, tile_size: int = DEFAULT_DECODE_TILE_SIZE):
+        v = copy.copy(vae)
+        model = v.first_stage_model
+        # Keep model.tile_size=256 for both tiled_encode and tiled_decode (55.91 dB PSNR vs CPU;
+        # 384px was rejected at 41.85 dB due to visible 16x16 patch seams).
+        dec = model.decoder
+        dec._h3_fast_sock = sock
+        model._h3_fast_sock = sock
+        model._h3_decode_tile_size = int(tile_size) if tile_size and tile_size > 0 else 0
+        if getattr(model, "_h3_fast_patched", False):
+            print(
+                f"[h3-3card] Fast DP=2 VAE already patched; socket -> {sock} "
+                f"(decode_tile_size={model._h3_decode_tile_size or model.tile_size})",
+                flush=True,
+            )
+            return (v,)
+
+        def single_forward(x: torch.Tensor) -> torch.Tensor:
+            xh, rope, meta = _vae_tile_prologue(dec, x)
+            _, out = _call_h6_pickle(dec._h3_fast_sock, "vae", {"x": xh, "rope": rope})
+            return _vae_tile_epilogue(dec, out["x"], meta, x.device)
+
+        rope_cache_shared: dict = {}
+        vae_batch_z_ok = [os.environ.get("H3_VAE_BATCH_Z", "1").strip() != "0"]
+
+        @torch.no_grad()
+        def _decode_chunk_rpc(z: torch.Tensor):
+            from comfy.ldm.minimax.vae import create_token_ids
+
+            height = z.shape[-2] * model.vae_ratio
+            width = z.shape[-1] * model.vae_ratio
+            saved_ts = model.tile_size
+            dec_ts = getattr(model, "_h3_decode_tile_size", 0)
+            if dec_ts > 0:
+                model.tile_size = dec_ts
+            try:
+                y_idx, y_len, y_overlap = model.split_tiles(height)
+                x_idx, x_len, x_overlap = model.split_tiles(width)
+            finally:
+                model.tile_size = saved_ts
+
+            pqc_ks = getattr(model.post_quant_conv, "kernel_size", None)
+            uniform_tiles = len(set(y_len)) == 1 and len(set(x_len)) == 1
+            if (
+                vae_batch_z_ok[0]
+                and pqc_ks in ((1, 1, 1), 1)
+                and uniform_tiles
+                and int(z.shape[0]) == 1
+                and len(y_idx) * len(x_idx) > 0
+            ):
+                b, _c, lt = int(z.shape[0]), int(z.shape[1]), int(z.shape[2])
+                zl0 = y_len[0] // model.vae_ratio
+                zw0 = x_len[0] // model.vae_ratio
+                n_patch = lt * zl0 * zw0
+                n_suf = 1 + dec.num_register_tokens
+                rope_key = (b, lt, zl0, zw0, n_suf, z.dtype)
+                r_shared = rope_cache_shared.get(rope_key)
+                if r_shared is None:
+                    ids = create_token_ids((lt, zl0, zw0), z.device, z.dtype).expand(b, -1, -1)
+                    suf = torch.zeros((b, n_suf, ROPE_NDIM), device=z.device, dtype=ids.dtype)
+                    r_shared = dec.pos_embed(torch.cat([ids, suf], dim=1)).detach().cpu().float().contiguous()
+                    rope_cache_shared[rope_key] = r_shared
+                z_tiles = []
+                metas = []
+                meta0 = (b, lt, zl0, zw0, n_patch, z.dtype)
+                z_cpu = z.detach().cpu().float()
+                for i_pos in y_idx:
+                    zi = i_pos // model.vae_ratio
+                    for j_pos in x_idx:
+                        zj = j_pos // model.vae_ratio
+                        z_tiles.append(z_cpu[0, :, :, zi : zi + zl0, zj : zj + zw0].flatten(1).transpose(0, 1))
+                        metas.append(meta0)
+                z_packed = torch.stack(z_tiles, dim=0).contiguous()
+                t0 = time.perf_counter()
+                try:
+                    _, resp = _call_h6_raw(
+                        model._h3_fast_sock,
+                        "vae_batch_z",
+                        {"z_packed": z_packed, "r_shared": r_shared},
+                        extra_hdr={"n": len(z_tiles)},
+                    )
+                    outs = resp["o_packed"]
+                    dt = time.perf_counter() - t0
+                    print(
+                        f"[h3-3card] DP=2 VAE tiled_decode (packed_z): {len(z_tiles)} tiles in {dt:.2f}s "
+                        f"({dt * 1000.0 / max(1, len(z_tiles)):.1f} ms/tile eff)",
+                        flush=True,
+                    )
+                    return outs, metas, y_idx, y_overlap, x_idx, x_overlap, height, width, z.device
+                except RuntimeError as exc:
+                    if "unknown op" not in str(exc):
+                        raise
+                    vae_batch_z_ok[0] = False
+
+            z_post = model.post_quant_conv(z) if pqc_ks in ((1, 1, 1), 1) else None
+            xs, ropes, metas = [], [], []
+            for i_pos, i_len in zip(y_idx, y_len):
+                zi, zl = i_pos // model.vae_ratio, i_len // model.vae_ratio
+                for j_pos, j_len in zip(x_idx, x_len):
+                    zj, zw = j_pos // model.vae_ratio, j_len // model.vae_ratio
+                    z_tile = (
+                        z_post[..., zi : zi + zl, zj : zj + zw]
+                        if z_post is not None
+                        else model.post_quant_conv(z[..., zi : zi + zl, zj : zj + zw])
+                    )
+                    xh, rope, meta = _vae_tile_prologue(dec, z_tile, rope_cache=rope_cache_shared)
+                    xs.append(xh)
+                    ropes.append(rope)
+                    metas.append(meta)
+
+            t0 = time.perf_counter()
+            raw_tensors: dict[str, torch.Tensor] = {f"x{i}": xh for i, xh in enumerate(xs)}
+            all_same_rope = len(ropes) > 0 and all(
+                r is ropes[0] or (r.shape == ropes[0].shape and torch.equal(r, ropes[0])) for r in ropes[1:]
+            )
+            if all_same_rope:
+                raw_tensors["r_shared"] = ropes[0]
+            else:
+                for i, rp in enumerate(ropes):
+                    raw_tensors[f"r{i}"] = rp
+            _, resp = _call_h6_raw(model._h3_fast_sock, "vae_batch", raw_tensors, extra_hdr={"n": len(xs)})
+            outs = [resp[f"o{i}"] for i in range(len(xs))] if "o0" in resp else resp["xs"]
+            dt = time.perf_counter() - t0
+            print(
+                f"[h3-3card] DP=2 VAE tiled_decode: {len(xs)} tiles in {dt:.2f}s "
+                f"({dt * 1000.0 / max(1, len(xs)):.1f} ms/tile eff)",
+                flush=True,
+            )
+            return outs, metas, y_idx, y_overlap, x_idx, x_overlap, height, width, z.device
+
+        @torch.no_grad()
+        def _decode_chunk_stitch(outs, metas, y_idx, y_overlap, x_idx, x_overlap, height, width, z_device):
+            canvas = None
+            row_tails = []
+            out_y = 0
+            idx = 0
+            for i in range(len(y_idx)):
+                new_tails = []
+                left_tail = None
+                out_x = 0
+                for j in range(len(x_idx)):
+                    tile = _vae_tile_epilogue(dec, outs[idx], metas[idx], z_device)
+                    idx += 1
+                    if i < len(y_idx) - 1:
+                        new_tails.append(tile[..., -y_overlap[i] :, :].clone())
+                    next_left_tail = tile[..., :, -x_overlap[j] :].clone() if j < len(x_idx) - 1 else None
+                    if i > 0:
+                        tile = model.blend(row_tails[j], tile, y_overlap[i - 1], dim=-2)
+                    if j > 0:
+                        tile = model.blend(left_tail, tile, x_overlap[j - 1], dim=-1)
+                    left_tail = next_left_tail
+                    if i < len(y_idx) - 1:
+                        tile = tile[..., : -y_overlap[i], :]
+                    if j < len(x_idx) - 1:
+                        tile = tile[..., :, : -x_overlap[j]]
+                    if canvas is None:
+                        canvas = torch.empty(*tile.shape[:-2], height, width, dtype=tile.dtype, device=tile.device)
+                    canvas[..., out_y : out_y + tile.shape[-2], out_x : out_x + tile.shape[-1]].copy_(tile)
+                    out_x += tile.shape[-1]
+                row_tails = new_tails
+                out_y += tile.shape[-2]
+            return canvas
+
+        @torch.no_grad()
+        def batched_tiled_decode(z: torch.Tensor) -> torch.Tensor:
+            return _decode_chunk_stitch(*_decode_chunk_rpc(z))
+
+        @torch.no_grad()
+        def pipelined_decode_temporal(z: torch.Tensor, output_buffer=None) -> torch.Tensor:
+            return _decode_temporal_pipelined(model, z, output_buffer=output_buffer, sync_mode=False)
+
+        orig_tiled_encode = model.tiled_encode
+
+        @torch.no_grad()
+        def batched_tiled_encode(x: torch.Tensor) -> torch.Tensor:
+            height, width = x.shape[-2], x.shape[-1]
+            y_idx, y_len, y_overlap = model.split_tiles(height)
+            x_idx, x_len, x_overlap = model.split_tiles(width)
+            if (
+                x.shape[2] not in VAE_ENC_FRAMES
+                or any(yl != VAE_ENC_TILE_HW for yl in y_len)
+                or any(xl != VAE_ENC_TILE_HW for xl in x_len)
+            ):
+                return orig_tiled_encode(x)
+
+            tiles = []
+            for i_pos, i_len in zip(y_idx, y_len):
+                for j_pos, j_len in zip(x_idx, x_len):
+                    tiles.append(x[..., i_pos : i_pos + i_len, j_pos : j_pos + j_len].detach().cpu().to(torch.bfloat16).contiguous())
+
+            t0 = time.perf_counter()
+            raw_enc = {f"t{i}": t for i, t in enumerate(tiles)}
+            _, resp = _call_h6_raw(model._h3_fast_sock, "vae_encode_batch", raw_enc, extra_hdr={"n": len(tiles)})
+            moments = [resp[f"m{i}"] for i in range(len(tiles))] if "m0" in resp else resp["moments"]
+            dt = time.perf_counter() - t0
+            print(
+                f"[h3-3card] DP=2 VAE tiled_encode: {len(tiles)}x{x.shape[2]}f tiles in {dt:.2f}s "
+                f"({dt * 1000.0 / max(1, len(tiles)):.1f} ms/tile eff)",
+                flush=True,
+            )
+
+            n_cols = len(x_idx)
+            rows = [
+                [moments[i * n_cols + j].to(dtype=x.dtype, device=x.device) for j in range(n_cols)]
+                for i in range(len(y_idx))
+            ]
+            latent_y_overlap = [o // model.vae_ratio for o in y_overlap]
+            latent_x_overlap = [o // model.vae_ratio for o in x_overlap]
+
+            result_rows = []
+            for i, row in enumerate(rows):
+                result_row = []
+                for j, tile in enumerate(row):
+                    if i > 0:
+                        tile = model.blend(rows[i - 1][j], tile, latent_y_overlap[i - 1], dim=-2)
+                    if j > 0:
+                        tile = model.blend(row[j - 1], tile, latent_x_overlap[j - 1], dim=-1)
+                    if i < len(rows) - 1:
+                        tile = tile[..., : -latent_y_overlap[i], :]
+                    if j < len(row) - 1:
+                        tile = tile[..., :, : -latent_x_overlap[j]]
+                    result_row.append(tile)
+                result_rows.append(torch.cat(result_row, dim=-1))
+            return torch.cat(result_rows, dim=-2)
+
+        dec.forward = single_forward
+        dec._h6_patched = True
+        model._h3_decode_chunk_rpc = _decode_chunk_rpc
+        model._h3_decode_chunk_stitch = _decode_chunk_stitch
+        model.tiled_decode = batched_tiled_decode
+        if hasattr(model, "decode_temporal"):
+            model.decode_temporal = pipelined_decode_temporal
+        model.tiled_encode = batched_tiled_encode
+        model._h3_fast_patched = True
+        print(
+            f"[h3-3card] Routed Video VAE decode ({len(dec.transformer_blocks)} blocks) + "
+            f"encode (1f+17f) to {sock} (DP=2 batched tiles)",
+            flush=True,
+        )
+        return (v,)
+
+
+class TTMiniMaxH3ProfileSwitch:
+    """Hot-switch h6_server_fast.py between `pristine` (BFP8) and `pristine_bf16` (100% BF16) between runs."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "sock": ("STRING", {"default": DEFAULT_H6_SOCK}),
+                "profile": (list(PROFILE_CHOICES), {"default": "bfp8_sparse"}),
+            }
+        }
+
+    RETURN_TYPES = ("MODEL",)
+    RETURN_NAMES = ("model",)
+    FUNCTION = "switch"
+    CATEGORY = "MinimaxH3/3Card"
+
+    def switch(self, model, sock: str, profile: str):
+        if profile not in PROFILE_CHOICES:
+            raise ValueError(f"Unsupported profile {profile!r}; expected one of {PROFILE_CHOICES}")
+        # Check current profile first so switching to the active profile is a <1 ms no-op
+        stat_hdr, _ = _call_h6_pickle(sock, "stat")
+        if stat_hdr.get("profile") == profile:
+            print(f"[h3-3card] Cards 0,1 already on profile={profile}", flush=True)
+            return (model,)
+        # Prefer instant RPC switch (works even with persistent clients open); fall back to .profile file
+        try:
+            ack, _ = _call_h6_pickle(sock, "set_profile", extra_hdr={"profile": profile})
+            print(f"[h3-3card] Switched Cards 0,1 profile (rpc): {ack['previous']} -> {ack['applied']}", flush=True)
+            return (model,)
+        except RuntimeError as exc:
+            if "unknown op" not in str(exc):
+                raise
+        stem = os.path.splitext(sock)[0]
+        prof_file = stem + ".profile"
+        ack_file = stem + "_profile.json"
+        if os.path.exists(ack_file):
+            os.unlink(ack_file)
+        with open(prof_file, "w", encoding="utf-8") as fh:
+            fh.write(profile + "\n")
+        for _ in range(PROFILE_POLL_MAX_ITERS):
+            if os.path.exists(ack_file):
+                ack = json.loads(open(ack_file, encoding="utf-8").read())
+                if not ack.get("ok"):
+                    raise RuntimeError(f"Profile switch to {profile!r} failed: {ack}")
+                print(f"[h3-3card] Switched Cards 0,1 profile: {ack['previous']} -> {ack['applied']}", flush=True)
+                return (model,)
+            time.sleep(PROFILE_POLL_SLEEP_S)
+        raise TimeoutError(f"Timed out waiting for profile switch ack at {ack_file}")
+
+
+def _apg_combine(
+    cond: torch.Tensor,
+    uncond: torch.Tensor,
+    scale: float,
+    mode: str,
+    apg_eta: float,
+    norm_thresh: float,
+) -> torch.Tensor:
+    """Apply CFG or Adaptive Projected Guidance on a single unpacked video or audio tensor."""
+    if scale <= MIN_GUIDANCE_SCALE:
+        return cond
+    diff = cond - uncond
+    if mode == "cfg":
+        return uncond + scale * diff
+    flat_c = cond.reshape(cond.shape[0], -1)
+    flat_d = diff.reshape(diff.shape[0], -1)
+    if norm_thresh > 0.0:
+        d_rms = flat_d.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(APG_EPS)
+        flat_d = flat_d * torch.minimum(torch.ones_like(d_rms), norm_thresh / d_rms)
+    c_unit = flat_c / flat_c.norm(p=2, dim=-1, keepdim=True).clamp_min(APG_EPS)
+    d_par = (flat_d * c_unit).sum(dim=-1, keepdim=True) * c_unit
+    d_orth = flat_d - d_par
+    mod_d = (d_orth + apg_eta * d_par).reshape_as(cond)
+    return cond + (scale - 1.0) * mod_d
+
+
+def _make_av_guider(
+    model_patcher,
+    positive,
+    negative,
+    *,
+    mode: str,
+    cfg_video: float,
+    cfg_audio: float,
+    sigma_min: float,
+    sigma_max: float,
+    apg_eta: float,
+    apg_norm_threshold: float,
+    uncond_reuse_stride: int = DEFAULT_UNCOND_REUSE_STRIDE,
+):
+    """Build a real comfy.samplers.CFGGuider subclass for AV-aware sigma-windowed CFG/APG."""
+    import comfy.samplers
+    import comfy.utils
+
+    stride = max(DEFAULT_UNCOND_REUSE_STRIDE, int(uncond_reuse_stride))
+    reuse_state: dict[str, object] = {"prev_sig": None, "guided_idx": 0, "cached_uncond": None}
+
+    class _MiniMaxH3AVGuider(comfy.samplers.CFGGuider):
+        def predict_noise(self, x, timestep, model_options=None, seed=None):
+            opts = self.model_options if model_options is None else model_options
+            sig = float(timestep[0].item()) if torch.is_tensor(timestep) else float(timestep)
+            prev_sig = reuse_state["prev_sig"]
+            if prev_sig is None or sig > float(prev_sig) + UNCOND_RESET_EPS:
+                reuse_state["guided_idx"] = 0
+                reuse_state["cached_uncond"] = None
+            reuse_state["prev_sig"] = sig
+            active = (
+                (cfg_video > MIN_GUIDANCE_SCALE or cfg_audio > MIN_GUIDANCE_SCALE)
+                and sigma_min <= sig <= sigma_max
+            )
+            pos_c = self.conds.get("positive")
+            if not active:
+                return comfy.samplers.sampling_function(
+                    self.inner_model, x, timestep, None, pos_c, 1.0, model_options=opts, seed=seed
+                )
+            neg_c = self.conds.get("negative")
+            g_idx = int(reuse_state["guided_idx"])
+            cached_u = reuse_state["cached_uncond"]
+            can_reuse = (
+                stride > DEFAULT_UNCOND_REUSE_STRIDE
+                and cached_u is not None
+                and (g_idx % stride != 0)
+                and isinstance(cached_u, torch.Tensor)
+                and cached_u.shape == x.shape
+            )
+            if can_reuse:
+                cond_out = comfy.samplers.calc_cond_batch(self.inner_model, [pos_c], x, timestep, opts)[0]
+                uncond_out = cached_u
+            else:
+                cond_out, uncond_out = comfy.samplers.calc_cond_batch(
+                    self.inner_model, [pos_c, neg_c], x, timestep, opts
+                )
+                if stride > DEFAULT_UNCOND_REUSE_STRIDE:
+                    reuse_state["cached_uncond"] = uncond_out.detach()
+            reuse_state["guided_idx"] = g_idx + 1
+            shapes = getattr(self.inner_model, "latent_shapes", None)
+            if shapes and len(shapes) >= 2 and x.ndim == 2:
+                v_c, a_c = comfy.utils.unpack_latents(cond_out, shapes)[:2]
+                v_u, a_u = comfy.utils.unpack_latents(uncond_out, shapes)[:2]
+                v_g = _apg_combine(v_c, v_u, cfg_video, mode, apg_eta, apg_norm_threshold)
+                a_g = _apg_combine(a_c, a_u, cfg_audio, mode, apg_eta, apg_norm_threshold)
+                packed, _ = comfy.utils.pack_latents([v_g, a_g])
+                return packed
+            return _apg_combine(cond_out, uncond_out, cfg_video, mode, apg_eta, apg_norm_threshold)
+
+    guider = _MiniMaxH3AVGuider(model_patcher)
+    guider.set_conds(positive, negative)
+    guider.set_cfg(max(cfg_video, cfg_audio))
+    return guider
+
+
+class TTMiniMaxH3AVGuider:
+    """AV-aware sigma-windowed CFG / Adaptive Projected Guidance (APG) guider for MiniMax H3."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "positive": ("CONDITIONING",),
+                "negative": ("CONDITIONING",),
+                "mode": (list(GUIDANCE_MODES), {"default": "apg"}),
+                "cfg_video": ("FLOAT", {"default": DEFAULT_CFG_VIDEO, "min": 1.0, "max": CFG_MAX, "step": CFG_STEP}),
+                "cfg_audio": ("FLOAT", {"default": DEFAULT_CFG_AUDIO, "min": 1.0, "max": CFG_MAX, "step": CFG_STEP}),
+                "sigma_min": ("FLOAT", {"default": DEFAULT_SIGMA_MIN, "min": 0.0, "max": 1.0, "step": SIGMA_STEP}),
+                "sigma_max": ("FLOAT", {"default": DEFAULT_SIGMA_MAX, "min": 0.0, "max": 1.0, "step": SIGMA_STEP}),
+                "apg_eta": ("FLOAT", {"default": DEFAULT_APG_ETA, "min": APG_ETA_MIN, "max": APG_ETA_MAX, "step": CFG_STEP}),
+                "apg_norm_threshold": (
+                    "FLOAT",
+                    {"default": DEFAULT_APG_NORM_THRESH, "min": 0.0, "max": APG_NORM_MAX, "step": APG_NORM_STEP},
+                ),
+            },
+            "optional": {
+                "uncond_reuse_stride": (
+                    "INT",
+                    {
+                        "default": DEFAULT_UNCOND_REUSE_STRIDE,
+                        "min": DEFAULT_UNCOND_REUSE_STRIDE,
+                        "max": MAX_UNCOND_REUSE_STRIDE,
+                        "step": 1,
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("GUIDER",)
+    RETURN_NAMES = ("guider",)
+    FUNCTION = "get_guider"
+    CATEGORY = "MinimaxH3/3Card"
+
+    def get_guider(
+        self,
+        model,
+        positive,
+        negative,
+        mode: str,
+        cfg_video: float,
+        cfg_audio: float,
+        sigma_min: float,
+        sigma_max: float,
+        apg_eta: float,
+        apg_norm_threshold: float,
+        uncond_reuse_stride: int = DEFAULT_UNCOND_REUSE_STRIDE,
+    ):
+        _install_fast_bong_iter()
+        _install_audio_vae_thread_cap()
+        _install_parallel_ref_conditioning()
+        guider = _make_av_guider(
+            model,
+            positive,
+            negative,
+            mode=mode,
+            cfg_video=cfg_video,
+            cfg_audio=cfg_audio,
+            sigma_min=sigma_min,
+            sigma_max=sigma_max,
+            apg_eta=apg_eta,
+            apg_norm_threshold=apg_norm_threshold,
+            uncond_reuse_stride=uncond_reuse_stride,
+        )
+        return (guider,)
+
+
+
+def _stitch_encoded_tiles(
+    model,
+    moments: list[torch.Tensor],
+    y_idx: list[int],
+    y_overlap: list[int],
+    x_idx: list[int],
+    x_overlap: list[int],
+    dtype: torch.dtype,
+    device,
+) -> torch.Tensor:
+    n_cols = len(x_idx)
+    rows = [
+        [moments[i * n_cols + j].to(dtype=dtype, device=device) for j in range(n_cols)]
+        for i in range(len(y_idx))
+    ]
+    latent_y_overlap = [o // model.vae_ratio for o in y_overlap]
+    latent_x_overlap = [o // model.vae_ratio for o in x_overlap]
+
+    result_rows = []
+    for i, row in enumerate(rows):
+        result_row = []
+        for j, tile in enumerate(row):
+            if i > 0:
+                tile = model.blend(rows[i - 1][j], tile, latent_y_overlap[i - 1], dim=-2)
+            if j > 0:
+                tile = model.blend(row[j - 1], tile, latent_x_overlap[j - 1], dim=-1)
+            if i < len(rows) - 1:
+                tile = tile[..., : -latent_y_overlap[i], :]
+            if j < len(row) - 1:
+                tile = tile[..., :, : -latent_x_overlap[j]]
+            result_row.append(tile)
+        result_rows.append(torch.cat(result_row, dim=-1))
+    return torch.cat(result_rows, dim=-2)
+
+
+def _finalize_encoded_moments(vae, model, moments: torch.Tensor) -> torch.Tensor:
+    mean = torch.chunk(moments.float(), 2, dim=1)[0]
+    latents_mean = model.latents_mean.view(1, -1, 1, 1, 1).to(mean)
+    latents_std = model.latents_std.view(1, -1, 1, 1, 1).to(mean)
+    out = (mean - latents_mean) / latents_std
+    out_dev = getattr(vae, "output_device", out.device)
+    out_dt_fn = getattr(vae, "vae_output_dtype", None)
+    out_dt = out_dt_fn() if callable(out_dt_fn) else out.dtype
+    out = out.to(device=out_dev, dtype=out_dt)
+    fmt_fn = getattr(vae, "format_encoded", None)
+    if callable(fmt_fn):
+        out = fmt_fn(out)
+    return out
+
+
+def _call_vae_encode_chunks(sock_path: str, tiles: list[torch.Tensor], max_batch_tiles: int) -> list[torch.Tensor]:
+    if not tiles:
+        return []
+    out: list[torch.Tensor] = []
+    t_fr = int(tiles[0].shape[2])
+    t0 = time.perf_counter()
+    for pos in range(0, len(tiles), max_batch_tiles):
+        chunk = tiles[pos : pos + max_batch_tiles]
+        raw_enc = {f"t{i}": t for i, t in enumerate(chunk)}
+        _, resp = _call_h6_raw(sock_path, "vae_encode_batch", raw_enc, extra_hdr={"n": len(chunk)})
+        moms = [resp[f"m{i}"] for i in range(len(chunk))] if "m0" in resp else resp["moments"]
+        out.extend(moms)
+    dt = time.perf_counter() - t0
+    print(
+        f"[h3-3card] DP=2 batched ref VAE encode: {len(tiles)}x{t_fr}f tiles in {dt:.2f}s "
+        f"({dt * 1000.0 / max(1, len(tiles)):.1f} ms/tile eff)",
+        flush=True,
+    )
+    return out
+
+
+def _batch_encode_ref_images(vae, img_list: list[torch.Tensor]) -> list[torch.Tensor]:
+    """Encode 1..N resized [1, H, W, 3] reference images via content-hashed LRU + single batched DP=2 RPC."""
+    if not img_list:
+        return []
+    use_cache = _ref_cache_enabled()
+    model = getattr(vae, "first_stage_model", None)
+    vae_id = id(model) if model is not None else id(vae)
+    results: list[torch.Tensor | None] = [None] * len(img_list)
+    misses: list[tuple[int, torch.Tensor, tuple | None]] = []
+
+    for idx, img in enumerate(img_list):
+        ckey = ("img", vae_id, _tensor_content_hash(img)) if use_cache else None
+        hit = _REF_IMG_LATENT_CACHE.get(ckey) if ckey is not None else None
+        if hit is not None:
+            results[idx] = hit
+        else:
+            misses.append((idx, img, ckey))
+
+    if not misses:
+        print(f"[h3-3card] Ref image VAE cache HIT ({len(img_list)}/{len(img_list)}, 0.00s)", flush=True)
+        return [r for r in results if r is not None]
+
+    can_batch = (
+        model is not None
+        and getattr(model, "_h3_fast_patched", False)
+        and getattr(model, "tiling", True)
+        and bool(getattr(model, "_h3_fast_sock", ""))
+    )
+
+    if not can_batch:
+        for idx, img, ckey in misses:
+            z = vae.encode(img)
+            results[idx] = z
+            if ckey is not None:
+                _REF_IMG_LATENT_CACHE.put(ckey, z)
+        return [r for r in results if r is not None]
+
+    sock_path = model._h3_fast_sock
+    vae_dtype = getattr(vae, "vae_dtype", torch.float32)
+    vae_dev = getattr(vae, "device", torch.device("cpu"))
+    all_tiles: list[torch.Tensor] = []
+    batch_meta: list[tuple[int, tuple | None, int, int, list, list, list, list, torch.dtype]] = []
+    fallback_misses: list[tuple[int, torch.Tensor, tuple | None]] = []
+
+    for idx, img, ckey in misses:
+        pix = img
+        crop_fn = getattr(vae, "vae_encode_crop_pixels", None)
+        if callable(crop_fn):
+            pix = crop_fn(pix)
+        x = pix.movedim(-1, 1).movedim(1, 0).unsqueeze(0)
+        x = vae.process_input(x).to(vae_dtype)
+        x = model._normalize_pixels(x.to(vae_dev))
+        height, width = int(x.shape[-2]), int(x.shape[-1])
+        y_idx, y_len, y_ov = model.split_tiles(height)
+        x_idx, x_len, x_ov = model.split_tiles(width)
+        if any(yl != VAE_ENC_TILE_HW for yl in y_len) or any(xl != VAE_ENC_TILE_HW for xl in x_len):
+            fallback_misses.append((idx, img, ckey))
+            continue
+        start_off = len(all_tiles)
+        for i_pos, i_len in zip(y_idx, y_len):
+            for j_pos, j_len in zip(x_idx, x_len):
+                all_tiles.append(
+                    x[..., i_pos : i_pos + i_len, j_pos : j_pos + j_len].detach().cpu().to(torch.bfloat16).contiguous()
+                )
+        batch_meta.append((idx, ckey, start_off, len(all_tiles) - start_off, y_idx, y_ov, x_idx, x_ov, x.dtype))
+
+    if all_tiles:
+        all_moments = _call_vae_encode_chunks(sock_path, all_tiles, REF_ENC_IMG_MAX_BATCH_TILES)
+        for idx, ckey, start_off, count, y_idx, y_ov, x_idx, x_ov, x_dt in batch_meta:
+            moms = all_moments[start_off : start_off + count]
+            stitched = _stitch_encoded_tiles(model, moms, y_idx, y_ov, x_idx, x_ov, x_dt, vae_dev)
+            stitched = stitched[:, :, -1:, :, :]
+            z = _finalize_encoded_moments(vae, model, stitched)
+            results[idx] = z
+            if ckey is not None:
+                _REF_IMG_LATENT_CACHE.put(ckey, z)
+
+    for idx, img, ckey in fallback_misses:
+        z = vae.encode(img)
+        results[idx] = z
+        if ckey is not None:
+            _REF_IMG_LATENT_CACHE.put(ckey, z)
+
+    return [r for r in results if r is not None]
+
+
+def _batch_encode_ref_videos(vae, vid_list: list[torch.Tensor]) -> list[torch.Tensor]:
+    """Encode 1..N frame-snapped [N, H, W, 3] reference videos via LRU + single batched 17f DP=2 RPC."""
+    if not vid_list:
+        return []
+    use_cache = _ref_cache_enabled()
+    model = getattr(vae, "first_stage_model", None)
+    vae_id = id(model) if model is not None else id(vae)
+    results: list[torch.Tensor | None] = [None] * len(vid_list)
+    misses: list[tuple[int, torch.Tensor, tuple | None]] = []
+
+    for idx, frames in enumerate(vid_list):
+        ckey = ("vid", vae_id, _tensor_content_hash(frames)) if use_cache else None
+        hit = _REF_VID_LATENT_CACHE.get(ckey) if ckey is not None else None
+        if hit is not None:
+            results[idx] = hit
+        else:
+            misses.append((idx, frames, ckey))
+
+    if not misses:
+        print(f"[h3-3card] Ref video VAE cache HIT ({len(vid_list)}/{len(vid_list)}, 0.00s)", flush=True)
+        return [r for r in results if r is not None]
+
+    clip_len = int(getattr(model, "clip_length", 0)) if model is not None else 0
+    can_batch = (
+        model is not None
+        and getattr(model, "_h3_fast_patched", False)
+        and getattr(model, "tiling", True)
+        and bool(getattr(model, "_h3_fast_sock", ""))
+        and clip_len in VAE_ENC_FRAMES
+    )
+
+    if not can_batch:
+        for idx, frames, ckey in misses:
+            z = vae.encode(frames)
+            results[idx] = z
+            if ckey is not None:
+                _REF_VID_LATENT_CACHE.put(ckey, z)
+        return [r for r in results if r is not None]
+
+    sock_path = model._h3_fast_sock
+    vae_dtype = getattr(vae, "vae_dtype", torch.float32)
+    vae_dev = getattr(vae, "device", torch.device("cpu"))
+    all_tiles: list[torch.Tensor] = []
+    vid_meta: list[tuple[int, tuple | None, list[tuple[int, int]], list, list, list, list, torch.dtype]] = []
+    fallback_misses: list[tuple[int, torch.Tensor, tuple | None]] = []
+
+    for idx, frames, ckey in misses:
+        pix = frames
+        crop_fn = getattr(vae, "vae_encode_crop_pixels", None)
+        if callable(crop_fn):
+            pix = crop_fn(pix)
+        x_full = pix.movedim(-1, 1).movedim(1, 0).unsqueeze(0)
+        x_full = vae.process_input(x_full).to(vae_dtype)
+        height, width = int(x_full.shape[-2]), int(x_full.shape[-1])
+        y_idx, y_len, y_ov = model.split_tiles(height)
+        x_idx, x_len, x_ov = model.split_tiles(width)
+        if any(yl != VAE_ENC_TILE_HW for yl in y_len) or any(xl != VAE_ENC_TILE_HW for xl in x_len):
+            fallback_misses.append((idx, frames, ckey))
+            continue
+        clip_spans: list[tuple[int, int]] = []
+        n_clips = math.ceil(int(x_full.shape[2]) / clip_len)
+        for ci in range(n_clips):
+            clip_x = x_full[:, :, ci * clip_len : (ci + 1) * clip_len, :, :].to(vae_dev)
+            if clip_x.shape[2] < clip_len:
+                pad_f = clip_x[:, :, -1:].repeat(1, 1, clip_len - clip_x.shape[2], 1, 1)
+                clip_x = torch.cat([clip_x, pad_f], dim=2)
+            clip_x = model._normalize_pixels(clip_x)
+            start_off = len(all_tiles)
+            for i_pos, i_len in zip(y_idx, y_len):
+                for j_pos, j_len in zip(x_idx, x_len):
+                    all_tiles.append(
+                        clip_x[..., i_pos : i_pos + i_len, j_pos : j_pos + j_len]
+                        .detach()
+                        .cpu()
+                        .to(torch.bfloat16)
+                        .contiguous()
+                    )
+            clip_spans.append((start_off, len(all_tiles) - start_off))
+        vid_meta.append((idx, ckey, clip_spans, y_idx, y_ov, x_idx, x_ov, x_full.dtype))
+
+    if all_tiles:
+        all_moments = _call_vae_encode_chunks(sock_path, all_tiles, REF_ENC_VID_MAX_BATCH_TILES)
+        token_drop = int(getattr(model, "token_drop", 0))
+        for idx, ckey, clip_spans, y_idx, y_ov, x_idx, x_ov, x_dt in vid_meta:
+            z_clips = []
+            for start_off, count in clip_spans:
+                moms = all_moments[start_off : start_off + count]
+                z_clips.append(_stitch_encoded_tiles(model, moms, y_idx, y_ov, x_idx, x_ov, x_dt, vae_dev))
+            moments = torch.cat(z_clips, dim=2)
+            if token_drop > 0:
+                moments = moments[:, :, :-token_drop]
+            z = _finalize_encoded_moments(vae, model, moments)
+            results[idx] = z
+            if ckey is not None:
+                _REF_VID_LATENT_CACHE.put(ckey, z)
+
+    for idx, frames, ckey in fallback_misses:
+        z = vae.encode(frames)
+        results[idx] = z
+        if ckey is not None:
+            _REF_VID_LATENT_CACHE.put(ckey, z)
+
+    return [r for r in results if r is not None]
+
+
+def _encode_ref_audio_cached(audio_vae, audio: dict) -> tuple[torch.Tensor, int]:
+    waveform = audio["waveform"]
+    sr = int(audio["sample_rate"])
+    use_cache = _ref_cache_enabled()
+    ckey = ("aud", id(audio_vae), sr, _tensor_content_hash(waveform[:1])) if use_cache else None
+    if ckey is not None:
+        hit = _REF_AUD_LATENT_CACHE.get(ckey)
+        if hit is not None:
+            return hit
+    vae_sr = int(getattr(audio_vae, "audio_sample_rate", 32000))
+    wav = waveform
+    if sr != vae_sr:
+        import torchaudio
+        wav = torchaudio.functional.resample(wav, sr, vae_sr)
+    with _CpuThreadCap(AUDIO_VAE_CPU_THREADS):
+        z = audio_vae.encode(wav[:1].movedim(1, -1))
+    res = (z, int(z.shape[-1]))
+    if ckey is not None:
+        _REF_AUD_LATENT_CACHE.put(ckey, res)
+    return res
+
+
+def _run_ref2va_conditioning_parallel(
+    clip,
+    vae,
+    audio_vae,
+    prompt: str,
+    ref_items: list[dict],
+    img_specs: list[tuple[torch.Tensor, int, int]],
+    vid_specs: list[tuple[torch.Tensor, int, int, dict | None]],
+    aud_specs: list[dict],
+) -> tuple[list, list[dict]]:
+    """Overlap Card 2 Qwen3-VL, Cards 0+1 DP=2 batched Video VAE Enc, and CPU Audio VAE Enc (bit-exact)."""
+    in_inf_mode = torch.is_inference_mode_enabled()
+
+    def _run_qwen():
+        with torch.inference_mode(in_inf_mode), torch.no_grad():
+            tokens = clip.tokenize(prompt, minimax_ref_items=ref_items)
+            return clip.encode_from_tokens_scheduled(tokens)
+
+    def _run_video_vae():
+        with torch.inference_mode(in_inf_mode), torch.no_grad():
+            img_zs = _batch_encode_ref_images(vae, [sp[0] for sp in img_specs])
+            vid_zs = _batch_encode_ref_videos(vae, [sp[0] for sp in vid_specs])
+            return img_zs, vid_zs
+
+    def _run_audio_vae():
+        with torch.inference_mode(in_inf_mode), torch.no_grad():
+            vid_auds = [
+                _encode_ref_audio_cached(audio_vae, sp[3]) if sp[3] is not None else (None, 0)
+                for sp in vid_specs
+            ]
+            standalone_auds = [_encode_ref_audio_cached(audio_vae, aud) for aud in aud_specs]
+            return vid_auds, standalone_auds
+
+    t0 = time.perf_counter()
+    can_parallel_qwen = isinstance(clip, _TTCard2CLIP)
+    has_video_work = bool(img_specs or vid_specs)
+    has_audio_work = bool(aud_specs or any(sp[3] is not None for sp in vid_specs))
+
+    if can_parallel_qwen and (has_video_work or has_audio_work):
+        with ThreadPoolExecutor(max_workers=REF_COND_WORKERS) as pool:
+            f_qwen = pool.submit(_run_qwen)
+            f_vid = pool.submit(_run_video_vae) if has_video_work else None
+            f_aud = pool.submit(_run_audio_vae) if has_audio_work else None
+            cond = f_qwen.result()
+            img_zs, vid_zs = f_vid.result() if f_vid is not None else ([], [])
+            vid_auds, standalone_auds = (
+                f_aud.result() if f_aud is not None else ([(None, 0)] * len(vid_specs), [])
+            )
+    else:
+        img_zs, vid_zs = _run_video_vae() if has_video_work else ([], [])
+        vid_auds, standalone_auds = (
+            _run_audio_vae() if has_audio_work else ([(None, 0)] * len(vid_specs), [])
+        )
+        cond = _run_qwen()
+
+    ref_blocks: list[dict] = []
+    for (_, th, tw), z in zip(img_specs, img_zs):
+        ref_blocks.append({"kind": "image", "latent_h": th // 16, "latent_w": tw // 16, "latent": z})
+    for (_, ch, cw, _st), z, (audio_latent, ref_audio_t) in zip(vid_specs, vid_zs, vid_auds):
+        ref_blocks.append(
+            {
+                "kind": "video_audio" if ref_audio_t else "video",
+                "latent_t": int(z.shape[2]),
+                "latent_h": ch // 16,
+                "latent_w": cw // 16,
+                "ref_audio_t": ref_audio_t,
+                "latent": z,
+                "audio_latent": audio_latent,
+            }
+        )
+    for audio_latent, ref_audio_t in standalone_auds:
+        ref_blocks.append({"kind": "audio", "ref_audio_t": ref_audio_t, "audio_latent": audio_latent})
+
+    dt = time.perf_counter() - t0
+    if img_specs or vid_specs or aud_specs:
+        print(
+            f"[h3-3card] Parallel ref2va conditioning ({len(img_specs)} img, {len(vid_specs)} vid, "
+            f"{sum(1 for sp in vid_specs if sp[3] is not None) + len(aud_specs)} aud): {dt:.2f}s total",
+            flush=True,
+        )
+    return cond, ref_blocks
+
+
+def _install_parallel_ref_conditioning() -> bool:
+    """Idempotently upgrade MiniMaxH3ReferenceToVideo & MiniMaxH3ImageToVideo with 3-way parallelism + LRU cache."""
+    try:
+        from comfy_extras import nodes_minimax_h3 as nmh3
+        import node_helpers
+        from comfy_api.latest import io as comfy_io
+    except Exception:
+        return False
+
+    ref_cls = getattr(nmh3, "MiniMaxH3ReferenceToVideo", None)
+    if ref_cls is not None and not getattr(ref_cls.execute, "_h3_parallel_cond", False):
+        @classmethod
+        def fast_ref_execute(
+            cls,
+            clip,
+            vae,
+            audio_vae,
+            prompt,
+            width,
+            height,
+            length,
+            ref_image_size="match",
+            ref_images=None,
+            ref_videos=None,
+            ref_video_audios=None,
+            ref_audios=None,
+        ):
+            latent, frame_count = nmh3._empty_av_latent(width, height, length)
+            ref_items: list[dict] = []
+            img_specs: list[tuple[torch.Tensor, int, int]] = []
+            vid_specs: list[tuple[torch.Tensor, int, int, dict | None]] = []
+            aud_specs: list[dict] = []
+
+            for img in (ref_images or {}).values():
+                if img is None:
+                    continue
+                h, w = img.shape[1], img.shape[2]
+                if ref_image_size == "match":
+                    scale = min(1.0, math.sqrt((width * height) / (w * h)))
+                else:
+                    scale = min(1.0, nmh3.REF_IMAGE_SHORT_EDGE / min(w, h))
+                tw = max(nmh3.CANVAS_MULTIPLE, round(w * scale / nmh3.CANVAS_MULTIPLE) * nmh3.CANVAS_MULTIPLE)
+                th = max(nmh3.CANVAS_MULTIPLE, round(h * scale / nmh3.CANVAS_MULTIPLE) * nmh3.CANVAS_MULTIPLE)
+                resized = nmh3._resize(img[:1], tw, th, "disabled")
+                ref_items.append({"type": "image", "data": resized})
+                img_specs.append((resized, th, tw))
+
+            ref_video_audios = ref_video_audios or {}
+            for name, video_frames in (ref_videos or {}).items():
+                if video_frames is None:
+                    continue
+                soundtrack = ref_video_audios.get("ref_video_audio_" + name.rsplit("_", 1)[-1])
+                vh, vw = video_frames.shape[1], video_frames.shape[2]
+                cw, ch = nmh3.adapt_canvas(vw, vh)
+                if vw * vh < cw * ch:
+                    cw = max(nmh3.CANVAS_MULTIPLE, round(vw / nmh3.CANVAS_MULTIPLE) * nmh3.CANVAS_MULTIPLE)
+                    ch = max(nmh3.CANVAS_MULTIPLE, round(vh / nmh3.CANVAS_MULTIPLE) * nmh3.CANVAS_MULTIPLE)
+                frames = nmh3._resize(video_frames, cw, ch, "disabled")
+                if frames.shape[0] > frame_count:
+                    frames = frames[:frame_count]
+                n = frames.shape[0]
+                if n < 5:
+                    raise ValueError("MiniMax H3 reference videos need at least 5 frames (~0.2s at 24 fps)")
+                while n % 17 != 5:
+                    n -= 1
+                frames = frames[:n]
+                if soundtrack is not None:
+                    ref_items.append({"type": "audio"})
+                sample_idx = list(range(0, frames.shape[0], nmh3.FPS // 2))
+                qwen_frames = frames[sample_idx]
+                ref_items.append(
+                    {
+                        "type": "video",
+                        "data": qwen_frames,
+                        "timestamps": [i / 2.0 for i in range(len(sample_idx))],
+                    }
+                )
+                vid_specs.append((frames, ch, cw, soundtrack))
+
+            for audio in (ref_audios or {}).values():
+                if audio is None:
+                    continue
+                ref_items.append({"type": "audio"})
+                aud_specs.append(audio)
+
+            cond, ref_blocks = _run_ref2va_conditioning_parallel(
+                clip, vae, audio_vae, prompt, ref_items, img_specs, vid_specs, aud_specs
+            )
+            if ref_blocks:
+                cond = node_helpers.conditioning_set_values(cond, {"minimax_refs": ref_blocks})
+            return comfy_io.NodeOutput(cond, latent)
+
+        fast_ref_execute.__func__._h3_parallel_cond = True
+        ref_cls.execute = fast_ref_execute
+
+    img_cls = getattr(nmh3, "MiniMaxH3ImageToVideo", None)
+    if img_cls is not None and not getattr(img_cls.execute, "_h3_parallel_cond", False):
+        @classmethod
+        def fast_i2v_execute(cls, clip, vae, prompt, width, height, length, first_frame=None, last_frame=None):
+            latent, frame_count = nmh3._empty_av_latent(width, height, length)
+            images = []
+            keyframes = []
+            if first_frame is not None:
+                img = nmh3._resize(first_frame[:1], width, height, "disabled")
+                images.append(img)
+                keyframes.append({"resolved_frame_index": 0, "image": img})
+            if last_frame is not None:
+                img = nmh3._resize(last_frame[:1], width, height, "center")
+                images.append(img)
+                keyframes.append({"resolved_frame_index": frame_count - 1, "image": img})
+
+            in_inf_mode = torch.is_inference_mode_enabled()
+
+            def _run_qwen():
+                with torch.inference_mode(in_inf_mode), torch.no_grad():
+                    tokens = clip.tokenize(prompt, images=images)
+                    return clip.encode_from_tokens_scheduled(tokens)
+
+            def _run_kfs():
+                with torch.inference_mode(in_inf_mode), torch.no_grad():
+                    return _batch_encode_ref_images(vae, [kf["image"] for kf in keyframes])
+
+            if keyframes and isinstance(clip, _TTCard2CLIP):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f_q = pool.submit(_run_qwen)
+                    f_v = pool.submit(_run_kfs)
+                    cond = f_q.result()
+                    kf_zs = f_v.result()
+            else:
+                cond = _run_qwen()
+                kf_zs = _run_kfs() if keyframes else []
+
+            if keyframes:
+                for kf, z in zip(keyframes, kf_zs):
+                    kf.pop("image", None)
+                    kf["latent"] = z
+                cond = node_helpers.conditioning_set_values(
+                    cond,
+                    {
+                        "minimax_keyframes": keyframes,
+                        "minimax_frame_count": frame_count,
+                    },
+                )
+            return comfy_io.NodeOutput(cond, latent)
+
+        fast_i2v_execute.__func__._h3_parallel_cond = True
+        img_cls.execute = fast_i2v_execute
+
+    print("[h3-3card] Parallel 3-way ref2va/fl2va conditioning + batched VAE + LRU cache ARMED", flush=True)
+    return True
+
+
+_install_fast_bong_iter()
+_install_audio_vae_thread_cap()
+_install_parallel_ref_conditioning()
+
+NODE_CLASS_MAPPINGS = {
+    "TTMiniMaxH3Qwen3VLCard2": TTMiniMaxH3Qwen3VLCard2,
+    "TTMiniMaxH3FastVAE": TTMiniMaxH3FastVAE,
+    "TTMiniMaxH3ProfileSwitch": TTMiniMaxH3ProfileSwitch,
+    "TTMiniMaxH3AVGuider": TTMiniMaxH3AVGuider,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "TTMiniMaxH3Qwen3VLCard2": "MiniMax H3 · Card 2 Qwen3-VL-32B (0 RAM)",
+    "TTMiniMaxH3FastVAE": "MiniMax H3 · Fast DP=2 Video VAE (Cards 0,1)",
+    "TTMiniMaxH3ProfileSwitch": "MiniMax H3 · Card Server Profile Check",
+    "TTMiniMaxH3AVGuider": "MiniMax H3 · AV Sigma-Windowed APG/CFG Guider",
+}

@@ -1,0 +1,1260 @@
+{
+  "id": "00000000-0000-4000-8000-000000000000",
+  "revision": 0,
+  "last_node_id": 16,
+  "last_link_id": 38,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        820,
+        250
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "MarkdownNote",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "## MiniMax H3 3-Card v3 \u2014 Multi-Ref (`<=9` Pics, `<=3` Vids, `<=3` Audios) & Blender Playblast\n\n- **Auto checkpoint switch:** `TTMiniMaxH3StackLoader` (`mode=ref2va`, `auto_switch_ckpt=True`) switches `h6-card-fast.service` to `ref2va bfp8_sparse` automatically (~55s one-time) \u2014 zero SSH required!\n- **Verified v3 speed (`1280x704x141f`):** 4-ref + 39f Blender + audio **`133 s` cold / `120 s` cached re-roll** (`2.0 min`!) \u00b7 Max-load 9 pics + 3 vids + 3 audios **`185\u2013189 s` cold / `169 s` cached** (3-way parallel cond + Host ViT LRU + BLAKE2b latent LRU).\n- **Fast 5-frame Look-Dev:** Change ONE dropdown (`duration` on Node 1) to `0.2s Look-Dev Still (5 frames, ~20s)` to dial faces/styles/traits, then switch back to `141f` or `243f` (Positive & Negative stay synced automatically!).\n- **Hero `<Picture 1>` & Blender Rules:** Put your primary face in `<Picture 1>` (match its head angle to the key frontal beat, or pre-bake a composite portrait in FLUX 3). Export Blender playblasts at exact **`17k+5`** frames (`22, 39, 56, 73, 141`), press **`Ctrl+B`** on `LoadVideo`+`GetVideoComponents` to enable `<Video 1>`, and keep `blender_anti_clay=True` (`0%` clay leakage)."
+      ],
+      "title": "03 \u00b7 H3 3-Card Ref2VA + Blender Guide"
+    },
+    {
+      "id": 2,
+      "type": "TTMiniMaxH3StackLoader",
+      "pos": [
+        40,
+        320
+      ],
+      "size": [
+        430,
+        400
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "slot_index": 0,
+          "links": [
+            24
+          ]
+        },
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "slot_index": 1,
+          "links": [
+            2,
+            13
+          ]
+        },
+        {
+          "name": "video_vae",
+          "type": "VAE",
+          "slot_index": 2,
+          "links": [
+            3,
+            14,
+            33
+          ]
+        },
+        {
+          "name": "audio_vae",
+          "type": "VAE",
+          "slot_index": 3,
+          "links": [
+            4,
+            15,
+            35
+          ]
+        },
+        {
+          "name": "width",
+          "type": "INT",
+          "slot_index": 4,
+          "links": [
+            10,
+            21
+          ]
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "slot_index": 5,
+          "links": [
+            11,
+            22
+          ]
+        },
+        {
+          "name": "length",
+          "type": "INT",
+          "slot_index": 6,
+          "links": [
+            12,
+            23
+          ]
+        },
+        {
+          "name": "status_info",
+          "type": "STRING",
+          "slot_index": 7,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3StackLoader"
+      },
+      "widgets_values": [
+        "ref2va \u2014 Multi-Ref (<=9 pics, <=3 vids, <=3 audios) + Blender",
+        "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
+        "HD Widescreen 16:9 (1280x704) [Default]",
+        "5.9s Standard Cinema (141 frames, ~90s) [Default]",
+        true,
+        1280,
+        704,
+        141,
+        12.0,
+        3.0,
+        256,
+        "/tmp/tt_minimax_h3_h6.sock",
+        "http://127.0.0.1:8198",
+        180
+      ],
+      "title": "1. H3 3-Card Stack (ref2va \u00b7 Auto-Switch \u00b7 bfp8_sparse v3)"
+    },
+    {
+      "id": 3,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        760
+      ],
+      "size": [
+        300,
+        300
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            5,
+            16
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Ref 1 \u00b7 Hero Face (<Picture 1>)"
+    },
+    {
+      "id": 4,
+      "type": "LoadImage",
+      "pos": [
+        360,
+        760
+      ],
+      "size": [
+        300,
+        300
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            6,
+            17
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_anime_action_duel.png",
+        "image"
+      ],
+      "title": "Ref 2 \u00b7 Trait / Style Donor (<Picture 2>)"
+    },
+    {
+      "id": 5,
+      "type": "LoadVideo",
+      "pos": [
+        40,
+        1100
+      ],
+      "size": [
+        300,
+        100
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 4,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "slot_index": 0,
+          "links": [
+            1
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        ""
+      ],
+      "title": "Optional Blender Playblast (<Video 1> \u2014 Ctrl+B)"
+    },
+    {
+      "id": 6,
+      "type": "GetVideoComponents",
+      "pos": [
+        360,
+        1100
+      ],
+      "size": [
+        260,
+        100
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 5,
+      "mode": 4,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            7,
+            18
+          ]
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "slot_index": 1,
+          "links": []
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "slot_index": 2,
+          "links": []
+        },
+        {
+          "name": "bit_depth",
+          "type": "INT",
+          "slot_index": 3,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "GetVideoComponents",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [],
+      "title": "Extract Playblast Frames (Ctrl+B)"
+    },
+    {
+      "id": 7,
+      "type": "LoadAudio",
+      "pos": [
+        660,
+        1100
+      ],
+      "size": [
+        300,
+        100
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 6,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "slot_index": 0,
+          "links": [
+            8,
+            19
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadAudio",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "e3cls_L164_stereo.wav"
+      ],
+      "title": "Optional Reference Audio (<Audio 1> \u2014 Ctrl+B)"
+    },
+    {
+      "id": 8,
+      "type": "TTMiniMaxH3PromptBuilder",
+      "pos": [
+        520,
+        320
+      ],
+      "size": [
+        460,
+        410
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "positive_prompt",
+          "type": "STRING",
+          "slot_index": 0,
+          "links": [
+            9
+          ]
+        },
+        {
+          "name": "negative_prompt",
+          "type": "STRING",
+          "slot_index": 1,
+          "links": [
+            20
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3PromptBuilder"
+      },
+      "widgets_values": [
+        "<Picture 1> is the primary character face identity: preserve his exact masculine bone structure, square jaw, weathered skin, nose, deep-set brow, and full dark beard.\nFrom <Picture 2>, graft ONLY the dramatic rim-lit cloak fabric texture and warm/cool palette contrast \u2014 do NOT copy <Picture 2>'s face shape or background.\nFrom 0.0 to 3.0 seconds, he steps steadily through drifting mist on wet dark stone while turning toward the lens.\nFrom 3.0 to 5.9 seconds, he raises his gaze steadily into the wind as his cloak ripples across his shoulders.",
+        "Live-action 35mm anamorphic cinema footage, natural overcast cool rim light with warm practical bounce, authentic skin texture, fine film grain. Nobody speaks. No readable text.",
+        "Steady outdoor coastal wind across heavy cloth, subtle gravel footsteps, calm breath. No voices, no speech.",
+        "N/A",
+        false,
+        true,
+        true,
+        "Blender Ref2VA (Anti-Clay + Cinema Default)",
+        ""
+      ],
+      "title": "2. Multi-Ref + Anti-Clay Prompt Builder"
+    },
+    {
+      "id": 9,
+      "type": "MiniMaxH3ReferenceToVideo",
+      "pos": [
+        1040,
+        260
+      ],
+      "size": [
+        370,
+        300
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 2
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 3
+        },
+        {
+          "name": "audio_vae",
+          "type": "VAE",
+          "link": 4
+        },
+        {
+          "name": "ref_images.ref_image_1",
+          "type": "*",
+          "link": 5
+        },
+        {
+          "name": "ref_images.ref_image_2",
+          "type": "*",
+          "link": 6
+        },
+        {
+          "name": "ref_videos.ref_video_1",
+          "type": "*",
+          "link": 7
+        },
+        {
+          "name": "ref_audios.ref_audio_1",
+          "type": "*",
+          "link": 8
+        },
+        {
+          "name": "prompt",
+          "type": "STRING",
+          "link": 9,
+          "widget": {
+            "name": "prompt"
+          }
+        },
+        {
+          "name": "width",
+          "type": "INT",
+          "link": 10,
+          "widget": {
+            "name": "width"
+          }
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "link": 11,
+          "widget": {
+            "name": "height"
+          }
+        },
+        {
+          "name": "length",
+          "type": "INT",
+          "link": 12,
+          "widget": {
+            "name": "length"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "slot_index": 0,
+          "links": [
+            25
+          ]
+        },
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "slot_index": 1,
+          "links": [
+            31
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MiniMaxH3ReferenceToVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "",
+        1280,
+        704,
+        141,
+        "match"
+      ],
+      "title": "REF2VA Positive (<=9 Pics / <=3 Vids / <=3 Audios)"
+    },
+    {
+      "id": 10,
+      "type": "MiniMaxH3ReferenceToVideo",
+      "pos": [
+        1040,
+        600
+      ],
+      "size": [
+        370,
+        300
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 13
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 14
+        },
+        {
+          "name": "audio_vae",
+          "type": "VAE",
+          "link": 15
+        },
+        {
+          "name": "ref_images.ref_image_1",
+          "type": "*",
+          "link": 16
+        },
+        {
+          "name": "ref_images.ref_image_2",
+          "type": "*",
+          "link": 17
+        },
+        {
+          "name": "ref_videos.ref_video_1",
+          "type": "*",
+          "link": 18
+        },
+        {
+          "name": "ref_audios.ref_audio_1",
+          "type": "*",
+          "link": 19
+        },
+        {
+          "name": "prompt",
+          "type": "STRING",
+          "link": 20,
+          "widget": {
+            "name": "prompt"
+          }
+        },
+        {
+          "name": "width",
+          "type": "INT",
+          "link": 21,
+          "widget": {
+            "name": "width"
+          }
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "link": 22,
+          "widget": {
+            "name": "height"
+          }
+        },
+        {
+          "name": "length",
+          "type": "INT",
+          "link": 23,
+          "widget": {
+            "name": "length"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "slot_index": 0,
+          "links": [
+            26
+          ]
+        },
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MiniMaxH3ReferenceToVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "",
+        1280,
+        704,
+        141,
+        "match"
+      ],
+      "title": "REF2VA Negative (Auto-Synced Size & Length)"
+    },
+    {
+      "id": 11,
+      "type": "TTMiniMaxH3CinemaSampler",
+      "pos": [
+        1460,
+        260
+      ],
+      "size": [
+        420,
+        270
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 24
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 25
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "link": 26
+        }
+      ],
+      "outputs": [
+        {
+          "name": "noise",
+          "type": "NOISE",
+          "slot_index": 0,
+          "links": [
+            27
+          ]
+        },
+        {
+          "name": "guider",
+          "type": "GUIDER",
+          "slot_index": 1,
+          "links": [
+            28
+          ]
+        },
+        {
+          "name": "sampler",
+          "type": "SAMPLER",
+          "slot_index": 2,
+          "links": [
+            29
+          ]
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "slot_index": 3,
+          "links": [
+            30
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3CinemaSampler"
+      },
+      "widgets_values": [
+        "Sub-90s Cinema Master v3 (10st res_2m, APG s>=0.98 stride=2) [Default]",
+        7919,
+        "fixed",
+        0,
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "title": "3. 24fps Cinema Sampler (Sub-90s v3)"
+    },
+    {
+      "id": 12,
+      "type": "SamplerCustomAdvanced",
+      "pos": [
+        1930,
+        260
+      ],
+      "size": [
+        300,
+        146
+      ],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "noise",
+          "type": "NOISE",
+          "link": 27
+        },
+        {
+          "name": "guider",
+          "type": "GUIDER",
+          "link": 28
+        },
+        {
+          "name": "sampler",
+          "type": "SAMPLER",
+          "link": 29
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "link": 30
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 31
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "type": "LATENT",
+          "slot_index": 0,
+          "links": [
+            32,
+            34
+          ]
+        },
+        {
+          "name": "denoised_output",
+          "type": "LATENT",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SamplerCustomAdvanced",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 13,
+      "type": "VAEDecode",
+      "pos": [
+        2280,
+        260
+      ],
+      "size": [
+        260,
+        74
+      ],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 32
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 33
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            36
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecode",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 14,
+      "type": "VAEDecodeAudio",
+      "pos": [
+        2280,
+        380
+      ],
+      "size": [
+        260,
+        74
+      ],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 34
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 35
+        }
+      ],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "slot_index": 0,
+          "links": [
+            37
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecodeAudio",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 15,
+      "type": "CreateVideo",
+      "pos": [
+        2590,
+        260
+      ],
+      "size": [
+        260,
+        98
+      ],
+      "flags": {},
+      "order": 14,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 36
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 37
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "slot_index": 0,
+          "links": [
+            38
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CreateVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        24.0
+      ]
+    },
+    {
+      "id": 16,
+      "type": "SaveVideo",
+      "pos": [
+        2590,
+        400
+      ],
+      "size": [
+        320,
+        122
+      ],
+      "flags": {},
+      "order": 15,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 38
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "slot_index": 0,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SaveVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "video/h3_ref2va_multiref_v3",
+        "auto",
+        "auto"
+      ]
+    }
+  ],
+  "links": [
+    [
+      1,
+      5,
+      0,
+      6,
+      0,
+      "VIDEO"
+    ],
+    [
+      2,
+      2,
+      1,
+      9,
+      0,
+      "CLIP"
+    ],
+    [
+      3,
+      2,
+      2,
+      9,
+      1,
+      "VAE"
+    ],
+    [
+      4,
+      2,
+      3,
+      9,
+      2,
+      "VAE"
+    ],
+    [
+      5,
+      3,
+      0,
+      9,
+      3,
+      "*"
+    ],
+    [
+      6,
+      4,
+      0,
+      9,
+      4,
+      "*"
+    ],
+    [
+      7,
+      6,
+      0,
+      9,
+      5,
+      "*"
+    ],
+    [
+      8,
+      7,
+      0,
+      9,
+      6,
+      "*"
+    ],
+    [
+      9,
+      8,
+      0,
+      9,
+      7,
+      "STRING"
+    ],
+    [
+      10,
+      2,
+      4,
+      9,
+      8,
+      "INT"
+    ],
+    [
+      11,
+      2,
+      5,
+      9,
+      9,
+      "INT"
+    ],
+    [
+      12,
+      2,
+      6,
+      9,
+      10,
+      "INT"
+    ],
+    [
+      13,
+      2,
+      1,
+      10,
+      0,
+      "CLIP"
+    ],
+    [
+      14,
+      2,
+      2,
+      10,
+      1,
+      "VAE"
+    ],
+    [
+      15,
+      2,
+      3,
+      10,
+      2,
+      "VAE"
+    ],
+    [
+      16,
+      3,
+      0,
+      10,
+      3,
+      "*"
+    ],
+    [
+      17,
+      4,
+      0,
+      10,
+      4,
+      "*"
+    ],
+    [
+      18,
+      6,
+      0,
+      10,
+      5,
+      "*"
+    ],
+    [
+      19,
+      7,
+      0,
+      10,
+      6,
+      "*"
+    ],
+    [
+      20,
+      8,
+      1,
+      10,
+      7,
+      "STRING"
+    ],
+    [
+      21,
+      2,
+      4,
+      10,
+      8,
+      "INT"
+    ],
+    [
+      22,
+      2,
+      5,
+      10,
+      9,
+      "INT"
+    ],
+    [
+      23,
+      2,
+      6,
+      10,
+      10,
+      "INT"
+    ],
+    [
+      24,
+      2,
+      0,
+      11,
+      0,
+      "MODEL"
+    ],
+    [
+      25,
+      9,
+      0,
+      11,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      26,
+      10,
+      0,
+      11,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      27,
+      11,
+      0,
+      12,
+      0,
+      "NOISE"
+    ],
+    [
+      28,
+      11,
+      1,
+      12,
+      1,
+      "GUIDER"
+    ],
+    [
+      29,
+      11,
+      2,
+      12,
+      2,
+      "SAMPLER"
+    ],
+    [
+      30,
+      11,
+      3,
+      12,
+      3,
+      "SIGMAS"
+    ],
+    [
+      31,
+      9,
+      1,
+      12,
+      4,
+      "LATENT"
+    ],
+    [
+      32,
+      12,
+      0,
+      13,
+      0,
+      "LATENT"
+    ],
+    [
+      33,
+      2,
+      2,
+      13,
+      1,
+      "VAE"
+    ],
+    [
+      34,
+      12,
+      0,
+      14,
+      0,
+      "LATENT"
+    ],
+    [
+      35,
+      2,
+      3,
+      14,
+      1,
+      "VAE"
+    ],
+    [
+      36,
+      13,
+      0,
+      15,
+      0,
+      "IMAGE"
+    ],
+    [
+      37,
+      14,
+      0,
+      15,
+      1,
+      "AUDIO"
+    ],
+    [
+      38,
+      15,
+      0,
+      16,
+      0,
+      "VIDEO"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.72,
+      "offset": [
+        40,
+        40
+      ]
+    }
+  },
+  "version": 0.4
+}

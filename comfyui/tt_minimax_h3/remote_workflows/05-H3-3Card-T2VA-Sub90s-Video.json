@@ -1,0 +1,233 @@
+{
+  "id": "00000000-0000-4000-8000-000000000000",
+  "revision": 0,
+  "last_node_id": 4,
+  "last_link_id": 3,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        740,
+        180
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "MarkdownNote",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "## MiniMax H3 v3 (3x Blackhole P150) \u2014 Text to Video + Synced Audio (Sub-90s)\n\n- **Speed (`bfp8_sparse` v3):** **`~89 s`** for `1280x704x141f` (5.9s @ 24fps + audio) \u00b7 **`~166 s`** for `243f` (10.1s).\n- **Spoken dialogue tip:** Wrap spoken words in `<d>[English] Your line here.</d>` inside `action_and_scene` and mention the voice tone in `soundscape`."
+      ],
+      "title": "05 \u00b7 MiniMax H3 v3 T2VA Guide"
+    },
+    {
+      "id": 2,
+      "type": "TTMiniMaxH3PromptBuilder",
+      "pos": [
+        40,
+        260
+      ],
+      "size": [
+        470,
+        410
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "positive_prompt",
+          "type": "STRING",
+          "slot_index": 0,
+          "links": [
+            1
+          ]
+        },
+        {
+          "name": "negative_prompt",
+          "type": "STRING",
+          "slot_index": 1,
+          "links": [
+            2
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3PromptBuilder"
+      },
+      "widgets_values": [
+        "A weathered stone lighthouse perches on dark basalt sea cliffs at blue hour as towering Atlantic waves smash against the rocks below, throwing bright white sea spray upward into the howling wind.\nFrom 0.0 to 2.5 seconds, the warm rotating Fresnel beacon sweeps a bright golden beam through the salt mist.\nFrom 2.5 to 5.9 seconds, a fresh swell crashes over the lower seawall as wind-whipped rain streaks across the glowing lantern room.",
+        "Sweeping low aerial shot arcing steadily leftward around the lighthouse cliff face. Anamorphic 35mm cinema film, deep moody teal shadows and warm tungsten beacon highlights, fine film grain. Nobody speaks. No readable text.",
+        "Roaring Atlantic surf exploding against wet basalt cliffs, howling coastal wind, rhythmic rain patter, distant low foghorn pulse. No voices, no speech.",
+        "N/A",
+        false,
+        true,
+        false,
+        "Cinema Default (Anti-Artifact + Anti-Freeze)",
+        ""
+      ],
+      "title": "1. Structured Cinema Prompt Builder (T2VA)"
+    },
+    {
+      "id": 3,
+      "type": "TTMiniMaxH3GenerateRemote",
+      "pos": [
+        560,
+        260
+      ],
+      "size": [
+        470,
+        460
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "positive_prompt",
+          "type": "STRING",
+          "link": 1,
+          "widget": {
+            "name": "positive_prompt"
+          }
+        },
+        {
+          "name": "negative_prompt",
+          "type": "STRING",
+          "link": 2,
+          "widget": {
+            "name": "negative_prompt"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "slot_index": 0,
+          "links": [
+            3
+          ]
+        },
+        {
+          "name": "metrics_json",
+          "type": "STRING",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3GenerateRemote"
+      },
+      "widgets_values": [
+        "t2va \u2014 Text to Video + Synced Audio (Sub-90s)",
+        "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
+        "Sub-90s Cinema Master v3 (10st res_2m, APG s>=0.98 stride=2) [Default]",
+        "HD Widescreen 16:9 (1280x704) [Default]",
+        "5.9s Standard Cinema (141 frames, ~90s) [Default]",
+        7919,
+        "fixed",
+        "",
+        "",
+        "match",
+        1280,
+        704,
+        141,
+        0,
+        0.0,
+        -1.0,
+        "http://127.0.0.1:8197",
+        900
+      ],
+      "title": "2. MiniMax H3 v3 Generator (T2VA \u00b7 Sub-90s)"
+    },
+    {
+      "id": 4,
+      "type": "SaveVideo",
+      "pos": [
+        1080,
+        260
+      ],
+      "size": [
+        340,
+        140
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "slot_index": 0,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SaveVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "video/h3_t2va_sub90s",
+        "auto",
+        "auto"
+      ],
+      "title": "3. Save 24fps Video + Audio"
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      3,
+      0,
+      "STRING"
+    ],
+    [
+      2,
+      2,
+      1,
+      3,
+      1,
+      "STRING"
+    ],
+    [
+      3,
+      3,
+      0,
+      4,
+      0,
+      "VIDEO"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.78,
+      "offset": [
+        40,
+        40
+      ]
+    }
+  },
+  "version": 0.4
+}

@@ -1,0 +1,1168 @@
+"""Ergonomic ComfyUI custom nodes for the 2-Card / 3-Card Blackhole P150 MiniMax H3 v3 stack.
+
+Provides three composable high-level nodes (zero duplication with h3_3card_nodes.py / h6_nodes.py):
+  1. TTMiniMaxH3StackLoader
+       Replaces 8 boilerplate loader/patch nodes with one clean node: scopes H3_BLOCK_WEIGHTS=skip
+       (saving ~36 GiB host RAM under comfy.service --cache-none), caches the lightweight host shell,
+       verifies or auto-switches h6-card-fast.service between fl2va and ref2va, hot-switches the
+       active precision profile (default: bfp8_sparse v3), connects Card 2 Qwen3-VL-32B (0 host RAM),
+       and emits /32-legal width/height and 17k+5-legal length so positive & negative never drift.
+  2. TTMiniMaxH3PromptBuilder
+       Formats MiniMax H3's structured multimodal prompt schema (integrated_multimodal_description,
+       mid-motion opening lead, optional <Picture 1> anchor prefix, optional Blender anti-clay guard,
+       overall_soundscape, non_diegetic_music) plus matched cinema / Blender negative presets.
+  3. TTMiniMaxH3CinemaSampler
+       Packages locked 24fps v3 sampling tiers (beta57 + ClownSampler_Beta multistep/res_2m eta=0.25
+       + TTMiniMaxH3AVGuider APG + RandomNoise) for direct wiring into SamplerCustomAdvanced.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import subprocess
+import base64
+import io
+import sys
+from typing import Any, Callable
+import urllib.error
+import urllib.request
+import wave
+
+# --- Named Constants & Data-Driven Tables (Rule 2) ---
+DEFAULT_H6_SOCK = os.environ.get("H3_H6_SOCK", "/tmp/tt_minimax_h3_h6.sock")
+DEFAULT_CARD2_URL = "http://127.0.0.1:8198"
+DEFAULT_SWITCH_SCRIPT = os.environ.get("H3_CKPT_SWITCH_CMD", "")
+DEFAULT_VIDEO_VAE = "minimax_h3_video_vae_fp16.safetensors"
+DEFAULT_AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
+DEFAULT_SHIFT_VIDEO = 12.0
+DEFAULT_SHIFT_AUDIO = 3.0
+MIN_SHIFT = 0.01
+MAX_SHIFT = 100.0
+SHIFT_STEP = 0.1
+DEFAULT_VAE_TILE_SIZE = 256
+MIN_TILE_SIZE = 0
+MAX_TILE_SIZE = 4096
+TILE_STEP = 16
+DEFAULT_HTTP_TIMEOUT_S = 180
+MIN_HTTP_TIMEOUT_S = 10
+MAX_HTTP_TIMEOUT_S = 600
+CKPT_SWITCH_TIMEOUT_S = 360
+
+CANVAS_MULTIPLE = 32
+MIN_DIM_PX = 256
+MAX_DIM_PX = 2560
+DEFAULT_CUSTOM_W = 1280
+DEFAULT_CUSTOM_H = 704
+
+FRAME_GRID_BASE = 5
+FRAME_GRID_STEP = 17
+MIN_FRAMES = 5
+MAX_FRAMES = 362
+DEFAULT_CUSTOM_FRAMES = 141
+
+DEFAULT_SEED = 7919
+MAX_SEED = 0xFFFFFFFFFFFFFFFF
+
+DEFAULT_SCHEDULER = "beta57"
+DEFAULT_SAMPLER_NAME = "multistep/res_2m"
+DEFAULT_ETA = 0.25
+DEFAULT_CFG_VIDEO = 1.6
+DEFAULT_CFG_AUDIO = 1.0
+DEFAULT_APG_ETA = 0.0
+DEFAULT_APG_NORM_THRESH = 0.0
+MIN_OVERRIDE_DISABLE = 0.0
+ETA_OVERRIDE_DISABLE = -1.0
+MAX_STEPS = 64
+MAX_CFG = 10.0
+CFG_STEP = 0.1
+ETA_MIN = -1.0
+ETA_MAX = 1.0
+ETA_STEP = 0.05
+
+MODE_CKPT_FILES: dict[str, str] = {
+    "fl2va": "minimax_h3_fl2va_pruned_bf16.safetensors",
+    "ref2va": "minimax_h3_ref2va_pruned_bf16.safetensors",
+}
+
+MODE_TABLE: tuple[tuple[str, str], ...] = (
+    ("fl2va", "fl2va — Image / Text / First+Last to Video (Sub-90s) [Default]"),
+    ("ref2va", "ref2va — Multi-Ref (<=9 pics, <=3 vids, <=3 audios) + Blender"),
+)
+MODE_LABELS = [label for _, label in MODE_TABLE]
+MODE_LABEL_TO_KEY = {label: key for key, label in MODE_TABLE}
+MODE_VALID_KEYS = frozenset(MODE_CKPT_FILES.keys())
+DEFAULT_MODE_LABEL = MODE_LABELS[0]
+
+PROFILE_TABLE: tuple[tuple[str, str], ...] = (
+    ("bfp8_sparse", "bfp8_sparse — Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]"),
+    ("bfp8_sparse_hi", "bfp8_sparse_hi — Higher-Density Sparse HiFi2 (K=56)"),
+    ("bfp8_fast", "bfp8_fast — 100% Dense HiFi2 (Extreme Fast Action)"),
+    ("bfp8_turbo", "bfp8_turbo — Fast Guided Dense LoFi"),
+    ("pristine_bf16", "pristine_bf16 — Pure BF16 Reference (Gold Master)"),
+)
+PROFILE_LABELS = [label for _, label in PROFILE_TABLE]
+PROFILE_LABEL_TO_KEY = {label: key for key, label in PROFILE_TABLE}
+PROFILE_VALID_KEYS = frozenset({"bfp8_sparse", "bfp8_sparse_hi", "bfp8_fast", "bfp8_turbo", "pristine_bf16", "pristine"})
+DEFAULT_PROFILE_LABEL = PROFILE_LABELS[0]
+
+CUSTOM_CANVAS_LABEL = "Custom (use custom_width & custom_height — snapped /32)"
+CANVAS_PRESETS: dict[str, tuple[int, int] | None] = {
+    "HD Widescreen 16:9 (1280x704) [Default]": (1280, 704),
+    "HD Portrait 9:16 (704x1280)": (704, 1280),
+    "HD Square 1:1 (960x960)": (960, 960),
+    "Native 1080p 16:9 (1920x1088)": (1920, 1088),
+    "Native 1080p Portrait 9:16 (1088x1920)": (1088, 1920),
+    CUSTOM_CANVAS_LABEL: None,
+}
+CANVAS_LABELS = list(CANVAS_PRESETS.keys())
+DEFAULT_CANVAS_LABEL = CANVAS_LABELS[0]
+
+CUSTOM_DURATION_LABEL = "Custom (use custom_frames — snapped to 17k+5)"
+DURATION_PRESETS: dict[str, int | None] = {
+    "5.9s Standard Cinema (141 frames, ~90s) [Default]": 141,
+    "10.1s Long Cinema (243 frames, ~166s)": 243,
+    "3.0s Short Clip (73 frames, ~50s)": 73,
+    "1.6s Motion Check (39 frames, ~30s)": 39,
+    "0.2s Look-Dev Still (5 frames, ~20s)": 5,
+    CUSTOM_DURATION_LABEL: None,
+}
+DURATION_LABELS = list(DURATION_PRESETS.keys())
+DEFAULT_DURATION_LABEL = DURATION_LABELS[0]
+
+
+@dataclass(frozen=True)
+class SamplerTierSpec:
+    key: str
+    label: str
+    steps: int
+    eta: float
+    guider: str
+    cfg_video: float
+    cfg_audio: float
+    sigma_min: float
+    sigma_max: float
+    uncond_reuse_stride: int
+
+
+SAMPLER_TIER_TABLE: tuple[SamplerTierSpec, ...] = (
+    SamplerTierSpec(
+        key="sub90_cinema_v3",
+        label="Sub-90s Cinema Master v3 (10st res_2m, APG s>=0.98 stride=2) [Default]",
+        steps=10,
+        eta=0.25,
+        guider="apg",
+        cfg_video=1.6,
+        cfg_audio=1.0,
+        sigma_min=0.98,
+        sigma_max=1.0,
+        uncond_reuse_stride=2,
+    ),
+    SamplerTierSpec(
+        key="sub90_exact_action",
+        label="Sub-90s Exact Action (10st res_2m, APG s>=0.98 stride=1)",
+        steps=10,
+        eta=0.25,
+        guider="apg",
+        cfg_video=1.6,
+        cfg_audio=1.0,
+        sigma_min=0.98,
+        sigma_max=1.0,
+        uncond_reuse_stride=1,
+    ),
+    SamplerTierSpec(
+        key="fast_guided_12",
+        label="Fast Guided Cinema (12st res_2m, APG s>=0.82 stride=2)",
+        steps=12,
+        eta=0.25,
+        guider="apg",
+        cfg_video=1.6,
+        cfg_audio=1.0,
+        sigma_min=0.82,
+        sigma_max=1.0,
+        uncond_reuse_stride=2,
+    ),
+    SamplerTierSpec(
+        key="cinema_16_extreme",
+        label="Cinema Master 16st Extreme Action (16st res_2m, APG s>=0.82 stride=1)",
+        steps=16,
+        eta=0.25,
+        guider="apg",
+        cfg_video=1.6,
+        cfg_audio=1.0,
+        sigma_min=0.82,
+        sigma_max=1.0,
+        uncond_reuse_stride=1,
+    ),
+    SamplerTierSpec(
+        key="fast_daily_unguided",
+        label="Fast Daily Unguided (10st res_2m, BasicGuider — No Negative)",
+        steps=10,
+        eta=0.25,
+        guider="basic",
+        cfg_video=1.0,
+        cfg_audio=1.0,
+        sigma_min=1.0,
+        sigma_max=1.0,
+        uncond_reuse_stride=1,
+    ),
+    SamplerTierSpec(
+        key="ref2va_5f_lookdev",
+        label="Ref2VA 5f Rapid Look-Dev (10st res_2m, APG s>=0.98 stride=2)",
+        steps=10,
+        eta=0.25,
+        guider="apg",
+        cfg_video=1.6,
+        cfg_audio=1.0,
+        sigma_min=0.98,
+        sigma_max=1.0,
+        uncond_reuse_stride=2,
+    ),
+)
+TIER_LABELS = [spec.label for spec in SAMPLER_TIER_TABLE]
+TIER_BY_LABEL = {spec.label: spec for spec in SAMPLER_TIER_TABLE}
+TIER_BY_KEY = {spec.key: spec for spec in SAMPLER_TIER_TABLE}
+DEFAULT_TIER_LABEL = SAMPLER_TIER_TABLE[0].label
+EXTREME_ACTION_TIER_LABEL = SAMPLER_TIER_TABLE[3].label
+UNGUIDED_TIER_LABEL = SAMPLER_TIER_TABLE[4].label
+
+FIRST_FRAME_PREFIX = (
+    "For the target video, at 0.00 seconds into the target video, "
+    "<Picture 1> (from [Shot 1]) is fully referenced."
+)
+MID_MOTION_LEAD = "Already in continuous motion at 0.00 seconds,"
+BLENDER_ANTI_CLAY_GUARD = (
+    "Strictly follow the exact 3D camera orbit, timing, staging, and body choreography of <Video 1>. "
+    "Do NOT render grey clay, flat shading, untextured 3D meshes, or viewport wireframe grids from <Video 1> — "
+    "re-render every matte surface into photorealistic live-action materials matching <Picture 1>."
+)
+
+CINEMA_NEGATIVE_BASE = (
+    "blurry, distorted face, extra fingers, morphing limbs, flickering, temporal jitter, "
+    "static frozen frame, oversaturated, muddy shadows, compression artifacts, text, watermark"
+)
+BLENDER_CLAY_NEGATIVE = (
+    "gray clay render, untextured 3d mesh, viewport wireframe, cgi plastic skin, flat grey shading"
+)
+
+DEFAULT_NEGATIVE_LABEL = "Cinema Default (Anti-Artifact + Anti-Freeze)"
+BLENDER_NEGATIVE_LABEL = "Blender Ref2VA (Anti-Clay + Cinema Default)"
+CUSTOM_NEGATIVE_LABEL = "Custom Only (use extra_negative below)"
+NEGATIVE_PRESET_TABLE: dict[str, str] = {
+    DEFAULT_NEGATIVE_LABEL: CINEMA_NEGATIVE_BASE,
+    BLENDER_NEGATIVE_LABEL: f"{BLENDER_CLAY_NEGATIVE}, {CINEMA_NEGATIVE_BASE}",
+    CUSTOM_NEGATIVE_LABEL: "",
+}
+NEGATIVE_LABELS = list(NEGATIVE_PRESET_TABLE.keys())
+
+
+def resolve_mode_key(mode: str) -> str:
+    if mode in MODE_LABEL_TO_KEY:
+        return MODE_LABEL_TO_KEY[mode]
+    if mode in MODE_VALID_KEYS:
+        return mode
+    raise ValueError(f"Unsupported mode {mode!r}; expected one of {sorted(MODE_VALID_KEYS)}")
+
+
+def resolve_profile_key(profile: str) -> str:
+    if profile in PROFILE_LABEL_TO_KEY:
+        return PROFILE_LABEL_TO_KEY[profile]
+    if profile in PROFILE_VALID_KEYS:
+        return profile
+    raise ValueError(f"Unsupported profile {profile!r}; expected one of {sorted(PROFILE_VALID_KEYS)}")
+
+
+def snap_multiple(val: int, mult: int, low: int, high: int) -> int:
+    clamped = max(low, min(high, int(val)))
+    return max(low, round(clamped / mult) * mult)
+
+
+def resolve_canvas(canvas: str, custom_width: int, custom_height: int) -> tuple[int, int]:
+    if canvas in CANVAS_PRESETS:
+        dims = CANVAS_PRESETS[canvas]
+        if dims is not None:
+            return dims
+    return (
+        snap_multiple(custom_width, CANVAS_MULTIPLE, MIN_DIM_PX, MAX_DIM_PX),
+        snap_multiple(custom_height, CANVAS_MULTIPLE, MIN_DIM_PX, MAX_DIM_PX),
+    )
+
+
+def align_frame_count(n: int) -> int:
+    v = max(MIN_FRAMES, min(MAX_FRAMES, int(n)))
+    rem = (v - FRAME_GRID_BASE) % FRAME_GRID_STEP
+    if rem != 0:
+        v += FRAME_GRID_STEP - rem
+    return min(MAX_FRAMES, v)
+
+
+def resolve_duration(duration: str, custom_frames: int) -> int:
+    if duration in DURATION_PRESETS:
+        frames = DURATION_PRESETS[duration]
+        if frames is not None:
+            return frames
+    return align_frame_count(custom_frames)
+
+
+def resolve_tier(tier: str) -> SamplerTierSpec:
+    if tier in TIER_BY_LABEL:
+        return TIER_BY_LABEL[tier]
+    if tier in TIER_BY_KEY:
+        return TIER_BY_KEY[tier]
+    raise ValueError(f"Unsupported sampler tier {tier!r}; expected one of {list(TIER_BY_KEY)}")
+
+
+def unwrap_node_output(out: Any) -> tuple[Any, ...]:
+    """Unwrap both ComfyUI V3 io.NodeOutput (.result) and V1 tuple returns."""
+    if hasattr(out, "result"):
+        return tuple(out.result)
+    if isinstance(out, tuple):
+        return out
+    return (out,)
+
+
+def _validate_local_path(raw: str, label: str) -> str:
+    clean = raw.strip()
+    if not clean or ".." in Path(clean).parts:
+        raise ValueError(f"Invalid {label} path: {raw!r}")
+    return str(Path(clean).resolve())
+
+
+def _detect_server_mode(stat_info: dict[str, Any], sock_path: str) -> str | None:
+    ckpt = str(stat_info.get("ckpt") or "")
+    if not ckpt:
+        ready_file = Path(sock_path).with_suffix(".ready")
+        if ready_file.is_file():
+            try:
+                ckpt = str(json.loads(ready_file.read_text(encoding="utf-8")).get("ckpt") or "")
+            except (OSError, json.JSONDecodeError):
+                ckpt = ""
+    low = ckpt.lower()
+    if "ref2va" in low:
+        return "ref2va"
+    if "fl2va" in low:
+        return "fl2va"
+    return None
+
+
+def _ensure_custom_nodes_importable() -> None:
+    here = Path(__file__).resolve().parent
+    parent = str(here.parent)
+    if parent not in sys.path:
+        sys.path.insert(0, parent)
+
+
+@dataclass
+class _StackHooks:
+    load_unet: Callable[[str], Any]
+    load_vae: Callable[[str], Any]
+    wrap_dit: Callable[[Any, str], Any]
+    switch_profile: Callable[[Any, str, str], Any]
+    sigma_shift: Callable[[Any, float, float], Any]
+    wrap_vae: Callable[[Any, str, int], Any]
+    load_clip: Callable[[str, int], Any]
+    server_stat: Callable[[str], dict[str, Any]]
+    switch_ckpt: Callable[[str, str], None]
+    reset_sock_pool: Callable[[str], None]
+
+
+@dataclass
+class _SamplerHooks:
+    build_noise: Callable[[int], Any]
+    build_sigmas: Callable[[Any, str, int], Any]
+    build_sampler: Callable[[float, str, int], Any]
+    build_av_guider: Callable[..., Any]
+    build_basic_guider: Callable[[Any, Any], Any]
+    zero_out_cond: Callable[[Any], Any]
+
+
+def _default_stack_hooks() -> _StackHooks:
+    _ensure_custom_nodes_importable()
+    import nodes as comfy_nodes  # type: ignore
+    from comfy_extras import nodes_minimax_h3  # type: ignore
+    import h3_3card_nodes  # type: ignore
+    import h6_nodes  # type: ignore
+
+    def _load_unet(ckpt_name: str):
+        return unwrap_node_output(comfy_nodes.UNETLoader().load_unet(ckpt_name, "default"))[0]
+
+    def _load_vae(vae_name: str):
+        return unwrap_node_output(comfy_nodes.VAELoader().load_vae(vae_name))[0]
+
+    def _wrap_dit(model, sock: str):
+        return unwrap_node_output(h6_nodes.MiniMaxH3TTCard().run(model, sock))[0]
+
+    def _switch_profile(model, sock: str, profile: str):
+        return unwrap_node_output(h3_3card_nodes.TTMiniMaxH3ProfileSwitch().switch(model, sock, profile))[0]
+
+    def _sigma_shift(model, shift_v: float, shift_a: float):
+        return unwrap_node_output(
+            nodes_minimax_h3.MiniMaxH3SigmaShift.execute(model, shift_v, shift_a)
+        )[0]
+
+    def _wrap_vae(vae, sock: str, tile_size: int):
+        return unwrap_node_output(h3_3card_nodes.TTMiniMaxH3FastVAE().run(vae, sock, tile_size))[0]
+
+    def _load_clip(url: str, timeout_s: int):
+        return unwrap_node_output(h3_3card_nodes.TTMiniMaxH3Qwen3VLCard2().load(url, timeout_s))[0]
+
+    def _server_stat(sock: str) -> dict[str, Any]:
+        hdr, _ = h3_3card_nodes._call_h6_pickle(sock, "stat")
+        return hdr
+
+    def _switch_ckpt(mode: str, profile: str) -> None:
+        if not DEFAULT_SWITCH_SCRIPT:
+            raise RuntimeError(
+                f"Checkpoint mismatch ({mode}/{profile}): set H3_CKPT_SWITCH_CMD or restart h6_server_fast.py with the {mode} checkpoint."
+            )
+        script = _validate_local_path(DEFAULT_SWITCH_SCRIPT, "h3-ckpt script")
+        res = subprocess.run(
+            [script, mode, profile, "--force"],
+            capture_output=True,
+            text=True,
+            timeout=CKPT_SWITCH_TIMEOUT_S,
+            check=False,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"Auto checkpoint switch ({script} {mode} {profile} --force) failed "
+                f"(rc={res.returncode}): {res.stderr.strip() or res.stdout.strip()}"
+            )
+
+    def _reset_sock_pool(sock: str) -> None:
+        if hasattr(h3_3card_nodes, "_H6_SOCK_POOL"):
+            h3_3card_nodes._H6_SOCK_POOL.close_all()
+        if hasattr(h6_nodes, "_Card"):
+            try:
+                h6_nodes._Card.close()
+            except Exception:
+                pass
+
+    return _StackHooks(
+        load_unet=_load_unet,
+        load_vae=_load_vae,
+        wrap_dit=_wrap_dit,
+        switch_profile=_switch_profile,
+        sigma_shift=_sigma_shift,
+        wrap_vae=_wrap_vae,
+        load_clip=_load_clip,
+        server_stat=_server_stat,
+        switch_ckpt=_switch_ckpt,
+        reset_sock_pool=_reset_sock_pool,
+    )
+
+
+def _default_sampler_hooks() -> _SamplerHooks:
+    _ensure_custom_nodes_importable()
+    import nodes as comfy_nodes  # type: ignore
+    from comfy_extras import nodes_custom_sampler  # type: ignore
+    import h3_3card_nodes  # type: ignore
+
+    def _build_noise(seed: int):
+        return unwrap_node_output(nodes_custom_sampler.RandomNoise.execute(seed))[0]
+
+    def _build_sigmas(model, scheduler: str, steps: int):
+        return unwrap_node_output(nodes_custom_sampler.BasicScheduler.execute(model, scheduler, steps, 1.0))[0]
+
+    def _build_sampler(eta: float, sampler_name: str, seed: int):
+        csb = comfy_nodes.NODE_CLASS_MAPPINGS.get("ClownSampler_Beta")
+        if csb is None:
+            raise RuntimeError(
+                "RES4LYF ClownSampler_Beta is not loaded in ComfyUI. "
+                "Install RES4LYF in custom_nodes/ — stock res_multistep corrupts MiniMax H3 flow-matching."
+            )
+        if hasattr(csb, "execute"):
+            return unwrap_node_output(csb.execute(eta=eta, sampler_name=sampler_name, seed=seed, bongmath=True))[0]
+        fn = getattr(csb(), csb.FUNCTION)
+        return unwrap_node_output(fn(eta=eta, sampler_name=sampler_name, seed=seed, bongmath=True))[0]
+
+    def _build_av_guider(model, pos, neg, mode, cfg_v, cfg_a, smin, smax, apg_eta, apg_norm, stride):
+        return unwrap_node_output(
+            h3_3card_nodes.TTMiniMaxH3AVGuider().get_guider(
+                model, pos, neg, mode, cfg_v, cfg_a, smin, smax, apg_eta, apg_norm, stride
+            )
+        )[0]
+
+    def _build_basic_guider(model, pos):
+        return unwrap_node_output(nodes_custom_sampler.BasicGuider.execute(model, pos))[0]
+
+    def _zero_out_cond(pos):
+        return unwrap_node_output(comfy_nodes.ConditioningZeroOut().zero_out(pos))[0]
+
+    return _SamplerHooks(
+        build_noise=_build_noise,
+        build_sigmas=_build_sigmas,
+        build_sampler=_build_sampler,
+        build_av_guider=_build_av_guider,
+        build_basic_guider=_build_basic_guider,
+        zero_out_cond=_zero_out_cond,
+    )
+
+
+_RUNTIME_HOOKS: _StackHooks | None = None
+_SAMPLER_HOOKS: _SamplerHooks | None = None
+_STACK_SHELL_CACHE: dict[str, Any] = {"key": None, "base_model": None, "video_vae": None, "audio_vae": None}
+
+
+def clear_stack_cache() -> None:
+    _STACK_SHELL_CACHE["key"] = None
+    _STACK_SHELL_CACHE["base_model"] = None
+    _STACK_SHELL_CACHE["video_vae"] = None
+    _STACK_SHELL_CACHE["audio_vae"] = None
+
+
+def _get_stack_hooks() -> _StackHooks:
+    return _RUNTIME_HOOKS if _RUNTIME_HOOKS is not None else _default_stack_hooks()
+
+
+def _get_sampler_hooks() -> _SamplerHooks:
+    return _SAMPLER_HOOKS if _SAMPLER_HOOKS is not None else _default_sampler_hooks()
+
+
+class TTMiniMaxH3StackLoader:
+    """All-in-one 3-Card Blackhole P150 loader for MiniMax H3 (replaces 8 raw wiring nodes)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "mode": (MODE_LABELS, {"default": DEFAULT_MODE_LABEL}),
+                "profile": (PROFILE_LABELS, {"default": DEFAULT_PROFILE_LABEL}),
+                "canvas": (CANVAS_LABELS, {"default": DEFAULT_CANVAS_LABEL}),
+                "duration": (DURATION_LABELS, {"default": DEFAULT_DURATION_LABEL}),
+                "auto_switch_ckpt": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "Automatically switch h6-card-fast.service between fl2va and ref2va "
+                            "via H3_CKPT_SWITCH_CMD when the requested mode differs (~45-65s)."
+                        ),
+                    },
+                ),
+            },
+            "optional": {
+                "custom_width": (
+                    "INT",
+                    {"default": DEFAULT_CUSTOM_W, "min": MIN_DIM_PX, "max": MAX_DIM_PX, "step": CANVAS_MULTIPLE},
+                ),
+                "custom_height": (
+                    "INT",
+                    {"default": DEFAULT_CUSTOM_H, "min": MIN_DIM_PX, "max": MAX_DIM_PX, "step": CANVAS_MULTIPLE},
+                ),
+                "custom_frames": (
+                    "INT",
+                    {"default": DEFAULT_CUSTOM_FRAMES, "min": MIN_FRAMES, "max": MAX_FRAMES, "step": FRAME_GRID_STEP},
+                ),
+                "shift_video": (
+                    "FLOAT",
+                    {"default": DEFAULT_SHIFT_VIDEO, "min": MIN_SHIFT, "max": MAX_SHIFT, "step": SHIFT_STEP},
+                ),
+                "shift_audio": (
+                    "FLOAT",
+                    {"default": DEFAULT_SHIFT_AUDIO, "min": MIN_SHIFT, "max": MAX_SHIFT, "step": SHIFT_STEP},
+                ),
+                "vae_tile_size": (
+                    "INT",
+                    {"default": DEFAULT_VAE_TILE_SIZE, "min": MIN_TILE_SIZE, "max": MAX_TILE_SIZE, "step": TILE_STEP},
+                ),
+                "h6_sock": ("STRING", {"default": DEFAULT_H6_SOCK}),
+                "card2_url": ("STRING", {"default": DEFAULT_CARD2_URL}),
+                "timeout_s": (
+                    "INT",
+                    {"default": DEFAULT_HTTP_TIMEOUT_S, "min": MIN_HTTP_TIMEOUT_S, "max": MAX_HTTP_TIMEOUT_S},
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("MODEL", "CLIP", "VAE", "VAE", "INT", "INT", "INT", "STRING")
+    RETURN_NAMES = ("model", "clip", "video_vae", "audio_vae", "width", "height", "length", "status_info")
+    FUNCTION = "load"
+    CATEGORY = "Tenstorrent/MiniMaxH3"
+
+    def load(
+        self,
+        mode: str,
+        profile: str,
+        canvas: str,
+        duration: str,
+        auto_switch_ckpt: bool = True,
+        custom_width: int = DEFAULT_CUSTOM_W,
+        custom_height: int = DEFAULT_CUSTOM_H,
+        custom_frames: int = DEFAULT_CUSTOM_FRAMES,
+        shift_video: float = DEFAULT_SHIFT_VIDEO,
+        shift_audio: float = DEFAULT_SHIFT_AUDIO,
+        vae_tile_size: int = DEFAULT_VAE_TILE_SIZE,
+        h6_sock: str = DEFAULT_H6_SOCK,
+        card2_url: str = DEFAULT_CARD2_URL,
+        timeout_s: int = DEFAULT_HTTP_TIMEOUT_S,
+    ):
+        mode_key = resolve_mode_key(mode)
+        profile_key = resolve_profile_key(profile)
+        width, height = resolve_canvas(canvas, custom_width, custom_height)
+        length = resolve_duration(duration, custom_frames)
+        sock_clean = _validate_local_path(h6_sock, "h6_sock")
+        hooks = _get_stack_hooks()
+
+        stat_info = hooks.server_stat(sock_clean)
+        active_mode = _detect_server_mode(stat_info, sock_clean)
+        if active_mode is not None and active_mode != mode_key:
+            if not auto_switch_ckpt:
+                raise RuntimeError(
+                    f"h6-card-fast.service is currently serving {active_mode!r}, but this workflow "
+                    f"requires {mode_key!r}. Enable auto_switch_ckpt or run "
+                    f"your checkpoint switch command for `{mode_key} {profile_key}`."
+                )
+            print(
+                f"[tt-h3] Auto-switching Cards 0+1 checkpoint: {active_mode} -> {mode_key} ({profile_key})...",
+                flush=True,
+            )
+            hooks.switch_ckpt(mode_key, profile_key)
+            hooks.reset_sock_pool(sock_clean)
+            stat_info = hooks.server_stat(sock_clean)
+
+        ckpt_file = MODE_CKPT_FILES[mode_key]
+        cache_key = (ckpt_file, DEFAULT_VIDEO_VAE, DEFAULT_AUDIO_VAE)
+        if _STACK_SHELL_CACHE["key"] != cache_key:
+            prev_bw = os.environ.get("H3_BLOCK_WEIGHTS")
+            os.environ["H3_BLOCK_WEIGHTS"] = "skip"
+            try:
+                base_model = hooks.load_unet(ckpt_file)
+            finally:
+                if prev_bw is None:
+                    os.environ.pop("H3_BLOCK_WEIGHTS", None)
+                else:
+                    os.environ["H3_BLOCK_WEIGHTS"] = prev_bw
+            video_vae = hooks.load_vae(DEFAULT_VIDEO_VAE)
+            audio_vae = hooks.load_vae(DEFAULT_AUDIO_VAE)
+            _STACK_SHELL_CACHE["key"] = cache_key
+            _STACK_SHELL_CACHE["base_model"] = base_model
+            _STACK_SHELL_CACHE["video_vae"] = video_vae
+            _STACK_SHELL_CACHE["audio_vae"] = audio_vae
+
+        model = hooks.wrap_dit(_STACK_SHELL_CACHE["base_model"], sock_clean)
+        model = hooks.switch_profile(model, sock_clean, profile_key)
+        model = hooks.sigma_shift(model, float(shift_video), float(shift_audio))
+        fast_video_vae = hooks.wrap_vae(_STACK_SHELL_CACHE["video_vae"], sock_clean, int(vae_tile_size))
+        audio_vae = _STACK_SHELL_CACHE["audio_vae"]
+        clip = None if str(card2_url).strip().lower() in ("", "none", "cpu") else hooks.load_clip(card2_url, int(timeout_s))
+
+        dram_free = stat_info.get("dram_free_mib_per_card", "?")
+        status_info = (
+            f"MiniMax H3 3-Card Ready | mode={mode_key} | profile={profile_key} | "
+            f"{width}x{height}x{length}f (24fps) | free_dram={dram_free} MiB/card"
+        )
+        return (model, clip, fast_video_vae, audio_vae, width, height, length, status_info)
+
+
+class TTMiniMaxH3PromptBuilder:
+    """Structured MiniMax H3 prompt & negative builder encoding Stage 6B/6C/v3 steering laws."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "action_and_scene": (
+                    "STRING",
+                    {
+                        "multiline": True,
+                        "default": (
+                            "From 0.0 to 2.0 seconds, <Picture 1> turns smoothly toward the camera as wind "
+                            "lifts dust and clothing folds.\n"
+                            "From 2.0 to 4.0 seconds, steady continuous forward step with natural breathing.\n"
+                            "From 4.0 to 5.9 seconds, settles into a composed hero gaze with subtle eye glint."
+                        ),
+                    },
+                ),
+                "camera_and_style": (
+                    "STRING",
+                    {
+                        "multiline": True,
+                        "default": (
+                            "The camera dollies slowly forward on anamorphic 35mm cinema film, shallow depth "
+                            "of field, natural skin texture, soft film grain. Nobody speaks. "
+                            "No readable text, signs or lettering anywhere in the frame."
+                        ),
+                    },
+                ),
+                "soundscape": (
+                    "STRING",
+                    {
+                        "multiline": True,
+                        "default": "Soft wind ambiance, subtle cloth rustle, natural room tone. No voices, no speech.",
+                    },
+                ),
+                "music": ("STRING", {"default": "N/A"}),
+                "first_frame_anchor": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Prepend H3's official <Picture 1> 0.00s anchor header (enable for fl2va I2V; disable for T2VA/Ref2VA).",
+                    },
+                ),
+                "auto_mid_motion": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Open [Shot 1] with 'Already in continuous motion at 0.00 seconds' (8.6x flow boost; prevents opening freeze).",
+                    },
+                ),
+                "blender_anti_clay": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Append the verified 0% clay-leakage material-transformation guard for <Video 1> Blender playblasts.",
+                    },
+                ),
+                "negative_preset": (NEGATIVE_LABELS, {"default": DEFAULT_NEGATIVE_LABEL}),
+            },
+            "optional": {
+                "extra_negative": ("STRING", {"multiline": True, "default": ""}),
+            },
+        }
+
+    RETURN_TYPES = ("STRING", "STRING")
+    RETURN_NAMES = ("positive_prompt", "negative_prompt")
+    FUNCTION = "build"
+    CATEGORY = "Tenstorrent/MiniMaxH3"
+
+    def build(
+        self,
+        action_and_scene: str,
+        camera_and_style: str = "",
+        soundscape: str = "",
+        music: str = "N/A",
+        first_frame_anchor: bool = True,
+        auto_mid_motion: bool = True,
+        blender_anti_clay: bool = False,
+        negative_preset: str = DEFAULT_NEGATIVE_LABEL,
+        extra_negative: str = "",
+    ) -> tuple[str, str]:
+        body = action_and_scene.strip()
+        cam = camera_and_style.strip()
+        snd = soundscape.strip()
+        mus = (music or "N/A").strip() or "N/A"
+
+        if "integrated_multimodal_description:" in body:
+            pos = body
+            if blender_anti_clay and "Do NOT render grey clay" not in pos:
+                pos = f"{pos}\n{BLENDER_ANTI_CLAY_GUARD}"
+        else:
+            shot_parts: list[str] = []
+            if auto_mid_motion and "already in continuous motion" not in body.lower():
+                shot_parts.append(f"[Shot 1] {MID_MOTION_LEAD} {body}" if body else f"[Shot 1] {MID_MOTION_LEAD}")
+            elif body:
+                shot_parts.append(body if body.startswith("[Shot") else f"[Shot 1] {body}")
+            if cam:
+                shot_parts.append(cam)
+            if blender_anti_clay and "Do NOT render grey clay" not in body:
+                shot_parts.append(BLENDER_ANTI_CLAY_GUARD)
+
+            sections: list[str] = []
+            if first_frame_anchor and "<Picture 1> (from [Shot 1])" not in body:
+                sections.append(FIRST_FRAME_PREFIX)
+            sections.append("integrated_multimodal_description:\n" + "\n".join(shot_parts))
+            sections.append("overall_soundscape:\n" + (snd or "Natural ambient room tone. No voices, no speech."))
+            sections.append(f"non_diegetic_music:\n{mus}")
+            pos = "\n\n".join(sections)
+
+        base_neg = NEGATIVE_PRESET_TABLE.get(negative_preset, CINEMA_NEGATIVE_BASE)
+        neg_parts: list[str] = []
+        if blender_anti_clay and "gray clay render" not in base_neg:
+            neg_parts.append(BLENDER_CLAY_NEGATIVE)
+        if base_neg:
+            neg_parts.append(base_neg)
+        extra_clean = extra_negative.strip()
+        if extra_clean:
+            neg_parts.append(extra_clean)
+        neg = ", ".join(neg_parts)
+        return (pos, neg)
+
+
+class TTMiniMaxH3CinemaSampler:
+    """Locked 24fps v3 sampler + beta57 sigmas + APG/Basic guider preset for SamplerCustomAdvanced."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "positive": ("CONDITIONING",),
+                "tier": (TIER_LABELS, {"default": DEFAULT_TIER_LABEL}),
+                "seed": (
+                    "INT",
+                    {"default": DEFAULT_SEED, "min": 0, "max": MAX_SEED, "control_after_generate": True},
+                ),
+            },
+            "optional": {
+                "negative": ("CONDITIONING",),
+                "steps_override": (
+                    "INT",
+                    {"default": 0, "min": 0, "max": MAX_STEPS, "tooltip": "0 = use locked tier steps."},
+                ),
+                "cfg_video_override": (
+                    "FLOAT",
+                    {
+                        "default": MIN_OVERRIDE_DISABLE,
+                        "min": MIN_OVERRIDE_DISABLE,
+                        "max": MAX_CFG,
+                        "step": CFG_STEP,
+                        "tooltip": "0.0 = use locked tier cfg_video (1.6 APG).",
+                    },
+                ),
+                "cfg_audio_override": (
+                    "FLOAT",
+                    {
+                        "default": MIN_OVERRIDE_DISABLE,
+                        "min": MIN_OVERRIDE_DISABLE,
+                        "max": MAX_CFG,
+                        "step": CFG_STEP,
+                        "tooltip": "0.0 = use locked tier cfg_audio (1.0).",
+                    },
+                ),
+                "eta_override": (
+                    "FLOAT",
+                    {
+                        "default": ETA_OVERRIDE_DISABLE,
+                        "min": ETA_MIN,
+                        "max": ETA_MAX,
+                        "step": ETA_STEP,
+                        "tooltip": "-1.0 = use locked tier eta (0.25).",
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("NOISE", "GUIDER", "SAMPLER", "SIGMAS")
+    RETURN_NAMES = ("noise", "guider", "sampler", "sigmas")
+    FUNCTION = "setup"
+    CATEGORY = "Tenstorrent/MiniMaxH3"
+
+    def setup(
+        self,
+        model,
+        positive,
+        tier: str,
+        seed: int = DEFAULT_SEED,
+        negative=None,
+        steps_override: int = 0,
+        cfg_video_override: float = MIN_OVERRIDE_DISABLE,
+        cfg_audio_override: float = MIN_OVERRIDE_DISABLE,
+        eta_override: float = ETA_OVERRIDE_DISABLE,
+    ):
+        spec = resolve_tier(tier)
+        hooks = _get_sampler_hooks()
+        steps = int(steps_override) if int(steps_override) > 0 else spec.steps
+        eta = float(eta_override) if float(eta_override) >= 0.0 else spec.eta
+        cfg_v = float(cfg_video_override) if float(cfg_video_override) > 0.0 else spec.cfg_video
+        cfg_a = float(cfg_audio_override) if float(cfg_audio_override) > 0.0 else spec.cfg_audio
+
+        noise = hooks.build_noise(int(seed))
+        sigmas = hooks.build_sigmas(model, DEFAULT_SCHEDULER, steps)
+        sampler = hooks.build_sampler(eta, DEFAULT_SAMPLER_NAME, int(seed))
+        if spec.guider == "basic":
+            guider = hooks.build_basic_guider(model, positive)
+        else:
+            neg_cond = negative if negative is not None else hooks.zero_out_cond(positive)
+            guider = hooks.build_av_guider(
+                model,
+                positive,
+                neg_cond,
+                spec.guider,
+                cfg_v,
+                cfg_a,
+                spec.sigma_min,
+                spec.sigma_max,
+                DEFAULT_APG_ETA,
+                DEFAULT_APG_NORM_THRESH,
+                spec.uncond_reuse_stride,
+            )
+        return (noise, guider, sampler, sigmas)
+
+
+DEFAULT_REMOTE_API_URL = os.environ.get("H3_VIDEO_SERVER_URL", "http://127.0.0.1:8197")
+DEFAULT_REMOTE_TIMEOUT_S = 900
+MIN_REMOTE_TIMEOUT_S = 30
+MAX_REMOTE_TIMEOUT_S = 1800
+REMOTE_TIMEOUT_STEP_S = 30
+MAX_REMOTE_REFS = 9
+UINT8_MAX_F = 255.0
+PCM16_MAX = 32767.0
+PCM16_SAMPLE_WIDTH = 2
+AUDIO_NDIM_BATCHED = 3
+AUDIO_NDIM_STEREO = 2
+IMAGE_NDIM_BATCHED = 4
+IMAGE_NDIM_SINGLE = 3
+
+REMOTE_MODE_TABLE: tuple[tuple[str, str], ...] = (
+    ("fl2va", "fl2va — First / Last Frame to Video (Sub-90s) [Default]"),
+    ("t2va", "t2va — Text to Video + Synced Audio (Sub-90s)"),
+    ("ref2va", "ref2va — Multi-Ref (<=9 pics + Blender video + audio)"),
+)
+REMOTE_MODE_LABELS = [label for _, label in REMOTE_MODE_TABLE]
+REMOTE_MODE_LABEL_TO_KEY = {label: key for key, label in REMOTE_MODE_TABLE}
+REMOTE_MODE_VALID_KEYS = frozenset(key for key, _ in REMOTE_MODE_TABLE)
+DEFAULT_REMOTE_MODE_LABEL = REMOTE_MODE_LABELS[0]
+REF_IMAGE_SIZE_OPTIONS = ["match", "max"]
+
+
+def resolve_remote_mode_key(mode: str) -> str:
+    if mode in REMOTE_MODE_LABEL_TO_KEY:
+        return REMOTE_MODE_LABEL_TO_KEY[mode]
+    if mode in REMOTE_MODE_VALID_KEYS:
+        return mode
+    raise ValueError(f"Unsupported remote mode {mode!r}; expected one of {sorted(REMOTE_MODE_VALID_KEYS)}")
+
+
+def _tensor_frames_to_png_b64_list(img_tensor: Any, max_items: int = 1) -> list[str]:
+    import numpy as np
+    from PIL import Image
+
+    arr = img_tensor.detach().cpu().numpy() if hasattr(img_tensor, "detach") else np.asarray(img_tensor)
+    if arr.ndim == IMAGE_NDIM_SINGLE:
+        arr = arr[None, ...]
+    if arr.ndim != IMAGE_NDIM_BATCHED:
+        raise ValueError(f"Expected IMAGE tensor with 3 or 4 dims, got shape {arr.shape}")
+    out: list[str] = []
+    for i in range(min(arr.shape[0], max_items)):
+        frame = np.clip(arr[i][..., :3] * UINT8_MAX_F, 0.0, UINT8_MAX_F).astype(np.uint8)
+        buf = io.BytesIO()
+        Image.fromarray(frame).save(buf, format="PNG")
+        out.append(base64.b64encode(buf.getvalue()).decode("ascii"))
+    return out
+
+
+def _video_input_to_b64(video_obj: Any) -> str:
+    src = video_obj.get_stream_source() if hasattr(video_obj, "get_stream_source") else video_obj
+    if isinstance(src, io.BytesIO):
+        src.seek(0)
+        raw = src.read()
+    elif isinstance(src, (bytes, bytearray)):
+        raw = bytes(src)
+    else:
+        raw = Path(str(src)).read_bytes()
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _audio_input_to_wav_b64(audio_obj: dict[str, Any]) -> str:
+    import numpy as np
+
+    wf = audio_obj["waveform"]
+    sr = int(audio_obj["sample_rate"])
+    arr = wf.detach().cpu().numpy() if hasattr(wf, "detach") else np.asarray(wf)
+    if arr.ndim == AUDIO_NDIM_BATCHED:
+        arr = arr[0]
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    if arr.ndim != AUDIO_NDIM_STEREO:
+        raise ValueError(f"Expected AUDIO waveform [C, L] or [B, C, L], got shape {arr.shape}")
+    channels = int(arr.shape[0])
+    interleaved = np.clip(arr.T, -1.0, 1.0)
+    pcm = (interleaved * PCM16_MAX).astype("<i2").tobytes()
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wfh:
+        wfh.setnchannels(channels)
+        wfh.setsampwidth(PCM16_SAMPLE_WIDTH)
+        wfh.setframerate(sr)
+        wfh.writeframes(pcm)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _mp4_bytes_to_comfy_video(mp4_bytes: bytes) -> Any:
+    from comfy_api.latest._input_impl.video_types import VideoFromFile  # type: ignore
+
+    return VideoFromFile(io.BytesIO(mp4_bytes))
+
+
+def _default_remote_post(url: str, payload: dict[str, Any], timeout_s: int) -> tuple[bytes, str]:
+    endpoint = url.strip().rstrip("/") + "/generate"
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=int(timeout_s)) as resp:
+            mp4_bytes = resp.read()
+            metrics = resp.headers.get("X-H3-Metrics") or "{}"
+            return mp4_bytes, metrics
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"MiniMax H3 Video API HTTP {exc.code} at {endpoint}: {body}") from exc
+    except Exception as exc:
+        raise RuntimeError(f"MiniMax H3 Video API request failed at {endpoint}: {exc}") from exc
+
+
+_REMOTE_POST_FN: Callable[[str, dict[str, Any], int], tuple[bytes, str]] | None = None
+_REMOTE_VIDEO_WRAP_FN: Callable[[bytes], Any] | None = None
+
+
+class TTMiniMaxH3GenerateRemote:
+    """Pure-HTTP MiniMax H3 v3 video generator for sandboxed/remote ComfyUI instances (zero local weights)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "mode": (REMOTE_MODE_LABELS, {"default": DEFAULT_REMOTE_MODE_LABEL}),
+                "profile": (PROFILE_LABELS, {"default": DEFAULT_PROFILE_LABEL}),
+                "tier": (TIER_LABELS, {"default": DEFAULT_TIER_LABEL}),
+                "canvas": (CANVAS_LABELS, {"default": DEFAULT_CANVAS_LABEL}),
+                "duration": (DURATION_LABELS, {"default": DEFAULT_DURATION_LABEL}),
+                "seed": (
+                    "INT",
+                    {"default": DEFAULT_SEED, "min": 0, "max": MAX_SEED, "control_after_generate": True},
+                ),
+                "positive_prompt": (
+                    "STRING",
+                    {
+                        "multiline": True,
+                        "default": (
+                            "integrated_multimodal_description:\n"
+                            "[Shot 1] Already in continuous motion at 0.00 seconds, cinematic 35mm film footage.\n\n"
+                            "overall_soundscape:\nNatural ambient room tone. No voices, no speech.\n\n"
+                            "non_diegetic_music:\nN/A"
+                        ),
+                    },
+                ),
+            },
+            "optional": {
+                "negative_prompt": ("STRING", {"multiline": True, "default": CINEMA_NEGATIVE_BASE}),
+                "first_frame": ("IMAGE", {"tooltip": "First keyframe (<Picture 1>) for fl2va mode."}),
+                "last_frame": ("IMAGE", {"tooltip": "Optional ending keyframe (<Picture 2>) for fl2va mode."}),
+                "ref_image_1": ("IMAGE", {"tooltip": "Primary Hero Face (<Picture 1>) for ref2va mode (accepts ImageBatch)."}),
+                "ref_image_2": ("IMAGE", {"tooltip": "Optional Ref 2 (<Picture 2>) for ref2va mode."}),
+                "ref_image_3": ("IMAGE", {"tooltip": "Optional Ref 3 (<Picture 3>) for ref2va mode."}),
+                "ref_image_4": ("IMAGE", {"tooltip": "Optional Ref 4 (<Picture 4>) for ref2va mode."}),
+                "ref_video_1": ("VIDEO", {"tooltip": "Optional Blender/reference video (<Video 1>, 17k+5 frames) for ref2va."}),
+                "ref_audio_1": ("AUDIO", {"tooltip": "Optional reference audio (<Audio 1>) for ref2va."}),
+                "ref_image_size": (REF_IMAGE_SIZE_OPTIONS, {"default": "match"}),
+                "custom_width": (
+                    "INT",
+                    {"default": DEFAULT_CUSTOM_W, "min": MIN_DIM_PX, "max": MAX_DIM_PX, "step": CANVAS_MULTIPLE},
+                ),
+                "custom_height": (
+                    "INT",
+                    {"default": DEFAULT_CUSTOM_H, "min": MIN_DIM_PX, "max": MAX_DIM_PX, "step": CANVAS_MULTIPLE},
+                ),
+                "custom_frames": (
+                    "INT",
+                    {"default": DEFAULT_CUSTOM_FRAMES, "min": MIN_FRAMES, "max": MAX_FRAMES, "step": FRAME_GRID_STEP},
+                ),
+                "steps_override": ("INT", {"default": 0, "min": 0, "max": MAX_STEPS}),
+                "cfg_video_override": (
+                    "FLOAT",
+                    {"default": MIN_OVERRIDE_DISABLE, "min": MIN_OVERRIDE_DISABLE, "max": MAX_CFG, "step": CFG_STEP},
+                ),
+                "eta_override": (
+                    "FLOAT",
+                    {"default": ETA_OVERRIDE_DISABLE, "min": ETA_MIN, "max": ETA_MAX, "step": ETA_STEP},
+                ),
+                "server_url": ("STRING", {"default": DEFAULT_REMOTE_API_URL}),
+                "timeout_s": (
+                    "INT",
+                    {
+                        "default": DEFAULT_REMOTE_TIMEOUT_S,
+                        "min": MIN_REMOTE_TIMEOUT_S,
+                        "max": MAX_REMOTE_TIMEOUT_S,
+                        "step": REMOTE_TIMEOUT_STEP_S,
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("VIDEO", "STRING")
+    RETURN_NAMES = ("video", "metrics_json")
+    FUNCTION = "generate"
+    CATEGORY = "Tenstorrent/MiniMaxH3"
+
+    def generate(
+        self,
+        mode: str,
+        profile: str,
+        tier: str,
+        canvas: str,
+        duration: str,
+        seed: int,
+        positive_prompt: str,
+        negative_prompt: str = CINEMA_NEGATIVE_BASE,
+        first_frame=None,
+        last_frame=None,
+        ref_image_1=None,
+        ref_image_2=None,
+        ref_image_3=None,
+        ref_image_4=None,
+        ref_video_1=None,
+        ref_audio_1=None,
+        ref_image_size: str = "match",
+        custom_width: int = DEFAULT_CUSTOM_W,
+        custom_height: int = DEFAULT_CUSTOM_H,
+        custom_frames: int = DEFAULT_CUSTOM_FRAMES,
+        steps_override: int = 0,
+        cfg_video_override: float = MIN_OVERRIDE_DISABLE,
+        eta_override: float = ETA_OVERRIDE_DISABLE,
+        server_url: str = DEFAULT_REMOTE_API_URL,
+        timeout_s: int = DEFAULT_REMOTE_TIMEOUT_S,
+    ):
+        mode_key = resolve_remote_mode_key(mode)
+        profile_key = resolve_profile_key(profile)
+        tier_spec = resolve_tier(tier)
+        width, height = resolve_canvas(canvas, custom_width, custom_height)
+        length = resolve_duration(duration, custom_frames)
+
+        payload: dict[str, Any] = {
+            "mode": mode_key,
+            "profile": profile_key,
+            "tier": tier_spec.key,
+            "width": width,
+            "height": height,
+            "length": length,
+            "seed": int(seed),
+            "positive_prompt": positive_prompt,
+            "negative_prompt": negative_prompt,
+            "ref_image_size": ref_image_size,
+            "steps_override": int(steps_override),
+            "cfg_video_override": float(cfg_video_override),
+            "eta_override": float(eta_override),
+        }
+
+        if mode_key == "fl2va":
+            if first_frame is not None:
+                payload["first_frame_b64"] = _tensor_frames_to_png_b64_list(first_frame, max_items=1)[0]
+            if last_frame is not None:
+                payload["last_frame_b64"] = _tensor_frames_to_png_b64_list(last_frame, max_items=1)[0]
+        elif mode_key == "ref2va":
+            ref_imgs: list[str] = []
+            for img in (ref_image_1, ref_image_2, ref_image_3, ref_image_4):
+                if img is not None and len(ref_imgs) < MAX_REMOTE_REFS:
+                    ref_imgs.extend(_tensor_frames_to_png_b64_list(img, max_items=MAX_REMOTE_REFS - len(ref_imgs)))
+            if ref_imgs:
+                payload["ref_images_b64"] = ref_imgs
+            if ref_video_1 is not None:
+                payload["ref_videos_b64"] = [_video_input_to_b64(ref_video_1)]
+            if ref_audio_1 is not None:
+                payload["ref_audios_b64"] = [_audio_input_to_wav_b64(ref_audio_1)]
+
+        post_fn = _REMOTE_POST_FN if _REMOTE_POST_FN is not None else _default_remote_post
+        wrap_fn = _REMOTE_VIDEO_WRAP_FN if _REMOTE_VIDEO_WRAP_FN is not None else _mp4_bytes_to_comfy_video
+        mp4_bytes, metrics_json = post_fn(server_url, payload, int(timeout_s))
+        return (wrap_fn(mp4_bytes), metrics_json)
+
+
+REMOTE_NODE_KEYS = ("TTMiniMaxH3PromptBuilder", "TTMiniMaxH3GenerateRemote")
+
+NODE_CLASS_MAPPINGS = {
+    "TTMiniMaxH3StackLoader": TTMiniMaxH3StackLoader,
+    "TTMiniMaxH3PromptBuilder": TTMiniMaxH3PromptBuilder,
+    "TTMiniMaxH3CinemaSampler": TTMiniMaxH3CinemaSampler,
+    "TTMiniMaxH3GenerateRemote": TTMiniMaxH3GenerateRemote,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "TTMiniMaxH3StackLoader": "TT MiniMax H3 · 3-Card All-In-One Stack (P150)",
+    "TTMiniMaxH3PromptBuilder": "TT MiniMax H3 · Structured Cinema Prompt Builder",
+    "TTMiniMaxH3CinemaSampler": "TT MiniMax H3 · 24fps Cinema Sampler Setup",
+    "TTMiniMaxH3GenerateRemote": "TT MiniMax H3 · 3-Card Video Generator (Remote API)",
+}

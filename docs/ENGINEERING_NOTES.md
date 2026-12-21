@@ -1,0 +1,64 @@
+# Engineering Notes — MiniMax H3 20.11B on 2× Tenstorrent Blackhole P150
+
+> Silicon engineering record, roofline measurements, custom Blackhole C++ `generic_op` kernels, and verified dead ends measured on **2× Blackhole P150b (`MeshShape(1, 2)`, `11×10 = 110` active Tensix cores/card = `220` cores total, `1,024 GB/s` aggregate GDDR6, `fw 19.15.0.0`, `135 W` TDP cap → `1140 MHz` sustained `AICLK`, `ttnn 0.81.1`, `KMD 2.13.1`, AMD EPYC 7R13)** + optional Card 2 `p150a` for resident Qwen3-VL-32B.
+
+---
+
+## 1. Silicon Roofline & Per-Op Breakdown (`141f`, `S = 39,488`)
+
+At `1140 MHz` sustained (`135 W` TDP cap), 2× P150b (`220` Tensix cores) provide a theoretical 100%-FPU peak of **`1,027.3 TFLOPS` (`LoFi`, `4096` FLOPs/cyc/core)** and **`513.6 TFLOPS` (`HiFi2`, `2048` FLOPs/cyc/core)**.
+
+| 50-Block Stage (`S = 39,488`) | Time / Eval | Share | Sustained TFLOPS | % of `1140 MHz` FPU Peak |
+|---|---:|---:|---:|---:|
+| **Matmuls** (`46` LoFi + `4` HiFi2) | `2,237 ms` | `44.6%` | `650–766 TFLOPS` | **`63.3%–74.5%`** (`FC1` `74.5%`) |
+| **Sparse SDPA** (`46` blks HiFi2) | `1,403 ms` | `28.0%` | `277 TFLOPS` | **`54.0%`** |
+| **Dense SDPA** (`4` bookend blks) | `482 ms` | `9.6%` | `371 TFLOPS` | **`72.2%`** |
+| **CCL 8-link AG+RS** (`200` ops) | `278 ms` | `5.5%` | — | `FABRIC_1D` Line, BFP8 packets |
+| **QK-norm + RoPE + `v_split`** | `238 ms` | `4.7%` | — | Fused head-split + BFP8 pack |
+| **Fused `AddCMul+RMSNorm` (`99` ops)** | `221 ms` | `4.4%` | — | Partial L1-Pinned `db[0..120)` |
+| **Sparse Router (`46` blks)** | `65 ms` | `1.3%` | — | LoFi `pool_qk_256` + min-heap `0.327 ms` |
+| **AdaLN mod staging / misc** | `89 ms` | `1.8%` | — | On-card modulation staging |
+| **Total (`bfp8_sparse` v3)** | **`~5.01 s`** | **`100%`** | **`416 TFLOPS`** | **`54.0%` precision-weighted MFU** |
+
+- **Async command queue:** Python enqueue time is `0.356 s` against `4.804 s` silicon execution — 100% hidden behind `ttnn`'s async C++ queue (Metalium Trace yields `~0%` speedup on long-kernel DiT evals).
+
+---
+
+## 2. Custom Blackhole C++ `generic_op` Kernels (`tt_minimax_h3/h3_bh_kernels.py`)
+
+All kernels JIT-compile directly from Python via `ttnn.generic_op` with zero `tt-metal` wheel rebuilds:
+
+1. **Partial L1-Pinning (`addcmul_rmsnorm_tilerow`):**
+   - Under `l1_small_size = 65536`, Blackhole exposes a `1,506,816 B` L1 SRAM ceiling per core.
+   - A full `HID = 5376` (`168` tiles) residual stream exceeds L1 if buffered alongside `dg`/`dw`/`db`. Pinning `db[0..120)` in `cb_b` (`FUSED_PIN_DB_TILES = 120`, `IO = 8` → `1,493,120 B`) and streaming only `[120..168)` through an idle CB eliminates **`71.4%` of `db` DRAM reads** (`-14.6 to -24.6 GB/eval`) bit-identically (`dx = 0, dh = 0`).
+   - **TDP feedback effect:** Under a `135 W` board cap, cutting GDDR6 traffic directly reduces board watts and recovers `AICLK` headroom for adjacent compute ops.
+2. **Adaptive-K Sparse `HiFi2` FlashAttention-2 (`sparse_sdpa_hifi2`):**
+   - Wraps `sdpa_standard_v2` (`HiFi2`) with zero-copy odd-`S` `S_pad`, per-(head, q-chunk) `windowed_narrowing` (`SPARSE_ADAPTIVE_DELTA_LOGIT = 2.0`, `SPARSE_ADAPTIVE_K_MIN_FL2VA = 20`), and Long-Seq Inner Bookends (`S >= 48,000`: blocks `1` & `48` run non-adaptive sparse `K = 88` while blocks `0` & `49` stay 100% dense).
+   - **Critical silicon invariant:** `SPARSE_QK_SB_H = 2, SPARSE_QK_SB_W = 4` is mandatory when `fp32_dest_acc_en = False`. Using `1×8` silently accumulates `3.15M` prefix-sink drift across 50 blocks and creates visible green phantoms in 2D anime; `2×4` restores bit-exact `0.0000` parity (`ALL/VID PCC = 1.0000000`).
+   - **`ProgramCache` safety:** Pad variable per-core RLE runtime args to `RLE_MIN_PAD_RUNS = 16` to prevent `TT_FATAL: Index N is larger than runtime args size N`, and hash all compile/subblock/padding parameters with 64-bit BLAKE2b `_stable_prog_hash(key)` (Python's salted `hash()` collides at 32-bit truncation across `K_active`).
+3. **On-Device RISC-V Multi-Ref Router (`topk_route_multiref_u32`):**
+   - Replaces $O(N \cdot K)$ insertion scans with an **$O(N \log K)$ binary min-heap** + 110-core strided writer (`0.85 ms → 0.327 ms`), supporting `SPARSE_MAX_CHUNKS = 1024`, 24 semantic segments, Hero `<Picture 1>` 4:1 slot priority + `TEXT_HEAD_FORCE_HERO = 3`, time-aligned `<Video 1..3>` lookup + semantic Top-1, lossless audio chunks, and 3D video temporal neighbors (`±1, ±3, ±4`).
+4. **Card `TP=2` BF16 `TokenRefiner` (`h6_stack_fast.py`):**
+   - Zen 3 CPUs lack `AVX512_BF16`, making PyTorch `bf16` attention `38–104×` slower than `fp32` (`47–610 s`), and even `fp32` `TokenRefiner` took `2.3–25 s` on CPU.
+   - Offloading `condition_proj + 2 RefinerBlocks + final_norm` onto Cards 0+1 as `TP=2 BF16 HiFi4 + fp32_dest_acc_en=True` (`~788 MiB/card`) with fixed power-of-2 bucketed `cu_window_seqlens` `(1024..16384)` delivers **`PCC = 0.99997`** in **`22.8–50.7 ms`** (`fl2va`) / **`359.6 ms`** (`seq = 10,306`) with **`0 ms` per-prompt JIT compile**, backed by a 16-entry BLAKE2b LRU.
+5. **`DP=2` Video VAE & Host Co-Design (`h7_vae_fast.py`, `h7_vae_enc_fast.py`, `comfyui/h3_3card_nodes.py`):**
+   - Decoder: packed `vae_batch_z` `B=14` BFP8 `Conv3d` + `add_rmsnorm_bfp8` L1 fusion + FP64-folded `post_quant_conv` → **`10.1–11.2 s` (`141f`) / `20.7 s` (`243f`)**, **`56.14 dB`** PSNR vs CPU.
+   - Encoder: `DP=2` `Conv3d` with overlapped wave staging + `IMAGE_BATCH_FRAMES = 4` → **`28×1f = 0.33 s`**, **`232×1f = 2.34 s` (`10.1 ms/tile`)**, **`12×17f = 2.45 s`**, **`PCC 0.999979`**.
+   - EPYC OpenMP partitioning (`h6_server=8`, `Video stitch=6`, `Audio PAR-3RES=3×4=12` → `26 <= 47` physical cores) eliminates `+2.5 to +6.7 s` CPU decode thrashing; ref-counted `_CpuThreadCap` and `torch.inference_mode` propagation prevent PyTorch worker-thread races.
+
+---
+
+## 3. Verified Dead Ends (Do Not Retest on Blackhole P150 `ttnn 0.81.1`)
+
+| Rejected Optimization | Measured Result on Blackhole P150 |
+|---|---|
+| `SPARSE_QK_SB_H=1, W=8` (`fp32_dest_acc_en=False`) | Accumulates `3.15M` prefix-sink drift over 50 blocks → green anime phantom |
+| Widening `FC2` LoFi blocking to `(12, 16, 12)` | Overflows `1,507 KiB` L1 ceiling (`1,555 KiB`); changing `K_block_size` adds `~1.4%/layer` LoFi drift |
+| Fused `qk_rmsnorm_rope_bfp8` kernel | `3.386 ms` vs `2.828 ms` built-in ops (slower) |
+| `Sq=512, Sk=512` sparse attention | Saves only ~2 s while cutting anime tail sharpness `-17.5%` |
+| `SPARSE_DEFAULT_BOOKENDS=1` (sparse blks `0,1,48,49`) | Drops anime tail sharpness `0.69 → 0.55` |
+| `BFP4_B` DiT weights | `0–2.9%` speedup with `3–6×` higher numerical error |
+| Metalium Trace on 50-block DiT | `enqueue_py = 0.356 s` vs `4.804 s` silicon → `~0%` gain |
+| `reduce_scatter_minimal_direct` / `high_bw_all_gather` / Galaxy `dim=3` strided MM-RS on 2-card Line | `TT_FATAL: supports Ring topology only` / requires 2D mesh / targets `dim=3` Galaxy `TP=4/8` |
+| Stock ComfyUI `res_multistep` on MiniMax H3 | EDM additive VE-SDE corrupts flow-matching colors and causes temporal spikes (use `RES4LYF` `ClownSampler_Beta` `multistep/res_2m`, `eta=0.25`) |
+| `2 MiB` static `vm.nr_hugepages` on `1G` `/dev/hugepages` hosts | Ignored by UMD (`2048/2048` idle); size `/sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages` to `>= N_cards` instead |

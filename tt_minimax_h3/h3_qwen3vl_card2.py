@@ -1,0 +1,1464 @@
+#!/usr/bin/env python3
+"""On-card Qwen3-VL-32B (50L LM + 27L FP32-residual ViT + 3 DeepStack mergers) for MiniMax H3 on 1x P150 (card 2).
+
+Supports all three MiniMax H3 conditioning modes with zero CPU transformer compute:
+  - t2va   : pure text prompt
+  - fl2va  : 1-2 anchor images (<Picture i>: <vision>) + prompt
+  - ref2va : ordered reference images, 2-fps Blender/reference video blocks (2-frame temporal patches
+             with timestamps), audio labels, + prompt
+
+Replaces 84-143 s & 50-74 GiB host RAM CPU Qwen3-VL-32B inference with <1 s on standalone P150 card 2
+while keeping cards 0,1 100% dedicated to TP=2 Video DiT + VAE.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+import gc
+import hashlib
+import io
+import json
+import math
+import mmap
+import os
+import signal
+import struct
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from PIL import Image
+from transformers import Qwen2Tokenizer
+
+import ttnn
+
+# ---- Model & architecture constants (verified from qwen3vl_32b_minimax_h3_bf16.safetensors & ComfyUI) ----
+DEFAULT_CKPT = os.environ.get("H3_QWEN3VL_CKPT", "models/text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors")
+DEFAULT_TOKENIZER_DIR = os.environ.get("H3_QWEN_TOKENIZER_DIR", "models/qwen25_tokenizer")
+DEFAULT_HTTP_HOST = "127.0.0.1"
+DEFAULT_HTTP_PORT = 8198
+
+TILE_SIZE = 32
+LM_DIM = 5120
+LM_FFN = 25600
+LM_HEADS = 64
+LM_KV_HEADS = 8
+LM_HEAD_DIM = 128
+LM_Q_DIM = LM_HEADS * LM_HEAD_DIM          # 8192
+LM_KV_DIM = LM_KV_HEADS * LM_HEAD_DIM      # 1024
+LM_QKV_DIM = LM_Q_DIM + 2 * LM_KV_DIM      # 10240
+LM_LAYERS = 50
+LM_EPS = 1e-6
+LM_ROPE_THETA = 5_000_000.0
+LM_ROPE_DIMS = (24, 20, 20)
+# Exact spike-forming layers measured by layer-by-layer trace: L06 (tok0 sink) and L43 (vision sinks)
+DEFAULT_BF16_LM_LAYERS = (6, 43)
+
+VIT_DIM = 1152
+VIT_FFN = 4304
+VIT_FFN_PAD = 4320                         # next multiple of 32 (16 zero cols; GELU(0)=0 exact)
+VIT_HEADS = 16
+VIT_HEAD_DIM = 72
+VIT_HEAD_DIM_PAD = 96                      # next multiple of 32 (24 zero lanes; dot+scale exact)
+VIT_QKV_PAD_DIM = 3 * VIT_HEADS * VIT_HEAD_DIM_PAD  # 4608
+VIT_OUT_PAD_DIM = VIT_HEADS * VIT_HEAD_DIM_PAD      # 1536
+VIT_LAYERS = 27
+VIT_PATCH_SIZE = 16
+VIT_TEMPORAL_PATCH = 2
+VIT_MERGE_SIZE = 2
+VIT_MERGE_DIM = VIT_DIM * (VIT_MERGE_SIZE ** 2)     # 4608
+VIT_POS_GRID_SIDE = 48
+VIT_EPS = 1e-6
+VIT_ROPE_THETA = 10_000.0
+VIT_DEEPSTACK_LAYERS = (8, 16, 24)
+
+VISION_START_ID = 151652
+VISION_END_ID = 151653
+PAD_TOKEN_ID = 151643
+QWEN_IMAGE_MEAN = (0.5, 0.5, 0.5)
+QWEN_IMAGE_STD = (0.5, 0.5, 0.5)
+MIN_VISION_PIXELS = 3136
+MAX_VISION_PIXELS = 12_845_056
+SDPA_MASK_NEG_INF = -1e4
+DEFAULT_L1_SMALL_BYTES = 65_536
+VIDEO_REF_SAMPLE_FPS = 2
+PIXEL_SCALE_NORM = 255.0
+MIB_BYTES = 1024 * 1024
+MM_BLOCK_SIZE = 8
+MM_SUBBLOCK_FP32 = (2, 2)
+MM_SUBBLOCK_BF16 = (2, 4)
+SDPA_VIT_Q_CHUNK = 256
+SDPA_VIT_K_CHUNK = 512
+SDPA_VIT_MASKED_Q_CHUNK = 128
+SDPA_VIT_MASKED_K_CHUNK = 256
+SDPA_LM_Q_CHUNK = 256
+SDPA_LM_K_CHUNK = 256
+ORACLE_W = 1280
+ORACLE_H = 704
+BLENDER_DEMO_FRAMES = 20
+BLENDER_DEMO_H = 480
+BLENDER_DEMO_W = 832
+SAFETENSORS_HEADER_LEN_BYTES = 8
+RGB_CHANNELS = 3
+QKV_PARTS = 3
+BILINEAR_CORNERS = 4
+PATCH_PERMUTE_ORDER = (0, 3, 6, 4, 7, 2, 1, 5, 8)
+POS_EMBED_PERMUTE_ORDER = (0, 1, 3, 2, 4, 5)
+MROPE_AXES = 3
+MROPE_STRIDE = 3
+DEFAULT_DRAM_BANKS = 8
+LM_LOG_INTERVAL = 10
+TIMING_DECIMALS = 4
+P10_DIVISOR = 10
+HTTP_OK = 200
+HTTP_BAD_REQUEST = 400
+HTTP_NOT_FOUND = 404
+HTTP_INTERNAL_ERROR = 500
+MAX_HTTP_BODY_BYTES = 512 * 1024 * 1024
+VIT_HOST_CACHE_MAX = 64
+VIT_CACHE_HASH_BYTES = 16
+
+_SAFETENSOR_DTYPES = {
+    "BF16": torch.bfloat16,
+    "F16": torch.float16,
+    "F32": torch.float32,
+}
+
+
+def align_up(n: int, mult: int = TILE_SIZE) -> int:
+    return ((n + mult - 1) // mult) * mult
+
+
+def interleave_swiglu_weight(w_gate_t: torch.Tensor, w_up_t: torch.Tensor) -> torch.Tensor:
+    """Interleave [K, N] gate and [K, N] up weights into 32-col tile pairs [gate_t0, up_t0, ...] for fuse_swiglu=True."""
+    k_dim, n_dim = w_gate_t.shape
+    n_tiles = n_dim // TILE_SIZE
+    g_tiles = w_gate_t.reshape(k_dim, n_tiles, TILE_SIZE)
+    u_tiles = w_up_t.reshape(k_dim, n_tiles, TILE_SIZE)
+    return torch.stack((g_tiles, u_tiles), dim=2).reshape(k_dim, 2 * n_dim).contiguous()
+
+
+class MmapSafetensors:
+    """Zero-copy mmap safetensors reader — keeps host RAM low during 48 GB checkpoint streaming."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self._f = open(path, "rb")
+        header_len = struct.unpack("<Q", self._f.read(SAFETENSORS_HEADER_LEN_BYTES))[0]
+        self.header = json.loads(self._f.read(header_len))
+        self._data_offset = SAFETENSORS_HEADER_LEN_BYTES + header_len
+        self._mm = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_READ)
+
+    def get(self, key: str) -> torch.Tensor:
+        meta = self.header[key]
+        start, end = meta["data_offsets"]
+        raw = memoryview(self._mm)[self._data_offset + start : self._data_offset + end]
+        return torch.frombuffer(bytearray(raw), dtype=_SAFETENSOR_DTYPES[meta["dtype"]]).reshape(meta["shape"])
+
+    def close(self) -> None:
+        if self._mm is not None:
+            self._mm.close()
+            self._mm = None
+        if self._f is not None:
+            self._f.close()
+            self._f = None
+
+
+# ---- Pure PyTorch preprocessing & RoPE math (matches ComfyUI minimax.py / qwen3vl.py / qwen35.py / llama.py) ----
+
+def load_image_tensor(path: str, width: int | None = None, height: int | None = None, crop: str = "disabled") -> torch.Tensor:
+    """Load RGB image as [1, H, W, 3] float32 in [0, 1], optionally resized with Lanczos (matches ComfyUI)."""
+    im = Image.open(path).convert("RGB")
+    if width is not None and height is not None and (im.width != width or im.height != height):
+        if crop == "center":
+            old_aspect = im.width / im.height
+            new_aspect = width / height
+            if old_aspect > new_aspect:
+                new_w = round(im.height * new_aspect)
+                x0 = (im.width - new_w) // 2
+                im = im.crop((x0, 0, x0 + new_w, im.height))
+            elif old_aspect < new_aspect:
+                new_h = round(im.width / new_aspect)
+                y0 = (im.height - new_h) // 2
+                im = im.crop((0, y0, im.width, y0 + new_h))
+        im = im.resize((width, height), resample=Image.Resampling.LANCZOS)
+    arr = np.asarray(im, dtype=np.float32) / PIXEL_SCALE_NORM
+    return torch.from_numpy(arr).unsqueeze(0)
+
+
+def _compute_resized_hw(height: int, width: int) -> tuple[int, int]:
+    factor = VIT_PATCH_SIZE * VIT_MERGE_SIZE
+    h_bar = round(height / factor) * factor
+    w_bar = round(width / factor) * factor
+    if h_bar * w_bar > MAX_VISION_PIXELS:
+        beta = math.sqrt((height * width) / MAX_VISION_PIXELS)
+        h_bar = max(factor, math.floor(height / beta / factor) * factor)
+        w_bar = max(factor, math.floor(width / beta / factor) * factor)
+    elif h_bar * w_bar < MIN_VISION_PIXELS:
+        beta = math.sqrt(MIN_VISION_PIXELS / (height * width))
+        h_bar = math.ceil(height * beta / factor) * factor
+        w_bar = math.ceil(width * beta / factor) * factor
+    return h_bar, w_bar
+
+
+def process_image_patches(image: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """[1, H, W, 3] float32 in [0,1] -> (flatten_patches [N, 1536], grid_thw [1, 3]). Matches process_qwen2vl_images."""
+    _, height, width, _ = image.shape
+    img = image[0].permute(2, 0, 1).float()
+    h_bar, w_bar = _compute_resized_hw(height, width)
+    img_resized = F.interpolate(img.unsqueeze(0), size=(h_bar, w_bar), mode="bilinear", align_corners=False).squeeze(0)
+    mean = torch.tensor(QWEN_IMAGE_MEAN, dtype=torch.float32).view(RGB_CHANNELS, 1, 1)
+    std = torch.tensor(QWEN_IMAGE_STD, dtype=torch.float32).view(RGB_CHANNELS, 1, 1)
+    norm = (img_resized - mean) / std
+    grid_h = h_bar // VIT_PATCH_SIZE
+    grid_w = w_bar // VIT_PATCH_SIZE
+    grid_thw = torch.tensor([[1, grid_h, grid_w]], dtype=torch.long)
+    pv = norm.unsqueeze(0).repeat(VIT_TEMPORAL_PATCH, 1, 1, 1)
+    patches = pv.reshape(
+        1, VIT_TEMPORAL_PATCH, RGB_CHANNELS,
+        grid_h // VIT_MERGE_SIZE, VIT_MERGE_SIZE, VIT_PATCH_SIZE,
+        grid_w // VIT_MERGE_SIZE, VIT_MERGE_SIZE, VIT_PATCH_SIZE,
+    )
+    patches = patches.permute(*PATCH_PERMUTE_ORDER)
+    flatten = patches.reshape(grid_h * grid_w, RGB_CHANNELS * VIT_TEMPORAL_PATCH * VIT_PATCH_SIZE * VIT_PATCH_SIZE)
+    return flatten, grid_thw
+
+
+def process_video_block_patches(frames: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """[2, H, W, 3] float32 in [0,1] -> (flatten_patches [N, 1536], grid_thw [1, 3]). Matches minimax.process_video_block."""
+    _, height, width, _ = frames.shape
+    imgs = frames.permute(0, RGB_CHANNELS, 1, 2).float()
+    h_bar, w_bar = _compute_resized_hw(height, width)
+    imgs = F.interpolate(imgs, size=(h_bar, w_bar), mode="bilinear", align_corners=False)
+    mean = torch.tensor(QWEN_IMAGE_MEAN, dtype=torch.float32).view(1, RGB_CHANNELS, 1, 1)
+    std = torch.tensor(QWEN_IMAGE_STD, dtype=torch.float32).view(1, RGB_CHANNELS, 1, 1)
+    imgs = (imgs - mean) / std
+    grid_h = h_bar // VIT_PATCH_SIZE
+    grid_w = w_bar // VIT_PATCH_SIZE
+    patches = imgs.reshape(
+        1, VIT_TEMPORAL_PATCH, RGB_CHANNELS,
+        grid_h // VIT_MERGE_SIZE, VIT_MERGE_SIZE, VIT_PATCH_SIZE,
+        grid_w // VIT_MERGE_SIZE, VIT_MERGE_SIZE, VIT_PATCH_SIZE,
+    )
+    patches = patches.permute(*PATCH_PERMUTE_ORDER)
+    flatten = patches.reshape(grid_h * grid_w, RGB_CHANNELS * VIT_TEMPORAL_PATCH * VIT_PATCH_SIZE * VIT_PATCH_SIZE)
+    grid_thw = torch.tensor([[1, grid_h, grid_w]], dtype=torch.long)
+    return flatten, grid_thw
+
+
+def vit_pos_embed_interpolate(pos_embed_weight: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+    """Exact match to Qwen35VisionModel.fast_pos_embed_interpolate on host."""
+    grid_thw_list = grid_thw.tolist()
+    grid_ts = [int(r[0]) for r in grid_thw_list]
+    grid_hs = [int(r[1]) for r in grid_thw_list]
+    grid_ws = [int(r[2]) for r in grid_thw_list]
+    idx_list: list[list[int]] = [[] for _ in range(BILINEAR_CORNERS)]
+    weight_list: list[list[float]] = [[] for _ in range(BILINEAR_CORNERS)]
+    side = VIT_POS_GRID_SIDE
+    for _, h, w in grid_thw_list:
+        h_idxs = torch.linspace(0, side - 1, h)
+        w_idxs = torch.linspace(0, side - 1, w)
+        h_fl = h_idxs.int()
+        w_fl = w_idxs.int()
+        h_cl = (h_fl + 1).clip(max=side - 1)
+        w_cl = (w_fl + 1).clip(max=side - 1)
+        dh = h_idxs - h_fl
+        dw = w_idxs - w_fl
+        bh = h_fl * side
+        bhc = h_cl * side
+        indices = [
+            (bh[None].T + w_fl[None]).flatten(),
+            (bh[None].T + w_cl[None]).flatten(),
+            (bhc[None].T + w_fl[None]).flatten(),
+            (bhc[None].T + w_cl[None]).flatten(),
+        ]
+        weights = [
+            ((1 - dh)[None].T * (1 - dw)[None]).flatten(),
+            ((1 - dh)[None].T * dw[None]).flatten(),
+            (dh[None].T * (1 - dw)[None]).flatten(),
+            (dh[None].T * dw[None]).flatten(),
+        ]
+        for j in range(BILINEAR_CORNERS):
+            idx_list[j].extend(indices[j].tolist())
+            weight_list[j].extend(weights[j].tolist())
+    idx_t = torch.tensor(idx_list, dtype=torch.long)
+    wt_t = torch.tensor(weight_list, dtype=pos_embed_weight.dtype)
+    pe = pos_embed_weight[idx_t] * wt_t[:, :, None]
+    patch_pe = pe.sum(dim=0).split([h * w for h, w in zip(grid_hs, grid_ws)])
+    out = []
+    ms = VIT_MERGE_SIZE
+    for pe_i, t, h, w in zip(patch_pe, grid_ts, grid_hs, grid_ws):
+        pe_i = pe_i.repeat(t, 1)
+        pe_i = pe_i.view(t, h // ms, ms, w // ms, ms, -1).permute(*POS_EMBED_PERMUTE_ORDER).flatten(0, BILINEAR_CORNERS)
+        out.append(pe_i)
+    return torch.cat(out, dim=0)
+
+
+def vit_rot_pos_cos_sin_padded(grid_thw: torch.Tensor, n_pad: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact Qwen35VisionModel 2D RoPE cos/sin padded to (1, 1, n_pad, VIT_HEAD_DIM_PAD=96)."""
+    dim = VIT_HEAD_DIM // 2
+    inv_freq = 1.0 / (VIT_ROPE_THETA ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
+    grid_list = grid_thw.tolist()
+    max_hw = max(max(int(h), int(w)) for _, h, w in grid_list)
+    freq_table = torch.outer(torch.arange(max_hw, dtype=torch.float32), inv_freq)
+    total_tokens = sum(int(t * h * w) for t, h, w in grid_list)
+    pos_ids = torch.empty((total_tokens, 2), dtype=torch.long)
+    off = 0
+    ms = VIT_MERGE_SIZE
+    for t, h, w in grid_list:
+        t, h, w = int(t), int(h), int(w)
+        mh, mw = h // ms, w // ms
+        br = torch.arange(mh)
+        bc = torch.arange(mw)
+        ir = torch.arange(ms)
+        ic = torch.arange(ms)
+        r_idx = (br[:, None, None, None] * ms + ir[None, None, :, None]).expand(mh, mw, ms, ms).reshape(-1)
+        c_idx = (bc[None, :, None, None] * ms + ic[None, None, None, :]).expand(mh, mw, ms, ms).reshape(-1)
+        coords = torch.stack((r_idx, c_idx), dim=-1)
+        if t > 1:
+            coords = coords.repeat(t, 1)
+        pos_ids[off : off + coords.shape[0]] = coords
+        off += coords.shape[0]
+    rot = freq_table[pos_ids].flatten(1)
+    emb = torch.cat((rot, rot), dim=-1)
+    cos_pad = torch.zeros((1, 1, n_pad, VIT_HEAD_DIM_PAD), dtype=torch.float32)
+    sin_pad = torch.zeros((1, 1, n_pad, VIT_HEAD_DIM_PAD), dtype=torch.float32)
+    cos_pad[0, 0, :total_tokens, :VIT_HEAD_DIM] = emb.cos()
+    sin_pad[0, 0, :total_tokens, :VIT_HEAD_DIM] = emb.sin()
+    return cos_pad, sin_pad
+
+
+def make_rotate_half_matrix(head_dim_pad: int, active_dim: int) -> torch.Tensor:
+    """J such that x @ J = [-x2, x1, 0_tail] over active_dim (exact +/-1 in BF16/FP32)."""
+    half = active_dim // 2
+    j = torch.zeros((head_dim_pad, head_dim_pad), dtype=torch.float32)
+    for c in range(half):
+        j[c + half, c] = -1.0
+        j[c, c + half] = 1.0
+    return j
+
+
+def build_qwen2vl_mrope_position_ids(embeds_info: list[dict[str, Any]], seq_len: int) -> torch.Tensor | None:
+    """Exact match to comfy.text_encoders.qwen_vl.qwen2vl_mrope_position_ids -> [3, seq_len] or None."""
+    position_ids = None
+    offset = 0
+    for e in embeds_info:
+        if e.get("type") == "image":
+            grid = e["grid"]
+            start = int(e["index"])
+            if position_ids is None:
+                position_ids = torch.zeros((MROPE_AXES, seq_len), dtype=torch.float32)
+                position_ids[:, :start] = torch.arange(0, start, dtype=torch.float32)
+            size = int(e["size"])
+            end = size + start
+            len_max = int(grid.max()) // 2
+            start_next = len_max + start
+            position_ids[:, end:] = torch.arange(
+                start_next + offset, start_next + (seq_len - end) + offset, dtype=torch.float32
+            )
+            position_ids[0, start:end] = start + offset
+            max_h = int(grid[0][1]) // 2
+            position_ids[1, start:end] = (
+                torch.arange(start + offset, start + max_h + offset, dtype=torch.float32)
+                .unsqueeze(1)
+                .repeat(1, math.ceil((end - start) / max_h))
+                .flatten(0)[: end - start]
+            )
+            max_w = int(grid[0][2]) // 2
+            position_ids[2, start:end] = (
+                torch.arange(start + offset, start + max_w + offset, dtype=torch.float32)
+                .unsqueeze(0)
+                .repeat(math.ceil((end - start) / max_w), 1)
+                .flatten(0)[: end - start]
+            )
+            offset += len_max - (end - start)
+    return position_ids
+
+
+def build_lm_rope_cos_sin(position_ids: torch.Tensor | None, seq_len: int, seq_pad: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact Qwen3-VL interleaved mRoPE (3-axis) or 1D RoPE cos/sin -> [1, 1, seq_pad, 128] float32."""
+    if position_ids is None:
+        pos = torch.arange(0, seq_len, dtype=torch.float32).unsqueeze(0)
+    else:
+        pos = position_ids.float()
+    inv_freq = 1.0 / (LM_ROPE_THETA ** (torch.arange(0, LM_HEAD_DIM, 2, dtype=torch.float32) / LM_HEAD_DIM))
+    inv_exp = inv_freq[None, :, None].expand(pos.shape[0], -1, 1)
+    pos_exp = pos[:, None, :]
+    freqs = (inv_exp @ pos_exp).transpose(1, 2)
+    if pos.shape[0] > 1:
+        freqs_inter = freqs[0].clone()
+        for axis_idx, offset in ((1, 1), (2, 2)):
+            length = LM_ROPE_DIMS[axis_idx] * MROPE_STRIDE
+            idx = slice(offset, length, MROPE_STRIDE)
+            freqs_inter[..., idx] = freqs[axis_idx, ..., idx]
+        emb = torch.cat((freqs_inter, freqs_inter), dim=-1)
+    else:
+        emb = torch.cat((freqs[0], freqs[0]), dim=-1)
+
+    cos = torch.ones((1, 1, seq_pad, LM_HEAD_DIM), dtype=torch.float32)
+    sin = torch.zeros((1, 1, seq_pad, LM_HEAD_DIM), dtype=torch.float32)
+    cos[0, 0, :seq_len] = emb.cos()
+    sin[0, 0, :seq_len] = emb.sin()
+    return cos, sin
+
+
+def token_tags_from_embeds_info(seq_len: int, embeds_info: list[dict[str, Any]]) -> torch.Tensor:
+    """Exact match to minimax.token_tags_from_embeds_info: 0 on vision spans (incl. start/end), 1 on text."""
+    tags = torch.ones(seq_len, dtype=torch.long)
+    for e in embeds_info:
+        if e.get("type") == "image":
+            tags[max(0, int(e["index"]) - 1) : int(e["index"]) + int(e["size"]) + 1] = 0
+    return tags
+
+
+def gate_stats_fp64(ref: torch.Tensor, got: torch.Tensor) -> dict[str, float]:
+    """Hub-standard FP64 3-metric gate: (pcc, scale, resid_post, disc) + max_abs / rmse."""
+    a = ref.double().flatten()
+    b = got.double().flatten()
+    if a.numel() != b.numel():
+        raise ValueError(f"shape mismatch: ref {tuple(ref.shape)} vs got {tuple(got.shape)}")
+    am = a - a.mean()
+    bm = b - b.mean()
+    d = am.norm() * bm.norm()
+    pcc = float((am @ bm) / d) if d > 0 else float("nan")
+    bb = float(b @ b)
+    scale = float((a @ b) / bb) if bb > 0 else float("nan")
+    na = float(a.norm())
+    resid_post = float((a - scale * b).norm() / na) if na > 0 else float("nan")
+    disc = float(abs(1.0 - scale) / (1.0 - pcc)) if (pcc < 1.0) else float("inf")
+    diff = (a - b).abs()
+    return {
+        "pcc": pcc,
+        "scale": scale,
+        "resid_post": resid_post,
+        "disc": disc,
+        "max_abs": float(diff.max().item()),
+        "rmse": float(diff.pow(2).mean().sqrt().item()),
+        "n": int(a.numel()),
+    }
+
+
+def dram_mib(device) -> dict[str, float]:
+    """Query DRAM allocation on ttnn 0.81.1 MeshDevice."""
+    try:
+        mv = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
+        nb = int(getattr(mv, "num_banks", DEFAULT_DRAM_BANKS))
+        alloc = float(getattr(mv, "total_bytes_allocated_per_bank", 0)) * nb / MIB_BYTES
+        free = float(getattr(mv, "total_bytes_free_per_bank", 0)) * nb / MIB_BYTES
+        return {"allocated_mib": round(alloc, 1), "free_mib": round(free, 1)}
+    except Exception:
+        return {}
+
+
+class OnCardMiniMaxQwen3VL:
+    """50-layer Qwen3-VL-32B + 27-block FP32-res ViT + 3 DeepStack mergers resident on 1x P150 (card 2)."""
+
+    def __init__(
+        self,
+        device,
+        ckpt_path: str = DEFAULT_CKPT,
+        tokenizer_dir: str = DEFAULT_TOKENIZER_DIR,
+        lm_weight_dtype=ttnn.bfloat8_b,
+        vit_fp32: bool = True,
+        fidelity: str = "HiFi3",
+        fp32_acc: bool = True,
+        bf16_layers: tuple[int, ...] = DEFAULT_BF16_LM_LAYERS,
+        fuse_swiglu: bool = True,
+        verbose: bool = True,
+    ):
+        self.device = device
+        self.ckpt_path = ckpt_path
+        self.lm_weight_dtype = lm_weight_dtype
+        self.vit_fp32 = vit_fp32
+        self.vit_dtype = ttnn.float32 if vit_fp32 else ttnn.bfloat16
+        self.fidelity = fidelity
+        self.fp32_acc = fp32_acc
+        self.bf16_layers = frozenset(bf16_layers)
+        self.fuse_swiglu = fuse_swiglu
+        self.verbose = verbose
+        self.grid = device.compute_with_storage_grid_size()
+
+        self.kc_mm = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=getattr(ttnn.MathFidelity, fidelity),
+            math_approx_mode=False,
+            fp32_dest_acc_en=fp32_acc,
+            packer_l1_acc=True,
+        )
+        self.kc_exact = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
+        self.kc_sdpa = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+        )
+        self.kc_vit_sdpa = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+        )
+
+        sb_h, sb_w = MM_SUBBLOCK_FP32 if fp32_acc else MM_SUBBLOCK_BF16
+        self.mm_cfg = ttnn.MinimalMatmulConfig(
+            M_block_size=MM_BLOCK_SIZE,
+            K_block_size=MM_BLOCK_SIZE,
+            N_block_size=MM_BLOCK_SIZE,
+            subblock_h=sb_h,
+            subblock_w=sb_w,
+            compute_with_storage_grid_size=self.grid,
+        )
+        self.mm_cfg_exact = ttnn.MinimalMatmulConfig(
+            M_block_size=MM_BLOCK_SIZE,
+            K_block_size=MM_BLOCK_SIZE,
+            N_block_size=MM_BLOCK_SIZE,
+            subblock_h=MM_SUBBLOCK_FP32[0],
+            subblock_w=MM_SUBBLOCK_FP32[1],
+            compute_with_storage_grid_size=self.grid,
+        )
+
+        self.tokenizer = Qwen2Tokenizer.from_pretrained(tokenizer_dir)
+        self.embed_tokens: torch.Tensor | None = None
+        self.vit_pos_embed: torch.Tensor | None = None
+        self.vit_patch_w = None
+        self.vit_patch_b = None
+        self.vit_blocks: list[dict[str, Any]] = []
+        self.vit_merger: dict[str, Any] = {}
+        self.vit_deepstack: list[dict[str, Any]] = []
+        self.lm_layers: list[dict[str, Any]] = []
+        self.vit_jrot = None
+        self.lm_jrot = None
+        self.load_s = 0.0
+        # 0-DRAM host-RAM LRU cache for merged + 3x DeepStack ViT outputs (bit-exact across prompt edits)
+        self._vit_host_cache: OrderedDict[bytes, tuple[torch.Tensor, list[torch.Tensor]]] = OrderedDict()
+        self._vit_cache_hits = 0
+        self._vit_cache_misses = 0
+
+        self._load()
+
+    def _put(self, t: torch.Tensor, dtype=ttnn.bfloat16):
+        if dtype == ttnn.float32:
+            t = t.float()
+        return ttnn.from_torch(
+            t.contiguous(),
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    def _vit_mm(self, a, b, bias):
+        """FP32-native ttnn.matmul for ViT when vit_fp32=True (minimal_matmul is BF16/BFP8 only)."""
+        if self.vit_fp32:
+            out = ttnn.matmul(a, b, compute_kernel_config=self.kc_exact)
+            out2 = ttnn.add(out, bias)
+            ttnn.deallocate(out)
+            return out2
+        return ttnn.experimental.minimal_matmul(
+            a, b, bias_tensor=bias, config=self.mm_cfg_exact, compute_kernel_config=self.kc_exact
+        )
+
+    def _lm_mm(self, a, b, *, kc, cfg, fuse_swiglu: bool = False):
+        return ttnn.experimental.minimal_matmul(
+            a, b, config=cfg, compute_kernel_config=kc, fuse_swiglu=fuse_swiglu
+        )
+
+    def _load(self) -> None:
+        t0 = time.perf_counter()
+        vdt = self.vit_dtype
+        st = MmapSafetensors(self.ckpt_path)
+        try:
+            self.embed_tokens = st.get("model.embed_tokens.weight").to(torch.bfloat16)
+            self.vit_pos_embed = st.get("visual.pos_embed.weight").to(torch.float32)
+
+            self.vit_jrot = self._put(
+                make_rotate_half_matrix(VIT_HEAD_DIM_PAD, VIT_HEAD_DIM).reshape(
+                    1, 1, VIT_HEAD_DIM_PAD, VIT_HEAD_DIM_PAD
+                ),
+                vdt,
+            )
+            self.lm_jrot = self._put(
+                make_rotate_half_matrix(LM_HEAD_DIM, LM_HEAD_DIM).reshape(1, 1, LM_HEAD_DIM, LM_HEAD_DIM),
+                ttnn.bfloat16,
+            )
+
+            pw = st.get("visual.patch_embed.proj.weight").reshape(VIT_DIM, -1).T.contiguous()
+            pb = st.get("visual.patch_embed.proj.bias").reshape(1, 1, 1, VIT_DIM)
+            self.vit_patch_w = self._put(pw, vdt)
+            self.vit_patch_b = self._put(pb, vdt)
+
+            for i in range(VIT_LAYERS):
+                p = f"visual.blocks.{i}."
+                wqkv = st.get(p + "attn.qkv.weight").reshape(QKV_PARTS, VIT_HEADS, VIT_HEAD_DIM, VIT_DIM)
+                wqkv_pad = torch.zeros((QKV_PARTS, VIT_HEADS, VIT_HEAD_DIM_PAD, VIT_DIM), dtype=wqkv.dtype)
+                wqkv_pad[:, :, :VIT_HEAD_DIM, :] = wqkv
+                wqkv_t = wqkv_pad.reshape(VIT_QKV_PAD_DIM, VIT_DIM).T.contiguous()
+
+                bqkv = st.get(p + "attn.qkv.bias").reshape(QKV_PARTS, VIT_HEADS, VIT_HEAD_DIM)
+                bqkv_pad = torch.zeros((QKV_PARTS, VIT_HEADS, VIT_HEAD_DIM_PAD), dtype=bqkv.dtype)
+                bqkv_pad[:, :, :VIT_HEAD_DIM] = bqkv
+                bqkv_flat = bqkv_pad.reshape(1, 1, 1, VIT_QKV_PAD_DIM)
+
+                wproj = st.get(p + "attn.proj.weight").reshape(VIT_DIM, VIT_HEADS, VIT_HEAD_DIM)
+                wproj_pad = torch.zeros((VIT_DIM, VIT_HEADS, VIT_HEAD_DIM_PAD), dtype=wproj.dtype)
+                wproj_pad[:, :, :VIT_HEAD_DIM] = wproj
+                wproj_t = wproj_pad.reshape(VIT_DIM, VIT_OUT_PAD_DIM).T.contiguous()
+                bproj = st.get(p + "attn.proj.bias").reshape(1, 1, 1, VIT_DIM)
+
+                wfc1 = st.get(p + "mlp.linear_fc1.weight")
+                wfc1_pad = torch.zeros((VIT_FFN_PAD, VIT_DIM), dtype=wfc1.dtype)
+                wfc1_pad[:VIT_FFN, :] = wfc1
+                bfc1 = st.get(p + "mlp.linear_fc1.bias")
+                bfc1_pad = torch.zeros((VIT_FFN_PAD,), dtype=bfc1.dtype)
+                bfc1_pad[:VIT_FFN] = bfc1
+
+                wfc2 = st.get(p + "mlp.linear_fc2.weight")
+                wfc2_pad = torch.zeros((VIT_DIM, VIT_FFN_PAD), dtype=wfc2.dtype)
+                wfc2_pad[:, :VIT_FFN] = wfc2
+                bfc2 = st.get(p + "mlp.linear_fc2.bias").reshape(1, 1, 1, VIT_DIM)
+
+                self.vit_blocks.append({
+                    "n1_w": self._put(st.get(p + "norm1.weight").reshape(1, 1, 1, VIT_DIM), vdt),
+                    "n1_b": self._put(st.get(p + "norm1.bias").reshape(1, 1, 1, VIT_DIM), vdt),
+                    "n2_w": self._put(st.get(p + "norm2.weight").reshape(1, 1, 1, VIT_DIM), vdt),
+                    "n2_b": self._put(st.get(p + "norm2.bias").reshape(1, 1, 1, VIT_DIM), vdt),
+                    "qkv_w": self._put(wqkv_t, vdt),
+                    "qkv_b": self._put(bqkv_flat, vdt),
+                    "proj_w": self._put(wproj_t, vdt),
+                    "proj_b": self._put(bproj, vdt),
+                    "fc1_w": self._put(wfc1_pad.T.contiguous(), vdt),
+                    "fc1_b": self._put(bfc1_pad.reshape(1, 1, 1, VIT_FFN_PAD), vdt),
+                    "fc2_w": self._put(wfc2_pad.T.contiguous(), vdt),
+                    "fc2_b": self._put(bfc2, vdt),
+                })
+
+            self.vit_merger = {
+                "n_w": self._put(st.get("visual.merger.norm.weight").reshape(1, 1, 1, VIT_DIM), vdt),
+                "n_b": self._put(st.get("visual.merger.norm.bias").reshape(1, 1, 1, VIT_DIM), vdt),
+                "fc1_w": self._put(st.get("visual.merger.linear_fc1.weight").T.contiguous(), vdt),
+                "fc1_b": self._put(st.get("visual.merger.linear_fc1.bias").reshape(1, 1, 1, VIT_MERGE_DIM), vdt),
+                "fc2_w": self._put(st.get("visual.merger.linear_fc2.weight").T.contiguous(), vdt),
+                "fc2_b": self._put(st.get("visual.merger.linear_fc2.bias").reshape(1, 1, 1, LM_DIM), vdt),
+            }
+            for k in range(len(VIT_DEEPSTACK_LAYERS)):
+                dp = f"visual.deepstack_merger_list.{k}."
+                self.vit_deepstack.append({
+                    "n_w": self._put(st.get(dp + "norm.weight").reshape(1, 1, 1, VIT_MERGE_DIM), vdt),
+                    "n_b": self._put(st.get(dp + "norm.bias").reshape(1, 1, 1, VIT_MERGE_DIM), vdt),
+                    "fc1_w": self._put(st.get(dp + "linear_fc1.weight").T.contiguous(), vdt),
+                    "fc1_b": self._put(st.get(dp + "linear_fc1.bias").reshape(1, 1, 1, VIT_MERGE_DIM), vdt),
+                    "fc2_w": self._put(st.get(dp + "linear_fc2.weight").T.contiguous(), vdt),
+                    "fc2_b": self._put(st.get(dp + "linear_fc2.bias").reshape(1, 1, 1, LM_DIM), vdt),
+                })
+
+            if self.verbose:
+                print(f"[h3-qwen3vl] ViT ({'FP32' if self.vit_fp32 else 'BF16'}) + 4 mergers loaded in {time.perf_counter() - t0:.2f} s", flush=True)
+
+            for i in range(LM_LAYERS):
+                p = f"model.layers.{i}."
+                wq = st.get(p + "self_attn.q_proj.weight")
+                wk = st.get(p + "self_attn.k_proj.weight")
+                wv = st.get(p + "self_attn.v_proj.weight")
+                wqkv = torch.cat((wq, wk, wv), dim=0).T.contiguous()
+                del wq, wk, wv
+
+                wo = st.get(p + "self_attn.o_proj.weight").T.contiguous()
+                wgate = st.get(p + "mlp.gate_proj.weight").T.contiguous()
+                wup = st.get(p + "mlp.up_proj.weight").T.contiguous()
+                wdown = st.get(p + "mlp.down_proj.weight").T.contiguous()
+                is_exact = i in self.bf16_layers
+                ly_dt = ttnn.bfloat16 if is_exact else self.lm_weight_dtype
+
+                entry: dict[str, Any] = {
+                    "in_norm": self._put(st.get(p + "input_layernorm.weight").reshape(1, 1, 1, LM_DIM), ttnn.bfloat16),
+                    "post_norm": self._put(st.get(p + "post_attention_layernorm.weight").reshape(1, 1, 1, LM_DIM), ttnn.bfloat16),
+                    "q_norm": self._put(st.get(p + "self_attn.q_norm.weight").reshape(1, 1, 1, LM_HEAD_DIM), ttnn.bfloat16),
+                    "k_norm": self._put(st.get(p + "self_attn.k_norm.weight").reshape(1, 1, 1, LM_HEAD_DIM), ttnn.bfloat16),
+                    "w_qkv": self._put(wqkv, ly_dt),
+                    "w_o": self._put(wo, ly_dt),
+                    "w_down": self._put(wdown, ly_dt),
+                    "kc": self.kc_exact if is_exact else self.kc_mm,
+                    "cfg": self.mm_cfg_exact if is_exact else self.mm_cfg,
+                }
+                if self.fuse_swiglu:
+                    wgu = interleave_swiglu_weight(wgate, wup)
+                    entry["w_gu"] = self._put(wgu, ly_dt)
+                    del wgu
+                else:
+                    entry["w_gate"] = self._put(wgate, ly_dt)
+                    entry["w_up"] = self._put(wup, ly_dt)
+
+                self.lm_layers.append(entry)
+                del wqkv, wo, wgate, wup, wdown
+                if self.verbose and (i + 1) % LM_LOG_INTERVAL == 0:
+                    print(f"[h3-qwen3vl] loaded LM {i + 1}/{LM_LAYERS} ({time.perf_counter() - t0:.1f} s)", flush=True)
+        finally:
+            st.close()
+            gc.collect()
+        self.load_s = time.perf_counter() - t0
+        if self.verbose:
+            print(f"[h3-qwen3vl] READY in {self.load_s:.2f} s | DRAM={dram_mib(self.device)}", flush=True)
+
+    # ---- Vision tower on card 2 ----
+    def _run_merger(self, x_dev, n_real: int, m: dict[str, Any], pre_shuffle_norm: bool) -> torch.Tensor:
+        """Merge 4 adjacent spatial tokens [N_real, 1152] -> [N_real//4, 5120] on card."""
+        vdt = self.vit_dtype
+        n_merged = n_real // (VIT_MERGE_SIZE ** 2)
+        n_merged_pad = align_up(n_merged, TILE_SIZE)
+        if pre_shuffle_norm:
+            xn = ttnn.layer_norm(x_dev, epsilon=VIT_EPS, weight=m["n_w"], bias=m["n_b"], compute_kernel_config=self.kc_exact)
+        else:
+            xn = x_dev
+        xh = ttnn.to_torch(xn).reshape(-1, VIT_DIM)[:n_real].reshape(n_merged, VIT_MERGE_DIM)
+        if pre_shuffle_norm:
+            ttnn.deallocate(xn)
+        if n_merged_pad > n_merged:
+            xh = torch.cat((xh, torch.zeros((n_merged_pad - n_merged, VIT_MERGE_DIM), dtype=xh.dtype)), dim=0)
+        xd = self._put(xh.reshape(1, 1, n_merged_pad, VIT_MERGE_DIM), vdt)
+        if not pre_shuffle_norm:
+            xd2 = ttnn.layer_norm(xd, epsilon=VIT_EPS, weight=m["n_w"], bias=m["n_b"], compute_kernel_config=self.kc_exact)
+            ttnn.deallocate(xd)
+            xd = xd2
+        h1 = self._vit_mm(xd, m["fc1_w"], m["fc1_b"])
+        ttnn.deallocate(xd)
+        h1a = ttnn.gelu(h1, fast_and_approximate_mode=False)
+        ttnn.deallocate(h1)
+        h2 = self._vit_mm(h1a, m["fc2_w"], m["fc2_b"])
+        ttnn.deallocate(h1a)
+        out_host = ttnn.to_torch(h2).reshape(-1, LM_DIM)[:n_merged].to(torch.bfloat16)
+        ttnn.deallocate(h2)
+        return out_host
+
+    @staticmethod
+    def _vit_block_cache_key(flatten_patches: torch.Tensor, grid_thw: torch.Tensor) -> bytes:
+        h = hashlib.blake2b(digest_size=VIT_CACHE_HASH_BYTES)
+        g_c = grid_thw.detach().cpu().contiguous()
+        f_c = flatten_patches.detach().cpu().contiguous()
+        h.update(str(tuple(g_c.shape)).encode("ascii"))
+        h.update(g_c.numpy().tobytes())
+        h.update(str((tuple(f_c.shape), str(f_c.dtype))).encode("ascii"))
+        h.update(f_c.view(torch.uint8).numpy().tobytes())
+        return h.digest()
+
+    def encode_vision_block(
+        self, flatten_patches: torch.Tensor, grid_thw: torch.Tensor
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Run 27-block FP32-residual ViT + main merger + 3 DeepStack mergers on card 2 (host-RAM LRU cached)."""
+        cache = getattr(self, "_vit_host_cache", None)
+        ckey = self._vit_block_cache_key(flatten_patches, grid_thw) if cache is not None else None
+        if cache is not None and ckey in cache:
+            cache.move_to_end(ckey)
+            self._vit_cache_hits = getattr(self, "_vit_cache_hits", 0) + 1
+            return cache[ckey]
+        if cache is not None:
+            self._vit_cache_misses = getattr(self, "_vit_cache_misses", 0) + 1
+        vdt = self.vit_dtype
+        n_real = int(flatten_patches.shape[0])
+        n_pad = align_up(n_real, TILE_SIZE)
+        pos_h = vit_pos_embed_interpolate(self.vit_pos_embed, grid_thw)
+
+        if n_pad > n_real:
+            fp_pad = torch.cat(
+                (flatten_patches, torch.zeros((n_pad - n_real, flatten_patches.shape[1]), dtype=flatten_patches.dtype)),
+                dim=0,
+            )
+            pos_pad = torch.cat((pos_h, torch.zeros((n_pad - n_real, VIT_DIM), dtype=pos_h.dtype)), dim=0)
+        else:
+            fp_pad = flatten_patches
+            pos_pad = pos_h
+
+        x_in = self._put(fp_pad.reshape(1, 1, n_pad, -1), vdt)
+        x_pe = self._vit_mm(x_in, self.vit_patch_w, self.vit_patch_b)
+        ttnn.deallocate(x_in)
+        pos_dev = self._put(pos_pad.reshape(1, 1, n_pad, VIT_DIM), vdt)
+        x = ttnn.add(x_pe, pos_dev)
+        ttnn.deallocate(x_pe)
+        ttnn.deallocate(pos_dev)
+
+        cos_h, sin_h = vit_rot_pos_cos_sin_padded(grid_thw, n_pad)
+        cos_d = self._put(cos_h, vdt)
+        sin_d = self._put(sin_h, vdt)
+
+        attn_mask_d = None
+        if n_pad > n_real:
+            mask_h = torch.zeros((1, 1, n_pad, n_pad), dtype=torch.bfloat16)
+            mask_h[:, :, :, n_real:] = SDPA_MASK_NEG_INF
+            attn_mask_d = self._put(mask_h, ttnn.bfloat16)
+            q_chunk = min(SDPA_VIT_MASKED_Q_CHUNK, n_pad)
+            k_chunk = min(SDPA_VIT_MASKED_K_CHUNK, n_pad)
+        else:
+            q_chunk = min(SDPA_VIT_Q_CHUNK, n_pad)
+            k_chunk = min(SDPA_VIT_K_CHUNK, n_pad)
+
+        sdpa_pc = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=self.grid,
+            q_chunk_size=q_chunk,
+            k_chunk_size=k_chunk,
+            exp_approx_mode=False,
+        )
+        vit_scale = VIT_HEAD_DIM ** -0.5
+
+        deepstack_out: list[torch.Tensor] = []
+        ds_index_map = {layer_idx: ds_i for ds_i, layer_idx in enumerate(VIT_DEEPSTACK_LAYERS)}
+
+        for i, blk in enumerate(self.vit_blocks):
+            h = ttnn.layer_norm(x, epsilon=VIT_EPS, weight=blk["n1_w"], bias=blk["n1_b"], compute_kernel_config=self.kc_exact)
+            qkv = self._vit_mm(h, blk["qkv_w"], blk["qkv_b"])
+            ttnn.deallocate(h)
+
+            q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+                qkv,
+                num_heads=VIT_HEADS,
+                num_kv_heads=VIT_HEADS,
+                transpose_k_heads=False,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(qkv)
+
+            qj = ttnn.matmul(q, self.vit_jrot, compute_kernel_config=self.kc_exact)
+            qa = ttnn.mul(q, cos_d)
+            qb = ttnn.mul(qj, sin_d)
+            ttnn.deallocate(q)
+            ttnn.deallocate(qj)
+            qr = ttnn.add(qa, qb)
+            ttnn.deallocate(qa)
+            ttnn.deallocate(qb)
+
+            kj = ttnn.matmul(k, self.vit_jrot, compute_kernel_config=self.kc_exact)
+            ka = ttnn.mul(k, cos_d)
+            kb = ttnn.mul(kj, sin_d)
+            ttnn.deallocate(k)
+            ttnn.deallocate(kj)
+            kr = ttnn.add(ka, kb)
+            ttnn.deallocate(ka)
+            ttnn.deallocate(kb)
+
+            if self.vit_fp32:
+                qr_s = ttnn.typecast(qr, ttnn.bfloat16)
+                kr_s = ttnn.typecast(kr, ttnn.bfloat16)
+                v_s = ttnn.typecast(v, ttnn.bfloat16)
+                ttnn.deallocate(qr)
+                ttnn.deallocate(kr)
+                ttnn.deallocate(v)
+            else:
+                qr_s, kr_s, v_s = qr, kr, v
+
+            if attn_mask_d is not None:
+                attn_b = ttnn.transformer.scaled_dot_product_attention(
+                    qr_s, kr_s, v_s,
+                    attn_mask=attn_mask_d,
+                    is_causal=False,
+                    scale=vit_scale,
+                    program_config=sdpa_pc,
+                    compute_kernel_config=self.kc_vit_sdpa,
+                    output_concat_heads=True,
+                )
+            else:
+                attn_b = ttnn.transformer.scaled_dot_product_attention(
+                    qr_s, kr_s, v_s,
+                    is_causal=False,
+                    scale=vit_scale,
+                    program_config=sdpa_pc,
+                    compute_kernel_config=self.kc_vit_sdpa,
+                    output_concat_heads=True,
+                )
+            ttnn.deallocate(qr_s)
+            ttnn.deallocate(kr_s)
+            ttnn.deallocate(v_s)
+
+            if self.vit_fp32:
+                attn_flat = ttnn.typecast(attn_b, ttnn.float32)
+                ttnn.deallocate(attn_b)
+            else:
+                attn_flat = attn_b
+
+            proj = self._vit_mm(attn_flat, blk["proj_w"], blk["proj_b"])
+            ttnn.deallocate(attn_flat)
+            x2 = ttnn.add(x, proj)
+            ttnn.deallocate(x)
+            ttnn.deallocate(proj)
+
+            h2 = ttnn.layer_norm(x2, epsilon=VIT_EPS, weight=blk["n2_w"], bias=blk["n2_b"], compute_kernel_config=self.kc_exact)
+            fc1 = self._vit_mm(h2, blk["fc1_w"], blk["fc1_b"])
+            ttnn.deallocate(h2)
+            fc1a = ttnn.gelu(fc1, fast_and_approximate_mode=False)
+            ttnn.deallocate(fc1)
+            fc2 = self._vit_mm(fc1a, blk["fc2_w"], blk["fc2_b"])
+            ttnn.deallocate(fc1a)
+            x = ttnn.add(x2, fc2)
+            ttnn.deallocate(x2)
+            ttnn.deallocate(fc2)
+
+            if i in ds_index_map:
+                deepstack_out.append(self._run_merger(x, n_real, self.vit_deepstack[ds_index_map[i]], pre_shuffle_norm=False))
+
+        merged = self._run_merger(x, n_real, self.vit_merger, pre_shuffle_norm=True)
+        ttnn.deallocate(x)
+        ttnn.deallocate(cos_d)
+        ttnn.deallocate(sin_d)
+        if attn_mask_d is not None:
+            ttnn.deallocate(attn_mask_d)
+        if cache is not None and ckey is not None:
+            cache[ckey] = (merged, deepstack_out)
+            cache.move_to_end(ckey)
+            while len(cache) > VIT_HOST_CACHE_MAX:
+                cache.popitem(last=False)
+        return merged, deepstack_out
+
+    # ---- Tokenize + splice vision blocks (supports t2va, fl2va, ref2va incl. Blender videos) ----
+    def _text_ids(self, s: str) -> list[int]:
+        return self.tokenizer(s, add_special_tokens=False)["input_ids"]
+
+    def build_sequence(
+        self,
+        prompt: str,
+        images: list[torch.Tensor] | None = None,
+        ref_items: list[dict[str, Any]] | None = None,
+    ) -> tuple[torch.Tensor, list[dict[str, Any]], torch.Tensor, list[torch.Tensor] | None]:
+        """Build spliced BF16 input embeds [L, 5120], embeds_info, minimax_token_tags [L], and 3x deepstack [L, 5120]."""
+        chunks: list[torch.Tensor] = []
+        embeds_info: list[dict[str, Any]] = []
+        ds_spans: list[tuple[int, int, list[torch.Tensor]]] = []
+        cursor = 0
+
+        def add_text(s: str) -> None:
+            nonlocal cursor
+            ids = self._text_ids(s)
+            if ids:
+                emb = self.embed_tokens[torch.tensor(ids, dtype=torch.long)]
+                chunks.append(emb)
+                cursor += len(ids)
+
+        def add_token_id(tid: int) -> None:
+            nonlocal cursor
+            chunks.append(self.embed_tokens[tid : tid + 1])
+            cursor += 1
+
+        def add_vision(data: torch.Tensor, video_block: bool = False) -> None:
+            nonlocal cursor
+            add_token_id(VISION_START_ID)
+            if video_block:
+                flat, grid = process_video_block_patches(data)
+            else:
+                flat, grid = process_image_patches(data)
+            merged, deepstack = self.encode_vision_block(flat, grid)
+            start = cursor
+            size = int(merged.shape[0])
+            chunks.append(merged)
+            embeds_info.append({"type": "image", "index": start, "size": size, "grid": grid})
+            ds_spans.append((start, start + size, deepstack))
+            cursor += size
+            add_token_id(VISION_END_ID)
+
+        if ref_items:
+            counters = {"image": 0, "audio": 0, "video": 0}
+            for item in ref_items:
+                kind = item["type"]
+                counters[kind] += 1
+                if kind == "image":
+                    add_text(f"<Picture {counters['image']}>: ")
+                    add_vision(item["data"], video_block=False)
+                elif kind == "audio":
+                    add_text(f"<Audio {counters['audio']}>: ")
+                elif kind == "video":
+                    frames = item["data"]
+                    timestamps = item.get("timestamps")
+                    if timestamps is None:
+                        timestamps = [i / float(VIDEO_REF_SAMPLE_FPS) for i in range(frames.shape[0])]
+                    if frames.shape[0] % 2 == 1:
+                        frames = torch.cat((frames, frames[-1:]), dim=0)
+                        timestamps = list(timestamps) + [timestamps[-1]]
+                    add_text(f"<Video {counters['video']}>: ")
+                    for idx in range(0, frames.shape[0], 2):
+                        block_ts = (timestamps[idx] + timestamps[idx + 1]) / 2.0
+                        add_text(f"<{block_ts:.1f} seconds>")
+                        add_vision(frames[idx : idx + 2], video_block=True)
+                else:
+                    raise ValueError(f"Unknown ref_item type: {kind!r}")
+        elif images:
+            for i, img in enumerate(images):
+                add_text(f"<Picture {i + 1}>: ")
+                add_vision(img, video_block=False)
+
+        add_text(prompt)
+        if cursor == 0:
+            add_token_id(PAD_TOKEN_ID)
+
+        embeds = torch.cat(chunks, dim=0)
+        tags = token_tags_from_embeds_info(cursor, embeds_info)
+
+        deepstack_full = None
+        if ds_spans:
+            deepstack_full = [
+                torch.zeros((cursor, LM_DIM), dtype=torch.bfloat16) for _ in range(len(VIT_DEEPSTACK_LAYERS))
+            ]
+            for s, e, ds_list in ds_spans:
+                for k in range(len(VIT_DEEPSTACK_LAYERS)):
+                    deepstack_full[k][s:e] = ds_list[k]
+
+        return embeds, embeds_info, tags, deepstack_full
+
+    # ---- 50-layer LM forward on card 2 ----
+    def encode(
+        self,
+        prompt: str,
+        images: list[torch.Tensor] | None = None,
+        ref_items: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Full Qwen3-VL-32B forward on card 2 -> dict(cond [1, L, 5120] fp32, token_tags [L], timing)."""
+        t0 = time.perf_counter()
+        embeds_h, embeds_info, token_tags, ds_full = self.build_sequence(prompt, images=images, ref_items=ref_items)
+        t_vit = time.perf_counter() - t0
+
+        seq_len = int(embeds_h.shape[0])
+        seq_pad = align_up(seq_len, TILE_SIZE)
+        position_ids = build_qwen2vl_mrope_position_ids(embeds_info, seq_len)
+        cos_h, sin_h = build_lm_rope_cos_sin(position_ids, seq_len, seq_pad)
+
+        if seq_pad > seq_len:
+            embeds_pad = torch.cat((embeds_h, torch.zeros((seq_pad - seq_len, LM_DIM), dtype=torch.bfloat16)), dim=0)
+        else:
+            embeds_pad = embeds_h
+
+        t_lm0 = time.perf_counter()
+        h = self._put(embeds_pad.reshape(1, 1, seq_pad, LM_DIM), ttnn.bfloat16)
+        cos_d = self._put(cos_h, ttnn.bfloat16)
+        sin_d = self._put(sin_h, ttnn.bfloat16)
+
+        ds_devs = None
+        if ds_full is not None:
+            ds_devs = []
+            for ds_t in ds_full:
+                if seq_pad > seq_len:
+                    ds_t = torch.cat((ds_t, torch.zeros((seq_pad - seq_len, LM_DIM), dtype=torch.bfloat16)), dim=0)
+                ds_devs.append(self._put(ds_t.reshape(1, 1, seq_pad, LM_DIM), ttnn.bfloat16))
+
+        sdpa_pc = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=self.grid,
+            q_chunk_size=min(SDPA_LM_Q_CHUNK, seq_pad),
+            k_chunk_size=min(SDPA_LM_K_CHUNK, seq_pad),
+            exp_approx_mode=False,
+        )
+        lm_scale = LM_HEAD_DIM ** -0.5
+
+        for i, ly in enumerate(self.lm_layers):
+            ly_kc = ly["kc"]
+            ly_cfg = ly["cfg"]
+            n = ttnn.rms_norm(h, epsilon=LM_EPS, weight=ly["in_norm"], compute_kernel_config=ly_kc)
+            qkv = self._lm_mm(n, ly["w_qkv"], kc=ly_kc, cfg=ly_cfg)
+            ttnn.deallocate(n)
+
+            q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+                qkv,
+                num_heads=LM_HEADS,
+                num_kv_heads=LM_KV_HEADS,
+                transpose_k_heads=False,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(qkv)
+
+            qn = ttnn.rms_norm(q, epsilon=LM_EPS, weight=ly["q_norm"], compute_kernel_config=ly_kc)
+            ttnn.deallocate(q)
+            kn = ttnn.rms_norm(k, epsilon=LM_EPS, weight=ly["k_norm"], compute_kernel_config=ly_kc)
+            ttnn.deallocate(k)
+
+            qj = ttnn.matmul(qn, self.lm_jrot, compute_kernel_config=self.kc_exact)
+            qa = ttnn.mul(qn, cos_d)
+            qb = ttnn.mul(qj, sin_d)
+            ttnn.deallocate(qn)
+            ttnn.deallocate(qj)
+            qr = ttnn.add(qa, qb)
+            ttnn.deallocate(qa)
+            ttnn.deallocate(qb)
+
+            kj = ttnn.matmul(kn, self.lm_jrot, compute_kernel_config=self.kc_exact)
+            ka = ttnn.mul(kn, cos_d)
+            kb = ttnn.mul(kj, sin_d)
+            ttnn.deallocate(kn)
+            ttnn.deallocate(kj)
+            kr = ttnn.add(ka, kb)
+            ttnn.deallocate(ka)
+            ttnn.deallocate(kb)
+
+            attn_flat = ttnn.transformer.scaled_dot_product_attention(
+                qr, kr, v,
+                is_causal=True,
+                scale=lm_scale,
+                program_config=sdpa_pc,
+                compute_kernel_config=self.kc_sdpa,
+                output_concat_heads=True,
+            )
+            ttnn.deallocate(qr)
+            ttnn.deallocate(kr)
+            ttnn.deallocate(v)
+
+            o_proj = self._lm_mm(attn_flat, ly["w_o"], kc=ly_kc, cfg=ly_cfg)
+            ttnn.deallocate(attn_flat)
+            h2 = ttnn.add(h, o_proj)
+            ttnn.deallocate(h)
+            ttnn.deallocate(o_proj)
+
+            n2 = ttnn.rms_norm(h2, epsilon=LM_EPS, weight=ly["post_norm"], compute_kernel_config=ly_kc)
+            if self.fuse_swiglu:
+                sw = self._lm_mm(n2, ly["w_gu"], kc=ly_kc, cfg=ly_cfg, fuse_swiglu=True)
+                ttnn.deallocate(n2)
+            else:
+                gate = self._lm_mm(n2, ly["w_gate"], kc=ly_kc, cfg=ly_cfg)
+                up = self._lm_mm(n2, ly["w_up"], kc=ly_kc, cfg=ly_cfg)
+                ttnn.deallocate(n2)
+                sw = ttnn.mul(
+                    gate,
+                    up,
+                    input_tensor_a_activations=[ttnn._ttnn.activation.EltwiseUnaryWithParam(ttnn.UnaryOpType.SILU)],
+                )
+                ttnn.deallocate(gate)
+                ttnn.deallocate(up)
+
+            down = self._lm_mm(sw, ly["w_down"], kc=ly_kc, cfg=ly_cfg)
+            ttnn.deallocate(sw)
+            h = ttnn.add(h2, down)
+            ttnn.deallocate(h2)
+            ttnn.deallocate(down)
+
+            if ds_devs is not None and i < len(ds_devs):
+                h_ds = ttnn.add(h, ds_devs[i])
+                ttnn.deallocate(h)
+                ttnn.deallocate(ds_devs[i])
+                h = h_ds
+
+        out_torch = ttnn.to_torch(h).reshape(-1, LM_DIM)[:seq_len].to(torch.float32).unsqueeze(0)
+        ttnn.deallocate(h)
+        ttnn.deallocate(cos_d)
+        ttnn.deallocate(sin_d)
+        t_lm = time.perf_counter() - t_lm0
+        total_s = time.perf_counter() - t0
+        return {
+            "cond": out_torch,
+            "minimax_token_tags": token_tags,
+            "seq_len": seq_len,
+            "seq_pad": seq_pad,
+            "vit_s": round(t_vit, TIMING_DECIMALS),
+            "lm_s": round(t_lm, TIMING_DECIMALS),
+            "total_s": round(total_s, TIMING_DECIMALS),
+        }
+
+
+# ---- Persistent HTTP Daemon (t2va / fl2va / ref2va incl. Blender videos) ----
+
+def serve_http(enc: OnCardMiniMaxQwen3VL, host: str, port: int) -> None:
+    """Thread-safe persistent HTTP server on card 2; /health never blocks behind /encode."""
+    card_lock = threading.Lock()
+    stats = {"requests": 0, "last_s": 0.0, "boot_ts": time.time()}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            print(f"[h3-qwen3vl-http] {self.address_string()} - {fmt % args}", flush=True)
+
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path == "/health":
+                self._send_json(
+                    HTTP_OK,
+                    {
+                        "ok": True,
+                        "service": "h3-qwen3vl-card2",
+                        "vit_fp32": enc.vit_fp32,
+                        "fidelity": enc.fidelity,
+                        "fp32_acc": enc.fp32_acc,
+                        "fuse_swiglu": enc.fuse_swiglu,
+                        "bf16_layers": sorted(enc.bf16_layers),
+                        "load_s": round(enc.load_s, 2),
+                        "dram": dram_mib(enc.device),
+                        "requests": stats["requests"],
+                        "last_s": stats["last_s"],
+                        "vit_cache_entries": len(getattr(enc, "_vit_host_cache", ())),
+                        "vit_cache_hits": getattr(enc, "_vit_cache_hits", 0),
+                        "busy": card_lock.locked(),
+                        "modes": ["t2va", "fl2va", "ref2va"],
+                    },
+                )
+                return
+            self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": f"unknown path {self.path}"})
+
+        def do_POST(self):
+            if self.path != "/encode":
+                self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": f"unknown path {self.path}"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0 or length > MAX_HTTP_BODY_BYTES:
+                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid Content-Length {length}"})
+                    return
+                body = self.rfile.read(length)
+                ct = self.headers.get("Content-Type", "")
+                if "application/octet-stream" in ct:
+                    req = torch.load(io.BytesIO(body), map_location="cpu", weights_only=False)
+                else:
+                    req = json.loads(body.decode("utf-8"))
+
+                prompt = str(req.get("prompt", ""))
+                images = req.get("images")
+                ref_items = req.get("ref_items")
+
+                # Allow file-path convenience in JSON requests
+                if images and isinstance(images[0], (str, dict)):
+                    loaded_imgs = []
+                    for it in images:
+                        if isinstance(it, str):
+                            loaded_imgs.append(load_image_tensor(it))
+                        else:
+                            loaded_imgs.append(
+                                load_image_tensor(it["path"], it.get("width"), it.get("height"), it.get("crop", "disabled"))
+                            )
+                    images = loaded_imgs
+
+                with card_lock:
+                    res = enc.encode(prompt, images=images, ref_items=ref_items)
+                    stats["requests"] += 1
+                    stats["last_s"] = res["total_s"]
+
+                buf = io.BytesIO()
+                torch.save(res, buf)
+                out_bytes = buf.getvalue()
+                self.send_response(HTTP_OK)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(out_bytes)))
+                self.send_header("X-Encode-Seconds", str(res["total_s"]))
+                self.send_header("X-Seq-Len", str(res["seq_len"]))
+                self.end_headers()
+                self.wfile.write(out_bytes)
+            except Exception as exc:
+                self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+    srv = ThreadingHTTPServer((host, port), Handler)
+
+    def _shutdown_handler(signum, _frame):
+        print(f"[h3-qwen3vl-http] received signal {signum}, shutting down...", flush=True)
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown_handler)
+    signal.signal(signal.SIGINT, _shutdown_handler)
+    print(f"[h3-qwen3vl-http] listening on http://{host}:{port} (GET /health, POST /encode)", flush=True)
+    srv.serve_forever()
+    srv.server_close()
+
+
+def run_oracle_gate(args) -> int:
+    """Validate card 2 Qwen3-VL-32B against real shipped CPU cond_grid banks + Blender 20f ref2va."""
+    import sys
+
+    comfy_dir = os.environ.get("COMFYUI_DIR", "")
+    if comfy_dir and comfy_dir not in sys.path:
+        sys.path.insert(0, comfy_dir)
+
+    dev = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), l1_small_size=DEFAULT_L1_SMALL_BYTES)
+    try:
+        bf16_layers = (
+            tuple(int(x) for x in args.bf16_layers.split(",") if x.strip())
+            if args.bf16_layers != "default"
+            else DEFAULT_BF16_LM_LAYERS
+        )
+        enc = OnCardMiniMaxQwen3VL(
+            dev,
+            ckpt_path=args.ckpt,
+            lm_weight_dtype=getattr(ttnn, args.lm_dtype),
+            vit_fp32=not args.vit_bf16,
+            fidelity=args.fidelity,
+            fp32_acc=not args.bf16_acc,
+            bf16_layers=bf16_layers,
+            fuse_swiglu=not args.no_fuse_swiglu,
+        )
+
+        cases = [
+            (
+                "anime_action_duel_1280x704",
+                "examples/sample_prompt_or_image",
+                "examples/sample_prompt_or_image",
+                ORACLE_W,
+                ORACLE_H,
+                "examples/sample_cond.pt",
+            ),
+            (
+                "bible_face_closeup_1280x704",
+                "examples/sample_prompt_or_image",
+                "examples/sample_prompt_or_image",
+                ORACLE_W,
+                ORACLE_H,
+                "examples/sample_cond.pt",
+            ),
+        ]
+
+        results: dict[str, Any] = {
+            "load_s": round(enc.load_s, 2),
+            "dram": dram_mib(dev),
+            "config": {
+                "vit_fp32": enc.vit_fp32,
+                "fidelity": enc.fidelity,
+                "fp32_acc": enc.fp32_acc,
+                "fuse_swiglu": enc.fuse_swiglu,
+                "bf16_layers": sorted(enc.bf16_layers),
+            },
+        }
+        for name, prompt_path, img_path, w, h, bank_path in cases:
+            raw_prompt = open(prompt_path, "r", encoding="utf-8").read()
+            prompt = raw_prompt.strip()
+            img = load_image_tensor(img_path, width=w, height=h, crop="disabled")
+            bank = torch.load(bank_path, map_location="cpu", weights_only=False)
+            ref_cond = bank["conditioning"][0][0]
+            ref_tags = bank["conditioning"][0][1]["minimax_token_tags"]
+
+            want_txt = int((ref_tags == 1).sum().item())
+            pic_prefix_len = len(enc._text_ids("<Picture 1>: "))
+            if len(enc._text_ids(prompt)) + pic_prefix_len != want_txt and len(enc._text_ids(raw_prompt)) + pic_prefix_len == want_txt:
+                prompt = raw_prompt
+
+            cold = enc.encode(prompt, images=[img])
+            hot = enc.encode(prompt, images=[img])
+
+            if args.save_prefix:
+                torch.save(hot["cond"], f"{args.save_prefix}_{name}.pt")
+
+            tags_exact = bool(torch.equal(ref_tags, hot["minimax_token_tags"]))
+            stats_all = gate_stats_fp64(ref_cond, hot["cond"])
+            vis_mask = ref_tags == 0
+            txt_mask = ref_tags == 1
+            stats_vis = gate_stats_fp64(ref_cond[0, vis_mask], hot["cond"][0, vis_mask])
+            stats_txt = gate_stats_fp64(ref_cond[0, txt_mask], hot["cond"][0, txt_mask])
+            per_tok_pcc = sorted(
+                gate_stats_fp64(ref_cond[0, t], hot["cond"][0, t])["pcc"] for t in range(int(ref_cond.shape[1]))
+            )
+            p10_tok_pcc = per_tok_pcc[len(per_tok_pcc) // P10_DIVISOR]
+            med_tok_pcc = per_tok_pcc[len(per_tok_pcc) // 2]
+            results[name] = {
+                "seq_len": hot["seq_len"],
+                "tags_exact": tags_exact,
+                "cold_s": cold["total_s"],
+                "hot_s": hot["total_s"],
+                "hot_vit_s": hot["vit_s"],
+                "hot_lm_s": hot["lm_s"],
+                "all": stats_all,
+                "vision": stats_vis,
+                "text": stats_txt,
+                "per_tok_pcc_p10": p10_tok_pcc,
+                "per_tok_pcc_median": med_tok_pcc,
+            }
+            print(
+                f"[GATE {name}] tags_exact={tags_exact} seq={hot['seq_len']} "
+                f"cold={cold['total_s']:.3f}s hot={hot['total_s']:.3f}s (vit={hot['vit_s']:.3f}s lm={hot['lm_s']:.3f}s) | "
+                f"ALL pcc={stats_all['pcc']:.6f} | VIS pcc={stats_vis['pcc']:.6f} | TXT pcc={stats_txt['pcc']:.6f} | "
+                f"tok_pcc p10={p10_tok_pcc:.6f} med={med_tok_pcc:.6f}",
+                flush=True,
+            )
+
+        # T2V pure-text benchmark (256 tokens)
+        t2v_prompt = open("examples/sample_prompt_or_image", "r", encoding="utf-8").read().strip()
+        t2v_cold = enc.encode(t2v_prompt)
+        t2v_hot = enc.encode(t2v_prompt)
+        print(
+            f"[T2V pure-text] seq={t2v_hot['seq_len']} cold={t2v_cold['total_s']:.3f}s hot={t2v_hot['total_s']:.3f}s",
+            flush=True,
+        )
+        results["t2v_256"] = {"seq_len": t2v_hot["seq_len"], "cold_s": t2v_cold["total_s"], "hot_s": t2v_hot["total_s"]}
+
+        # 20-frame 832x480 Blender video ref2va benchmark (4,000 tokens!)
+        dummy_video = torch.rand((BLENDER_DEMO_FRAMES, BLENDER_DEMO_H, BLENDER_DEMO_W, RGB_CHANNELS), dtype=torch.float32)
+        bv = enc.encode(
+            "Follow the exact camera trajectory and subject motion from the reference Blender animation.",
+            ref_items=[{"type": "video", "data": dummy_video}],
+        )
+        bv_hot = enc.encode(
+            "Follow the exact camera trajectory and subject motion from the reference Blender animation.",
+            ref_items=[{"type": "video", "data": dummy_video}],
+        )
+        print(
+            f"[BLENDER-VIDEO 20f 832x480 ref2va] seq={bv_hot['seq_len']} "
+            f"cold={bv['total_s']:.3f}s hot={bv_hot['total_s']:.3f}s "
+            f"(vit={bv_hot['vit_s']:.3f}s lm={bv_hot['lm_s']:.3f}s)",
+            flush=True,
+        )
+        results["blender_video_20f_832x480"] = {
+            "seq_len": bv_hot["seq_len"],
+            "cold_s": bv["total_s"],
+            "hot_s": bv_hot["total_s"],
+            "hot_vit_s": bv_hot["vit_s"],
+            "hot_lm_s": bv_hot["lm_s"],
+        }
+        if args.json_out:
+            with open(args.json_out, "w", encoding="utf-8") as fh:
+                json.dump(results, fh, indent=2)
+        return 0
+    finally:
+        ttnn.close_mesh_device(dev)
+
+
+def main() -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="MiniMax H3 On-Card Qwen3-VL-32B (card 2)")
+    ap.add_argument("--ckpt", default=DEFAULT_CKPT)
+    ap.add_argument("--lm-dtype", default="bfloat8_b")
+    ap.add_argument("--vit-bf16", action="store_true", help="Use BF16 ViT instead of default FP32-residual ViT")
+    ap.add_argument("--fidelity", default="HiFi3")
+    ap.add_argument("--bf16-acc", action="store_true", help="Use BF16 dest acc (8-tile 2x4) on non-spike LM layers")
+    ap.add_argument("--bf16-layers", default="default", help="Comma-separated LM layers in BF16+HiFi4 (default: 6,43)")
+    ap.add_argument("--no-fuse-swiglu", action="store_true")
+    ap.add_argument("--oracle-gate", action="store_true")
+    ap.add_argument("--save-prefix", default="")
+    ap.add_argument("--json-out", default="")
+    ap.add_argument("--serve-http", action="store_true")
+    ap.add_argument("--host", default=DEFAULT_HTTP_HOST)
+    ap.add_argument("--port", type=int, default=DEFAULT_HTTP_PORT)
+    ap.add_argument("--warmup", action="store_true", help="Run a warm-up encode before opening HTTP server")
+    args = ap.parse_args()
+
+    if args.oracle_gate:
+        return run_oracle_gate(args)
+
+    if args.serve_http:
+        dev = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), l1_small_size=DEFAULT_L1_SMALL_BYTES)
+        try:
+            bf16_layers = (
+                tuple(int(x) for x in args.bf16_layers.split(",") if x.strip())
+                if args.bf16_layers != "default"
+                else DEFAULT_BF16_LM_LAYERS
+            )
+            enc = OnCardMiniMaxQwen3VL(
+                dev,
+                ckpt_path=args.ckpt,
+                lm_weight_dtype=getattr(ttnn, args.lm_dtype),
+                vit_fp32=not args.vit_bf16,
+                fidelity=args.fidelity,
+                fp32_acc=not args.bf16_acc,
+                bf16_layers=bf16_layers,
+                fuse_swiglu=not args.no_fuse_swiglu,
+            )
+            if args.warmup:
+                enc.encode("warmup prompt")
+            serve_http(enc, args.host, args.port)
+        finally:
+            ttnn.close_mesh_device(dev)
+        return 0
+
+    ap.error("Specify --oracle-gate or --serve-http")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

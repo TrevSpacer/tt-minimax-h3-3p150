@@ -1,0 +1,262 @@
+"""Unit and HTTP integration tests for h3_video_api.py (guarded loopback MiniMax H3 v3 gateway)."""
+
+from __future__ import annotations
+
+import base64
+import http.server
+import json
+from pathlib import Path
+import sys
+import threading
+import urllib.error
+import urllib.request
+
+import pytest
+
+TOOLS_DIR = Path(__file__).resolve().parent.parent / "tt_minimax_h3"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import h3_video_api as api  # noqa: E402
+
+PNG_1X1 = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+FAKE_MP4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isomFAKE_VIDEO_PAYLOAD"
+FAKE_WAV = b"RIFF$\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x00}\x00\x00\x00\xfa\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00"
+DIM_W = 1280
+DIM_H = 704
+FRAMES_5 = 5
+FRAMES_141 = 141
+SEED_DEFAULT = 7919
+HTTP_OK = 200
+HTTP_BAD_REQ = 400
+MAX_REFS_EXCEEDED = 10
+
+
+def test_validate_request_sanitizes_and_rejects_bad_inputs() -> None:
+    req = api.validate_generate_payload(
+        {
+            "mode": "fl2va",
+            "profile": "bfp8_sparse",
+            "tier": "sub90_cinema_v3",
+            "width": 1270,
+            "height": 710,
+            "length": 100,
+            "seed": SEED_DEFAULT,
+            "positive_prompt": "A warrior walks forward.",
+            "negative_prompt": "blurry",
+            "first_frame_b64": base64.b64encode(PNG_1X1).decode("ascii"),
+        }
+    )
+    assert req.mode == "fl2va"
+    assert req.stack_mode == "fl2va"
+    assert (req.width, req.height, req.length) == (DIM_W, DIM_H, 107)
+    assert req.first_frame == PNG_1X1
+
+    # Invalid mode / profile / tier / empty prompt / bad image magic / too many refs
+    with pytest.raises(api.BadRequestError, match="mode"):
+        api.validate_generate_payload({"mode": "exec_shell", "positive_prompt": "hi"})
+    with pytest.raises(api.BadRequestError, match="profile"):
+        api.validate_generate_payload({"mode": "t2va", "profile": "evil", "positive_prompt": "hi"})
+    with pytest.raises(api.BadRequestError, match="positive_prompt"):
+        api.validate_generate_payload({"mode": "t2va", "positive_prompt": "   "})
+    with pytest.raises(api.BadRequestError, match="image"):
+        api.validate_generate_payload(
+            {
+                "mode": "fl2va",
+                "positive_prompt": "hi",
+                "first_frame_b64": base64.b64encode(b"NOT_AN_IMAGE_PAYLOAD").decode("ascii"),
+            }
+        )
+    with pytest.raises(api.BadRequestError, match="ref_images_b64"):
+        api.validate_generate_payload(
+            {
+                "mode": "ref2va",
+                "positive_prompt": "hi",
+                "ref_images_b64": [base64.b64encode(PNG_1X1).decode("ascii")] * MAX_REFS_EXCEEDED,
+            }
+        )
+
+
+def test_build_comfy_graph_covers_t2va_fl2va_and_ref2va() -> None:
+    req_fl = api.validate_generate_payload(
+        {
+            "mode": "fl2va",
+            "width": DIM_W,
+            "height": DIM_H,
+            "length": FRAMES_141,
+            "positive_prompt": "pos",
+            "negative_prompt": "neg",
+            "first_frame_b64": base64.b64encode(PNG_1X1).decode("ascii"),
+            "last_frame_b64": base64.b64encode(PNG_1X1).decode("ascii"),
+        }
+    )
+    g_fl = api.build_comfy_graph(
+        req_fl,
+        staged={"first_frame": "_h3api_f1.png", "last_frame": "_h3api_f2.png", "ref_images": [], "ref_videos": [], "ref_audios": []},
+        output_prefix="video/_h3api_test1",
+        allow_ckpt_switch=True,
+    )
+    assert g_fl["1"]["class_type"] == "TTMiniMaxH3StackLoader"
+    assert g_fl["1"]["inputs"]["mode"] == api.MODE_KEY_TO_LABEL["fl2va"]
+    assert g_fl["4"]["class_type"] == "MiniMaxH3ImageToVideo"
+    assert "first_frame" in g_fl["4"]["inputs"] and "last_frame" in g_fl["4"]["inputs"]
+    assert g_fl["6"]["class_type"] == "TTMiniMaxH3CinemaSampler"
+    assert g_fl["11"]["class_type"] == "SaveVideo"
+
+    req_ref = api.validate_generate_payload(
+        {
+            "mode": "ref2va",
+            "width": DIM_W,
+            "height": DIM_H,
+            "length": FRAMES_5,
+            "positive_prompt": "<Picture 1> moves like <Video 1> with <Audio 1>",
+            "negative_prompt": "gray clay render",
+            "ref_images_b64": [base64.b64encode(PNG_1X1).decode("ascii")],
+            "ref_videos_b64": [base64.b64encode(FAKE_MP4).decode("ascii")],
+            "ref_audios_b64": [base64.b64encode(FAKE_WAV).decode("ascii")],
+        }
+    )
+    g_ref = api.build_comfy_graph(
+        req_ref,
+        staged={"first_frame": None, "last_frame": None, "ref_images": ["_h3api_r1.png"], "ref_videos": ["_h3api_v1.mp4"], "ref_audios": ["_h3api_a1.wav"]},
+        output_prefix="video/_h3api_test2",
+        allow_ckpt_switch=True,
+    )
+    assert g_ref["1"]["inputs"]["mode"] == api.MODE_KEY_TO_LABEL["ref2va"]
+    assert g_ref["4"]["class_type"] == "MiniMaxH3ReferenceToVideo"
+    assert g_ref["4"]["inputs"]["ref_images.ref_image_1"][0] in g_ref
+    assert g_ref["4"]["inputs"]["ref_videos.ref_video_1"][0] in g_ref
+    assert g_ref["4"]["inputs"]["ref_audios.ref_audio_1"][0] in g_ref
+
+
+def test_http_gateway_end_to_end_and_cleanup(tmp_path) -> None:
+    in_dir = tmp_path / "input"
+    out_dir = tmp_path / "output"
+    (out_dir / "video").mkdir(parents=True)
+    in_dir.mkdir(parents=True)
+    ready_file = tmp_path / "h6.ready"
+    ready_file.write_text(
+        json.dumps({"ckpt": "minimax_h3_fl2va_pruned_bf16.safetensors", "profile": "bfp8_sparse", "dram_free_mib_per_card": 19000.0}),
+        encoding="utf-8",
+    )
+
+    seen_prompts: list[dict] = []
+    history_map: dict[str, dict] = {}
+
+    class _FakeComfy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/system_stats":
+                self._send_json({"system": {"comfyui_version": "0.33.1"}})
+            elif self.path == "/queue":
+                self._send_json({"queue_running": [], "queue_pending": []})
+            elif self.path.startswith("/history/"):
+                pid = self.path.split("/history/", 1)[1]
+                self._send_json({pid: history_map[pid]} if pid in history_map else {})
+            elif self.path.startswith("/view?"):
+                self.send_response(HTTP_OK)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(FAKE_MP4)))
+                self.end_headers()
+                self.wfile.write(FAKE_MP4)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            assert self.path == "/prompt"
+            n = int(self.headers["Content-Length"])
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            seen_prompts.append(body["prompt"])
+            # Confirm staged first_frame exists during render
+            staged_files = list(in_dir.glob("_h3api_*"))
+            assert len(staged_files) == 1
+            prefix = body["prompt"]["11"]["inputs"]["filename_prefix"]
+            fname = Path(prefix).name + "_00001_.mp4"
+            (out_dir / "video" / fname).write_bytes(FAKE_MP4)
+            pid = "pid-1234"
+            history_map[pid] = {
+                "status": {"status_str": "success", "completed": True},
+                "outputs": {"11": {"images": [{"filename": fname, "subfolder": "video", "type": "output"}]}},
+            }
+            self._send_json({"prompt_id": pid})
+
+        def _send_json(self, obj: dict):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(HTTP_OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    comfy_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeComfy)
+    comfy_port = comfy_srv.server_address[1]
+    t_comfy = threading.Thread(target=comfy_srv.serve_forever, daemon=True)
+    t_comfy.start()
+
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url=f"http://127.0.0.1:{comfy_port}",
+        comfy_input_dir=in_dir,
+        comfy_output_dir=out_dir,
+        ready_file=ready_file,
+        poll_interval_s=0.05,
+        job_timeout_s=30.0,
+        allow_ckpt_switch=True,
+    )
+    gw = api.create_gateway_server(cfg)
+    gw_port = gw.server_address[1]
+    t_gw = threading.Thread(target=gw.serve_forever, daemon=True)
+    t_gw.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{gw_port}/health", timeout=5) as r:
+            health = json.loads(r.read().decode("utf-8"))
+        assert health["ok"] is True
+        assert health["active_profile"] == "bfp8_sparse"
+
+        payload = {
+            "mode": "fl2va",
+            "width": DIM_W,
+            "height": DIM_H,
+            "length": FRAMES_5,
+            "seed": SEED_DEFAULT,
+            "positive_prompt": "Test prompt",
+            "negative_prompt": "blurry",
+            "first_frame_b64": base64.b64encode(PNG_1X1).decode("ascii"),
+        }
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{gw_port}/generate",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as r:
+            assert r.status == HTTP_OK
+            assert r.headers.get("Content-Type") == "video/mp4"
+            metrics = json.loads(r.headers["X-H3-Metrics"])
+            video_bytes = r.read()
+        assert video_bytes == FAKE_MP4
+        assert metrics["mode"] == "fl2va"
+        assert metrics["length"] == FRAMES_5
+        # Both staged input and temp output video must be cleaned up!
+        assert list(in_dir.glob("_h3api_*")) == []
+        assert list((out_dir / "video").glob("_h3api_*")) == []
+
+        # Invalid request gets HTTP 400 JSON error
+        bad = urllib.request.Request(
+            f"http://127.0.0.1:{gw_port}/generate",
+            data=json.dumps({"mode": "bad", "positive_prompt": "x"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(bad, timeout=5)
+        assert exc_info.value.code == HTTP_BAD_REQ
+    finally:
+        gw.shutdown()
+        gw.server_close()
+        comfy_srv.shutdown()
+        comfy_srv.server_close()

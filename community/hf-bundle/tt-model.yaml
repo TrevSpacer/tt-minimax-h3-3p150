@@ -1,0 +1,53 @@
+schema_version: 1
+name: minimax-h3_p150x3
+author: TrevSpacer
+license: Apache-2.0
+source_repo: https://github.com/TrevSpacer/tt-minimax-h3-3p150
+release: v3.0.0
+hardware:
+  arch: blackhole
+  device: p150
+  mesh_shape: [1, 2]
+  cards: 3
+  min_cards: 2
+  layout: "2x P150b QSFP-DD TP=2 (DiT + TokenRefiner + DP=2 VAE) + optional 1x P150 (Qwen3-VL-32B)"
+runtime:
+  python: "3.10"
+  ttnn: "0.81.1"
+  tt_metal_ref: "d80d9482a418cf04ddcbeecf6adb67010d3091e6"
+  dit_entrypoint: "tt-minimax-h3-server --profile bfp8_sparse --sock /tmp/tt_minimax_h3_h6.sock"
+  qwen3vl_entrypoint: "tt-minimax-h3-qwen3vl --host 127.0.0.1 --port 8198"
+  api_entrypoint: "tt-minimax-h3-api --host 127.0.0.1 --port 8197"
+weights:
+  upstream:
+    repo_id: MiniMaxAI/MiniMax-H3
+    revision: 12253298adb81e36757eabebb81d2ba1c0cc70cc
+    gated: false
+  comfy_pruned:
+    repo_id: Comfy-Org/MiniMax-H3
+    revision: 4b53a35191437de05370da548e59aeabe2a5a09a
+    gated: false
+endpoints:
+  qwen3vl_health: GET http://127.0.0.1:8198/health
+  video_api_health: GET http://127.0.0.1:8197/health
+  video_api_generate: POST http://127.0.0.1:8197/generate
+benchmarks:
+  resolution: "1280x704"
+  fps: 24
+  audio_hz: 32000
+  tdp_cap_w: 135
+  sustained_aiclk_mhz: 1140
+  sustained_tflops_2card: 416
+  precision_weighted_mfu_pct: 54.0
+  dit_dram_free_mib_per_card: 19020
+  qwen3vl_card2_dram_free_mib: 4512
+  fl2va_141f_bfp8_sparse_s: 89.03
+  fl2va_141f_speedup_vs_bf16_gold: 4.95
+  fl2va_243f_bfp8_sparse_s: 166.10
+  ref2va_b1_4ref_blender_cold_s: 133.2
+  ref2va_b1_4ref_blender_cached_s: 119.91
+  ref2va_b2_maxload_9pic_3vid_3aud_cold_s: 185.0
+  ref2va_b2_maxload_9pic_3vid_3aud_cached_s: 169.27
+  vae_decode_psnr_db: 56.14
+  vae_encode_pcc: 0.999979
+  token_refiner_pcc: 0.99997

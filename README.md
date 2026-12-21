@@ -2,6 +2,8 @@
 
 **Created by [TrevSpacer](https://github.com/TrevSpacer)** · Licensed under [Apache-2.0](LICENSE) · Target Hardware: **2× Tenstorrent Blackhole P150 (`MeshShape(1, 2)`, QSFP-DD `TP=2`)** *(+ optional 3rd P150 for resident Qwen3-VL-32B)*
 
+**Live Links:** [GitHub Tag `v3.0.0`](https://github.com/TrevSpacer/tt-minimax-h3-3p150/tree/v3.0.0) · [Hugging Face (`tt-model-catalog`)](https://huggingface.co/TrevSpacer/minimax-h3_p150x3) · [Sister 1× P150 FLUX 3 Port](https://github.com/TrevSpacer/tt-flux3-1p150)
+
 Run **MiniMax H3 (`fl2va`, `t2va`, and full multi-reference `ref2va` + 3D Blender playblasts)** with synchronized 24fps video and 32 kHz stereo audio natively on **2× Tenstorrent Blackhole P150 cards** — built directly on stock `ttnn==0.81.1` + unmodified `tt-metal v0.81.1` with **zero wheel rebuilds** and **zero edits to upstream `tt_dit`**:
 
 - **`89.0–91.7 s` (`1.48–1.53 min`)** for `1280×704 × 141 frames` (5.9 s @ 24fps + stereo audio) — **`4.95×` faster** than `pristine_bf16` gold (`440.9 s`), **`~63 s`** in unguided daily tier

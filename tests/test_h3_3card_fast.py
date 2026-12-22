@@ -2046,3 +2046,106 @@ def test_should_use_dense_early_hybrid_schedule() -> None:
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = prev
+
+
+def test_card2_exact_cpu_vit_and_all50_attn_bf16_defaults() -> None:
+    """Pin Card 2 exact CPU FP32 ViT, pairwise BF16 pos_embed parity, HiFi4 + all-50 Attn BF16 defaults, and OOM guard."""
+    import importlib
+    import types
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.bfloat8_b = "bfloat8_b"
+    fake_ttnn.bfloat16 = "bfloat16"
+    fake_ttnn.float32 = "float32"
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import h3_qwen3vl_card2 as c2  # noqa: E402
+        importlib.reload(c2)
+
+        # 1. Production defaults match audited Pareto winner (Cand 1)
+        assert c2.DEFAULT_VIT_DEVICE == "cpu"
+        assert c2.DEFAULT_LM_FIDELITY == "HiFi4"
+        assert c2.DEFAULT_ATTN_BF16 is True
+
+        # 2. vit_pos_embed_interpolate uses ComfyUI-exact pairwise BF16 addition (pe[0]+pe[1]+pe[2]+pe[3])
+        torch.manual_seed(7)
+        side = c2.VIT_POS_GRID_SIDE
+        pos_w = (torch.randn(side * side, 16) * 3.5).to(torch.bfloat16)
+        grid = torch.tensor([[1, 28, 52]], dtype=torch.long)
+        got_pe = c2.vit_pos_embed_interpolate(pos_w, grid)
+        assert got_pe.dtype == torch.bfloat16
+        # Reference exact ComfyUI pairwise sum
+        h_idxs = torch.linspace(0, side - 1, 28)
+        w_idxs = torch.linspace(0, side - 1, 52)
+        h_fl, w_fl = h_idxs.int(), w_idxs.int()
+        h_cl, w_cl = (h_fl + 1).clip(max=side - 1), (w_fl + 1).clip(max=side - 1)
+        dh, dw = h_idxs - h_fl, w_idxs - w_fl
+        bh, bhc = h_fl * side, h_cl * side
+        idx_t = torch.stack([
+            (bh[None].T + w_fl[None]).flatten(),
+            (bh[None].T + w_cl[None]).flatten(),
+            (bhc[None].T + w_fl[None]).flatten(),
+            (bhc[None].T + w_cl[None]).flatten(),
+        ])
+        wt_t = torch.stack([
+            ((1 - dh)[None].T * (1 - dw)[None]).flatten(),
+            ((1 - dh)[None].T * dw[None]).flatten(),
+            (dh[None].T * (1 - dw)[None]).flatten(),
+            (dh[None].T * dw[None]).flatten(),
+        ]).to(torch.bfloat16)
+        pe4 = pos_w[idx_t] * wt_t[:, :, None]
+        exp_pe = (pe4[0] + pe4[1] + pe4[2] + pe4[3]).view(1, 14, 2, 26, 2, 16).permute(0, 1, 3, 2, 4, 5).flatten(0, 4)
+        assert torch.equal(got_pe, exp_pe)
+
+        # 3. _CpuQwen3VLVision exact forward (tanh GELU in blocks, exact GELU in mergers, post-shuffle DeepStack)
+        assert hasattr(c2, "_CpuQwen3VLVision")
+        torch.manual_seed(11)
+        dim, ffn, heads, hdim, mdim, ldim = 16, 24, 2, 8, 64, 12
+        vit = object.__new__(c2._CpuQwen3VLVision)
+        vit.vit_dim = dim
+        vit.vit_heads = heads
+        vit.vit_head_dim = hdim
+        vit.vit_merge_dim = mdim
+        vit.vit_eps = 1e-6
+        vit.deepstack_layers = (0,)
+        vit.pos_embed_w = torch.randn(side * side, dim, dtype=torch.bfloat16) * 0.1
+        vit.patch_w = torch.randn(dim, 8, dtype=torch.float32) * 0.1
+        vit.patch_b = torch.randn(dim, dtype=torch.float32) * 0.1
+        vit.blocks = [{
+            "n1_w": torch.ones(dim), "n1_b": torch.zeros(dim),
+            "n2_w": torch.ones(dim), "n2_b": torch.zeros(dim),
+            "qkv_w": torch.randn(3 * dim, dim) * 0.1, "qkv_b": torch.zeros(3 * dim),
+            "proj_w": torch.randn(dim, dim) * 0.1, "proj_b": torch.zeros(dim),
+            "fc1_w": torch.randn(ffn, dim) * 0.1, "fc1_b": torch.zeros(ffn),
+            "fc2_w": torch.randn(dim, ffn) * 0.1, "fc2_b": torch.zeros(dim),
+        }]
+        vit.merger = {
+            "n_w": torch.ones(dim), "n_b": torch.zeros(dim),
+            "fc1_w": torch.randn(mdim, mdim) * 0.1, "fc1_b": torch.zeros(mdim),
+            "fc2_w": torch.randn(ldim, mdim) * 0.1, "fc2_b": torch.zeros(ldim),
+        }
+        vit.deepstack = [{
+            "n_w": torch.ones(mdim), "n_b": torch.zeros(mdim),
+            "fc1_w": torch.randn(mdim, mdim) * 0.1, "fc1_b": torch.zeros(mdim),
+            "fc2_w": torch.randn(ldim, mdim) * 0.1, "fc2_b": torch.zeros(ldim),
+        }]
+        flat_in = torch.randn(16, 8, dtype=torch.float32)
+        grid_sm = torch.tensor([[1, 4, 4]], dtype=torch.long)
+        merged, ds_list = vit.encode(flat_in, grid_sm)
+        assert merged.shape == (4, ldim) and merged.dtype == torch.bfloat16
+        assert len(ds_list) == 1 and ds_list[0].shape == (4, ldim) and ds_list[0].dtype == torch.bfloat16
+        assert torch.isfinite(merged).all() and torch.isfinite(ds_list[0]).all()
+
+        # 4. OOM / config guard rejects invalid vit_device or card-ViT + attn_bf16=True collision
+        with pytest.raises(ValueError, match="vit_device"):
+            c2._validate_card2_config("gpu", True)
+        with pytest.raises(ValueError, match="attn_bf16"):
+            c2._validate_card2_config("card", True)
+        c2._validate_card2_config("cpu", True)
+        c2._validate_card2_config("card", False)
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved

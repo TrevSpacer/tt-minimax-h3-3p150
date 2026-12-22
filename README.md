@@ -11,7 +11,7 @@ Run **MiniMax H3 (`fl2va`, `t2va`, and full multi-reference `ref2va` + 3D Blende
 - **`133.2 s` cold / `119.9 s` cached** on full **`ref2va` Multi-Ref + 39f Blender clay playblast + ref audio** (`0%` clay leakage, `0` temporal spikes, `2.61×–2.90×` faster than `348.2 s` BF16 gold)
 - **`185–189 s` cold / `169.3 s` cached** at **max multi-ref load (`9` pictures + `3` videos + `3` audios, `S = 66,366`)**
 - **`416 TFLOPS` sustained end-to-end across 2× P150b** (**`54.0%`** precision-weighted MFU of 100% zero-overhead FPU peak @ `1140 MHz` `135 W` cap; **`74.5%`** FPU utilization on `FC1+SwiGLU`, **`72.2%`** on Dense SDPA) with **`18.4–19.0 GiB/card` FREE DRAM**
-- Includes **6 JIT-compiled Blackhole C++ `ttnn.generic_op` kernels**, **Card `TP=2` BF16 `TokenRefiner`**, **`DP=2` Video VAE Encoder & Decoder (`56.14 dB`)**, optional **Card 2 resident Qwen3-VL-32B HTTP server** (`0 GiB` host RAM, `0.55 s` `fl2va`), drop-in **ComfyUI custom nodes + native templates**, and **`41/41` card-free unit tests**
+- Includes **6 JIT-compiled Blackhole C++ `ttnn.generic_op` kernels**, **Card `TP=2` BF16 `TokenRefiner`**, **`DP=2` Video VAE Encoder & Decoder (`56.14 dB`)**, optional **Card 2 resident Qwen3-VL-32B HTTP server** (exact FP32 CPU ViT + all-50 LM Attention `BF16` `HiFi4`, `0.55 s` `fl2va`, `58.3 s` boot), drop-in **ComfyUI custom nodes + native templates**, and **`45/45` card-free unit tests**
 
 | `fl2va` Close-Up Face (`141f`, Gold `440.9 s` vs v3 `89.0 s`, 1:1 Crops) | `ref2va` 4-Ref + 39f Blender Clay (`141f`, Gold `348.2 s` vs v3 `133 s`, `0%` Clay) |
 |---|---|
@@ -29,7 +29,7 @@ Run **MiniMax H3 (`fl2va`, `t2va`, and full multi-reference `ref2va` + 3D Blende
 | **Card `TokenRefiner`** (`h6_stack_fast.py`) | **Cards 0+1** (`TP=2`) | BF16 `HiFi4 + fp32_dest_acc_en=True`, fixed power-of-2 bucketed `cu_window_seqlens` `(1024..16384)` -> `0 ms` per-prompt JIT + 16-entry BLAKE2b LRU | `~788 MiB` | **`22.8–50.7 ms`** (`fl2va`) · **`359.6 ms`** (`seq=10,306`, **`~70×`** vs Zen 3 CPU) | **`0.99997` PCC** vs FP32 CPU |
 | **Video VAE Decoder** (`h7_vae_fast.py`) | **Cards 0+1** (`DP=2`) | Packed `vae_batch_z` `B=14` BFP8, `Conv3d`, custom `add_rmsnorm_bfp8` L1 fusion, FP64-folded `post_quant_conv`, async CPU-overlapped temporal stitch + `PAR-3RES` Audio VAE | resident | **`10.1–11.2 s`** (`141f`, incl. overlapped audio) · **`20.7 s`** (`243f`) | **`56.14 dB` PSNR** vs CPU |
 | **Video VAE Encoder** (`h7_vae_enc_fast.py`) | **Cards 0+1** (`DP=2`) | `Conv3d`, overlapped wave staging, `IMAGE_BATCH_FRAMES=4` multi-ref image batching | resident | **`0.33 s`** (`28×1f`) · **`2.34 s`** (`232×1f`, `10.1 ms/tile`) · **`2.45 s`** (`12×17f`) | **`0.999979` PCC** vs CPU |
-| **Qwen3-VL-32B Text/Vision Encoder** *(optional)* (`h3_qwen3vl_card2.py`) | **Card 2** (`TP=1`, optional — or CPU on 2-card rigs) | 50L LM + 27L FP32-residual ViT + 3 DeepStack mergers + **0-DRAM host-RAM BLAKE2b ViT LRU (`64` entries)** (`0 GiB` host RAM on 3-card rigs) | `~27.5 GiB` (`4.51 GiB` FREE) | **`0.55–0.63 s`** (`fl2va`) · **`15.6 s`** cold / **`7.2 s`** cached (`seq=10,064`) | Exact `cond` parity vs CPU |
+| **Qwen3-VL-32B Text/Vision Encoder** *(optional)* (`h3_qwen3vl_card2.py`) | **Card 2** (`TP=1`, optional — or CPU on 2-card rigs) | **Exact FP32 host-CPU ViT** (`PCC 0.999999`, `0` Card 2 DRAM, 64-entry BLAKE2b LRU) + **50L LM with all-50 Attention `BF16` + `HiFi4` LM/SDPA** + MLP `BF16` `(6, 43)` (`58.3 s` boot) | `~29.0 GiB` (`2.90 GiB` FREE idle · `2.01 GiB` peak `seq=10,306`) | **`0.55–0.63 s`** (`fl2va` cached) · **`1.15 s`** (`ref2va` cached) / **`4.42 s`** cold (`seq=1,767`) | **`PCC 0.99996`** single vid chunk (`37×` error cut vs on-card ViT) · **`0.99998`** text |
 
 ---
 
@@ -102,9 +102,9 @@ python tt_minimax_h3/h6_server_fast.py \
   --ready /tmp/tt_minimax_h3_h6.ready
 ```
 
-### 3. *(Optional)* Start the 3rd-Card Qwen3-VL-32B Encoder (Card 2, `0 GiB` Host RAM)
+### 3. *(Optional)* Start the 3rd-Card Qwen3-VL-32B Encoder (Card 2)
 
-If you have a 3rd P150, run Qwen3-VL-32B resident on Card 2 (`0.55 s` `fl2va` conditioning):
+If you have a 3rd P150, run Qwen3-VL-32B resident on Card 2 (`58.3 s` boot, `~2.2 GiB` host RAM for exact FP32 CPU ViT + `2.90 GiB` free Card 2 DRAM with all-50 LM Attention `BF16` `HiFi4`, `0.55 s` `fl2va` cached; pass `--vit-device card --no-attn-bf16` for legacy 0-host-RAM on-card ViT):
 
 ```bash
 export TT_VISIBLE_DEVICES=2
@@ -145,6 +145,7 @@ pytest -q tests/
 2. **`ProgramCache` RLE args & hash safety:** Padding variable per-core RLE runtime args to `RLE_MIN_PAD_RUNS=16` prevents `TT_FATAL: Index N is larger than runtime args size N`, and 64-bit BLAKE2b `_stable_prog_hash(key)` prevents 32-bit salted hash collisions across `K_active`.
 3. **2-card `FABRIC_1D` Line vs Ring CCL boundaries (`ttnn 0.81.1`):** `reduce_scatter_minimal_direct` is Ring-only (`TT_FATAL` on 2-card Line), `high_bw_all_gather` requires 2D mesh, and Galaxy `dim=3` strided matmul-CCLs do not match `dim=2` sequence-parallel `TP=2`.
 4. **1 GiB hugepage binding (`KMD 2.13.1` + `IOMMU`):** UMD binds `1 × 1 GiB` per P150 via `/dev/hugepages` (`hugepages-1048576kB`) and ignores `2 MiB` `vm.nr_hugepages`.
+5. **Qwen3-VL-32B ViT `rsqrt` amplification on Blackhole (`h3_qwen3vl_card2.py`):** High-gain ViT blocks (`blk 09 max_abs=493`, `blk 26 max_abs=11,064`) amplify `ttnn.layer_norm` FP32 `rsqrt` (`0.15%`) + `erf`/`tanh` GELU + pairwise BF16 `pos_embed` differences by `~100×`, flipping `L43` vision sinks on uniform `832×448` video chunks (`PCC 0.889`, `maxDiff 12,408`). Moving the 27-layer ViT to exact FP32 host CPU (`PCC 0.999999`, `64`-entry BLAKE2b LRU) frees `~2.46 GiB` Card 2 DRAM to promote all 50 LM attention projections (`w_qkv`, `w_o`) to `BF16` + `HiFi4` LM/SDPA (`Probe B PCC 0.889 → 0.99996`, `Probe A` video chunks `0.976–0.990 → 0.997–0.999`, boot `102.2 s → 58.3 s`, `2.01 GiB` peak DRAM free at `seq = 10,306`).
 
 ---
 

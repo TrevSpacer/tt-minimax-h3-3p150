@@ -336,6 +336,10 @@ def main() -> None:
                 except (ConnectionError, EOFError, OSError):
                     _drop_client(conn)
                     continue
+                except Exception as exc:
+                    print(f"[h6-fast] malformed client frame ({exc}); dropping client", flush=True)
+                    _drop_client(conn)
+                    continue
 
                 op = h.get("op")
                 try:
@@ -352,7 +356,11 @@ def main() -> None:
                             segs_in = [tuple(s) for s in d["segs"]]
                             n_rows_in = int(d["n_rows"])
                             s_in = int(d["S"])
-                        eng.set_context(rope_t, segs_in, n_rows_in, s_in)
+                        try:
+                            eng.set_context(rope_t, segs_in, n_rows_in, s_in)
+                        except ValueError as exc:
+                            _send(conn, {"ok": False, "error": str(exc)})
+                            continue
                         rp = eng.sparse_plan
                         rp_str = (
                             f"n_k={rp['n_k']} n_q={rp['q_num_chunks']} K={rp['k_early']}/{rp['k_mid']}"
@@ -607,6 +615,13 @@ def main() -> None:
                         _send(conn, {"ok": False, "error": f"unknown op {op!r}"})
                 except (ConnectionError, EOFError, OSError):
                     _drop_client(conn)
+                except Exception as exc:
+                    import traceback
+                    print(f"[h6-fast] request error (op={op!r}): {exc}\n{traceback.format_exc()}", flush=True)
+                    try:
+                        _send(conn, {"ok": False, "error": str(exc)})
+                    except OSError:
+                        _drop_client(conn)
     finally:
         for c in list(clients):
             _drop_client(c)

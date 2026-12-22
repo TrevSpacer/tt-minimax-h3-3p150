@@ -814,6 +814,9 @@ def _oc_install(dit):
         S = int(layout.seq_len)
         n_rows = int(t_emb.shape[0]) * 3
         sig = (S, n_rows, tuple(map(tuple, segs_list)))
+        sock_path = _OC.get("sock") or _Card.path
+        if sock_path:
+            _Card.connect(sock_path)
         rope_freqs = None
         if not (_Card.sock is not None and _Card.srv_ctx_lru >= _OC_LRU_MAX and sig in _Card.ctx_lru):
             rope_freqs = mod.rope_rotation_table(dit.rope_freqs(layout.position_ids, device), dtype)
@@ -852,7 +855,7 @@ def _oc_install(dit):
         _OC["res"] = None
         if timestep is not None and torch.is_tensor(timestep) and timestep.numel():
             cap["sigma_v"] = float((timestep.flatten()[0] / 1000.0).float().clamp(min=1e-6))
-        if _OC["ok"] and _Card.srv_oncard is None and _OC.get("sock"):
+        if _OC["ok"] and _OC.get("sock"):
             try:
                 _Card.connect(_OC["sock"])
             except Exception:
@@ -1421,7 +1424,7 @@ class MiniMaxH3TTCard:
                   flush=True)
         dit = m.get_model_object("diffusion_model")
         n = len(dit.blocks)
-        seen = {"sig": None}
+        seen = {"sig": None, "ident": None}
         # h3-oncard: pass-through hooks, active only after the server advertised `oncard` AND $H6_ONCARD does not veto. The step cache stores
         # `out - x`, which a final/both reply is not, so a node with the cache ON never uses it.
         _OC["ok"] = sc is None
@@ -1445,10 +1448,10 @@ class MiniMaxH3TTCard:
                 segs = [[int(a), int(b), int(r)] for a, b, r in args["mod_segments"]]
                 n_rows = int(args["t_emb"].shape[0]) * 3
                 sig = (S, n_rows, tuple(map(tuple, segs)))
-                if sig != seen["sig"]:
-                    # RoPE table and the one-hot selector are per-GEOMETRY, not per-step; ensure
-                    # connection is current before consulting server-side ctx_lru so restarts never miss.
-                    _Card.connect(sock)
+                _Card.connect(sock)
+                if sig != seen["sig"] or _Card.ident != seen["ident"]:
+                    # RoPE table and the one-hot selector are per-GEOMETRY, not per-step; connection
+                    # was refreshed above so server restarts always invalidate ctx_lru & seen["ident"].
                     use_fast_ctx = _Card.srv_ctx_lru >= _OC_LRU_MAX and sig in _Card.ctx_lru
                     rope_pay = None if (use_fast_ctx or args["rope_freqs"] is None) else args["rope_freqs"].cpu()
                     ch, _ = _Card.call(sock, "ctx", {"rope": rope_pay, "segs": segs,
@@ -1465,6 +1468,7 @@ class MiniMaxH3TTCard:
                     if len(_Card.ctx_lru) > max(1, _Card.srv_ctx_lru):
                         _Card.ctx_lru.pop(0)
                     seen["sig"] = sig
+                    seen["ident"] = _Card.ident
                 # h3-oncard: `mode` is what THIS call asks the server to do: None = today's exchange, byte for byte. The embedder hooks already ran
                 # (or skipped) before block 0, so `both` is only possible if they skipped (cap["mode"]); a call that follows a fresh `octx` can still
                 # use `final`, because the host embedding it did was real.

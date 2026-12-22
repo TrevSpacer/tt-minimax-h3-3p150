@@ -11,7 +11,7 @@ Run **MiniMax H3 (`fl2va`, `t2va`, and full multi-reference `ref2va` + 3D Blende
 - **`133.2 s` cold / `119.9 s` cached** on full **`ref2va` Multi-Ref + 39f Blender clay playblast + ref audio** (`0%` clay leakage, `0` temporal spikes, `2.61×–2.90×` faster than `348.2 s` BF16 gold)
 - **`185–189 s` cold / `169.3 s` cached** at **max multi-ref load (`9` pictures + `3` videos + `3` audios, `S = 66,366`)**
 - **`416 TFLOPS` sustained end-to-end across 2× P150b** (**`54.0%`** precision-weighted MFU of 100% zero-overhead FPU peak @ `1140 MHz` `135 W` cap; **`74.5%`** FPU utilization on `FC1+SwiGLU`, **`72.2%`** on Dense SDPA) with **`18.4–19.0 GiB/card` FREE DRAM**
-- Includes **6 JIT-compiled Blackhole C++ `ttnn.generic_op` kernels**, **Card `TP=2` BF16 `TokenRefiner`**, **`DP=2` Video VAE Encoder & Decoder (`56.14 dB`)**, optional **Card 2 resident Qwen3-VL-32B HTTP server** (exact FP32 CPU ViT + all-50 LM Attention `BF16` `HiFi4`, `0.55 s` `fl2va`, `58.3 s` boot), drop-in **ComfyUI custom nodes + native templates**, and **`45/45` card-free unit tests**
+- Includes **6 JIT-compiled Blackhole C++ `ttnn.generic_op` kernels**, **Card `TP=2` BF16 `TokenRefiner`**, **`DP=2` Video VAE Encoder & Decoder (`56.14 dB`)**, optional **Card 2 resident Qwen3-VL-32B HTTP server** (exact FP32 CPU ViT + all-50 LM Attention `BF16` `HiFi4`, `0.55 s` `fl2va`, `58.3 s` boot), drop-in **ComfyUI custom nodes + native templates**, and **`46/46` card-free unit tests**
 
 | `fl2va` Close-Up Face (`141f`, Gold `440.9 s` vs v3 `89.0 s`, 1:1 Crops) | `ref2va` 4-Ref + 39f Blender Clay (`141f`, Gold `348.2 s` vs v3 `133 s`, `0%` Clay) |
 |---|---|

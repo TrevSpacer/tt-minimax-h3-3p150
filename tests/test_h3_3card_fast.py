@@ -2149,3 +2149,59 @@ def test_card2_exact_cpu_vit_and_all50_attn_bf16_defaults() -> None:
             sys.modules.pop("ttnn", None)
         else:
             sys.modules["ttnn"] = saved
+
+
+def test_h6_restart_ctx_invalidation_and_server_guard():
+    """Red-first gate: server restarts must invalidate client ctx_lru/seen before rope_freqs skip,
+    and h6_server_fast must reply ok=False on ctx ValueError instead of crashing the resident daemon."""
+    import ast
+    from pathlib import Path
+
+    srv_path = Path(ENGINE_DIR) / "h6_server_fast.py" if "ENGINE_DIR" in globals() else Path(TOOLS_DIR) / "h6_server_fast.py"
+    nodes_path = Path(TOOLS_DIR) / "h6_nodes.py"
+
+    # 1. Server side: eng.set_context(...) must be inside a try/except ValueError handler,
+    #    and the client request try-block must isolate unexpected Exception instead of exiting main().
+    srv_src = srv_path.read_text(encoding="utf-8")
+    srv_tree = ast.parse(srv_src)
+    set_ctx_guarded = False
+    client_loop_exception_guarded = False
+    for node in ast.walk(srv_tree):
+        if isinstance(node, ast.Try):
+            has_val_err = any(
+                isinstance(h.type, ast.Name) and h.type.id == "ValueError"
+                or (isinstance(h.type, ast.Tuple) and any(isinstance(e, ast.Name) and e.id == "ValueError" for e in h.type.elts))
+                for h in node.handlers
+            )
+            if has_val_err:
+                for sub in ast.walk(ast.Module(body=node.body, type_ignores=[])):
+                    if isinstance(sub, ast.Attribute) and sub.attr == "set_context":
+                        set_ctx_guarded = True
+            has_exc = any(
+                isinstance(h.type, ast.Name) and h.type.id == "Exception"
+                for h in node.handlers
+            )
+            if has_exc:
+                for sub in ast.walk(ast.Module(body=node.body, type_ignores=[])):
+                    if isinstance(sub, ast.Constant) and sub.value == "set_profile":
+                        client_loop_exception_guarded = True
+    assert set_ctx_guarded, "h6_server_fast.py must catch ValueError around eng.set_context() to avoid daemon crash"
+    assert client_loop_exception_guarded, "h6_server_fast.py request loop must catch Exception to isolate bad clients"
+
+    # 2. Client side: fwd() must refresh _Card.connect() even when srv_oncard is already set,
+    #    _fast_both_fwd must refresh connection before skipping rope_freqs, and patch() must track _Card.ident.
+    nodes_src = nodes_path.read_text(encoding="utf-8")
+    assert "if _OC[\"ok\"] and _Card.srv_oncard is None and _OC.get(\"sock\"):" not in nodes_src, (
+        "fwd() must not gate _Card.connect() on _Card.srv_oncard is None (stale ctx_lru after h3-ckpt restart)"
+    )
+    assert 'seen.get("ident")' in nodes_src or 'seen["ident"]' in nodes_src, (
+        "patch() must track _Card.ident in seen so cached ComfyUI models resend ctx after server restart"
+    )
+    # Locate _fast_both_fwd and verify _Card.connect runs before consulting _Card.ctx_lru
+    fb_start = nodes_src.index("def _fast_both_fwd(")
+    fb_end = nodes_src.index("def fwd(", fb_start)
+    fb_body = nodes_src[fb_start:fb_end]
+    assert "_Card.connect(" in fb_body and fb_body.index("_Card.connect(") < fb_body.index("_Card.ctx_lru"), (
+        "_fast_both_fwd must call _Card.connect() before checking sig in _Card.ctx_lru"
+    )
+

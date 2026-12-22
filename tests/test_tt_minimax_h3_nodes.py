@@ -121,6 +121,8 @@ def test_prompt_builder_formats_structured_schema_and_anti_clay() -> None:
     assert "overall_soundscape:\nSteady rain on wet stone" in pos
     assert "non_diegetic_music:\nN/A" in pos
     assert "watermark" in neg and "temporal jitter" in neg
+    # Default negative must never strip golden-hour color or crush dusk shadow midtones
+    assert "oversaturated" not in neg and "muddy shadows" not in neg
 
     # Idempotent when user already provides full structured headers
     pos_idem, _ = node.build(

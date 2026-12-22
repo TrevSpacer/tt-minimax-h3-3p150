@@ -821,6 +821,7 @@ def _oc_install(dit):
         cap["v"] = all_video_rows.detach()
         cap["a"] = all_audio_rows.detach()
         cap["S"] = S
+        cap["sigma_v"] = float(sigma_v)
         blk0(
             {
                 "img": text_states,
@@ -849,6 +850,8 @@ def _oc_install(dit):
     def fwd(x, timestep, context, transformer_options={}, minimax_payload=None, **kw):
         cap = _OC["cap"] = {}
         _OC["res"] = None
+        if timestep is not None and torch.is_tensor(timestep) and timestep.numel():
+            cap["sigma_v"] = float((timestep.flatten()[0] / 1000.0).float().clamp(min=1e-6))
         if _OC["ok"] and _Card.srv_oncard is None and _OC.get("sock"):
             try:
                 _Card.connect(_OC["sock"])
@@ -1511,11 +1514,15 @@ class MiniMaxH3TTCard:
                 t_b = time.perf_counter()
                 # `xc.to(bf16)` is torch RNE, the rounding the device typecast applies to the fp32 it would otherwise get;
                 # `xc` itself stays fp32 for the step cache below.
+                step_sigma = cap.get("sigma_v")
+                if step_sigma is None:
+                    step_sigma = _sc_sigma(args)
+                run_hdr = {"sigma_v": float(step_sigma)} if step_sigma is not None else {}
                 if mode is None:
                     if "v" in cap:
                         raise RuntimeError("h6 oncard: the embedder was skipped for this forward but block 0 has no oncard mode to send")
                     _, out = _Card.call(sock, "run", {"x": xc.to(torch.bfloat16) if _Card.wire == "bf16" else xc,
-                                                      "t_emb": tc})
+                                                      "t_emb": tc}, hdr=run_hdr or None)
                 else:
                     if mode == "both":
                         if "v" not in cap or "a" not in cap or cap["kinds"][-1][1] != S:
@@ -1525,7 +1532,8 @@ class MiniMaxH3TTCard:
                                "txt": xc[:T].to(torch.bfloat16) if _Card.wire == "bf16" else xc[:T], "t_emb": tc}
                     else:
                         pay = {"x": xc.to(torch.bfloat16) if _Card.wire == "bf16" else xc, "t_emb": tc}
-                    _, out = _Card.call(sock, "run", pay, hdr={"io": mode})
+                    run_hdr["io"] = mode
+                    _, out = _Card.call(sock, "run", pay, hdr=run_hdr)
                 t_c = time.perf_counter()
                 if mode is None:
                     r = out["x"].to(h.dtype).to(h.device)

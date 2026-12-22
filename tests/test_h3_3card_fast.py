@@ -1952,3 +1952,97 @@ def test_audio_vae_caches_survive_inference_mode_parameters() -> None:
         y3 = lp(y2)
         assert y1.shape == x.shape
         assert y3.shape[1] == 4
+
+
+def test_should_use_dense_early_hybrid_schedule() -> None:
+    """Verify Hybrid Dense-Early -> Sparse-Late protects 243f/long-seq geometry while leaving 141f untouched."""
+    import importlib
+    import types
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.CoreCoord = lambda x, y: (x, y)
+    fake_ttnn.MathFidelity = types.SimpleNamespace(LoFi=0, HiFi2=1, HiFi4=2)
+    fake_ttnn.DataType = types.SimpleNamespace(BFLOAT16=0, BFLOAT8_B=1, FLOAT32=2)
+    fake_ttnn.bfloat16 = 0
+    fake_ttnn.bfloat8_b = 1
+    fake_ttnn.float32 = 2
+    fake_mochi = types.ModuleType("models.tt_dit.utils.mochi")
+    fake_mochi.get_rot_transformation_mat = lambda: None
+    fake_tensor = types.ModuleType("models.tt_dit.utils.tensor")
+    fake_tensor.prepare_for_fused_swiglu = lambda *a, **kw: None
+    fake_adaln = types.ModuleType("models.tt_dit.models.transformers.minimax_h3.adaln_tilerow")
+    fake_adaln.tilerow_remap = lambda *a, **kw: None
+    fake_attn = types.ModuleType("models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3")
+    fake_attn.prepare_rope_tables = lambda *a, **kw: None
+    fake_attn.rope_channel_permutation = lambda *a, **kw: None
+    fake_models = types.ModuleType("models")
+    fake_tt_dit = types.ModuleType("models.tt_dit")
+    fake_utils = types.ModuleType("models.tt_dit.utils")
+    fake_dit_models = types.ModuleType("models.tt_dit.models")
+    fake_dit_tf = types.ModuleType("models.tt_dit.models.transformers")
+    fake_dit_h3 = types.ModuleType("models.tt_dit.models.transformers.minimax_h3")
+    fake_models.tt_dit = fake_tt_dit
+    fake_tt_dit.utils = fake_utils
+    fake_tt_dit.models = fake_dit_models
+    fake_dit_models.transformers = fake_dit_tf
+    fake_dit_tf.minimax_h3 = fake_dit_h3
+    fake_dit_h3.adaln_tilerow = fake_adaln
+    fake_dit_h3.attention_minimax_h3 = fake_attn
+    fake_utils.mochi = fake_mochi
+    fake_utils.tensor = fake_tensor
+    fake_h3k = types.ModuleType("h3_bh_kernels")
+    for name, val in (
+        ("H3BlackholeKernels", object),
+        ("SPARSE_ADAPTIVE_DELTA_LOGIT", 2.0),
+        ("SPARSE_HDIM_SQRT", 128.0 ** 0.5),
+        ("adaptive_k_min_for_plan", lambda *a, **kw: 32),
+        ("build_multiref_route_plan", lambda *a, **kw: {}),
+    ):
+        setattr(fake_h3k, name, val)
+
+    injected = {
+        "ttnn": fake_ttnn,
+        "models": fake_models,
+        "models.tt_dit": fake_tt_dit,
+        "models.tt_dit.utils": fake_utils,
+        "models.tt_dit.utils.mochi": fake_mochi,
+        "models.tt_dit.utils.tensor": fake_tensor,
+        "models.tt_dit.models": fake_dit_models,
+        "models.tt_dit.models.transformers": fake_dit_tf,
+        "models.tt_dit.models.transformers.minimax_h3": fake_dit_h3,
+        "models.tt_dit.models.transformers.minimax_h3.adaln_tilerow": fake_adaln,
+        "models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3": fake_attn,
+        "h3_bh_kernels": fake_h3k,
+    }
+    saved = {k: sys.modules.get(k) for k in injected}
+    sys.modules.update(injected)
+    try:
+        import h6_stack_fast as h6s  # noqa: E402
+        importlib.reload(h6s)
+
+        # 243f long-seq (S=64,358 >= 56,000): sigma >= 0.80 runs Dense HiFi2 (steps 1-10, t_lin >= 0.25), sigma < 0.80 runs Sparse HiFi2
+        assert h6s.should_use_dense_early("bfp8_sparse", 64358, 1.0) is True
+        assert h6s.should_use_dense_early("bfp8_sparse", 64358, 0.9468) is True
+        assert h6s.should_use_dense_early("bfp8_sparse", 64358, 0.807) is True
+        assert h6s.should_use_dense_early("bfp8_sparse", 64358, 0.80) is True
+        assert h6s.should_use_dense_early("bfp8_sparse", 64358, 0.709) is False
+        assert h6s.should_use_dense_early("bfp8_sparse", 64358, 0.1183) is False
+        assert h6s.should_use_dense_early("bfp8_sparse_hi", 66324, 0.872) is True
+
+        # 141f standard (S=39,488) and B1 ref2va (S=50,842) stay 100% sparse by default
+        assert h6s.should_use_dense_early("bfp8_sparse", 39488, 1.0) is False
+        assert h6s.should_use_dense_early("bfp8_sparse", 50842, 1.0) is False
+
+        # Explicit overrides work cleanly (min_s=0 enables 141f; dense_sigma > 1.0 disables everywhere)
+        assert h6s.should_use_dense_early("bfp8_sparse", 39488, 0.98, dense_sigma=0.96, dense_min_s=0) is True
+        assert h6s.should_use_dense_early("bfp8_sparse", 64358, 1.0, dense_sigma=1.01) is False
+
+        # Non-sparse profiles and missing sigma_v (legacy clients) never trigger dense-early
+        assert h6s.should_use_dense_early("bfp8_fast", 64358, 1.0) is False
+        assert h6s.should_use_dense_early("bfp8_sparse", 64358, None) is False
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev

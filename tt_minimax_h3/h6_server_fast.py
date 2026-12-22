@@ -403,11 +403,17 @@ def main() -> None:
                         t2 = time.perf_counter()
                         raw = bool(h.get("raw"))
                         io_mode = h.get("io")
+                        sigma_raw = h.get("sigma_v")
+                        sigma_v = float(sigma_raw) if sigma_raw is not None else None
                         d = _raw_views(h["raw"], blob) if raw else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=False)
                         t_deser = time.perf_counter() - t2
                         t1 = time.perf_counter()
                         try:
-                            out_dict = eng.run_io(d, io_mode) if io_mode else {"x": eng.run(d["x"], d["t_emb"])}
+                            out_dict = (
+                                eng.run_io(d, io_mode, sigma_v=sigma_v)
+                                if io_mode
+                                else {"x": eng.run(d["x"], d["t_emb"], sigma_v=sigma_v)}
+                            )
                         except ValueError as exc:
                             _send(conn, {"ok": False, "error": str(exc)})
                             continue
@@ -422,15 +428,20 @@ def main() -> None:
                             _send(conn, {"ok": True, "s": dt}, ob)
                             n_out = len(ob)
                         t_send = time.perf_counter() - t3
+                        mode_tag = (
+                            f"{eng.profile}/dense" if getattr(eng, "last_step_dense_early", False) else eng.profile
+                        )
+                        sig_tag = f" σ={sigma_v:.3f}" if sigma_v is not None else ""
                         seam.append({
-                            "step": steps, "profile": eng.profile, "io": io_mode or "host",
+                            "step": steps, "profile": mode_tag, "io": io_mode or "host",
+                            "sigma_v": round(sigma_v, ROUND_SEAM_DIGITS) if sigma_v is not None else None,
                             "eng_s": round(dt, ROUND_SEAM_DIGITS),
                             "wait_s": round(t_wait, ROUND_SEAM_DIGITS), "wire_in_s": round(t_wire, ROUND_SEAM_DIGITS),
                             "deser_s": round(t_deser, ROUND_SEAM_DIGITS), "wire_out_s": round(t_send, ROUND_SEAM_DIGITS),
                             "S": eng.S,
                         })
                         print(
-                            f"[h6-fast] step {steps} ({eng.profile}, io={io_mode or 'host'}): 50 blocks in {dt:.2f}s "
+                            f"[h6-fast] step {steps} ({mode_tag}{sig_tag}, io={io_mode or 'host'}): 50 blocks in {dt:.2f}s "
                             f"(mean {tot_dit_s / steps:.2f}s) | wire {t_wire:.2f}/{t_send:.2f}s | "
                             f"{len(blob) / GIB_DIV:.3f} GiB in {n_out / GIB_DIV:.3f} GiB out",
                             flush=True,

@@ -244,7 +244,7 @@ BLENDER_ANTI_CLAY_GUARD = (
 
 CINEMA_NEGATIVE_BASE = (
     "blurry, distorted face, extra fingers, morphing limbs, flickering, temporal jitter, "
-    "static frozen frame, oversaturated, muddy shadows, compression artifacts, text, watermark"
+    "static frozen frame, compression artifacts, text, watermark"
 )
 BLENDER_CLAY_NEGATIVE = (
     "gray clay render, untextured 3d mesh, viewport wireframe, cgi plastic skin, flat grey shading"

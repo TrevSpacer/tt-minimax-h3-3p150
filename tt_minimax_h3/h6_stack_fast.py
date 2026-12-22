@@ -124,6 +124,8 @@ SPARSE_MAX_CHUNKS = 1024
 SPARSE_DEFAULT_BOOKENDS = 2
 SPARSE_LONG_SEQ_INNER_MIN_S = 48000
 SPARSE_LONG_SEQ_INNER_K = 88
+SPARSE_DENSE_EARLY_MIN_S = 56000
+SPARSE_DENSE_EARLY_SIGMA = 0.80
 SPARSE_DEFAULT_ROUTE_REUSE_STRIDE = 1
 SPARSE_HD_SEQ_THRESH = 24000
 SPARSE_FRAME_STRIDE_HD = (3, 4)
@@ -250,6 +252,45 @@ def _parse_route_reuse_stride() -> int:
     if val < 1 or val > 4:
         raise ValueError(f"H6_ROUTE_REUSE_STRIDE must be in [1, 4], got {val}")
     return val
+
+
+def _parse_sparse_dense_sigma() -> float:
+    raw = (os.environ.get("H6_SPARSE_DENSE_SIGMA") or "").strip()
+    if not raw:
+        return SPARSE_DENSE_EARLY_SIGMA
+    return float(raw)
+
+
+def _parse_sparse_dense_min_s() -> int:
+    raw = (os.environ.get("H6_SPARSE_DENSE_MIN_S") or "").strip()
+    if not raw:
+        return SPARSE_DENSE_EARLY_MIN_S
+    val = int(raw)
+    if val < 0:
+        raise ValueError(f"H6_SPARSE_DENSE_MIN_S must be >= 0, got {val}")
+    return val
+
+
+def should_use_dense_early(
+    profile: str,
+    s_logical: int,
+    sigma_v: float | None,
+    dense_sigma: float = SPARSE_DENSE_EARLY_SIGMA,
+    dense_min_s: int = SPARSE_DENSE_EARLY_MIN_S,
+) -> bool:
+    """Use 100% Dense HiFi2 SDPA on early high-sigma structure steps for long sequences (S >= 56k).
+
+    Locks global 3D geometry, limbs, ropes, and multi-object layout during high-noise formation
+    (sigma_v >= dense_sigma) using already-resident weights (0 extra DRAM), then switches to
+    Sparse HiFi2 SDPA for lower-sigma texture/grain refinement.
+    """
+    if profile not in ("bfp8_sparse", "bfp8_sparse_hi"):
+        return False
+    if sigma_v is None or float(dense_sigma) > 1.0:
+        return False
+    if int(s_logical) < int(dense_min_s):
+        return False
+    return float(sigma_v) >= float(dense_sigma)
 
 
 def _align_up(n: int, m: int) -> int:
@@ -390,6 +431,9 @@ class H3FastStack:
         _inner_k_env = (os.environ.get("H6_SPARSE_LONG_INNER_K") or "").strip()
         self.sparse_long_inner_k = int(_inner_k_env) if _inner_k_env else SPARSE_LONG_SEQ_INNER_K
         self.route_reuse_stride = _parse_route_reuse_stride()
+        self.sparse_dense_sigma = _parse_sparse_dense_sigma()
+        self.sparse_dense_min_s = _parse_sparse_dense_min_s()
+        self.last_step_dense_early = False
         self.adaptive_k_enabled = os.environ.get("H6_ADAPTIVE_K", "1").strip() != "0"
         self.adaptive_delta_logit = float(os.environ.get("H6_ADAPTIVE_DELTA_LOGIT", str(SPARSE_ADAPTIVE_DELTA_LOGIT)))
         _ak_min_env = os.environ.get("H6_ADAPTIVE_K_MIN", "").strip()
@@ -1288,7 +1332,9 @@ class H3FastStack:
         ttnn.deallocate(r_slice)
         return tbl
 
-    def _run_blocks_bh_fast(self, x_sp: ttnn.Tensor, mod_dev: ttnn.Tensor) -> ttnn.Tensor:
+    def _run_blocks_bh_fast(
+        self, x_sp: ttnn.Tensor, mod_dev: ttnn.Tensor, sigma_v: float | None = None
+    ) -> ttnn.Tensor:
         """Execute all blocks via Blackhole C++ L1 SRAM fused kernels + BFP8 8-link RS + LoFi SRAM matmuls."""
         assert self.bh_kernels is not None and self.rle_pair is not None
         S, S_tile, S_pad = self.S, self.S_tile, self.S_pad
@@ -1302,8 +1348,13 @@ class H3FastStack:
         n_k_chunks = int(plan["n_k"]) if plan is not None else ((S_tile + SPARSE_BLK_TOKS - 1) // SPARSE_BLK_TOKS)
         k_early = int(plan["k_early"]) if plan is not None else SPARSE_SDPA_DEFAULT_K
         k_mid = int(plan["k_mid"]) if plan is not None else SPARSE_SDPA_MID_K
+        dense_early = should_use_dense_early(
+            self.profile, S, sigma_v, self.sparse_dense_sigma, self.sparse_dense_min_s
+        )
+        self.last_step_dense_early = dense_early
         use_sparse_profile = (
             is_sparse_prof
+            and (not dense_early)
             and plan is not None
             and S >= SPARSE_SDPA_MIN_SEQ
             and n_k_chunks <= SPARSE_MAX_CHUNKS
@@ -1538,7 +1589,9 @@ class H3FastStack:
                 ttnn.deallocate(h)
         return x_sp
 
-    def _run_all_blocks(self, x_sp: ttnn.Tensor, mod_dev: ttnn.Tensor) -> ttnn.Tensor:
+    def _run_all_blocks(
+        self, x_sp: ttnn.Tensor, mod_dev: ttnn.Tensor, sigma_v: float | None = None
+    ) -> ttnn.Tensor:
         if (
             self.profile in BH_FAST_PROFILES
             and self.bh_kernels is not None
@@ -1546,7 +1599,8 @@ class H3FastStack:
             and self.rle_pair is not None
             and self.S_tile >= SMALL_M_THRESHOLD
         ):
-            return self._run_blocks_bh_fast(x_sp, mod_dev)
+            return self._run_blocks_bh_fast(x_sp, mod_dev, sigma_v=sigma_v)
+        self.last_step_dense_early = False
         for i in range(self.nblocks):
             z = self._block(x_sp, i, mod_dev)
             ttnn.deallocate(x_sp)
@@ -1589,7 +1643,9 @@ class H3FastStack:
             ttnn.deallocate(x_full)
         return outs[0], outs[1]
 
-    def run_io(self, d: dict[str, torch.Tensor], io_mode: str) -> dict[str, torch.Tensor]:
+    def run_io(
+        self, d: dict[str, torch.Tensor], io_mode: str, sigma_v: float | None = None
+    ) -> dict[str, torch.Tensor]:
         """On-card IO execution (`final` or `both`): skips host patch_proj & final_layer + cuts wire 30-45x!"""
         if io_mode not in ("final", "both"):
             raise ValueError(f"Unsupported io_mode {io_mode!r}")
@@ -1668,7 +1724,7 @@ class H3FastStack:
         t_stage = time.perf_counter() - t0
         try:
             t1 = time.perf_counter()
-            x_sp = self._run_all_blocks(x_sp, mod_dev)
+            x_sp = self._run_all_blocks(x_sp, mod_dev, sigma_v=sigma_v)
             ttnn.synchronize_device(self.mesh)
             t_blks = time.perf_counter() - t1
             t2 = time.perf_counter()
@@ -1685,7 +1741,9 @@ class H3FastStack:
             ttnn.deallocate(mod_dev)
         return {"v": v_out, "a": a_out}
 
-    def run(self, x_torch: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
+    def run(
+        self, x_torch: torch.Tensor, t_emb: torch.Tensor, sigma_v: float | None = None
+    ) -> torch.Tensor:
         """Execute all 50 DiT blocks on cards 0,1 with ONE upload and ONE readback."""
         S, S_pad = self.S, self.S_pad
         t0 = time.perf_counter()
@@ -1703,7 +1761,7 @@ class H3FastStack:
         t_stage = time.perf_counter() - t0
         try:
             t1 = time.perf_counter()
-            x_sp = self._run_all_blocks(x_sp, mod_dev)
+            x_sp = self._run_all_blocks(x_sp, mod_dev, sigma_v=sigma_v)
             ttnn.synchronize_device(self.mesh)
             t_blks = time.perf_counter() - t1
             t2 = time.perf_counter()

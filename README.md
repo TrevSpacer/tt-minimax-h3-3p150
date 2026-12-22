@@ -7,7 +7,7 @@
 Run **MiniMax H3 (`fl2va`, `t2va`, and full multi-reference `ref2va` + 3D Blender playblasts)** with synchronized 24fps video and 32 kHz stereo audio natively on **2× Tenstorrent Blackhole P150 cards** — built directly on stock `ttnn==0.81.1` + unmodified `tt-metal v0.81.1` with **zero wheel rebuilds** and **zero edits to upstream `tt_dit`**:
 
 - **`89.0–91.7 s` (`1.48–1.53 min`)** for `1280×704 × 141 frames` (5.9 s @ 24fps + stereo audio) — **`4.95×` faster** than `pristine_bf16` gold (`440.9 s`), **`~63 s`** in unguided daily tier
-- **`166.1 s` (`2.77 min`)** for `1280×704 × 243 frames` (10.1 s cinema clip + audio)
+- **`166.1 s` (`2.77 min`)** for `1280×704 × 243 frames` pure-sparse (`10` st APG), or **`340.1 s`** (`1.51×` vs `515 s` BF16 gold, `ewarp 0.01012` vs `0.01090`) in default **Hybrid Dense-Early (`σ ≥ 0.80`) → Sparse-Late** `243f` cinema quality mode (`0.00799` warp with vetted FLUX 3 anchor)
 - **`133.2 s` cold / `119.9 s` cached** on full **`ref2va` Multi-Ref + 39f Blender clay playblast + ref audio** (`0%` clay leakage, `0` temporal spikes, `2.61×–2.90×` faster than `348.2 s` BF16 gold)
 - **`185–189 s` cold / `169.3 s` cached** at **max multi-ref load (`9` pictures + `3` videos + `3` audios, `S = 66,366`)**
 - **`416 TFLOPS` sustained end-to-end across 2× P150b** (**`54.0%`** precision-weighted MFU of 100% zero-overhead FPU peak @ `1140 MHz` `135 W` cap; **`74.5%`** FPU utilization on `FC1+SwiGLU`, **`72.2%`** on Dense SDPA) with **`18.4–19.0 GiB/card` FREE DRAM**

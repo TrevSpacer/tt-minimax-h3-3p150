@@ -2655,14 +2655,14 @@ def _bf16_ord_list(row: torch.Tensor, max_k: int) -> list[int]:
 
 
 def adaptive_k_min_for_plan(plan: dict, k_active: int) -> int:
-    """Choose safe minimum chunk floor k_min for adaptive-K sparse SDPA (never starves multi-ref quotas)."""
+    """Choose safe minimum chunk floor k_min for adaptive-K sparse SDPA (never starves multi-ref or 243f long-seq)."""
     n_k = int(plan["n_k"])
     n_imgs = int(plan.get("n_img_segs", 0))
     n_vids = int(plan.get("n_vid_segs", 0))
     img_q = int(plan.get("img_quota", 0))
     if n_imgs >= REF_IMG_MANY_THRESH or n_k > SPARSE_TIER_MAX_NK:
         floor_k = SPARSE_ADAPTIVE_K_MIN_MAX
-    elif img_q > 0 or n_vids > 0:
+    elif img_q > 0 or n_vids > 0 or n_k > SPARSE_TIER_MED_NK:
         floor_k = SPARSE_ADAPTIVE_K_MIN_MED
     else:
         floor_k = SPARSE_ADAPTIVE_K_MIN_FL2VA

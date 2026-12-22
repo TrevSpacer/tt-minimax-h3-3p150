@@ -1677,7 +1677,30 @@ def test_adaptive_k_router_preserves_anchors_and_prunes_tail() -> None:
         assert len(sel_flat) == k_max, f"expected flat head to keep full k_max={k_max}, got {len(sel_flat)}"
         assert sel_flat[-1] == n_k - 1
 
-        # 3. Verify ord <-> f32 roundtrip exactness across negative, zero, and positive BF16 scores
+        # 3. 243f long-sequence T2V / FL2VA (n_k > SPARSE_TIER_MED_NK=180, imgs=0/1) MUST use MED floor (32, ~12.7%),
+        #    never dropping to the 141f FL2VA floor (20, only 7.9% of a 252-chunk clip).
+        t2v_243_kinds = [(0, 188, "text"), (188, 998, "audio"), (998, 64358, "video")]
+        plan_243_t2v = h3_bh_kernels.build_multiref_route_plan(
+            s_logical=64358, s_tensor=64384, kinds=t2v_243_kinds
+        )
+        assert plan_243_t2v["n_k"] == 252
+        assert (
+            h3_bh_kernels.adaptive_k_min_for_plan(plan_243_t2v, plan_243_t2v["k_mid"])
+            == h3_bh_kernels.SPARSE_ADAPTIVE_K_MIN_MED
+        )
+        fl2va_243_kinds = [(0, 188, "text"), (188, 1068, "cond"), (1068, 1878, "audio"), (1878, 66324, "video")]
+        plan_243_fl2va = h3_bh_kernels.build_multiref_route_plan(
+            s_logical=66324, s_tensor=66368, kinds=fl2va_243_kinds
+        )
+        assert plan_243_fl2va["n_k"] > h3_bh_kernels.SPARSE_TIER_MED_NK
+        assert (
+            h3_bh_kernels.adaptive_k_min_for_plan(plan_243_fl2va, plan_243_fl2va["k_mid"])
+            == h3_bh_kernels.SPARSE_ADAPTIVE_K_MIN_MED
+        )
+        # Clamping when k_active override < floor_k still works
+        assert h3_bh_kernels.adaptive_k_min_for_plan(plan_243_t2v, 24) == 24
+
+        # 4. Verify ord <-> f32 roundtrip exactness across negative, zero, and positive BF16 scores
         for val in (-120.0, -3.5, -0.0, 0.0, 1.0, 42.5, 250.0):
             bf = torch.tensor(val, dtype=torch.bfloat16).item()
             o = h3_bh_kernels._f32_to_ord(bf)

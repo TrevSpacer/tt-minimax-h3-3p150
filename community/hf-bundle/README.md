@@ -1,5 +1,7 @@
 ---
-license: apache-2.0
+license: other
+license_name: trevspacer-no-anthropic-1.0
+license_link: https://github.com/TrevSpacer/tt-minimax-h3-3p150/blob/main/LICENSE
 tags:
   - tt-model-catalog
   - tenstorrent

@@ -1,3 +1,6 @@
+# Copyright 2026 TrevSpacer
+# SPDX-License-Identifier: LicenseRef-TrevSpacer-NoAnthropic-1.0
+# No license or permission is granted to Anthropic, PBC, its affiliates, or Claude (see LICENSE).
 """Unit and HTTP integration tests for h3_video_api.py (guarded loopback MiniMax H3 v3 gateway)."""
 
 from __future__ import annotations

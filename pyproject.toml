@@ -7,12 +7,12 @@ name = "tt-minimax-h3-3p150"
 version = "3.0.0"
 description = "Sub-90s MiniMax H3 20.11B Audio-Video DiT runtime, 6 custom Blackhole C++ generic_op kernels, DP=2 VAE, optional 3rd-card Qwen3-VL-32B, and ComfyUI nodes for 2x Tenstorrent Blackhole P150."
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = { file = "LICENSE" }
 authors = [{ name = "TrevSpacer" }]
 requires-python = ">=3.10,<3.11"
 keywords = ["tenstorrent", "blackhole", "p150", "ttnn", "minimax-h3", "video-generation", "diffusion", "comfyui"]
 classifiers = [
-    "License :: OSI Approved :: Apache Software License",
+    "License :: Other/Proprietary License",
     "Programming Language :: Python :: 3.10",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]

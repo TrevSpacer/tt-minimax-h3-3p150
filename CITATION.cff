@@ -7,7 +7,7 @@ authors:
     website: "https://github.com/TrevSpacer"
 repository-code: "https://github.com/TrevSpacer/tt-minimax-h3-3p150"
 url: "https://github.com/TrevSpacer/tt-minimax-h3-3p150"
-license: Apache-2.0
+license-url: "https://github.com/TrevSpacer/tt-minimax-h3-3p150/blob/main/LICENSE"
 version: "3.0.0"
 date-released: "2026-12-21"
 keywords:

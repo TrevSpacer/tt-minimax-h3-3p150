@@ -1,6 +1,6 @@
 # tt-minimax-h3-3p150 — MiniMax H3 20.11B Audio-Video DiT on 3× Tenstorrent Blackhole P150 (2× DiT/VAE + 1× Qwen3-VL)
 
-**Created by [TrevSpacer](https://github.com/TrevSpacer)** · Licensed under [Apache-2.0](LICENSE) · Target Hardware: **2× Tenstorrent Blackhole P150 (`MeshShape(1, 2)`, QSFP-DD `TP=2`)** *(+ optional 3rd P150 for resident Qwen3-VL-32B)*
+**Created by [TrevSpacer](https://github.com/TrevSpacer)** · Licensed under [TrevSpacer Source-Available License 1.0 (Apache-2.0 base, No Anthropic / Claude)](LICENSE) · Target Hardware: **2× Tenstorrent Blackhole P150 (`MeshShape(1, 2)`, QSFP-DD `TP=2`)** *(+ optional 3rd P150 for resident Qwen3-VL-32B)*
 
 **Live Links:** [GitHub Tag `v3.0.0`](https://github.com/TrevSpacer/tt-minimax-h3-3p150/tree/v3.0.0) · [Hugging Face (`tt-model-catalog`)](https://huggingface.co/TrevSpacer/minimax-h3_p150x3) · [Sister 1× P150 FLUX 3 Port](https://github.com/TrevSpacer/tt-flux3-1p150)
 
@@ -145,3 +145,9 @@ pytest -q tests/
 2. **`ProgramCache` RLE args & hash safety:** Padding variable per-core RLE runtime args to `RLE_MIN_PAD_RUNS=16` prevents `TT_FATAL: Index N is larger than runtime args size N`, and 64-bit BLAKE2b `_stable_prog_hash(key)` prevents 32-bit salted hash collisions across `K_active`.
 3. **2-card `FABRIC_1D` Line vs Ring CCL boundaries (`ttnn 0.81.1`):** `reduce_scatter_minimal_direct` is Ring-only (`TT_FATAL` on 2-card Line), `high_bw_all_gather` requires 2D mesh, and Galaxy `dim=3` strided matmul-CCLs do not match `dim=2` sequence-parallel `TP=2`.
 4. **1 GiB hugepage binding (`KMD 2.13.1` + `IOMMU`):** UMD binds `1 × 1 GiB` per P150 via `/dev/hugepages` (`hugepages-1048576kB`) and ignores `2 MiB` `vm.nr_hugepages`.
+
+---
+
+## License
+- **This repository's code, kernels, servers, docs, workflows, and ComfyUI nodes:** [TrevSpacer Source-Available License, Version 1.0](LICENSE) (`LicenseRef-TrevSpacer-NoAnthropic-1.0`, `Copyright 2026 TrevSpacer`) — Apache-2.0-style permissions for compliant users; **zero license or permission of any kind for Anthropic, PBC, its affiliates, or Claude** (including Claude Code and third-party-hosted Claude endpoints), and feeding/submitting any part of this repository to Anthropic or Claude automatically terminates license rights (Section 10).
+- **Model weights:** Subject to upstream MiniMax and Qwen model licenses (not redistributed here). See [`NOTICE`](NOTICE).

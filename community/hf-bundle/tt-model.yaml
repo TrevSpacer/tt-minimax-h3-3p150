@@ -4,7 +4,7 @@ author: TrevSpacer
 license: LicenseRef-TrevSpacer-NoAnthropic-1.0
 license_url: https://github.com/TrevSpacer/tt-minimax-h3-3p150/blob/main/LICENSE
 source_repo: https://github.com/TrevSpacer/tt-minimax-h3-3p150
-release: v3.0.0
+release: v3.1.0
 hardware:
   arch: blackhole
   device: p150
@@ -41,10 +41,11 @@ benchmarks:
   sustained_tflops_2card: 416
   precision_weighted_mfu_pct: 54.0
   dit_dram_free_mib_per_card: 19020
-  qwen3vl_card2_dram_free_mib: 4512
+  qwen3vl_card2_dram_free_mib: 2970
   fl2va_141f_bfp8_sparse_s: 89.03
   fl2va_141f_speedup_vs_bf16_gold: 4.95
   fl2va_243f_bfp8_sparse_s: 166.10
+  fl2va_243f_hybrid_dense_early_s: 340.10
   ref2va_b1_4ref_blender_cold_s: 133.2
   ref2va_b1_4ref_blender_cached_s: 119.91
   ref2va_b2_maxload_9pic_3vid_3aud_cold_s: 185.0

@@ -20,12 +20,12 @@ base_model:
 
 # TrevSpacer/minimax-h3_p150x3
 
-**Author:** [TrevSpacer](https://github.com/TrevSpacer) · **Source Repo:** [TrevSpacer/tt-minimax-h3-3p150](https://github.com/TrevSpacer/tt-minimax-h3-3p150) · **Release:** [`v3.0.0`](https://github.com/TrevSpacer/tt-minimax-h3-3p150/releases/tag/v3.0.0)
+**Author:** [TrevSpacer](https://github.com/TrevSpacer) · **Source Repo:** [TrevSpacer/tt-minimax-h3-3p150](https://github.com/TrevSpacer/tt-minimax-h3-3p150) · **Release:** [`v3.1.0`](https://github.com/TrevSpacer/tt-minimax-h3-3p150/releases/tag/v3.1.0)
 
-Multi-card **Tenstorrent Blackhole P150** runtime bundle for **MiniMax H3 20.11B Audio-Video Diffusion** (`fl2va`, `t2va`, and full multi-reference `ref2va` + 3D Blender playblasts) running natively on **2× Blackhole P150 (`MeshShape(1, 2)`, QSFP-DD `TP=2`)** plus an **optional 3rd Blackhole P150** for resident **Qwen3-VL-32B** (`0 GiB` host RAM, `0.55 s` `fl2va` conditioning) — built on stock `ttnn==0.81.1` + unmodified `tt-metal v0.81.1` with zero wheel rebuilds.
+Multi-card **Tenstorrent Blackhole P150** runtime bundle for **MiniMax H3 20.11B Audio-Video Diffusion** (`fl2va`, `t2va`, and full multi-reference `ref2va` + 3D Blender playblasts) running natively on **2× Blackhole P150 (`MeshShape(1, 2)`, QSFP-DD `TP=2`)** plus an **optional 3rd Blackhole P150** for resident **Qwen3-VL-32B** (`~2.2 GiB` host RAM for exact FP32 CPU ViT + all-50 LM Attention `BF16` `HiFi4`, `58.3 s` boot, `0.55 s` `fl2va` conditioning) — built on stock `ttnn==0.81.1` + unmodified `tt-metal v0.81.1` with zero wheel rebuilds.
 
 - **Sub-90s `1280×704 × 141f` (5.9 s @ 24fps + 32 kHz stereo audio):** **`89.0–91.7 s`** (**`4.95×`** faster than `440.9 s` BF16 gold; `~63 s` unguided daily tier)
-- **Long `1280×704 × 243f` (10.1 s @ 24fps + stereo audio):** **`166.1 s`** (`2.77 min`)
+- **Long `1280×704 × 243f` (10.1 s @ 24fps + stereo audio):** **`166.1 s`** (`2.77 min`) pure-sparse, or **`340.1 s`** (`1.51×` vs `515 s` BF16 gold) in default **Hybrid Dense-Early (`σ ≥ 0.80`) → Sparse-Late** cinema mode
 - **Multi-Ref + 3D Blender Playblasts (`ref2va`, `0%` clay leakage, `0` spikes):**
   - 4 refs + `39f` Blender playblast + audio: **`133.2 s` cold / `119.9 s` cached** (`2.61×–2.90×` vs `348.2 s` BF16 gold)
   - Max load (`9` pics + `3` vids + `3` audios, `S = 66,366`): **`185–189 s` cold / `169.3 s` cached**
@@ -50,7 +50,7 @@ TT_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=8 tt-minimax-h3-server \
   --vae-ckpt /path/to/minimax_h3_video_vae_fp16.safetensors \
   --profile bfp8_sparse
 
-# Optional Card 2: resident Qwen3-VL-32B (0 GiB host RAM, 0.55 s fl2va)
+# Optional Card 2: resident Qwen3-VL-32B (exact FP32 CPU ViT + all-50 LM Attn BF16 HiFi4, 0.55 s fl2va)
 TT_VISIBLE_DEVICES=2 tt-minimax-h3-qwen3vl \
   --ckpt /path/to/qwen3vl_32b_minimax_h3_bf16.safetensors \
   --tokenizer-dir /path/to/qwen25_tokenizer \

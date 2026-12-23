@@ -522,11 +522,19 @@ def execute_generate(cfg: GatewayConfig, req: GenerateRequest) -> tuple[bytes, d
             time.sleep(cfg.poll_interval_s)
 
         if entry is None:
+            try:
+                _http_post_json(f"{base}/queue", {"delete": [str(prompt_id)]}, HTTP_CLIENT_TIMEOUT_S)
+            except Exception:
+                pass
+            try:
+                _http_post_json(f"{base}/interrupt", {}, HTTP_CLIENT_TIMEOUT_S)
+            except Exception:
+                pass
             raise TimeoutError(f"MiniMax H3 render timed out after {cfg.job_timeout_s:.0f}s (prompt_id={prompt_id})")
 
         status = entry.get("status", {})
         if status.get("status_str") != "success":
-            raise RuntimeError(f"ComfyUI H3 execution failed: {status.get(messages)}")
+            raise RuntimeError(f"ComfyUI H3 execution failed: {status.get('messages')}")
 
         save_out = entry.get("outputs", {}).get("11", {})
         items = save_out.get("images") or save_out.get("videos") or []

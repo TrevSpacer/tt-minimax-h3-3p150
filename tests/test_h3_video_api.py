@@ -263,3 +263,95 @@ def test_http_gateway_end_to_end_and_cleanup(tmp_path) -> None:
         gw.server_close()
         comfy_srv.shutdown()
         comfy_srv.server_close()
+
+
+def test_execute_generate_reports_comfy_error_and_cancels_on_timeout(tmp_path) -> None:
+    """Verify ComfyUI execution error formatting and timeout queue cancellation + cleanup."""
+    in_dir = tmp_path / "input"
+    out_dir = tmp_path / "output"
+    in_dir.mkdir(parents=True)
+    (out_dir / "video").mkdir(parents=True)
+    ready_file = tmp_path / "h6.ready"
+    ready_file.write_text(json.dumps({"ckpt": "fl2va", "profile": "bfp8_sparse"}), encoding="utf-8")
+
+    mode_flag = ["error"]
+    cancel_calls: list[tuple[str, dict | None]] = []
+
+    class _MockComfy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("/history/"):
+                pid = self.path.split("/history/", 1)[1]
+                if mode_flag[0] == "error":
+                    self._send_json(
+                        {pid: {"status": {"status_str": "error", "messages": [["execution_error", {"exception_message": "Simulated OOM"}]]}}}
+                    )
+                else:
+                    self._send_json({})
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else None
+            if self.path == "/prompt":
+                self._send_json({"prompt_id": "pid-err-1"})
+            elif self.path in ("/queue", "/interrupt"):
+                cancel_calls.append((self.path, body))
+                self._send_json({"ok": True})
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def _send_json(self, obj: dict):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(HTTP_OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockComfy)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        req = api.validate_generate_payload(
+            {
+                "mode": "fl2va",
+                "width": DIM_W,
+                "height": DIM_H,
+                "length": FRAMES_5,
+                "positive_prompt": "Test error path",
+                "first_frame_b64": base64.b64encode(PNG_1X1).decode("ascii"),
+            }
+        )
+        cfg = api.GatewayConfig(
+            host="127.0.0.1",
+            port=0,
+            comfy_url=f"http://127.0.0.1:{port}",
+            comfy_input_dir=in_dir,
+            comfy_output_dir=out_dir,
+            ready_file=ready_file,
+            poll_interval_s=0.02,
+            job_timeout_s=0.15,
+            allow_ckpt_switch=False,
+        )
+        # 1. Must raise RuntimeError containing 'Simulated OOM', NEVER NameError.
+        with pytest.raises(RuntimeError, match="Simulated OOM"):
+            api.execute_generate(cfg, req)
+
+        # 2. Timeout must issue /queue delete + /interrupt and clean up staged files.
+        mode_flag[0] = "hang"
+        cancel_calls.clear()
+        with pytest.raises(TimeoutError, match="timed out"):
+            api.execute_generate(cfg, req)
+        paths_called = [p for p, _ in cancel_calls]
+        assert "/queue" in paths_called and "/interrupt" in paths_called, f"Timeout did not cancel ComfyUI job: {cancel_calls}"
+        assert list(in_dir.glob("_h3api_*")) == []
+    finally:
+        srv.shutdown()
+        srv.server_close()

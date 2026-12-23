@@ -16,6 +16,7 @@ Replaces h7_vae.H3VAEDecoder (~41 s/clip, TP=2, num_links=1) with a ZERO-CCL Dat
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mmap
 import struct
@@ -54,6 +55,14 @@ VAE_LOFI_BLK_START = 1
 VAE_LOFI_BLK_END = 34
 VAE_MAX_BATCH_PER_CARD = 18
 VAE_BATCH_MAX_S = 2048
+VAE_ROPE_SIG_DIGEST_BYTES = 16
+
+
+def _vae_rope_sig(rope_table: torch.Tensor, s_len: int) -> tuple[int, bytes]:
+    """Content-addressable 16-byte BLAKE2b signature over full VAE RoPE (endpoints [0]/[-1] are always (0,0,0))."""
+    raw = rope_table.detach().cpu().float().contiguous().view(torch.uint8).numpy().tobytes()
+    return (int(s_len), hashlib.blake2b(raw, digest_size=VAE_ROPE_SIG_DIGEST_BYTES).digest())
+
 VAE_NUM_REG_TOKENS = 4
 VAE_NUM_SUFFIX_TOKENS = 1 + VAE_NUM_REG_TOKENS
 
@@ -272,17 +281,11 @@ class H3FastVAEDecoder:
                 )
 
     def _set_context(self, rope_table: torch.Tensor, S: int) -> None:
-        # Hash on (S, first/last rope entry) so repeated same-geometry tiles reuse cos/sin with zero upload!
+        # Hash full RoPE bytes so transposed non-square/portrait tiles with (0,0,0) endpoints never collide.
         r = rope_table.float()
         c_raw = r[0, :, 0, :, 0, 0]
         s_raw = r[0, :, 0, :, 1, 0]
-        sig = (
-            S,
-            float(c_raw[0, 0]),
-            float(c_raw[-1, -1]),
-            float(s_raw[0, 0]),
-            float(s_raw[-1, -1]),
-        )
+        sig = _vae_rope_sig(r, S)
         if sig == self._ctx_sig:
             return
         for attr in ("cos_tt", "sin_tt"):
@@ -537,8 +540,7 @@ class H3FastVAEDecoder:
         outputs: list[torch.Tensor | None] = [None] * n
         groups: dict[tuple, list[int]] = {}
         for idx, (xe, rp) in enumerate(tiles):
-            r = rp.float()
-            key = (int(xe.shape[0]), float(r[0, 0, 0, 0, 0, 0]), float(r[0, -1, 0, -1, 0, 0]))
+            key = _vae_rope_sig(rp, int(xe.shape[0]))
             groups.setdefault(key, []).append(idx)
         for idxs in groups.values():
             s_len = int(tiles[idxs[0]][0].shape[0])

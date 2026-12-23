@@ -705,38 +705,40 @@ def _install_fast_bong_iter() -> bool:
 
 
 _CPU_THR_LOCK = threading.Lock()
-_CPU_THR_DEPTH = 0
+_CPU_THR_STACK: list[int] = []
 _CPU_THR_SAVED = 0
 
 
 class _CpuThreadCap:
-    """Ref-counted thread-safe PyTorch OpenMP cap (prevents concurrent Video+Audio decode race!)."""
+    """Stack-based thread-safe PyTorch OpenMP cap (restores outer cap cleanly when nested!)."""
 
     def __init__(self, max_threads: int) -> None:
         self.max_threads = int(max_threads)
         self._entered = False
 
     def __enter__(self):
-        global _CPU_THR_DEPTH, _CPU_THR_SAVED
+        global _CPU_THR_SAVED
         with _CPU_THR_LOCK:
-            if _CPU_THR_DEPTH == 0:
+            if not _CPU_THR_STACK:
                 _CPU_THR_SAVED = torch.get_num_threads()
-                if _CPU_THR_SAVED > self.max_threads:
-                    torch.set_num_threads(self.max_threads)
-            elif torch.get_num_threads() > self.max_threads:
-                torch.set_num_threads(self.max_threads)
-            _CPU_THR_DEPTH += 1
+            _CPU_THR_STACK.append(self.max_threads)
+            target = min(_CPU_THR_SAVED, min(_CPU_THR_STACK))
+            if torch.get_num_threads() != target:
+                torch.set_num_threads(target)
             self._entered = True
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        global _CPU_THR_DEPTH
         if not self._entered:
             return False
         with _CPU_THR_LOCK:
-            _CPU_THR_DEPTH = max(0, _CPU_THR_DEPTH - 1)
-            if _CPU_THR_DEPTH == 0 and _CPU_THR_SAVED > 0:
-                torch.set_num_threads(_CPU_THR_SAVED)
+            try:
+                _CPU_THR_STACK.remove(self.max_threads)
+            except ValueError:
+                pass
+            target = min(_CPU_THR_SAVED, min(_CPU_THR_STACK)) if _CPU_THR_STACK else _CPU_THR_SAVED
+            if target > 0 and torch.get_num_threads() != target:
+                torch.set_num_threads(target)
         self._entered = False
         return False
 

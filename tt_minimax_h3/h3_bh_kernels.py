@@ -1423,7 +1423,14 @@ void kernel_main() {
         for (uint32_t r = nr; r < blk_t; ++r) {
             for (uint32_t c = 0; c < DHt; ++c) {
                 uint64_t zaddr = get_noc_addr(MEM_ZEROS_BASE);
-                noc_async_read(zaddr, l1, tb);
+                uint32_t rem = tb;
+                uint32_t dst = l1;
+                while (rem > 0) {
+                    uint32_t chunk = (rem < MEM_ZEROS_SIZE) ? rem : MEM_ZEROS_SIZE;
+                    noc_async_read(zaddr, dst, chunk);
+                    dst += chunk;
+                    rem -= chunk;
+                }
                 l1 += tb;
             }
         }
@@ -1705,7 +1712,14 @@ void kernel_main() {
         for (uint32_t r = nr; r < blk_t; ++r) {
             for (uint32_t c = 0; c < DHt; ++c) {
                 uint64_t zaddr = get_noc_addr(MEM_ZEROS_BASE);
-                noc_async_read(zaddr, l1, tb);
+                uint32_t rem = tb;
+                uint32_t dst = l1;
+                while (rem > 0) {
+                    uint32_t chunk = (rem < MEM_ZEROS_SIZE) ? rem : MEM_ZEROS_SIZE;
+                    noc_async_read(zaddr, dst, chunk);
+                    dst += chunk;
+                    rem -= chunk;
+                }
                 l1 += tb;
             }
         }
@@ -2624,8 +2638,8 @@ def build_multiref_route_plan(
                 segs[si] = (c0_s, c1_s, st_s, max(img_quota, REF_IMG_HERO_QUOTA))
                 break
     if k_override is None and n_img_segs >= REF_IMG_MANY_THRESH:
-        k_early = max(k_early, SPARSE_K_HI_MED if is_hi else SPARSE_K_EARLY_MAX)
-        k_mid = max(k_mid, SPARSE_K_HI_MED if is_hi else SPARSE_K_MID_MAX)
+        k_early = max(k_early, SPARSE_K_HI_MAX if is_hi else SPARSE_K_EARLY_MAX)
+        k_mid = max(k_mid, SPARSE_K_HI_MAX if is_hi else SPARSE_K_MID_MAX)
 
     vid_win = REF_VID_WINDOW_SINGLE if n_vid_segs <= 1 else REF_VID_WINDOW_MULTI
     f_lo, f_hi = SPARSE_FRAME_STRIDE_HD_K if s_logical >= SPARSE_HD_SEQ_THRESH_K else SPARSE_FRAME_STRIDE_SD_K
@@ -3168,7 +3182,8 @@ class H3BlackholeKernels:
         cb_b_pages = pin_t if pin_t > 0 else io_pages
         r_src = self.paths["h3_acmrms_pin_reader.cpp" if pin_t > 0 else "h3_acmrms_reader.cpp"]
         c_src = self.paths["h3_acmrms_pin_compute.cpp" if pin_t > 0 else "h3_acmrms_compute.cpp"]
-        key = ("acmrms", st, w_t, p_bit, o_bit, pin_t, id(per_dev_rle))
+        pad_runs = (len(per_dev_rle[0][0][1]) - 3) // DOUBLE_BUF
+        key = ("acmrms", pad_runs, st, w_t, p_bit, o_bit, pin_t)
         cached = self._meta_cache.get(key)
         if cached is None:
             r_ct_head = [
@@ -3216,28 +3231,16 @@ class H3BlackholeKernels:
                 self._cb(FUSED_CB_OUT_X, ttnn.bfloat16, BF16_TILE_BYTES, io_pages),
                 self._cb(FUSED_CB_OUT_H, out_dtype, out_tb, io_pages),
             ]
-            pad_runs = (len(per_dev_rle[0][0][1]) - 3) // DOUBLE_BUF
             prog_hash = _stable_prog_hash(("acmrms_v3", pad_runs, st, w_t, p_bit, o_bit, pin_t))
-            comps = [
-                ttnn.KernelDescriptor(
-                    kernel_source=c_src,
-                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                    core_ranges=self.core_grid,
-                    compile_time_args=c_ct,
-                    runtime_args=per_dev_rle[d],
-                    common_runtime_args=[],
-                    config=ttnn.ComputeConfigDescriptor(
-                        math_fidelity=ttnn.MathFidelity.HiFi4,
-                        math_approx_mode=False,
-                        fp32_dest_acc_en=True,
-                        dst_full_sync_en=False,
-                    ),
-                )
-                for d in range(self.mesh_cols)
-            ]
-            cached = (r_ct, w_ct, comps, cbs, prog_hash, r_src)
+            comp_cfg = ttnn.ComputeConfigDescriptor(
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                dst_full_sync_en=False,
+            )
+            cached = (r_ct, w_ct, c_ct, cbs, prog_hash, r_src, c_src, comp_cfg)
             self._meta_cache[key] = cached
-        r_ct, w_ct, comps, cbs, prog_hash, r_src = cached
+        r_ct, w_ct, c_ct, cbs, prog_hash, r_src, c_src, comp_cfg = cached
 
         x_addrs, p_addrs = _dev_addrs(x_sp), _dev_addrs(p_sp)
         g_addrs, w_addrs, b_addrs = _dev_addrs(dg_tbl), _dev_addrs(dw_tbl), _dev_addrs(db_tbl)
@@ -3265,7 +3268,16 @@ class H3BlackholeKernels:
                 common_runtime_args=[ox_addrs[d], oh_addrs[d]],
                 config=ttnn.WriterConfigDescriptor(),
             )
-            prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comps[d]], semaphores=[], cbs=cbs)
+            comp = ttnn.KernelDescriptor(
+                kernel_source=c_src,
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=self.core_grid,
+                compile_time_args=c_ct,
+                runtime_args=per_dev_rle[d],
+                common_runtime_args=[],
+                config=comp_cfg,
+            )
+            prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=[], cbs=cbs)
             prog.custom_program_hash = prog_hash
             coord = ttnn.MeshCoordinate(0, d)
             mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
@@ -3405,7 +3417,7 @@ class H3BlackholeKernels:
                     dst_full_sync_en=False,
                 ),
             )
-            prog_hash = (HASH_TAG_POOL256 << HASH_SHIFT_TAG) | (valid_st << HASH_SHIFT_ST) | nh
+            prog_hash = _stable_prog_hash(("pool256_zchunk", valid_st, nh, dh_t))
             cached = (rt, r_ct, w_ct, cbs, comp, prog_hash)
             self._meta_cache[key] = cached
         rt, r_ct, w_ct, cbs, comp, prog_hash = cached
@@ -3574,7 +3586,7 @@ class H3BlackholeKernels:
                     dst_full_sync_en=False,
                 ),
             )
-            prog_hash = _stable_prog_hash(("pool_qk256_lofi_db", tensor_st, valid_st, nh, dh_t))
+            prog_hash = _stable_prog_hash(("pool_qk256_lofi_db_zchunk", tensor_st, valid_st, nh, dh_t))
             cached = (rt, r_ct, w_ct, cbs, comp, prog_hash)
             self._meta_cache[key] = cached
         rt, r_ct, w_ct, cbs, comp, prog_hash = cached

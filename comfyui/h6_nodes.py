@@ -495,6 +495,13 @@ class _Card:
     # import: this file is deployed alone into ComfyUI's custom_nodes; the seam test pins that the two agree). Same bytes on the wire as the
     # pickle path carries inside its blob, minus four whole-tensor host copies per direction; the tensors come out bit-identical.
     RAW_ALIGN = 64
+    ROPE_SIG_DIGEST_BYTES = 16
+
+    @classmethod
+    def rope_sig(cls, tag, tensor):
+        raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
+        return f"{tag}:{hashlib.blake2b(raw, digest_size=cls.ROPE_SIG_DIGEST_BYTES).hexdigest()}"
+
 
     @staticmethod
     def frame_pref():
@@ -599,7 +606,7 @@ class _Card:
         elif ctx_raw:
             rope_t = payload.get("rope")
             t_map = {"rope": rope_t} if rope_t is not None else {}
-            chdr = dict(hdr or {}, op="ctx", segs=payload["segs"], n_rows=payload["n_rows"], S=payload["S"])
+            chdr = dict(hdr or {}, op="ctx", segs=payload["segs"], n_rows=payload["n_rows"], S=payload["S"], rope_hash=payload.get("rope_hash", ""))
             n_out = cls._send_raw(s, chdr, t_map)
         elif octx_json:
             ohdr = dict(hdr or {}, op="octx", info=payload)
@@ -813,7 +820,8 @@ def _oc_install(dit):
 
         S = int(layout.seq_len)
         n_rows = int(t_emb.shape[0]) * 3
-        sig = (S, n_rows, tuple(map(tuple, segs_list)))
+        rope_hash = _Card.rope_sig("pos", layout.position_ids)
+        sig = (S, n_rows, tuple(map(tuple, segs_list)), rope_hash)
         sock_path = _OC.get("sock") or _Card.path
         if sock_path:
             _Card.connect(sock_path)
@@ -824,6 +832,7 @@ def _oc_install(dit):
         cap["v"] = all_video_rows.detach()
         cap["a"] = all_audio_rows.detach()
         cap["S"] = S
+        cap["rope_hash"] = rope_hash
         cap["sigma_v"] = float(sigma_v)
         blk0(
             {
@@ -872,6 +881,8 @@ def _oc_install(dit):
             fast_out = _fast_both_fwd(x, timestep, context, transformer_options, minimax_payload, cap)
             if fast_out is not None:
                 return fast_out
+            cap.pop("mode", None)
+            cap.pop("rope_hash", None)
             cap.pop("v", None)
             cap.pop("a", None)
             cap.pop("S", None)
@@ -1447,7 +1458,10 @@ class MiniMaxH3TTCard:
                 S = int(_OC["cap"].get("S", h.shape[0]))
                 segs = [[int(a), int(b), int(r)] for a, b, r in args["mod_segments"]]
                 n_rows = int(args["t_emb"].shape[0]) * 3
-                sig = (S, n_rows, tuple(map(tuple, segs)))
+                rope_hash = _OC["cap"].get("rope_hash") or ""
+                if not rope_hash and args["rope_freqs"] is not None:
+                    rope_hash = _Card.rope_sig("rt", args["rope_freqs"])
+                sig = (S, n_rows, tuple(map(tuple, segs)), rope_hash)
                 _Card.connect(sock)
                 if sig != seen["sig"] or _Card.ident != seen["ident"]:
                     # RoPE table and the one-hot selector are per-GEOMETRY, not per-step; connection
@@ -1455,7 +1469,7 @@ class MiniMaxH3TTCard:
                     use_fast_ctx = _Card.srv_ctx_lru >= _OC_LRU_MAX and sig in _Card.ctx_lru
                     rope_pay = None if (use_fast_ctx or args["rope_freqs"] is None) else args["rope_freqs"].cpu()
                     ch, _ = _Card.call(sock, "ctx", {"rope": rope_pay, "segs": segs,
-                                                     "n_rows": n_rows, "S": S})
+                                                     "n_rows": n_rows, "S": S, "rope_hash": rope_hash})
                     _Card.wire = ch.get("wire")        # h3-speed2: server `--wire bf16` -> send the step's x as bf16
                     # h3-hostgap: server `--frame raw` AND this side not vetoed ($H6_FRAME=pickle) -> raw tensors on the `run` exchange
                     _Card.frame = _Card.pick_frame(ch)

@@ -2205,3 +2205,484 @@ def test_h6_restart_ctx_invalidation_and_server_guard():
         "_fast_both_fwd must call _Card.connect() before checking sig in _Card.ctx_lru"
     )
 
+
+def test_dit_rope_hash_prevents_landscape_portrait_collision():
+    """Red-first gate (P0 #1 + P2 #11 + P2 #14): landscape vs portrait at identical (S, n_rows, segs)
+    must not collide in H3FastStack._ctx_cache, h6_nodes ctx_lru, or _route_cache; _fast_both_fwd fallback clears mode."""
+    import importlib
+    import inspect
+    import types
+    from pathlib import Path
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.__path__ = []
+    fake_ttnn.float32 = "float32"
+    fake_ttnn.bfloat16 = "bfloat16"
+    fake_ttnn.bfloat8_b = "bfloat8_b"
+    fake_ttnn.int32 = "int32"
+    fake_ttnn.uint32 = "uint32"
+    fake_ttnn.TILE_LAYOUT = "TILE"
+    fake_ttnn.ROW_MAJOR_LAYOUT = "RM"
+    fake_ttnn.DRAM_MEMORY_CONFIG = "DRAM"
+    fake_ttnn.deallocate = lambda *_a, **_kw: None
+    fake_ttnn.from_torch = lambda t, **_kw: t.clone()
+    fake_ttnn.ShardTensorToMesh = lambda *_a, **_kw: "shard"
+    fake_ttnn.SDPAProgramConfig = lambda **kw: kw
+    fake_dev = types.ModuleType("ttnn.device")
+    fake_dev.Arch = types.SimpleNamespace(BLACKHOLE="BH", WORMHOLE_B0="WH")
+    fake_ttnn.device = fake_dev
+    fake_attn = types.ModuleType("models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3")
+    fake_attn.prepare_rope_tables = lambda c, s, hdim: (torch.nn.functional.pad(c, (0, hdim - c.shape[-1]), value=1.0), torch.nn.functional.pad(s, (0, hdim - s.shape[-1]), value=0.0))
+    fake_attn.rope_channel_permutation = lambda hdim, _rot: torch.arange(hdim)
+    fake_adaln = types.ModuleType("models.tt_dit.models.transformers.minimax_h3.adaln_tilerow")
+    fake_adaln.tilerow_remap = lambda *a, **kw: (_ for _ in ()).throw(ValueError("skip"))
+    fake_tensor = types.ModuleType("models.tt_dit.utils.tensor")
+    fake_tensor.prepare_for_fused_swiglu = lambda x: x
+    fake_mochi = types.ModuleType("models.tt_dit.utils.mochi")
+    fake_mochi.get_rot_transformation_mat = lambda *_a, **_kw: torch.eye(4)
+    stubs = {
+        "ttnn": fake_ttnn,
+        "ttnn.device": fake_dev,
+        "models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3": fake_attn,
+        "models.tt_dit.models.transformers.minimax_h3.adaln_tilerow": fake_adaln,
+        "models.tt_dit.utils.tensor": fake_tensor,
+        "models.tt_dit.utils.mochi": fake_mochi,
+    }
+    saved_mods = {k: sys.modules.get(k) for k in stubs}
+    sys.modules.update(stubs)
+    try:
+        import h6_stack_fast as sf  # noqa: E402
+        importlib.reload(sf)
+
+        eng = object.__new__(sf.H3FastStack)
+        eng.tp = 2
+        eng.mesh = "mesh"
+        eng.grid = (11, 10)
+        eng.verbose = False
+        eng.sdpa_q_override = None
+        eng.sdpa_k_override = None
+        eng.sparse_f_lo = 3
+        eng.sparse_f_hi = 4
+        eng.profile = "bfp8_sparse"
+        eng.use_tilerow = False
+        eng.bh_kernels = None
+        eng._sig = None
+        eng._ctx_cache = {}
+        eng._route_cache = {0: "stale_route"}
+        eng._route_cache_key = ("old",)
+        eng._route_step_idx = 3
+        eng.oc_kinds = None
+        eng.oc_ref_meta = None
+        eng.sparse_plan = None
+        eng.S = 0
+        eng.S_tile = 0
+        eng.S_pad = 0
+        eng.S_half = 0
+        eng.n_rows = 0
+        eng.npad = 0
+        eng.exp_onehot_sp = None
+        eng.tmap_tt = None
+        eng.rle_pair = None
+        eng.sel_sp = None
+        eng.cos_tt = None
+        eng.sin_tt = None
+        eng.cos_pad_tt = None
+        eng.sin_pad_tt = None
+        uploads = []
+        eng._rep = lambda t, dt: (uploads.append(t.clone()), t.clone())[1]
+        eng._shard_s = lambda t, dt: t.clone()
+        eng._free_ctx_entry = lambda entry: None
+        eng._rebuild_sparse_plan = lambda: None
+
+        s_len = 64
+        segs = [(0, 64, 0)]
+        torch.manual_seed(1)
+        rope_land = torch.randn(1, s_len, 1, sf.HALF, 2, 2)
+        rope_port = torch.randn(1, s_len, 1, sf.HALF, 2, 2)
+
+        eng.set_context(rope_land, segs, 6, s_len)
+        sig_land = eng._sig
+        n_up_1 = len(uploads)
+        assert not eng._route_cache, "set_context must clear stale _route_cache"
+
+        # Same (S, n_rows, segs), DIFFERENT 2D RoPE (portrait): MUST NOT reuse landscape ctx!
+        eng.set_context(rope_port, segs, 6, s_len)
+        sig_port = eng._sig
+        assert sig_port != sig_land, "landscape and portrait RoPE collided on same ctx sig!"
+        assert len(uploads) > n_up_1, "portrait RoPE was silently skipped by stale ctx cache!"
+
+        # Explicit rope_hash hit with rope_table=None must restore landscape & clear _route_cache
+        h_land = sf.rope_sig_from_tensor("rt", rope_land)
+        eng._route_cache[0] = "stale_again"
+        eng.set_context(None, segs, 6, s_len, rope_hash=h_land)
+        assert eng._sig == sig_land
+        assert not eng._route_cache, "set_context cache hit must clear stale _route_cache"
+
+        # Unknown rope_hash with rope_table=None must raise ValueError
+        with pytest.raises(ValueError, match="ctx cache miss"):
+            eng.set_context(None, segs, 6, s_len, rope_hash="pos:deadbeef00000000")
+
+        # _run_blocks_bh_fast rc_key must include self._sig
+        sf_src = Path(inspect.getsourcefile(sf)).read_text(encoding="utf-8")
+        assert "self._sig" in sf_src[sf_src.index("rc_key ="):sf_src.index("rc_key =") + 160]
+
+        # h6_nodes.py must hash rope in sig/ctx and clear cap["mode"] on _fast_both_fwd fallback
+        import h6_nodes as hn  # noqa: E402
+        nodes_src = Path(inspect.getsourcefile(hn)).read_text(encoding="utf-8")
+        assert "rope_hash" in nodes_src, "h6_nodes.py must carry rope_hash in ctx sig & RPC"
+        fb_call = nodes_src.index("fast_out = _fast_both_fwd(")
+        fb_tail = nodes_src[fb_call:fb_call + 320]
+        assert 'cap.pop("mode", None)' in fb_tail, "_fast_both_fwd fallback must clear cap['mode']"
+    finally:
+        for k, v in saved_mods.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_addcmul_rmsnorm_meta_cache_no_id_and_pool256_zero_chunk_and_sparse_hi():
+    """Red-first gate (P0 #2 + P1 #5 + P2 #9):
+    1) addcmul_rmsnorm_tilerow must not key _meta_cache by id(per_dev_rle) and must pass fresh RLE to Compute.
+    2) _POOL256_READER_CPP and _POOL_QK256_READER_CPP must bound zero-reads by MEM_ZEROS_SIZE.
+    3) bfp8_sparse_hi must keep k_early >= bfp8_sparse when n_img_segs >= 6."""
+    import importlib
+    import types
+
+    captured_comps = []
+
+    class _FakeDesc:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    class _FakeProg:
+        def __init__(self, kernels, semaphores, cbs):
+            self.kernels = kernels
+            self.semaphores = semaphores
+            self.cbs = cbs
+            self.custom_program_hash = 0
+
+    class _FakeMPD(dict):
+        pass
+
+    class _FakeTensor:
+        def __init__(self, shape, dtype):
+            self.shape = shape
+            self.dtype = dtype
+
+        def buffer_address(self):
+            return 0x1000
+
+    class _FakeAccessorArgs:
+        def __init__(self, _t):
+            pass
+
+        def get_compile_time_args(self):
+            return [1]
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.bfloat16 = "bf16"
+    fake_ttnn.bfloat8_b = "bfp8"
+    fake_ttnn.float32 = "fp32"
+    fake_ttnn.TILE_LAYOUT = "TILE"
+    fake_ttnn.DRAM_MEMORY_CONFIG = "DRAM"
+    fake_ttnn.MathFidelity = types.SimpleNamespace(HiFi4="HiFi4")
+    fake_ttnn.CoreCoord = lambda x, y: (x, y)
+    fake_ttnn.MeshCoordinate = lambda r, c: (r, c)
+    fake_ttnn.MeshCoordinateRange = lambda a, b: (a, b)
+    fake_ttnn.MeshProgramDescriptor = _FakeMPD
+    fake_ttnn.ProgramDescriptor = _FakeProg
+    fake_ttnn.KernelDescriptor = _FakeDesc
+    fake_ttnn.KernelDescriptor.SourceType = types.SimpleNamespace(FILE_PATH="FILE_PATH")
+    fake_ttnn.ReaderConfigDescriptor = lambda: "R"
+    fake_ttnn.WriterConfigDescriptor = lambda: "W"
+    fake_ttnn.ComputeConfigDescriptor = lambda **kw: kw
+    fake_ttnn.TensorAccessorArgs = _FakeAccessorArgs
+    fake_ttnn.empty = lambda shape, dtype, layout, device, memory_config: _FakeTensor(shape, dtype)
+    fake_ttnn.get_device_tensors = lambda t: [t, t]
+
+    def _fake_generic_op(_tensors, mpd):
+        prog0 = next(iter(mpd.values()))
+        captured_comps.append(prog0.kernels[2].runtime_args)
+        return _tensors[-1]
+
+    fake_ttnn.generic_op = _fake_generic_op
+
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import h3_bh_kernels as bk  # noqa: E402
+        importlib.reload(bk)
+
+        # 1. _meta_cache must not key on id(per_dev_rle) & must pass fresh runtime_args to Compute
+        kern = object.__new__(bk.H3BlackholeKernels)
+        kern.mesh = "mesh"
+        kern.mesh_cols = 2
+        kern.core_grid = "grid"
+        kern._meta_cache = {}
+        kern.paths = {
+            "h3_acmrms_pin_reader.cpp": "pin_r.cpp",
+            "h3_acmrms_pin_compute.cpp": "pin_c.cpp",
+            "h3_acmrms_reader.cpp": "r.cpp",
+            "h3_acmrms_compute.cpp": "c.cpp",
+            "h3_acmrms_writer.cpp": "w.cpp",
+        }
+        kern.sc_dev = _FakeTensor((1, 1, 32, 32), "fp32")
+        kern.eps_dev = _FakeTensor((1, 1, 32, 32), "fp32")
+        kern._cb = lambda *a, **kw: a
+
+        x = _FakeTensor((1, 1, 64, 5376), "bf16")
+        p = _FakeTensor((1, 1, 64, 5376), "bfp8")
+        tbl = _FakeTensor((1, 1, 64, 5376), "bf16")
+        # Reuse the EXACT SAME list object (same id!) with mutated contents (simulates heap reuse after ctx eviction)
+        rle_dev = [[((0, 0), [0, 2, 1, 0, 2])], [((0, 0), [0, 2, 1, 0, 2])]]
+        w_dev = [[((0, 0), [0, 2])], [((0, 0), [0, 2])]]
+        kern.addcmul_rmsnorm_tilerow(x, p, tbl, tbl, tbl, (rle_dev, w_dev), "bfp8")
+        # Mutate in-place at same id AND also pass a second distinct list object
+        rle_dev[0] = [((0, 0), [0, 2, 1, 1, 2])]
+        kern.addcmul_rmsnorm_tilerow(x, p, tbl, tbl, tbl, (rle_dev, w_dev), "bfp8")
+        rle_dev_2 = [[((0, 0), [0, 2, 1, 2, 2])], [((0, 0), [0, 2, 1, 2, 2])]]
+        kern.addcmul_rmsnorm_tilerow(x, p, tbl, tbl, tbl, (rle_dev_2, w_dev), "bfp8")
+
+        assert len(kern._meta_cache) == 1, f"_meta_cache leaked/keyed on id(per_dev_rle): {list(kern._meta_cache)}"
+        assert captured_comps[1] == [((0, 0), [0, 2, 1, 1, 2])], f"Compute reused stale RLE on id reuse: {captured_comps[1]}"
+        assert captured_comps[2] == [((0, 0), [0, 2, 1, 2, 2])], f"Compute reused stale RLE: {captured_comps[2]}"
+
+        # 2. _POOL256_READER_CPP & _POOL_QK256_READER_CPP must chunk zero reads <= MEM_ZEROS_SIZE (512 B)
+        for name, src in (("_POOL256_READER_CPP", bk._POOL256_READER_CPP), ("_POOL_QK256_READER_CPP", bk._POOL_QK256_READER_CPP)):
+            assert "noc_async_read(zaddr, l1, tb);" not in src, f"{name} still reads full tb (>512 B) past MEM_ZEROS_BASE!"
+            assert "MEM_ZEROS_SIZE" in src, f"{name} must bound zero reads by MEM_ZEROS_SIZE"
+
+        # 3. bfp8_sparse_hi must never get lower k_early than bfp8_sparse for >=6 ref images
+        cur = 0
+        kinds = [(cur, cur + 4096, "text")]; cur += 4096
+        for _ in range(7):
+            kinds.append((cur, cur + 880, "ref_img")); cur += 880
+        kinds.append((cur, cur + 470, "audio")); cur += 470
+        kinds.append((cur, cur + 36960, "video")); cur += 36960
+        s_pad = ((cur + 63) // 64) * 64
+        p_std = bk.build_multiref_route_plan(cur, s_pad, kinds=kinds, is_hi=False)
+        p_hi = bk.build_multiref_route_plan(cur, s_pad, kinds=kinds, is_hi=True)
+        assert p_hi["k_early"] >= p_std["k_early"], f"bfp8_sparse_hi k_early {p_hi['k_early']} < bfp8_sparse {p_std['k_early']}"
+        assert p_hi["k_mid"] >= p_std["k_mid"], f"bfp8_sparse_hi k_mid {p_hi['k_mid']} < bfp8_sparse {p_std['k_mid']}"
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+def test_vae_decoder_rope_cache_distinguishes_transposed_non_square_tiles():
+    """Red-first gate (P1 #4): VAE Decoder _set_context & run_batch must hash full RoPE (not [0]/[-1] which are always (0,0,0))."""
+    import importlib
+    import types
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.__path__ = []
+    fake_ttnn.float32 = "fp32"
+    fake_ttnn.bfloat16 = "bf16"
+    fake_ttnn.deallocate = lambda *_a, **_kw: None
+    fake_ttnn.SDPAProgramConfig = lambda **kw: kw
+    fake_dev = types.ModuleType("ttnn.device")
+    fake_dev.Arch = types.SimpleNamespace(BLACKHOLE="BH", WORMHOLE_B0="WH")
+    fake_ttnn.device = fake_dev
+    fake_attn = types.ModuleType("models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3")
+    fake_attn.prepare_rope_tables = lambda c, s, hdim: (torch.nn.functional.pad(c, (0, hdim - c.shape[-1]), value=1.0), torch.nn.functional.pad(s, (0, hdim - s.shape[-1]), value=0.0))
+    fake_rope = types.ModuleType("models.tt_dit.models.vae.minimax_h3.rope_minimax_h3")
+    fake_rope.head_lane_permutation = lambda n: torch.arange(n)
+    fake_mochi = types.ModuleType("models.tt_dit.utils.mochi")
+    fake_mochi.get_rot_transformation_mat = lambda *_a, **_kw: torch.eye(4)
+    fake_tensor = types.ModuleType("models.tt_dit.utils.tensor")
+    fake_tensor.prepare_for_fused_swiglu = lambda x: x
+    stubs = {
+        "ttnn": fake_ttnn,
+        "ttnn.device": fake_dev,
+        "models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3": fake_attn,
+        "models.tt_dit.models.vae.minimax_h3.rope_minimax_h3": fake_rope,
+        "models.tt_dit.utils.mochi": fake_mochi,
+        "models.tt_dit.utils.tensor": fake_tensor,
+    }
+    saved = {k: sys.modules.get(k) for k in stubs}
+    sys.modules.update(stubs)
+    try:
+        import h7_vae_fast as vf  # noqa: E402
+        importlib.reload(vf)
+
+        dec = object.__new__(vf.H3FastVAEDecoder)
+        dec.tp = 2
+        dec.grid = (11, 10)
+        dec._ctx_sig = None
+        dec._batch_ctx = {}
+        dec.cos_tt = None
+        dec.sin_tt = None
+        dec.S = 0
+        dec.S_pad = 0
+        uploads = []
+        dec._rep = lambda t, dt: (uploads.append(t.clone()), t.clone())[1]
+
+        # Realistic VAE RoPE: token [0] = (0,0,0) -> cos=1,sin=0; suffix [-5:] = (0,0,0) -> cos=1,sin=0
+        s_len = 37
+        def _make_tile_rope(seed: int) -> torch.Tensor:
+            g = torch.Generator().manual_seed(seed)
+            rp = torch.zeros(1, s_len, 1, vf.VAE_ROT_HALF, 2, 2, dtype=torch.float32)
+            rp[0, :, 0, :, 0, 0] = 1.0
+            rp[0, :, 0, :, 1, 1] = 1.0
+            ang = torch.rand(s_len - 6, vf.VAE_ROT_HALF, generator=g) * 2.0
+            rp[0, 1 : s_len - 5, 0, :, 0, 0] = torch.cos(ang)
+            rp[0, 1 : s_len - 5, 0, :, 1, 1] = torch.cos(ang)
+            rp[0, 1 : s_len - 5, 0, :, 1, 0] = torch.sin(ang)
+            rp[0, 1 : s_len - 5, 0, :, 0, 1] = -torch.sin(ang)
+            return rp
+
+        rp_a = _make_tile_rope(10)
+        rp_b = _make_tile_rope(20)
+
+        dec._set_context(rp_a, s_len)
+        sig_a = dec._ctx_sig
+        n1 = len(uploads)
+        dec._set_context(rp_b, s_len)
+        assert dec._ctx_sig != sig_a, "VAE _set_context collided on distinct RoPE tables with (0,0,0) endpoints!"
+        assert len(uploads) > n1
+
+        # run_batch must place rp_a and rp_b into 2 separate groups (not pair them together under one RoPE!)
+        pair_calls = []
+        single_calls = []
+        dec.run_pair = lambda x0, x1, rp: (pair_calls.append((x0, x1, rp)), (x0, x1))[1]
+        dec.run = lambda x0, rp: (single_calls.append((x0, rp)), x0)[1]
+        xe = torch.zeros(s_len, 8)
+        dec.run_batch([(xe, rp_a), (xe, rp_b)])
+        assert len(pair_calls) == 0 and len(single_calls) == 2, (
+            f"VAE run_batch wrongly merged mismatched RoPE tiles into one pair: pairs={len(pair_calls)} singles={len(single_calls)}"
+        )
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_h6_server_partial_timeout_drops_and_profile_file_updates_ready():
+    """Red-first gate (P1 #8 + P2 #14): partial-frame socket.timeout must raise ConnectionError (never desync),
+    and .profile file switch must update h6.ready."""
+    import importlib
+    import inspect
+    import struct
+    import types
+    from pathlib import Path
+
+    stubs = {
+        "ttnn": types.ModuleType("ttnn"),
+        "h6_stack_fast": types.SimpleNamespace(CTX_CACHE_MAX=4, DEFAULT_RS_NUM_LINKS=6, H3FastStack=object, ONCARD_MODES=("off", "final", "both"), PROFILES=("bfp8_sparse",)),
+        "h7_vae_fast": types.SimpleNamespace(H3FastVAEDecoder=object),
+        "h7_vae_enc_fast": types.SimpleNamespace(H3FastVAEEncoder=object),
+    }
+    saved = {k: sys.modules.get(k) for k in stubs}
+    sys.modules.update(stubs)
+    try:
+        import h6_server_fast as srv  # noqa: E402
+        importlib.reload(srv)
+
+        class _IdleTimeoutSock:
+            def gettimeout(self):
+                return 5.0
+            def settimeout(self, _t):
+                pass
+            def recv_into(self, _mv, _n):
+                raise socket.timeout("idle")
+
+        with pytest.raises(socket.timeout):
+            srv._recv(_IdleTimeoutSock())
+
+        class _PartialHdrTimeoutSock:
+            def __init__(self):
+                self.calls = 0
+            def gettimeout(self):
+                return 5.0
+            def settimeout(self, _t):
+                pass
+            def recv_into(self, mv, _n):
+                self.calls += 1
+                if self.calls == 1:
+                    mv[0:2] = b"\x10\x00"
+                    return 2
+                raise socket.timeout("stalled mid-header")
+
+        with pytest.raises(ConnectionError, match="partial"):
+            srv._recv(_PartialHdrTimeoutSock())
+
+        class _MidBodyTimeoutSock:
+            def __init__(self):
+                self.chunks = [struct.pack("<I", 10), struct.pack("<Q", 0)]
+            def gettimeout(self):
+                return 5.0
+            def settimeout(self, _t):
+                pass
+            def recv_into(self, mv, n):
+                if self.chunks:
+                    b = self.chunks.pop(0)
+                    k = min(len(b), n)
+                    mv[:k] = b[:k]
+                    return k
+                raise socket.timeout("stalled mid-body")
+
+        with pytest.raises(ConnectionError, match="partial"):
+            srv._recv(_MidBodyTimeoutSock())
+
+        # .profile file switch handler must update ready_info["profile"] and write a.ready
+        src = Path(inspect.getsourcefile(srv)).read_text(encoding="utf-8")
+        pf_start = src.index("if os.path.exists(profile_file):")
+        pf_end = src.index("return False", pf_start)
+        pf_body = src[pf_start:pf_end]
+        assert 'ready_info["profile"] = eng.profile' in pf_body and "_atomic_write_json(a.ready, ready_info)" in pf_body
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_card2_health_uses_cached_dram_and_encode_finally_dealloc():
+    """Red-first gate (P1 #7 + P2 #14): /health must never call dram_mib(enc.device) directly outside card_lock,
+    and encode() must deallocate device tensors in a finally block."""
+    import ast
+    from pathlib import Path
+
+    c2_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+    src = (c2_dir / "h3_qwen3vl_card2.py").read_text(encoding="utf-8")
+    sh_start = src.index("def serve_http(")
+    sh_src = src[sh_start:]
+    dg_start = sh_src.index("def do_GET(")
+    dp_start = sh_src.index("def do_POST(")
+    do_get_src = sh_src[dg_start:dp_start]
+    assert "dram_mib(" not in do_get_src, "/health must return cached DRAM dict, never call dram_mib(enc.device) lock-free!"
+    assert "dram_mib(enc.device)" in sh_src[dp_start:], "POST /encode must refresh cached DRAM under card_lock"
+
+    # encode() must wrap LM device tensor lifetime in try...finally
+    tree = ast.parse(src)
+    encode_has_finally = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "encode":
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Try) and sub.finalbody:
+                    encode_has_finally = True
+    assert encode_has_finally, "OnCardMiniMaxQwen3VL.encode() must deallocate device tensors in try...finally"
+
+
+def test_cpu_thread_cap_nested_restores_outer_cap():
+    """Red-first gate (P2 #10): nested _CpuThreadCap(8) -> _CpuThreadCap(4) must restore 8 on inner exit and original on outer exit."""
+    orig = torch.get_num_threads()
+    try:
+        torch.set_num_threads(max(orig, 12))
+        base = torch.get_num_threads()
+        if base < 8:
+            pytest.skip(f"host torch max threads {base} < 8")
+        with nodes_3c._CpuThreadCap(8):
+            assert torch.get_num_threads() == 8
+            with nodes_3c._CpuThreadCap(4):
+                assert torch.get_num_threads() == 4
+            assert torch.get_num_threads() == 8, f"inner exit failed to restore outer cap 8 (got {torch.get_num_threads()})"
+        assert torch.get_num_threads() == base
+    finally:
+        torch.set_num_threads(orig)

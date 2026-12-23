@@ -20,6 +20,7 @@ Profiles:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mmap
 import os
@@ -85,6 +86,14 @@ TOKEN_REFINER_SDPA_CHUNK = 256
 TOKEN_REFINER_BUCKETS = (1024, 2048, 4096, 8192, 12288, 16384)
 ONCARD_FINAL_CHUNKS = 2
 CTX_CACHE_MAX = 4
+ROPE_SIG_DIGEST_BYTES = 16
+
+
+def rope_sig_from_tensor(tag: str, tensor: torch.Tensor) -> str:
+    """Content-addressable 16-byte BLAKE2b signature for 2D/3D RoPE tables or position_ids."""
+    raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
+    return f"{tag}:{hashlib.blake2b(raw, digest_size=ROPE_SIG_DIGEST_BYTES).hexdigest()}"
+
 
 # Swept 8-tile DST MinimalMatmul blockings on 11x10 Blackhole P150 (task-848)
 MM_CFG_BF16_QKV = (12, 8, 8, 4, 2)
@@ -944,22 +953,32 @@ class H3FastStack:
             setattr(self, k, v)
 
     def set_context(
-        self, rope_table: torch.Tensor | None, mod_segments: list[tuple[int, int, int]], n_rows: int, S: int
+        self,
+        rope_table: torch.Tensor | None,
+        mod_segments: list[tuple[int, int, int]],
+        n_rows: int,
+        S: int,
+        rope_hash: str = "",
     ) -> None:
-        sig = (int(S), int(n_rows), tuple((int(a), int(b), int(r)) for a, b, r in mod_segments))
+        rhash = str(rope_hash or "")
+        if not rhash and rope_table is not None:
+            rhash = rope_sig_from_tensor("rt", rope_table)
+        sig = (int(S), int(n_rows), tuple((int(a), int(b), int(r)) for a, b, r in mod_segments), rhash)
         if sig == self._sig:
             return
         if sig in self._ctx_cache:
             entry = self._ctx_cache.pop(sig)
             self._ctx_cache[sig] = entry
             self._sig = sig
+            self._free_route_cache()
             self._apply_ctx_entry(entry)
             self._rebuild_sparse_plan()
             return
         if rope_table is None:
-            raise ValueError(f"ctx cache miss for sig S={S}, n_rows={n_rows} with rope_table=None")
+            raise ValueError(f"ctx cache miss for sig S={S}, n_rows={n_rows}, rope_hash={rhash!r} with rope_table=None")
+        self._free_route_cache()
         while len(self._ctx_cache) >= CTX_CACHE_MAX:
-            _old_sig, old_entry = self._ctx_cache.popitem() if False else next(iter(self._ctx_cache.items()))
+            _old_sig, old_entry = next(iter(self._ctx_cache.items()))
             del self._ctx_cache[_old_sig]
             self._free_ctx_entry(old_entry)
         self._sig = sig
@@ -1376,7 +1395,7 @@ class H3FastStack:
         reuse_routes = False
         refresh_routes = False
         if use_sparse_profile and self.route_reuse_stride > 1:
-            rc_key = (self.S, self.S_pad, self.profile, k_early, k_mid, len(plan["segs"]))
+            rc_key = (self._sig, self.S, self.S_pad, self.profile, k_early, k_mid, len(plan["segs"]))
             if self._route_cache_key != rc_key:
                 self._free_route_cache()
                 self._route_cache_key = rc_key
@@ -1506,6 +1525,8 @@ class H3FastStack:
                     ttnn.deallocate(k)
                     ttnn.deallocate(v)
                 else:
+                    # Opt-in bfp8_turbo keeps S_pad (%64==0) because ttnn 0.81.1 LoFi SDPA deadlocks on S%64!=0;
+                    # default bfp8_sparse masks [S..S_pad) explicitly inside sparse_sdpa_hifi2.
                     if (not use_lofi_sdpa) and S < S_tile:
                         log_s = ttnn.Shape([1, self.hc, S, HDIM])
                         pad_s = ttnn.Shape([1, self.hc, S_tile, HDIM])

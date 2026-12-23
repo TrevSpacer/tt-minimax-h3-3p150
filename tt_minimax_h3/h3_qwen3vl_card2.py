@@ -1188,115 +1188,129 @@ class OnCardMiniMaxQwen3VL:
             embeds_pad = embeds_h
 
         t_lm0 = time.perf_counter()
-        h = self._put(embeds_pad.reshape(1, 1, seq_pad, LM_DIM), ttnn.bfloat16)
-        cos_d = self._put(cos_h, ttnn.bfloat16)
-        sin_d = self._put(sin_h, ttnn.bfloat16)
+        h = None
+        cos_d = None
+        sin_d = None
+        ds_devs: list[Any] | None = None
+        try:
+            h = self._put(embeds_pad.reshape(1, 1, seq_pad, LM_DIM), ttnn.bfloat16)
+            cos_d = self._put(cos_h, ttnn.bfloat16)
+            sin_d = self._put(sin_h, ttnn.bfloat16)
 
-        ds_devs = None
-        if ds_full is not None:
-            ds_devs = []
-            for ds_t in ds_full:
-                if seq_pad > seq_len:
-                    ds_t = torch.cat((ds_t, torch.zeros((seq_pad - seq_len, LM_DIM), dtype=torch.bfloat16)), dim=0)
-                ds_devs.append(self._put(ds_t.reshape(1, 1, seq_pad, LM_DIM), ttnn.bfloat16))
+            if ds_full is not None:
+                ds_devs = []
+                for ds_t in ds_full:
+                    if seq_pad > seq_len:
+                        ds_t = torch.cat((ds_t, torch.zeros((seq_pad - seq_len, LM_DIM), dtype=torch.bfloat16)), dim=0)
+                    ds_devs.append(self._put(ds_t.reshape(1, 1, seq_pad, LM_DIM), ttnn.bfloat16))
 
-        sdpa_pc = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=self.grid,
-            q_chunk_size=min(SDPA_LM_Q_CHUNK, seq_pad),
-            k_chunk_size=min(SDPA_LM_K_CHUNK, seq_pad),
-            exp_approx_mode=False,
-        )
-        lm_scale = LM_HEAD_DIM ** -0.5
-
-        for i, ly in enumerate(self.lm_layers):
-            ly_kc = ly["kc"]
-            ly_cfg = ly["cfg"]
-            n = ttnn.rms_norm(h, epsilon=LM_EPS, weight=ly["in_norm"], compute_kernel_config=ly_kc)
-            qkv = self._lm_mm(n, ly["w_qkv"], kc=ly_kc, cfg=ly_cfg)
-            ttnn.deallocate(n)
-
-            q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-                qkv,
-                num_heads=LM_HEADS,
-                num_kv_heads=LM_KV_HEADS,
-                transpose_k_heads=False,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            sdpa_pc = ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=self.grid,
+                q_chunk_size=min(SDPA_LM_Q_CHUNK, seq_pad),
+                k_chunk_size=min(SDPA_LM_K_CHUNK, seq_pad),
+                exp_approx_mode=False,
             )
-            ttnn.deallocate(qkv)
+            lm_scale = LM_HEAD_DIM ** -0.5
 
-            qn = ttnn.rms_norm(q, epsilon=LM_EPS, weight=ly["q_norm"], compute_kernel_config=ly_kc)
-            ttnn.deallocate(q)
-            kn = ttnn.rms_norm(k, epsilon=LM_EPS, weight=ly["k_norm"], compute_kernel_config=ly_kc)
-            ttnn.deallocate(k)
+            for i, ly in enumerate(self.lm_layers):
+                ly_kc = ly["kc"]
+                ly_cfg = ly["cfg"]
+                n = ttnn.rms_norm(h, epsilon=LM_EPS, weight=ly["in_norm"], compute_kernel_config=ly_kc)
+                qkv = self._lm_mm(n, ly["w_qkv"], kc=ly_kc, cfg=ly_cfg)
+                ttnn.deallocate(n)
 
-            qj = ttnn.matmul(qn, self.lm_jrot, compute_kernel_config=self.kc_exact)
-            qa = ttnn.mul(qn, cos_d)
-            qb = ttnn.mul(qj, sin_d)
-            ttnn.deallocate(qn)
-            ttnn.deallocate(qj)
-            qr = ttnn.add(qa, qb)
-            ttnn.deallocate(qa)
-            ttnn.deallocate(qb)
-
-            kj = ttnn.matmul(kn, self.lm_jrot, compute_kernel_config=self.kc_exact)
-            ka = ttnn.mul(kn, cos_d)
-            kb = ttnn.mul(kj, sin_d)
-            ttnn.deallocate(kn)
-            ttnn.deallocate(kj)
-            kr = ttnn.add(ka, kb)
-            ttnn.deallocate(ka)
-            ttnn.deallocate(kb)
-
-            attn_flat = ttnn.transformer.scaled_dot_product_attention(
-                qr, kr, v,
-                is_causal=True,
-                scale=lm_scale,
-                program_config=sdpa_pc,
-                compute_kernel_config=self.kc_sdpa,
-                output_concat_heads=True,
-            )
-            ttnn.deallocate(qr)
-            ttnn.deallocate(kr)
-            ttnn.deallocate(v)
-
-            o_proj = self._lm_mm(attn_flat, ly["w_o"], kc=ly_kc, cfg=ly_cfg)
-            ttnn.deallocate(attn_flat)
-            h2 = ttnn.add(h, o_proj)
-            ttnn.deallocate(h)
-            ttnn.deallocate(o_proj)
-
-            n2 = ttnn.rms_norm(h2, epsilon=LM_EPS, weight=ly["post_norm"], compute_kernel_config=ly_kc)
-            if self.fuse_swiglu:
-                sw = self._lm_mm(n2, ly["w_gu"], kc=ly_kc, cfg=ly_cfg, fuse_swiglu=True)
-                ttnn.deallocate(n2)
-            else:
-                gate = self._lm_mm(n2, ly["w_gate"], kc=ly_kc, cfg=ly_cfg)
-                up = self._lm_mm(n2, ly["w_up"], kc=ly_kc, cfg=ly_cfg)
-                ttnn.deallocate(n2)
-                sw = ttnn.mul(
-                    gate,
-                    up,
-                    input_tensor_a_activations=[ttnn._ttnn.activation.EltwiseUnaryWithParam(ttnn.UnaryOpType.SILU)],
+                q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+                    qkv,
+                    num_heads=LM_HEADS,
+                    num_kv_heads=LM_KV_HEADS,
+                    transpose_k_heads=False,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
-                ttnn.deallocate(gate)
-                ttnn.deallocate(up)
+                ttnn.deallocate(qkv)
 
-            down = self._lm_mm(sw, ly["w_down"], kc=ly_kc, cfg=ly_cfg)
-            ttnn.deallocate(sw)
-            h = ttnn.add(h2, down)
-            ttnn.deallocate(h2)
-            ttnn.deallocate(down)
+                qn = ttnn.rms_norm(q, epsilon=LM_EPS, weight=ly["q_norm"], compute_kernel_config=ly_kc)
+                ttnn.deallocate(q)
+                kn = ttnn.rms_norm(k, epsilon=LM_EPS, weight=ly["k_norm"], compute_kernel_config=ly_kc)
+                ttnn.deallocate(k)
 
-            if ds_devs is not None and i < len(ds_devs):
-                h_ds = ttnn.add(h, ds_devs[i])
+                qj = ttnn.matmul(qn, self.lm_jrot, compute_kernel_config=self.kc_exact)
+                qa = ttnn.mul(qn, cos_d)
+                qb = ttnn.mul(qj, sin_d)
+                ttnn.deallocate(qn)
+                ttnn.deallocate(qj)
+                qr = ttnn.add(qa, qb)
+                ttnn.deallocate(qa)
+                ttnn.deallocate(qb)
+
+                kj = ttnn.matmul(kn, self.lm_jrot, compute_kernel_config=self.kc_exact)
+                ka = ttnn.mul(kn, cos_d)
+                kb = ttnn.mul(kj, sin_d)
+                ttnn.deallocate(kn)
+                ttnn.deallocate(kj)
+                kr = ttnn.add(ka, kb)
+                ttnn.deallocate(ka)
+                ttnn.deallocate(kb)
+
+                attn_flat = ttnn.transformer.scaled_dot_product_attention(
+                    qr, kr, v,
+                    is_causal=True,
+                    scale=lm_scale,
+                    program_config=sdpa_pc,
+                    compute_kernel_config=self.kc_sdpa,
+                    output_concat_heads=True,
+                )
+                ttnn.deallocate(qr)
+                ttnn.deallocate(kr)
+                ttnn.deallocate(v)
+
+                o_proj = self._lm_mm(attn_flat, ly["w_o"], kc=ly_kc, cfg=ly_cfg)
+                ttnn.deallocate(attn_flat)
+                h2 = ttnn.add(h, o_proj)
                 ttnn.deallocate(h)
-                ttnn.deallocate(ds_devs[i])
-                h = h_ds
+                h = None
+                ttnn.deallocate(o_proj)
 
-        out_torch = ttnn.to_torch(h).reshape(-1, LM_DIM)[:seq_len].to(torch.float32).unsqueeze(0)
-        ttnn.deallocate(h)
-        ttnn.deallocate(cos_d)
-        ttnn.deallocate(sin_d)
+                n2 = ttnn.rms_norm(h2, epsilon=LM_EPS, weight=ly["post_norm"], compute_kernel_config=ly_kc)
+                if self.fuse_swiglu:
+                    sw = self._lm_mm(n2, ly["w_gu"], kc=ly_kc, cfg=ly_cfg, fuse_swiglu=True)
+                    ttnn.deallocate(n2)
+                else:
+                    gate = self._lm_mm(n2, ly["w_gate"], kc=ly_kc, cfg=ly_cfg)
+                    up = self._lm_mm(n2, ly["w_up"], kc=ly_kc, cfg=ly_cfg)
+                    ttnn.deallocate(n2)
+                    sw = ttnn.mul(
+                        gate,
+                        up,
+                        input_tensor_a_activations=[ttnn._ttnn.activation.EltwiseUnaryWithParam(ttnn.UnaryOpType.SILU)],
+                    )
+                    ttnn.deallocate(gate)
+                    ttnn.deallocate(up)
+
+                down = self._lm_mm(sw, ly["w_down"], kc=ly_kc, cfg=ly_cfg)
+                ttnn.deallocate(sw)
+                h = ttnn.add(h2, down)
+                ttnn.deallocate(h2)
+                ttnn.deallocate(down)
+
+                if ds_devs is not None and i < len(ds_devs) and ds_devs[i] is not None:
+                    h_ds = ttnn.add(h, ds_devs[i])
+                    ttnn.deallocate(h)
+                    ttnn.deallocate(ds_devs[i])
+                    ds_devs[i] = None
+                    h = h_ds
+
+            out_torch = ttnn.to_torch(h).reshape(-1, LM_DIM)[:seq_len].to(torch.float32).unsqueeze(0)
+        finally:
+            if h is not None:
+                ttnn.deallocate(h)
+            if cos_d is not None:
+                ttnn.deallocate(cos_d)
+            if sin_d is not None:
+                ttnn.deallocate(sin_d)
+            if ds_devs is not None:
+                for ds_t in ds_devs:
+                    if ds_t is not None:
+                        ttnn.deallocate(ds_t)
         t_lm = time.perf_counter() - t_lm0
         total_s = time.perf_counter() - t0
         return {
@@ -1315,6 +1329,7 @@ class OnCardMiniMaxQwen3VL:
 def serve_http(enc: OnCardMiniMaxQwen3VL, host: str, port: int) -> None:
     """Thread-safe persistent HTTP server on card 2; /health never blocks behind /encode."""
     card_lock = threading.Lock()
+    cached_dram: list[dict[str, float]] = [dram_mib(enc.device)]
     stats = {"requests": 0, "last_s": 0.0, "boot_ts": time.time()}
 
     class Handler(BaseHTTPRequestHandler):
@@ -1344,7 +1359,7 @@ def serve_http(enc: OnCardMiniMaxQwen3VL, host: str, port: int) -> None:
                         "fuse_swiglu": enc.fuse_swiglu,
                         "bf16_layers": sorted(enc.bf16_layers),
                         "load_s": round(enc.load_s, 2),
-                        "dram": dram_mib(enc.device),
+                        "dram": dict(cached_dram[0]),
                         "requests": stats["requests"],
                         "last_s": stats["last_s"],
                         "vit_cache_entries": len(getattr(enc, "_vit_host_cache", ())),
@@ -1389,9 +1404,12 @@ def serve_http(enc: OnCardMiniMaxQwen3VL, host: str, port: int) -> None:
                     images = loaded_imgs
 
                 with card_lock:
-                    res = enc.encode(prompt, images=images, ref_items=ref_items)
-                    stats["requests"] += 1
-                    stats["last_s"] = res["total_s"]
+                    try:
+                        res = enc.encode(prompt, images=images, ref_items=ref_items)
+                        stats["requests"] += 1
+                        stats["last_s"] = res["total_s"]
+                    finally:
+                        cached_dram[0] = dram_mib(enc.device)
 
                 buf = io.BytesIO()
                 torch.save(res, buf)

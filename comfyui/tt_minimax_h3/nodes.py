@@ -436,12 +436,18 @@ def _default_stack_hooks() -> _StackHooks:
 
     def _reset_sock_pool(sock: str) -> None:
         if hasattr(h3_3card_nodes, "_H6_SOCK_POOL"):
-            h3_3card_nodes._H6_SOCK_POOL.close_all()
+            h3_3card_nodes._H6_SOCK_POOL.drop(sock)
         if hasattr(h6_nodes, "_Card"):
-            try:
-                h6_nodes._Card.close()
-            except Exception:
-                pass
+            card = h6_nodes._Card
+            if getattr(card, "sock", None) is not None:
+                try:
+                    card.sock.close()
+                except Exception:
+                    pass
+                card.sock = None
+            card.ident = None
+            if hasattr(card, "ctx_lru"):
+                card.ctx_lru = []
 
     return _StackHooks(
         load_unet=_load_unet,
@@ -611,15 +617,20 @@ class TTMiniMaxH3StackLoader:
 
         stat_info = hooks.server_stat(sock_clean)
         active_mode = _detect_server_mode(stat_info, sock_clean)
-        if active_mode is not None and active_mode != mode_key:
+        active_profile = str(stat_info.get("profile") or "")
+        needs_mode_restart = active_mode is not None and active_mode != mode_key
+        needs_weight_restart = bool(active_profile) and (
+            (active_profile == "pristine_bf16") != (profile_key == "pristine_bf16")
+        )
+        if needs_mode_restart or needs_weight_restart:
             if not auto_switch_ckpt:
                 raise RuntimeError(
-                    f"h6-card-fast.service is currently serving {active_mode!r}, but this workflow "
-                    f"requires {mode_key!r}. Enable auto_switch_ckpt or run "
-                    f"your checkpoint switch command for `{mode_key} {profile_key}`."
+                    f"h6-card-fast.service is currently serving {active_mode!r}/{active_profile!r}, "
+                    f"but this workflow requires {mode_key!r}/{profile_key!r} (requires daemon restart). "
+                    f"Enable auto_switch_ckpt or run your checkpoint switch command for `{mode_key} {profile_key}`."
                 )
             print(
-                f"[tt-h3] Auto-switching Cards 0+1 checkpoint: {active_mode} -> {mode_key} ({profile_key})...",
+                f"[tt-h3] Auto-switching Cards 0+1 daemon: {active_mode}/{active_profile} -> {mode_key}/{profile_key}...",
                 flush=True,
             )
             hooks.switch_ckpt(mode_key, profile_key)

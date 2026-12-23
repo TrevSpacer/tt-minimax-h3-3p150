@@ -13,11 +13,18 @@ from types import SimpleNamespace
 
 import pytest
 
+import importlib.util
+
 TOOLS_DIR = Path(__file__).resolve().parent.parent / "comfyui"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-import tt_minimax_h3.nodes as h3_pack  # noqa: E402
+_NODES_PATH = TOOLS_DIR / "tt_minimax_h3" / "nodes.py"
+_SPEC = importlib.util.spec_from_file_location("tt_minimax_h3_comfy_nodes", _NODES_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+h3_pack = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = h3_pack
+_SPEC.loader.exec_module(h3_pack)
 
 DIM_HD_W = 1280
 DIM_HD_H = 704
@@ -471,3 +478,90 @@ def test_remote_workflows_valid_schema() -> None:
         "ref_image_3",
         "ref_image_4",
     ]
+
+
+def test_stack_loader_same_mode_bfp8_pristine_bf16_autoswitch(monkeypatch, tmp_path) -> None:
+    """Verify same-mode switch between BFP8 and pristine_bf16 triggers checkpoint daemon restart."""
+    h3_pack.clear_stack_cache()
+    sock_path = str(tmp_path / "h6.sock")
+    ready_path = tmp_path / "h6.ready"
+    ready_path.write_text(
+        json.dumps(
+            {
+                "ckpt": "/models/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
+                "profile": "bfp8_sparse",
+                "dram_free_mib_per_card": 19020.7,
+            }
+        ),
+        encoding="utf-8",
+    )
+    switched_ckpts: list[tuple[str, str]] = []
+    pool_resets: list[str] = []
+
+    def fake_switch_ckpt(mode: str, profile: str):
+        switched_ckpts.append((mode, profile))
+        ckpt = h3_pack.MODE_CKPT_FILES[mode]
+        ready_path.write_text(
+            json.dumps({"ckpt": f"/models/diffusion_models/{ckpt}", "profile": profile}),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(
+        h3_pack,
+        "_RUNTIME_HOOKS",
+        h3_pack._StackHooks(
+            load_unet=lambda ck: _FakeModel(ck),
+            load_vae=lambda vn: SimpleNamespace(name=vn),
+            wrap_dit=lambda m, s: m.clone(),
+            switch_profile=lambda m, s, p: m.clone(),
+            sigma_shift=lambda m, sv, sa: m.clone(),
+            wrap_vae=lambda v, s, ts: SimpleNamespace(name=v.name, tile_size=ts),
+            load_clip=lambda u, t: SimpleNamespace(url=u),
+            server_stat=lambda s: json.loads(ready_path.read_text(encoding="utf-8")),
+            switch_ckpt=fake_switch_ckpt,
+            reset_sock_pool=lambda s: pool_resets.append(s),
+        ),
+    )
+
+    loader = h3_pack.TTMiniMaxH3StackLoader()
+    with pytest.raises(RuntimeError, match="pristine_bf16"):
+        loader.load(
+            mode="fl2va",
+            profile="pristine_bf16",
+            canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+            duration=h3_pack.DEFAULT_DURATION_LABEL,
+            auto_switch_ckpt=False,
+            h6_sock=sock_path,
+        )
+
+    loader.load(
+        mode="fl2va",
+        profile="pristine_bf16",
+        canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+        duration=h3_pack.DEFAULT_DURATION_LABEL,
+        auto_switch_ckpt=True,
+        h6_sock=sock_path,
+    )
+    assert switched_ckpts == [("fl2va", "pristine_bf16")]
+    assert pool_resets == [sock_path]
+
+    loader.load(
+        mode="fl2va",
+        profile="bfp8_sparse",
+        canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+        duration=h3_pack.DEFAULT_DURATION_LABEL,
+        auto_switch_ckpt=True,
+        h6_sock=sock_path,
+    )
+    assert switched_ckpts == [("fl2va", "pristine_bf16"), ("fl2va", "bfp8_sparse")]
+
+
+def test_reset_sock_pool_uses_real_drop_and_resets_card_sock() -> None:
+    """Verify _reset_sock_pool uses _H6SockPool.drop(sock) and closes _Card.sock cleanly."""
+    nodes_src = (TOOLS_DIR / "tt_minimax_h3" / "nodes.py").read_text(encoding="utf-8")
+    start = nodes_src.index("def _reset_sock_pool(")
+    end = nodes_src.index("return _StackHooks(", start)
+    body = nodes_src[start:end]
+    assert ".close_all()" not in body
+    assert ".drop(sock)" in body
+    assert "_Card.close()" not in body

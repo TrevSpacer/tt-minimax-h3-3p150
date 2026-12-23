@@ -62,12 +62,17 @@ def _send(sock: socket.socket, header: dict, blob: bytes = b"") -> None:
         sock.sendall(blob)
 
 
-def _recvn(sock: socket.socket, n: int) -> bytes:
+def _recvn(sock: socket.socket, n: int, allow_idle_timeout: bool = False) -> bytes:
     buf = bytearray(n)
     mv = memoryview(buf)
     got = 0
     while got < n:
-        k = sock.recv_into(mv[got:], n - got)
+        try:
+            k = sock.recv_into(mv[got:], n - got)
+        except socket.timeout:
+            if allow_idle_timeout and got == 0:
+                raise
+            raise ConnectionError(f"partial frame read timed out ({got}/{n} bytes)") from None
         if not k:
             raise EOFError("peer closed")
         got += k
@@ -79,7 +84,10 @@ def _recvn_into(sock: socket.socket, n: int) -> torch.Tensor:
     mv = memoryview(buf.numpy())
     got = 0
     while got < n:
-        k = sock.recv_into(mv[got:], n - got)
+        try:
+            k = sock.recv_into(mv[got:], n - got)
+        except socket.timeout:
+            raise ConnectionError(f"partial frame body timed out ({got}/{n} bytes)") from None
         if not k:
             raise EOFError("peer closed")
         got += k
@@ -89,7 +97,7 @@ def _recvn_into(sock: socket.socket, n: int) -> torch.Tensor:
 def _recv(sock: socket.socket):
     """Receive one framed message matching h6_nodes._Card wire format: <u32 hdr_len><u64 blob_len><hdr><blob>."""
     t0 = time.perf_counter()
-    h4 = _recvn(sock, HDR_LEN_BYTES)
+    h4 = _recvn(sock, HDR_LEN_BYTES, allow_idle_timeout=True)
     t1 = time.perf_counter()
     prev_to = sock.gettimeout()
     sock.settimeout(FRAME_READ_TIMEOUT_S)
@@ -284,6 +292,8 @@ def main() -> None:
             prev = eng.profile
             try:
                 eng.set_profile(want)
+                ready_info["profile"] = eng.profile
+                _atomic_write_json(a.ready, ready_info)
                 ack = {"ok": True, "previous": prev, "applied": eng.profile}
             except ValueError as exc:
                 ack = {"ok": False, "previous": prev, "applied": eng.profile, "error": str(exc)}
@@ -350,14 +360,16 @@ def main() -> None:
                             segs_in = [tuple(s) for s in h["segs"]]
                             n_rows_in = int(h["n_rows"])
                             s_in = int(h["S"])
+                            rope_hash_in = str(h.get("rope_hash") or "")
                         else:
                             d = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=False)
                             rope_t = d["rope"]
                             segs_in = [tuple(s) for s in d["segs"]]
                             n_rows_in = int(d["n_rows"])
                             s_in = int(d["S"])
+                            rope_hash_in = str(h.get("rope_hash") or d.get("rope_hash") or "")
                         try:
-                            eng.set_context(rope_t, segs_in, n_rows_in, s_in)
+                            eng.set_context(rope_t, segs_in, n_rows_in, s_in, rope_hash=rope_hash_in)
                         except ValueError as exc:
                             _send(conn, {"ok": False, "error": str(exc)})
                             continue

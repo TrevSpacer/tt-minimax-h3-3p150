@@ -4,7 +4,7 @@
 # No license or permission is granted to Anthropic, PBC, its affiliates, or Claude (see LICENSE).
 """Guarded loopback HTTP gateway for MiniMax H3 v3 (127.0.0.1:8197).
 
-Exposes MiniMax H3 v3 (fl2va, t2va, ref2va) to sandboxed or remote ComfyUI clients
+Exposes MiniMax H3 v3 (fl2va, t2va, ref2va) to sandboxed local clients such as comfyfriend (:8196)
 without exposing h6.sock, Card 2 :8198, or arbitrary ComfyUI graph execution:
   - Validates every field against strict allow-lists and byte/count caps.
   - Builds a hardcoded ComfyUI API graph using TTMiniMaxH3StackLoader + TTMiniMaxH3CinemaSampler.
@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import http.server
 import json
 import os
+import stat
 from pathlib import Path
 import time
 from typing import Any
@@ -36,12 +37,13 @@ DEFAULT_COMFY_INPUT_DIR = os.environ.get("H3_COMFY_INPUT_DIR", "./input")
 DEFAULT_COMFY_OUTPUT_DIR = os.environ.get("H3_COMFY_OUTPUT_DIR", "./output")
 DEFAULT_READY_FILE = os.environ.get("H3_READY_FILE", "/tmp/tt_minimax_h3_h6.ready")
 
-POLL_INTERVAL_S = 1.0
+POLL_INTERVAL_S = 0.03
 DEFAULT_JOB_TIMEOUT_S = 900.0
 HTTP_CLIENT_TIMEOUT_S = 30.0
 HEALTH_TIMEOUT_S = 5.0
 
 MAX_REQUEST_BYTES = 128 * 1024 * 1024
+MAX_RESPONSE_MP4_BYTES = 256 * 1024 * 1024
 MAX_PROMPT_CHARS = 16384
 MAX_IMAGE_BYTES = 24 * 1024 * 1024
 MAX_VIDEO_BYTES = 48 * 1024 * 1024
@@ -357,12 +359,13 @@ def build_comfy_graph(
                 "latent_image": ["4", 1],
             },
         },
-        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["1", 2]}},
-        "9": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["7", 0], "vae": ["1", 3]}},
-        "10": {"class_type": "CreateVideo", "inputs": {"images": ["8", 0], "audio": ["9", 0], "fps": DEFAULT_FPS}},
+        "8": {
+            "class_type": "TTMiniMaxH3DecodeAV",
+            "inputs": {"samples": ["7", 0], "video_vae": ["1", 2], "audio_vae": ["1", 3], "fps": DEFAULT_FPS},
+        },
         "11": {
             "class_type": "SaveVideo",
-            "inputs": {"video": ["10", 0], "filename_prefix": output_prefix, "format": "auto", "codec": "auto"},
+            "inputs": {"video": ["8", 0], "filename_prefix": output_prefix, "format": "auto", "codec": "auto"},
         },
     }
 
@@ -435,6 +438,53 @@ def _safe_write_staged(root_dir: Path, filename: str, data: bytes) -> Path:
         raise ValueError(f"Unsafe staged path rejected: {target}")
     target.write_bytes(data)
     return target
+
+
+def _safe_read_under(root_dir: Path, subfolder: str, filename: str) -> bytes | None:
+    if not filename or not filename.startswith(TEMP_PREFIX):
+        return None
+    if "/" in filename or "\\" in filename or "\x00" in filename or "\x00" in subfolder:
+        return None
+    sub_parts = Path(subfolder).parts if subfolder else ()
+    if any(p in ("", ".", "..", "/") for p in sub_parts) or Path(subfolder).is_absolute():
+        return None
+    root = root_dir.resolve()
+    cur = root
+    for part in sub_parts:
+        cur = cur / part
+        if os.path.islink(cur):
+            return None
+    raw_path = cur / filename
+    if os.path.islink(raw_path):
+        return None
+    try:
+        resolved = raw_path.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(raw_path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_RESPONSE_MP4_BYTES:
+            os.close(fd)
+            return None
+        if not os.path.samefile(fd, resolved):
+            os.close(fd)
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            data = fh.read(MAX_RESPONSE_MP4_BYTES + 1)
+            return data if len(data) <= MAX_RESPONSE_MP4_BYTES else None
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
 
 
 def _safe_unlink_under(root_dir: Path, subfolder: str, filename: str) -> None:
@@ -545,9 +595,11 @@ def execute_generate(cfg: GatewayConfig, req: GenerateRequest) -> tuple[bytes, d
         out_subfolder = str(meta.get("subfolder") or "")
         out_type = str(meta.get("type") or "output")
 
-        qs = urllib.parse.urlencode({"filename": out_filename, "subfolder": out_subfolder, "type": out_type})
-        with urllib.request.urlopen(f"{base}/view?{qs}", timeout=HTTP_CLIENT_TIMEOUT_S) as r:
-            mp4_bytes = r.read()
+        mp4_bytes = _safe_read_under(cfg.comfy_output_dir, out_subfolder, out_filename) if out_type == "output" else None
+        if mp4_bytes is None:
+            qs = urllib.parse.urlencode({"filename": out_filename, "subfolder": out_subfolder, "type": out_type})
+            with urllib.request.urlopen(f"{base}/view?{qs}", timeout=HTTP_CLIENT_TIMEOUT_S) as r:
+                mp4_bytes = r.read()
 
         elapsed_s = round(time.perf_counter() - t0, 2)
         metrics = {

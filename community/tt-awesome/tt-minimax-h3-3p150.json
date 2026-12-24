@@ -1,7 +1,7 @@
 {
   "id": "tt-minimax-h3-3p150",
   "name": "tt-minimax-h3-3p150 (MiniMax H3 20.11B Audio-Video DiT on 3x Blackhole P150)",
-  "description": "Sub-90s MiniMax H3 20.11B audio-video generation runtime (fl2va, t2va, and 9-pic + 3-video + 3-audio ref2va with 3D Blender playblasts) on 2x Tenstorrent Blackhole P150 (+ optional 3rd P150 Qwen3-VL-32B): 6 JIT-compiled Blackhole C++ generic_op kernels including Partial L1-Pinned AdaLN+RMSNorm and Adaptive-K Sparse FlashAttention-2 with O(N log K) RISC-V min-heap routing, Card TP=2 TokenRefiner, DP=2 Video VAE (~89s 141f / ~166s 243f at 416 TFLOPS / 54% MFU), plus ComfyUI custom nodes and templates.",
+  "description": "Sub-48s (4x P150 K4, 47.34s 141f, 9.31x vs BF16 gold) / Sub-90s (2x-3x P150, 89.0s 141f) MiniMax H3 20.11B audio-video generation runtime (fl2va, t2va, and 9-pic + 3-video + 3-audio ref2va with 3D Blender playblasts) on Tenstorrent Blackhole P150: custom Blackhole C++ generic_op kernels, Card TP=2/4 TokenRefiner, DP=2/4 Video VAE + concurrent AV decode, 100% on-card exact FP32 TP=4 Qwen3-VL-32B ViT+LM, optional co-resident TP=4 FLUX 3 2K ultra (3.90s) + 9B PUP (46.1 tok/s) on one unified 4-card K4 mesh (~11 GiB/card free DRAM), plus ComfyUI custom nodes and templates.",
   "affiliation": "community",
   "author": "TrevSpacer",
   "categories": [

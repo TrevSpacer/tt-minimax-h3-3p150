@@ -25,7 +25,7 @@ import tempfile
 import threading
 
 import pytest
-torch = pytest.importorskip("torch")
+import torch
 
 TOOLS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "comfyui")
 ENGINE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tt_minimax_h3")
@@ -126,7 +126,7 @@ def test_h6_server_fast_wire_matches_h6_nodes() -> None:
     # Execute just the framing helpers block (everything before `def main`)
     ns: dict = {"__name__": "_srv_wire_test"}
     exec(
-        "import io, json, socket, struct, time, torch\n"
+        "import io, json, os, socket, struct, time, torch\n"
         + src[src.index("HDR_LEN_STRUCT") : src.index("def _atomic_write_json")],
         ns,
     )
@@ -490,7 +490,7 @@ def test_h6_server_recv_rejects_malformed_frame_lengths() -> None:
     src = open(spec.origin, encoding="utf-8").read()
     ns: dict = {"__name__": "_srv_guard_test"}
     exec(
-        "import io, json, socket, struct, time, torch\n"
+        "import io, json, os, socket, struct, time, torch\n"
         + src[src.index("HDR_LEN_STRUCT") : src.index("def _atomic_write_json")],
         ns,
     )
@@ -1765,11 +1765,11 @@ def test_partial_pin_db_l1_budget_and_kernel_cta_alignment() -> None:
 
 
 def test_long_seq_inner_bookend_constants_and_isolation() -> None:
-    """Verify long-sequence inner bookends activate ONLY at S >= 48,000, leaving 141f fl2va 4-bookend dense."""
+    """Verify Floor 2 inner bookends activate at S >= 36,000 with K=64 while keeping outer bookends 0 & 49 dense."""
     p_stack = os.path.join(ENGINE_DIR, "h6_stack_fast.py")
     src = open(p_stack, "r", encoding="utf-8").read()
-    assert "SPARSE_LONG_SEQ_INNER_MIN_S = 48000" in src
-    assert "SPARSE_LONG_SEQ_INNER_K = 88" in src
+    assert "SPARSE_LONG_SEQ_INNER_MIN_S = 36000" in src
+    assert "SPARSE_LONG_SEQ_INNER_K = 64" in src
     assert "is_long_inner_bk = use_long_inner_bk and (i == 1 or i == self.nblocks - 2)" in src
     assert "and (not is_long_inner_bk)" in src
 
@@ -1831,7 +1831,7 @@ def test_server_and_audio_vae_thread_partition_no_oversubscription() -> None:
     h6n_src = open(os.path.join(TOOLS_DIR, "h6_nodes.py"), "r", encoding="utf-8").read()
     assert "SERVER_TORCH_CPU_THREADS = 8" in srv_src
     assert "torch.set_num_threads(SERVER_TORCH_CPU_THREADS)" in srv_src
-    assert "x_both = torch.empty(self.tp, b_card, self.S_pad, VAE_DIM, dtype=torch.bfloat16)" in vae_src
+    assert "x_all = torch.zeros(self.tp, b_card, self.S_pad, VAE_DIM, dtype=torch.bfloat16)" in vae_src
     assert "def _fast_both_fwd(" in h6n_src
     assert 'S = int(_OC["cap"].get("S", h.shape[0]))' in h6n_src
     total_threads = (
@@ -2157,7 +2157,7 @@ def test_h6_restart_ctx_invalidation_and_server_guard():
     import ast
     from pathlib import Path
 
-    srv_path = Path(ENGINE_DIR) / "h6_server_fast.py" if "ENGINE_DIR" in globals() else Path(TOOLS_DIR) / "h6_server_fast.py"
+    srv_path = Path(ENGINE_DIR) / "h6_server_fast.py" if "ENGINE_DIR" in globals() else Path(ENGINE_DIR) / "h6_server_fast.py"
     nodes_path = Path(TOOLS_DIR) / "h6_nodes.py"
 
     # 1. Server side: eng.set_context(...) must be inside a try/except ValueError handler,
@@ -2204,6 +2204,7 @@ def test_h6_restart_ctx_invalidation_and_server_guard():
     assert "_Card.connect(" in fb_body and fb_body.index("_Card.connect(") < fb_body.index("_Card.ctx_lru"), (
         "_fast_both_fwd must call _Card.connect() before checking sig in _Card.ctx_lru"
     )
+
 
 
 def test_dit_rope_hash_prevents_landscape_portrait_collision():
@@ -2686,3 +2687,1193 @@ def test_cpu_thread_cap_nested_restores_outer_cap():
         assert torch.get_num_threads() == base
     finally:
         torch.set_num_threads(orig)
+
+def test_tp4_stack_config_fabric_and_links():
+    """Red-first gate (4-card K4): H3FastStack must accept tp in (2, 4), cap K4 links to 2,
+    use FABRIC_1D_RING for tp=4, and provide tile-divisible swept TP=4 MinimalMatmulConfig constants."""
+    import importlib.util
+    import types
+    from pathlib import Path
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.__path__ = []
+    fake_ttnn.bfloat16 = "bf16"
+    fake_ttnn.bfloat8_b = "bfp8"
+    fake_ttnn.float32 = "f32"
+    fake_ttnn.int32 = "i32"
+    fake_ttnn.uint32 = "u32"
+    fake_ttnn.TILE_LAYOUT = "TILE"
+    fake_ttnn.ROW_MAJOR_LAYOUT = "RM"
+    fake_ttnn.DRAM_MEMORY_CONFIG = "DRAM"
+    fake_ttnn.Topology = types.SimpleNamespace(Linear="L", Ring="R")
+    fake_ttnn.FabricConfig = types.SimpleNamespace(FABRIC_1D="1D", FABRIC_1D_RING="1DR", DISABLED="OFF")
+    fake_ttnn.MathFidelity = types.SimpleNamespace(LoFi="LoFi", HiFi2="HiFi2", HiFi4="HiFi4")
+    fake_ttnn.device = types.SimpleNamespace(Arch=types.SimpleNamespace(BLACKHOLE="BH"))
+    fake_ttnn.MeshDevice = object
+    fake_ttnn.Tensor = object
+    fake_ttnn.SDPAProgramConfig = object
+    fake_ttnn.MinimalMatmulConfig = lambda **kw: kw
+    fake_ttnn.DataType = object
+    fake_mods = {
+        "ttnn": fake_ttnn,
+        "models": types.ModuleType("models"),
+        "models.tt_dit": types.ModuleType("models.tt_dit"),
+        "models.tt_dit.models": types.ModuleType("models.tt_dit.models"),
+        "models.tt_dit.models.transformers": types.ModuleType("models.tt_dit.models.transformers"),
+        "models.tt_dit.models.transformers.minimax_h3": types.ModuleType("models.tt_dit.models.transformers.minimax_h3"),
+        "models.tt_dit.models.transformers.minimax_h3.adaln_tilerow": types.SimpleNamespace(
+            tilerow_remap=lambda *a, **k: (None, None)
+        ),
+        "models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3": types.SimpleNamespace(
+            prepare_rope_tables=lambda *a, **k: (None, None),
+            rope_channel_permutation=lambda *a, **k: None,
+        ),
+        "models.tt_dit.utils": types.ModuleType("models.tt_dit.utils"),
+        "models.tt_dit.utils.mochi": types.SimpleNamespace(get_rot_transformation_mat=lambda: torch.eye(32)),
+        "models.tt_dit.utils.tensor": types.SimpleNamespace(prepare_for_fused_swiglu=lambda w, **k: w),
+        "h3_bh_kernels": types.SimpleNamespace(
+            H3BlackholeKernels=object,
+            SPARSE_ADAPTIVE_DELTA_LOGIT=1.0,
+            SPARSE_HDIM_SQRT=128.0**0.5,
+            adaptive_k_min_for_plan=lambda p, k: k,
+            build_multiref_route_plan=lambda *a, **k: {},
+        ),
+    }
+    saved = {k: sys.modules.get(k) for k in fake_mods}
+    try:
+        sys.modules.update(fake_mods)
+        spec = importlib.util.spec_from_file_location("_h6_tp4_test", str(eng_dir / "h6_stack_fast.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        assert hasattr(mod, "VALID_TP_SIZES") and tuple(mod.VALID_TP_SIZES) == (2, 4)
+        assert hasattr(mod, "K4_MAX_LINKS") and int(mod.K4_MAX_LINKS) == 2
+        assert hasattr(mod, "MM_CFG_TP4_LOFI_FC1")
+        _, fc1_k, fc1_n, _, _ = mod.MM_CFG_TP4_LOFI_FC1
+        assert (168 % fc1_k) == 0 and (224 % fc1_n) == 0 and (fc1_n % 2) == 0
+        _, qkv_k, qkv_n, _, _ = mod.MM_CFG_TP4_LOFI_QKV
+        assert (168 % qkv_k) == 0 and (56 % qkv_n) == 0
+        _, fc2_k, fc2_n, _, _ = mod.MM_CFG_TP4_LOFI_FC2
+        assert (112 % fc2_k) == 0 and (168 % fc2_n) == 0
+        src_text = (eng_dir / "h6_stack_fast.py").read_text(encoding="utf-8")
+        assert "FABRIC_1D_RING" in src_text
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_vae_decoder_dp4_batch_and_batch_z_no_garbage():
+    """Red-first gate (4-card DP=4): H3FastVAEDecoder must populate all 4 shards cleanly on DP=4 waves,
+    zero-pad unused tail shards (no uninitialized memory), and match exact tile indices for N=1,3,4,7,13,28."""
+    import importlib.util
+    import types
+    from pathlib import Path
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+
+    class _FakeTT:
+        def __init__(self, arr: torch.Tensor):
+            self.arr = arr
+
+    captured_batches: list[torch.Tensor] = []
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.__path__ = []
+    fake_ttnn.bfloat16 = "bf16"
+    fake_ttnn.bfloat8_b = "bfp8"
+    fake_ttnn.float32 = "f32"
+    fake_ttnn.int32 = "i32"
+    fake_ttnn.TILE_LAYOUT = "TILE"
+    fake_ttnn.DRAM_MEMORY_CONFIG = "DRAM"
+    fake_ttnn.Topology = types.SimpleNamespace(Linear="L", Ring="R")
+    fake_ttnn.FabricConfig = types.SimpleNamespace(FABRIC_1D="1D", FABRIC_1D_RING="1DR", DISABLED="OFF")
+    fake_ttnn.MathFidelity = types.SimpleNamespace(LoFi="LoFi", HiFi2="HiFi2", HiFi4="HiFi4")
+    fake_ttnn.MeshDevice = object
+    fake_ttnn.Tensor = _FakeTT
+    fake_ttnn.SDPAProgramConfig = object
+    fake_ttnn.MinimalMatmulConfig = lambda **kw: kw
+    fake_ttnn.ShardTensorToMesh = lambda m, dim=0: ("shard", dim)
+    fake_ttnn.ReplicateTensorToMesh = lambda m: ("rep",)
+    fake_ttnn.from_torch = lambda t, **kw: (captured_batches.append(t.clone()) or _FakeTT(t.clone()))
+    fake_ttnn.get_device_tensors = lambda tt: [_FakeTT(tt.arr[i : i + 1]) for i in range(tt.arr.shape[0])]
+    fake_ttnn.to_torch = lambda tt: tt.arr
+    fake_ttnn.deallocate = lambda tt: None
+    fake_mods = {
+        "ttnn": fake_ttnn,
+        "models": types.ModuleType("models"),
+        "models.tt_dit": types.ModuleType("models.tt_dit"),
+        "models.tt_dit.models": types.ModuleType("models.tt_dit.models"),
+        "models.tt_dit.models.transformers": types.ModuleType("models.tt_dit.models.transformers"),
+        "models.tt_dit.models.transformers.minimax_h3": types.ModuleType("models.tt_dit.models.transformers.minimax_h3"),
+        "models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3": types.SimpleNamespace(
+            prepare_rope_tables=lambda *a, **k: (None, None)
+        ),
+        "models.tt_dit.models.vae": types.ModuleType("models.tt_dit.models.vae"),
+        "models.tt_dit.models.vae.minimax_h3": types.ModuleType("models.tt_dit.models.vae.minimax_h3"),
+        "models.tt_dit.models.vae.minimax_h3.rope_minimax_h3": types.SimpleNamespace(
+            head_lane_permutation=lambda *a, **k: None
+        ),
+        "models.tt_dit.utils": types.ModuleType("models.tt_dit.utils"),
+        "models.tt_dit.utils.mochi": types.SimpleNamespace(get_rot_transformation_mat=lambda: torch.eye(32)),
+        "models.tt_dit.utils.tensor": types.SimpleNamespace(prepare_for_fused_swiglu=lambda w, **k: w),
+        "h3_bh_kernels": types.SimpleNamespace(H3BlackholeKernels=object),
+    }
+    saved = {k: sys.modules.get(k) for k in fake_mods}
+    try:
+        sys.modules.update(fake_mods)
+        spec = importlib.util.spec_from_file_location("_h7_dp4_test", str(eng_dir / "h7_vae_fast.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        dec = object.__new__(mod.H3FastVAEDecoder)
+        dec.tp = 4
+        dec.mesh = object()
+        dec.out_dim = 8
+        dec.S = 6
+        dec.S_pad = 32
+        dec.z_fold_w = torch.zeros(mod.VAE_DIM, 24, dtype=torch.float32)
+        dec.z_fold_w[:8, :8] = torch.eye(8)
+        dec.z_fold_b = torch.zeros(mod.VAE_DIM, dtype=torch.float32)
+        dec.suf_tokens_bf16 = torch.zeros(mod.VAE_NUM_SUFFIX_TOKENS, mod.VAE_DIM, dtype=torch.bfloat16)
+        dec._set_context = lambda rp, s: None
+        dec._rep = lambda t: _FakeTT(t.repeat(4, 1, 1, 1))
+        dec._run_mesh_tensor = lambda x_tt, b_card=1: _FakeTT(x_tt.arr[:, :, :, : dec.out_dim].clone())
+
+        rope = torch.zeros(1, 6, 1, 32, 2, 2)
+        for n_tiles in (1, 3, 4, 7, 13, 28):
+            captured_batches.clear()
+            z = torch.zeros(n_tiles, 4, 24, dtype=torch.bfloat16)
+            for idx in range(n_tiles):
+                z[idx, :, 0] = float(idx + 1)
+                z[idx, :, 1] = float(idx * 2 + 3)
+            out = dec.run_batch_z(z, rope)
+            assert out.shape == (n_tiles, 4, dec.out_dim)
+            for idx in range(n_tiles):
+                assert torch.allclose(out[idx, :, 0].float(), torch.full((4,), float(idx + 1)))
+                assert torch.allclose(out[idx, :, 1].float(), torch.full((4,), float(idx * 2 + 3)))
+            if n_tiles == 4:
+                assert len(captured_batches) == 1, f"4 tiles on DP=4 must run in 1 wave, took {len(captured_batches)}"
+            for batch in captured_batches:
+                assert torch.isfinite(batch).all(), "Uninitialized NaN/Inf in DP=4 VAE staging tensor!"
+                if n_tiles == 3:
+                    assert float(batch[3].abs().max()) == 0.0, "Unused card 3 on 3-tile wave must be zero-filled!"
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_qwen3vl_tp4_sharding_and_head_split():
+    """Red-first gate (4-card TP=4 Qwen3-VL-32B): shard_qwen3vl_layer_weights must partition
+    Q/K/V heads and FFN cleanly across 4 cards and reconstruct unsharded FP64 matmul exactly."""
+    import importlib.util
+    import types
+    from pathlib import Path
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.__path__ = []
+    fake_ttnn.bfloat16 = "bf16"
+    fake_ttnn.bfloat8_b = "bfp8"
+    fake_ttnn.float32 = "f32"
+    fake_ttnn.TILE_LAYOUT = "TILE"
+    fake_ttnn.DRAM_MEMORY_CONFIG = "DRAM"
+    fake_ttnn.MeshDevice = object
+    fake_ttnn.Tensor = object
+    fake_mods = {
+        "ttnn": fake_ttnn,
+        "transformers": types.SimpleNamespace(Qwen2Tokenizer=object),
+    }
+    saved = {k: sys.modules.get(k) for k in fake_mods}
+    try:
+        sys.modules.update(fake_mods)
+        spec = importlib.util.spec_from_file_location("_qwen_tp4_test", str(eng_dir / "h3_qwen3vl_card2.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        assert hasattr(mod, "shard_qwen3vl_layer_weights"), "Missing shard_qwen3vl_layer_weights helper"
+        assert hasattr(mod, "start_http_background"), "Missing start_http_background for unified daemon"
+
+        torch.manual_seed(7)
+        tp = 4
+        dim, q_dim, kv_dim, ffn = 128, 256, 128, 512
+        wq = torch.randn(q_dim, dim, dtype=torch.float64)
+        wk = torch.randn(kv_dim, dim, dtype=torch.float64)
+        wv = torch.randn(kv_dim, dim, dtype=torch.float64)
+        wo = torch.randn(dim, q_dim, dtype=torch.float64)
+        wgate = torch.randn(ffn, dim, dtype=torch.float64)
+        wup = torch.randn(ffn, dim, dtype=torch.float64)
+        wdown = torch.randn(dim, ffn, dtype=torch.float64)
+
+        shards = mod.shard_qwen3vl_layer_weights(wq, wk, wv, wo, wgate, wup, wdown, tp=tp, fuse_swiglu=False)
+        assert len(shards["w_qkv"]) == tp
+        assert len(shards["w_o"]) == tp
+        assert len(shards["w_gate"]) == tp
+        assert len(shards["w_up"]) == tp
+        assert len(shards["w_down"]) == tp
+
+        x = torch.randn(4, dim, dtype=torch.float64)
+        full_q = x @ wq.T
+        full_o = full_q @ wo.T
+        partial_o = torch.zeros_like(full_o)
+        q_c = q_dim // tp
+        kv_c = kv_dim // tp
+        for c in range(tp):
+            qkv_c = x @ shards["w_qkv"][c]
+            assert qkv_c.shape == (4, q_c + 2 * kv_c)
+            q_part = qkv_c[:, :q_c]
+            partial_o += q_part @ shards["w_o"][c]
+        assert (full_o - partial_o).abs().max().item() < 1e-4
+
+        full_mlp = (torch.nn.functional.silu(x @ wgate.T) * (x @ wup.T)) @ wdown.T
+        partial_mlp = torch.zeros_like(full_mlp)
+        for c in range(tp):
+            sw_c = torch.nn.functional.silu(x @ shards["w_gate"][c]) * (x @ shards["w_up"][c])
+            partial_mlp += sw_c @ shards["w_down"][c]
+        assert (full_mlp - partial_mlp).abs().max().item() < 1e-4
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_priority_device_lock_prefers_minimax_over_flux3():
+    """Red-first gate (unified 4-card scheduler): PriorityDeviceLock must let PRIO_MINIMAX (0)
+    preempt queued PRIO_FLUX3 (1) waiters and always release cleanly on exception."""
+    import importlib.util
+    import threading
+    import time
+    import types
+    from pathlib import Path
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+    fake_mods = {
+        "h6_stack_fast": types.SimpleNamespace(
+            CTX_CACHE_MAX=4, DEFAULT_RS_NUM_LINKS=6, ONCARD_MODES=("both",), PROFILES=("bfp8_sparse",), H3FastStack=object
+        ),
+        "h7_vae_enc_fast": types.SimpleNamespace(H3FastVAEEncoder=object),
+        "h7_vae_fast": types.SimpleNamespace(H3FastVAEDecoder=object),
+    }
+    saved = {k: sys.modules.get(k) for k in fake_mods}
+    try:
+        sys.modules.update(fake_mods)
+        spec = importlib.util.spec_from_file_location("_srv_prio_test", str(eng_dir / "h6_server_fast.py"))
+        srv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(srv)
+
+        assert hasattr(srv, "PriorityDeviceLock")
+        assert srv.PRIO_MINIMAX < srv.PRIO_FLUX3
+        lock = srv.PriorityDeviceLock()
+
+        order: list[str] = []
+        flux_waiting = threading.Event()
+        h3_waiting = threading.Event()
+
+        def _flux_worker():
+            flux_waiting.set()
+            with lock.acquire(srv.PRIO_FLUX3):
+                order.append("flux")
+
+        def _h3_worker():
+            h3_waiting.set()
+            with lock.acquire(srv.PRIO_MINIMAX):
+                order.append("minimax")
+
+        with lock.acquire(srv.PRIO_MINIMAX):
+            t_flux = threading.Thread(target=_flux_worker)
+            t_flux.start()
+            flux_waiting.wait(timeout=2.0)
+            time.sleep(0.03)
+            t_h3 = threading.Thread(target=_h3_worker)
+            t_h3.start()
+            h3_waiting.wait(timeout=2.0)
+            time.sleep(0.03)
+        t_flux.join(timeout=2.0)
+        t_h3.join(timeout=2.0)
+        assert order == ["minimax", "flux"], f"Expected MiniMax H3 to preempt queued FLUX 3, got {order}"
+
+        with pytest.raises(RuntimeError, match="boom"):
+            with lock.acquire(srv.PRIO_MINIMAX):
+                raise RuntimeError("boom")
+        with lock.acquire(srv.PRIO_FLUX3):
+            order.append("flux_after_err")
+        assert order[-1] == "flux_after_err"
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_bh_qkv_nrs_kernel_contract_and_pin_gate():
+    """Red-first gate (Blackhole C++ kernels):
+    1) h3_bh_kernels.py must export fused h3_qkv_nrs reader/compute/writer kernels using r_start+n_rows (_tile_rt),
+       and qkv_nrs_bfp8 host method on H3BlackholeKernels.
+    2) addcmul_rmsnorm_tilerow must gate pin_t > 0 on st >= 2 * ncores for TP=4 short-seq efficiency.
+    3) add_rmsnorm_bfp8 must support optional out_dtype (BF16 for Qwen3-VL LM)."""
+    from pathlib import Path
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+    src_text = (eng_dir / "h3_bh_kernels.py").read_text(encoding="utf-8")
+    assert "_QKV_NRS_READER_CPP" in src_text and "_QKV_NRS_COMPUTE_CPP" in src_text and "_QKV_NRS_WRITER_CPP" in src_text
+    assert "h3_qkv_nrs_compute.cpp" in src_text
+    assert "def qkv_nrs_bfp8(" in src_text
+    assert "st >= 2 * self.ncores" in src_text or "st >= DOUBLE_BUF * self.ncores" in src_text
+    assert "def add_rmsnorm_bfp8(" in src_text
+    ar_start = src_text.index("def add_rmsnorm_bfp8(")
+    ar_sig = src_text[ar_start : src_text.index("):", ar_start) + 2]
+    assert "out_dtype" in ar_sig, "add_rmsnorm_bfp8 must accept optional out_dtype for BF16 Qwen3-VL fusion"
+
+
+
+def test_h3_qkv_nrs_hgrp1_and_qwen_gqa_and_gelu_tanh_sources():
+    """Step 6a/6b/6c: HGRP=1 default for qkv_nrs + fused GQA qwen_gqa_qkv_nrs + exact FP32 gelu_tanh_fp32 kernels."""
+    import h3_bh_kernels as bhk
+    assert bhk.QKV_NRS_HGRP_CANDIDATES[0] == 1, f"expected HGRP=1 default, got {bhk.QKV_NRS_HGRP_CANDIDATES}"
+    for fname in (
+        "h3_qwen_gqa_reader.cpp",
+        "h3_qwen_gqa_compute.cpp",
+        "h3_qwen_gqa_writer.cpp",
+        "h3_gelu_tanh_reader.cpp",
+        "h3_gelu_tanh_compute.cpp",
+        "h3_gelu_tanh_writer.cpp",
+    ):
+        assert fname in bhk._KERNEL_SOURCES, f"missing kernel source {fname}"
+    assert "gelu_tanh_tile" in bhk._KERNEL_SOURCES["h3_gelu_tanh_compute.cpp"]
+    assert hasattr(bhk.H3BlackholeKernels, "qwen_gqa_qkv_nrs")
+    assert hasattr(bhk.H3BlackholeKernels, "gelu_tanh_fp32")
+    inst = object.__new__(bhk.H3BlackholeKernels)
+    try:
+        inst.qwen_gqa_qkv_nrs(None, None, None, None, None, nh_q=0, nh_kv=2)
+        assert False, "should reject nh_q <= 0"
+    except ValueError:
+        pass
+    try:
+        inst.qwen_gqa_qkv_nrs(None, None, None, None, None, nh_q=16, nh_kv=0)
+        assert False, "should reject nh_kv <= 0"
+    except ValueError:
+        pass
+
+
+def test_qwen3vl_vit_tp4_sharding_exact():
+    """Step 6b: TP=4 sharding of Qwen3-VL ViT block (4 heads/card, 1088 FFN/card) and merger (1152/card) is exact."""
+    import torch
+    import torch.nn.functional as F
+    import h3_qwen3vl_card2 as qm
+
+    torch.manual_seed(17)
+    D = qm.VIT_DIM
+    NH = qm.VIT_HEADS
+    HD = qm.VIT_HEAD_DIM
+    HD_P = qm.VIT_HEAD_DIM_PAD
+    FFN = qm.VIT_FFN
+    MD = qm.VIT_MERGE_DIM
+    LD = qm.LM_DIM
+    tp = 4
+    S = 8
+
+    wqkv = torch.randn(3 * NH * HD, D, dtype=torch.float64)
+    bqkv = torch.randn(3 * NH * HD, dtype=torch.float64)
+    wproj = torch.randn(D, NH * HD, dtype=torch.float64)
+    bproj = torch.randn(D, dtype=torch.float64)
+    wfc1 = torch.randn(FFN, D, dtype=torch.float64)
+    bfc1 = torch.randn(FFN, dtype=torch.float64)
+    wfc2 = torch.randn(D, FFN, dtype=torch.float64)
+    bfc2 = torch.randn(D, dtype=torch.float64)
+
+    sh = qm.shard_qwen3vl_vit_block_weights(wqkv, bqkv, wproj, bproj, wfc1, bfc1, wfc2, bfc2, tp=tp)
+    assert len(sh["qkv_w"]) == tp and sh["qkv_w"][0].shape == (D, 3 * (NH // tp) * HD_P)
+    assert len(sh["proj_w"]) == tp and sh["proj_w"][0].shape == ((NH // tp) * HD_P, D)
+    assert len(sh["fc1_w"]) == tp and sh["fc1_w"][0].shape == (D, qm.VIT_FFN_PAD_TP4 // tp)
+    assert len(sh["fc2_w"]) == tp and sh["fc2_w"][0].shape == (qm.VIT_FFN_PAD_TP4 // tp, D)
+
+    x = torch.randn(S, D, dtype=torch.float64)
+    ref_qkv = (x @ wqkv.T + bqkv).reshape(S, 3, NH, HD)
+    got_parts = []
+    for c in range(tp):
+        qc = (x @ sh["qkv_w"][c] + sh["qkv_b"][c].reshape(-1)).reshape(S, 3, NH // tp, HD_P)[..., :HD]
+        got_parts.append(qc)
+    got_qkv = torch.cat(got_parts, dim=2)
+    assert (ref_qkv - got_qkv).abs().max().item() < 1e-10
+
+    ao = torch.randn(S, NH, HD, dtype=torch.float64)
+    ref_proj = ao.reshape(S, NH * HD) @ wproj.T + bproj
+    got_proj = bproj.clone()
+    for c in range(tp):
+        ao_c = torch.zeros(S, NH // tp, HD_P, dtype=torch.float64)
+        ao_c[:, :, :HD] = ao[:, c * (NH // tp) : (c + 1) * (NH // tp), :]
+        got_proj = got_proj + ao_c.reshape(S, -1) @ sh["proj_w"][c]
+    assert (ref_proj - got_proj).abs().max().item() < 1e-10
+
+    ref_mlp = F.gelu(x @ wfc1.T + bfc1, approximate="tanh") @ wfc2.T + bfc2
+    got_mlp = bfc2.clone()
+    for c in range(tp):
+        h_c = F.gelu(x @ sh["fc1_w"][c] + sh["fc1_b"][c].reshape(-1), approximate="tanh")
+        got_mlp = got_mlp + h_c @ sh["fc2_w"][c]
+    assert (ref_mlp - got_mlp).abs().max().item() < 1e-10
+
+    m_fc1_w = torch.randn(MD, MD, dtype=torch.float64)
+    m_fc1_b = torch.randn(MD, dtype=torch.float64)
+    m_fc2_w = torch.randn(LD, MD, dtype=torch.float64)
+    m_fc2_b = torch.randn(LD, dtype=torch.float64)
+    msh = qm.shard_qwen3vl_vit_merger_weights(m_fc1_w, m_fc1_b, m_fc2_w, m_fc2_b, tp=tp)
+    xm = torch.randn(4, MD, dtype=torch.float64)
+    ref_m = F.gelu(xm @ m_fc1_w.T + m_fc1_b) @ m_fc2_w.T + m_fc2_b
+    got_m = m_fc2_b.clone()
+    for c in range(tp):
+        h_c = F.gelu(xm @ msh["fc1_w"][c] + msh["fc1_b"][c].reshape(-1))
+        got_m = got_m + h_c @ msh["fc2_w"][c]
+    assert (ref_m - got_m).abs().max().item() < 1e-10
+
+
+def test_qwen3vl_tp4_card_vit_and_fused_gqa_config():
+    """Step 6b/6c: tp=4 permits vit_device='card' with attn_bf16=True and exposes fused GQA QKV NRS."""
+    import inspect
+    import h3_qwen3vl_card2 as qm
+
+    qm._validate_card2_config("card", True, tp=4)
+    sig = inspect.signature(qm.OnCardMiniMaxQwen3VL.__init__)
+    assert "use_fused_gqa_qkv_nrs" in sig.parameters
+
+
+def test_vae_batch_max_s_covers_1280x704_tiles_and_single_wave_dp4():
+    """Wave 1A red-first: real 1280x704 VAE tiles have n_patch=2048 + 5 suffix = S=2053;
+    VAE_BATCH_MAX_S must allow 1-wave b_card=7 DP=4 execution for 28 tiles."""
+    import importlib.util
+    import types
+    from pathlib import Path
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+
+    class _FakeTT:
+        def __init__(self, arr: torch.Tensor):
+            self.arr = arr
+
+    captured_b_cards: list[int] = []
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.__path__ = []
+    fake_ttnn.bfloat16 = "bf16"
+    fake_ttnn.bfloat8_b = "bfp8"
+    fake_ttnn.float32 = "f32"
+    fake_ttnn.int32 = "i32"
+    fake_ttnn.TILE_LAYOUT = "TILE"
+    fake_ttnn.DRAM_MEMORY_CONFIG = "DRAM"
+    fake_ttnn.Topology = types.SimpleNamespace(Linear="L", Ring="R")
+    fake_ttnn.FabricConfig = types.SimpleNamespace(FABRIC_1D="1D", FABRIC_1D_RING="1DR", DISABLED="OFF")
+    fake_ttnn.MathFidelity = types.SimpleNamespace(LoFi="LoFi", HiFi2="HiFi2", HiFi4="HiFi4")
+    fake_ttnn.MeshDevice = object
+    fake_ttnn.Tensor = _FakeTT
+    fake_ttnn.SDPAProgramConfig = object
+    fake_ttnn.MinimalMatmulConfig = lambda **kw: kw
+    fake_ttnn.ShardTensorToMesh = lambda m, dim=0: ("shard", dim)
+    fake_ttnn.ReplicateTensorToMesh = lambda m: ("rep",)
+    fake_ttnn.from_torch = lambda t, **kw: _FakeTT(t)
+    fake_ttnn.get_device_tensors = lambda tt: [_FakeTT(tt.arr[i : i + 1]) for i in range(tt.arr.shape[0])]
+    fake_ttnn.to_torch = lambda tt: tt.arr
+    fake_ttnn.deallocate = lambda tt: None
+    fake_mods = {
+        "ttnn": fake_ttnn,
+        "models": types.ModuleType("models"),
+        "models.tt_dit": types.ModuleType("models.tt_dit"),
+        "models.tt_dit.models": types.ModuleType("models.tt_dit.models"),
+        "models.tt_dit.models.transformers": types.ModuleType("models.tt_dit.models.transformers"),
+        "models.tt_dit.models.transformers.minimax_h3": types.ModuleType("models.tt_dit.models.transformers.minimax_h3"),
+        "models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3": types.SimpleNamespace(
+            prepare_rope_tables=lambda *a, **k: (None, None)
+        ),
+        "models.tt_dit.models.vae": types.ModuleType("models.tt_dit.models.vae"),
+        "models.tt_dit.models.vae.minimax_h3": types.ModuleType("models.tt_dit.models.vae.minimax_h3"),
+        "models.tt_dit.models.vae.minimax_h3.rope_minimax_h3": types.SimpleNamespace(
+            head_lane_permutation=lambda *a, **k: None
+        ),
+        "models.tt_dit.utils": types.ModuleType("models.tt_dit.utils"),
+        "models.tt_dit.utils.mochi": types.SimpleNamespace(get_rot_transformation_mat=lambda: torch.eye(32)),
+        "models.tt_dit.utils.tensor": types.SimpleNamespace(prepare_for_fused_swiglu=lambda w, **k: w),
+        "h3_bh_kernels": types.SimpleNamespace(H3BlackholeKernels=object),
+    }
+    saved = {k: sys.modules.get(k) for k in fake_mods}
+    try:
+        sys.modules.update(fake_mods)
+        spec = importlib.util.spec_from_file_location("_h7_wave1a_test", str(eng_dir / "h7_vae_fast.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        assert mod.VAE_BATCH_MAX_S >= 2053, f"VAE_BATCH_MAX_S={mod.VAE_BATCH_MAX_S} blocks S=2053 b_card=7!"
+        dec = object.__new__(mod.H3FastVAEDecoder)
+        dec.tp = 4
+        dec.mesh = object()
+        dec.out_dim = 4
+        dec.S = 2053
+        dec.S_pad = 2080
+        dec.z_fold_w = torch.zeros(mod.VAE_DIM, 24, dtype=torch.float32)
+        dec.z_fold_b = torch.zeros(mod.VAE_DIM, dtype=torch.float32)
+        dec.suf_tokens_bf16 = torch.zeros(mod.VAE_NUM_SUFFIX_TOKENS, mod.VAE_DIM, dtype=torch.bfloat16)
+        dec._set_context = lambda rp, s: None
+
+        def _fake_run_mesh(x_tt, b_card=1):
+            captured_b_cards.append(int(b_card))
+            return _FakeTT(torch.zeros(4, 1, b_card * dec.S_pad, dec.out_dim, dtype=torch.bfloat16))
+
+        dec._run_mesh_tensor = _fake_run_mesh
+        z_28 = torch.zeros(28, 2048, 24, dtype=torch.bfloat16)
+        out = dec.run_batch_z(z_28, torch.zeros(1, 2053, 1, 32, 2, 2))
+        assert out.shape == (28, 2048, dec.out_dim)
+        assert captured_b_cards == [7], f"Expected 1 single DP=4 wave with b_card=7, got {captured_b_cards}"
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_decode_av_node_overlaps_video_and_audio_exact():
+    """Wave 1A red-first: TTMiniMaxH3DecodeAV must decode video and audio concurrently."""
+    import time
+    import h3_3card_nodes as n3
+
+    assert "TTMiniMaxH3DecodeAV" in n3.NODE_CLASS_MAPPINGS
+    node = n3.TTMiniMaxH3DecodeAV()
+    sleep_s = 0.08
+    img_out = torch.ones((5, 16, 16, 3), dtype=torch.float32)
+    aud_btc = torch.full((1, 320, 2), 0.1, dtype=torch.float32)
+
+    class _FakeVideoVAE:
+        def decode(self, samples):
+            time.sleep(sleep_s)
+            assert samples is expected_v
+            return img_out
+
+    class _FakeAudioVAE:
+        audio_sample_rate = 32000
+        def decode(self, samples):
+            time.sleep(sleep_s)
+            assert samples is expected_a
+            return aud_btc
+
+    expected_v = torch.zeros((1, 24, 2, 1, 1))
+    expected_a = torch.zeros((1, 32, 10))
+    samples = {"samples": expected_v, "audio_samples": expected_a}
+
+    t0 = time.perf_counter()
+    vid, imgs, aud = node.decode(samples, _FakeVideoVAE(), _FakeAudioVAE(), fps=24.0)
+    dt = time.perf_counter() - t0
+    assert dt < sleep_s * 1.65, f"Video and Audio decode ran sequentially ({dt:.3f}s >= {sleep_s * 1.65:.3f}s)!"
+    assert torch.equal(imgs, img_out)
+    assert aud["waveform"].shape == (1, 2, 320)
+    assert torch.allclose(aud["waveform"], aud_btc.movedim(-1, 1))
+    assert aud["sample_rate"] == 32000
+
+
+def test_install_fast_video_save_contract():
+    """Wave 1A/2C red-first: _install_fast_video_save must exist and expose fast x264 options + fallback."""
+    import h3_3card_nodes as n3
+
+    assert callable(getattr(n3, "_install_fast_video_save", None))
+    assert n3.FAST_MP4_PRESET in ("ultrafast", "veryfast", "superfast", "faster")
+    assert 14 <= int(n3.FAST_MP4_CRF) <= 21
+    assert int(n3.FAST_MP4_THREADS) >= 8
+
+
+def test_wave1b_sparse_sq512_sk512_and_adaptive_k_group_alignment():
+    """Wave 1B/2C red-first: TP=4 Sq=512 Sk=512 grouped sparse SDPA, k_group alignment, and relative-peak norm."""
+    import importlib
+    import types
+
+    fake_ttnn = types.ModuleType("ttnn")
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import h3_bh_kernels as bhk
+        importlib.reload(bhk)
+
+        # Wave 2G: crisp Sq=256 Sk=256 (group=1) + quality-safe K=44/32, k_min=20, delta=2.0 (canonical seed=7919 gate)
+        assert bhk.SPARSE_Q_BLK_TILES_TP4 == 8
+        assert bhk.SPARSE_GROUP_MAX_TP4 == 1
+        assert bhk.SPARSE_K_EARLY_FL2VA_TP4 == 44
+        assert bhk.SPARSE_K_MID_FL2VA_TP4 == 32
+        assert bhk.SPARSE_ADAPTIVE_K_MIN_FL2VA == 20
+        assert bhk.SPARSE_ADAPTIVE_DELTA_LOGIT_FL2VA == 2.0
+        assert bhk.SPARSE_ADAPTIVE_DELTA_LOGIT == 2.0
+
+        fl_kinds = [(0, 1180, "text"), (1180, 2060, "cond"), (2060, 2530, "audio"), (2530, 39490, "video")]
+        plan_tp4 = bhk.build_multiref_route_plan(
+            39490, 39552, kinds=fl_kinds,
+            sq_blk_tiles=bhk.SPARSE_Q_BLK_TILES_TP4,
+            group_max=bhk.SPARSE_GROUP_MAX_TP4,
+            tp4_fast=True,
+        )
+        assert plan_tp4["sq_chunk_t"] == 8 and plan_tp4["q_per_group"] == 1 and plan_tp4["q_num_chunks"] == 155
+        assert plan_tp4["k_early"] == 44 and plan_tp4["k_mid"] == 32
+        assert bhk.adaptive_delta_logit_for_plan(plan_tp4) == 2.0
+
+        # ref2va (n_vid_segs > 0 or n_k > 180) MUST keep full K=56/48 and delta=2.0 untouched!
+        ref_kinds = [(0, 5633, "text"), (5633, 6513, "ref_img"), (6513, 17073, "ref_img"), (17073, 17543, "audio"), (17543, 54503, "video")]
+        plan_ref = bhk.build_multiref_route_plan(54503, 54528, kinds=ref_kinds, tp4_fast=True)
+        assert plan_ref["k_early"] >= 56 and plan_ref["k_mid"] >= 48
+        assert bhk.adaptive_delta_logit_for_plan(plan_ref) == 2.0
+
+        # Also keep explicit Sq=512 Sk=512 (sq=16, g=2) geometry & relative-peak normalization verified
+        g = bhk.sparse_sdpa_geometry(39490, 39552, 48, sq_blk_tiles=16, group_max=2)
+        assert g["sq_chunk_t"] == 16 and g["q_per_group"] == 2 and g["q_num_chunks"] == 78
+        assert g["group"] == 2 and g["sk_chunk_t"] == 16 and g["k_num_super"] == 24
+        assert g["use_padded_mask"] == 1
+
+        plan = bhk.build_multiref_route_plan(
+            39490, 39552, kinds=fl_kinds, sq_blk_tiles=16, group_max=2,
+        )
+        assert plan["sq_chunk_t"] == 16 and plan["q_per_group"] == 2 and plan["q_num_chunks"] == 78
+        assert plan["group_max"] == 2
+
+        # Adaptive-K with k_group=2 MUST always emit an even chunk count ending with max_k (no uninit slot!)
+        gen = torch.Generator().manual_seed(1234)
+        delta_raw = bhk.SPARSE_ADAPTIVE_DELTA_LOGIT * bhk.SPARSE_HDIM_SQRT
+        for seed_i in range(40):
+            sc = torch.randn((plan["n_k"], plan["n_k"]), generator=gen) * (0.5 + 0.2 * (seed_i % 5))
+            qg = (seed_i * 3) % plan["q_num_chunks"]
+            sel = bhk.simulate_multiref_route_row(
+                sc, qg, plan, k_active=48,
+                adaptive_k_min=20, adaptive_delta_raw=delta_raw, k_group=2,
+            )
+            assert (len(sel) % 2) == 0, f"seed {seed_i}: odd adaptive count {len(sel)} breaks group=2 tail mask!"
+            assert len(set(sel)) == len(sel), f"seed {seed_i}: duplicate chunk in {sel}"
+            assert sel[-1] == plan["n_k"] - 1, f"seed {seed_i}: last slot must be max_k={plan['n_k'] - 1}"
+            assert 20 <= len(sel) <= 48
+
+        # Wave 2C regression: q_per_group==2 relative-peak normalization MUST prevent high-peak q1 from starving q0!
+        sc_asym = torch.zeros((plan["n_k"], plan["n_k"]), dtype=torch.bfloat16)
+        qg_mid = 30  # q0=60, q1=61
+        q0_c, q1_c = qg_mid * 2, qg_mid * 2 + 1
+        sc_asym[q0_c, 35] = 25.0   # q0's sharp character-identity peak
+        sc_asym[q1_c, 120] = 55.0  # q1's huge uniform-background peak (55 - 22.63 = 32.37 > 25.0!)
+        for c_bg in range(110, 116):
+            sc_asym[q1_c, c_bg] = 36.0
+        sel_asym = bhk.simulate_multiref_route_row(
+            sc_asym, qg_mid, plan, k_active=48,
+            adaptive_k_min=20, adaptive_delta_raw=delta_raw, k_group=2,
+        )
+        assert 35 in sel_asym, f"q0 peak chunk 35 was starved by q1 peak 55.0! sel={sel_asym}"
+        assert 120 in sel_asym, f"q1 peak chunk 120 missing! sel={sel_asym}"
+
+        assert "k_group" in bhk._TOPK_MULTIREF_ROUTER_CPP
+        assert "bf16_to_f32" in bhk._TOPK_MULTIREF_ROUTER_CPP
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+def test_wave1b_qkv_nrs_bfp8_input_and_out_seq_len():
+    """Wave 1B red-first: qkv_nrs_bfp8 must support BFP8 QKV inputs (separate tb_in vs tb_w) and out_seq_len."""
+    import inspect
+    from pathlib import Path
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+    src = (eng_dir / "h3_bh_kernels.py").read_text(encoding="utf-8")
+    r0 = src.index("_QKV_NRS_READER_CPP = r")
+    r1 = src.index("_QKV_NRS_COMPUTE_CPP = r", r0)
+    reader_src = src[r0:r1]
+    assert "get_tile_size(cb_wq)" in reader_src, "qkv_nrs reader must NOT reuse cb_q tile size for BF16 weights!"
+    assert "tb_in" in reader_src and "tb_w" in reader_src
+
+    import h3_bh_kernels as bhk
+    sig = inspect.signature(bhk.H3BlackholeKernels.qkv_nrs_bfp8)
+    assert "out_seq_len" in sig.parameters
+
+
+def test_wave1b_acmrms_slot_offsets_mcast_and_2d_topology():
+    """Wave 1B red-first: addcmul_rmsnorm_tilerow/addcmul_tilerow support mod slot offsets, empty_like, and mcast plan."""
+    import inspect
+    import h3_bh_kernels as bhk
+
+    sig_f = inspect.signature(bhk.H3BlackholeKernels.addcmul_rmsnorm_tilerow)
+    for arg in ("g_off", "w_off", "b_off"):
+        assert arg in sig_f.parameters, f"addcmul_rmsnorm_tilerow missing {arg}"
+    sig_a = inspect.signature(bhk.H3BlackholeKernels.addcmul_tilerow)
+    assert "g_off" in sig_a.parameters
+
+    # Pure-segment rectangular row multicast planner
+    assert callable(getattr(bhk, "plan_rle_row_mcast", None))
+    # Simulate Card 0 of 11x10 grid: rows y=0..2 mixed, y=3..9 pure seg=2
+    per_core = []
+    for y in range(10):
+        for x in range(11):
+            if y < 3:
+                per_core.append((x, y, 2, 0))
+            else:
+                per_core.append((x, y, 1, 2))
+    mc = bhk.plan_rle_row_mcast(per_core, nx=11, ny=10)
+    assert mc is not None
+    assert mc["y0"] == 3 and mc["y1"] == 9 and mc["seg"] == 2 and mc["num_rx"] == 7 * 11 - 1
+
+
+def test_wave1b_stack_hbw_ag_bookend_concat_sq512():
+    """Wave 1B: H3FastStack wires high_bw_all_gather, ShardTensor2dMesh, Sq=512, and bookend concat/slice-skip (revert-gated QKV BFP8/batched_mod excluded)."""
+    from pathlib import Path
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+    src = (eng_dir / "h6_stack_fast.py").read_text(encoding="utf-8")
+    assert "high_bw_all_gather" in src
+    assert "ShardTensor2dMesh" in src
+    assert "H6_SPARSE_SQ512" in src
+    assert "ttnn.concat" in src
+    assert "out_seq_len=S_tile" in src
+    assert "H6_QKV_BFP8" not in src
+    assert "H6_BATCHED_MOD" not in src
+
+
+def test_wave2_vae_dev_embed_untilize_and_parallel_d2h():
+    """Wave 2 red-first: H3FastVAEDecoder supports on-device K=32 z_embed, multicore untilize, and parallel D2H."""
+    import importlib.util
+    import sys
+    import types
+    from pathlib import Path
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+
+    class _FakeTT:
+        def __init__(self, arr, layout="TILE"):
+            self.arr = arr
+            self.layout = layout
+            self.dtype = "bf16"
+
+    events = []
+    fake_ttnn = types.SimpleNamespace(
+        bfloat16="bf16",
+        bfloat8_b="bfp8",
+        float32="f32",
+        int32="i32",
+        TILE_LAYOUT="TILE",
+        ROW_MAJOR_LAYOUT="RM",
+        ShardTensorToMesh=lambda mesh, dim: ("shard", dim),
+        ReplicateTensorToMesh=lambda mesh: ("rep",),
+        from_torch=lambda arr, **kw: _FakeTT(arr.clone()),
+        linear=lambda a, b, **kw: (events.append("linear"), _FakeTT(torch.matmul(a.arr.float(), b.arr.float())))[1],
+        typecast=lambda x, dt: _FakeTT(x.arr.to(torch.bfloat16)),
+        untilize=lambda x, **kw: (events.append(("untilize", kw.get("use_multicore"))), _FakeTT(x.arr.clone(), layout="RM"))[1],
+        get_device_tensors=lambda x: [x.arr[i : i + 1] for i in range(x.arr.shape[0])],
+        to_torch=lambda x: x,
+        deallocate=lambda x: None,
+    )
+    fake_mods = {
+        "ttnn": fake_ttnn,
+        "models": types.ModuleType("models"),
+        "models.tt_dit": types.ModuleType("models.tt_dit"),
+        "models.tt_dit.models": types.ModuleType("models.tt_dit.models"),
+        "models.tt_dit.models.transformers": types.ModuleType("models.tt_dit.models.transformers"),
+        "models.tt_dit.models.transformers.minimax_h3": types.ModuleType("models.tt_dit.models.transformers.minimax_h3"),
+        "models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3": types.SimpleNamespace(
+            prepare_rope_tables=lambda c, s, hd: (c, s)
+        ),
+        "models.tt_dit.models.vae": types.ModuleType("models.tt_dit.models.vae"),
+        "models.tt_dit.models.vae.minimax_h3": types.ModuleType("models.tt_dit.models.vae.minimax_h3"),
+        "models.tt_dit.models.vae.minimax_h3.rope_minimax_h3": types.SimpleNamespace(
+            head_lane_permutation=lambda hd, r: torch.arange(hd)
+        ),
+        "models.tt_dit.utils": types.ModuleType("models.tt_dit.utils"),
+        "models.tt_dit.utils.mochi": types.SimpleNamespace(get_rot_transformation_mat=lambda: torch.eye(32)),
+        "models.tt_dit.utils.tensor": types.SimpleNamespace(prepare_for_fused_swiglu=lambda w, **k: w),
+        "h3_bh_kernels": types.SimpleNamespace(H3BlackholeKernels=object),
+    }
+    saved = {k: sys.modules.get(k) for k in fake_mods}
+    try:
+        sys.modules.update(fake_mods)
+        spec = importlib.util.spec_from_file_location("_h7_wave2_test", str(eng_dir / "h7_vae_fast.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        dec = object.__new__(mod.H3FastVAEDecoder)
+        dec.tp = 4
+        dec.mesh = object()
+        dec.ck_hifi4 = "hifi4"
+        dec.out_dim = 8
+        dec.S = 9
+        dec.S_pad = 32
+        torch.manual_seed(0)
+        dec.z_fold_w = torch.randn(mod.VAE_DIM, 24, dtype=torch.float32) * 0.1
+        dec.z_fold_b = torch.randn(mod.VAE_DIM, dtype=torch.float32) * 0.1
+        dec.suf_tokens_bf16 = torch.randn(mod.VAE_NUM_SUFFIX_TOKENS, mod.VAE_DIM, dtype=torch.bfloat16)
+        w_ext = mod.build_vae_z_embed_weight(dec.z_fold_w, dec.z_fold_b, dec.suf_tokens_bf16)
+        assert w_ext.shape == (1, 1, 32, mod.VAE_DIM)
+        dec.z_ext_w_f32 = _FakeTT(w_ext)
+        dec._set_context = lambda rp, s: None
+        dec._rep = lambda t, dt=None: _FakeTT(t.repeat(4, 1, 1, 1))
+        dec._run_mesh_tensor = lambda x_tt, b_card=1: _FakeTT(x_tt.arr[:, :, :, : dec.out_dim].clone())
+
+        z = torch.randn(8, 4, 24, dtype=torch.bfloat16)
+        rope = torch.zeros(1, 9, 1, 32, 2, 2)
+        out = dec.run_batch_z(z, rope)
+        ref = torch.nn.functional.linear(z.float(), dec.z_fold_w, dec.z_fold_b).to(torch.bfloat16)[:, :, : dec.out_dim]
+        assert out.shape == (8, 4, dec.out_dim)
+        assert torch.allclose(out.float(), ref.float(), atol=2e-2, rtol=2e-2)
+        assert "linear" in events, "run_batch_z must use on-device K=32 linear when z_ext_w_f32 is present"
+        assert ("untilize", True) in events, "run_batch_z must call ttnn.untilize(..., use_multicore=True)"
+        if getattr(dec, "_d2h_pool", None) is not None:
+            dec._d2h_pool.shutdown(wait=True)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_wave2_addcmul_1pass_and_dim2_fast_rs_wiring():
+    """Wave 2 red-first: keep 1-pass addcmul, revert dim=3, wire dim=2 contiguous Ring reduce_scatter_minimal_async."""
+    from pathlib import Path
+    import h3_bh_kernels as bhk
+
+    assert bhk.ACM_BATCH_CANDIDATES == (8, 7, 6, 4, 2, 1)
+    assert next(b for b in bhk.ACM_BATCH_CANDIDATES if (42 % b) == 0) == 7
+    assert next(b for b in bhk.ACM_BATCH_CANDIDATES if (168 % b) == 0) == 8
+    assert "add_reuse_dest_tiles" in bhk._ACM_COMPUTE_CPP
+    assert "noc_async_writes_flushed" in bhk._ACM_WRITER_CPP
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+    src = (eng_dir / "h6_stack_fast.py").read_text(encoding="utf-8")
+    assert "H6_DIM3_RESIDUAL" not in src
+    assert "def _run_blocks_bh_fast_d3(" not in src
+    assert "wcat_d3" not in src
+    assert "H6_FAST_RS" in src
+    assert "reduce_scatter_minimal_async_create_intermediate_buffer" in src
+    assert "reduce_scatter_minimal_async" in src
+    assert "barrier_semaphore" in src
+    assert "RS_CONTIG_NUM_WORKERS = 8" in src
+    assert "RS_CONTIG_CHUNKS_PER_SYNC = 160" in src
+    assert "H6_SPARSE_LONG_INNER_MIN_S" in src
+
+
+def test_wave2_vae_sdpa_q160_and_parallel_inplace_d2h():
+    """Wave 2 red-first: H3FastVAEDecoder uses qc=160 for S_pad%160==0 and writes D2H directly into out_packed."""
+    from pathlib import Path
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+    src = (eng_dir / "h7_vae_fast.py").read_text(encoding="utf-8")
+    assert "VAE_SDPA_Q_TILE_MULT = 160" in src
+    assert "VAE_SDPA_Q_LARGE = 128" in src
+    assert "pc_sdpa_q160" in src
+    assert "out_packed" in src and "def _read_mesh_shards(" in src
+
+
+def test_wave2_host_superfast_mp4_audio_low_contention_and_packed_noise():
+    """Wave 2/2C red-first: ultrafast CRF18 per-frame MP4, low-contention concurrent Audio VAE, enc cache, PackedNoise prefetch."""
+    import types
+    import h3_3card_nodes as n3
+
+    assert n3.FAST_MP4_PRESET == "ultrafast"
+    assert hasattr(n3, "AUDIO_VAE_CONCURRENT_OMP_THREADS")
+    assert int(n3.AUDIO_VAE_CONCURRENT_OMP_THREADS) >= 2
+    assert hasattr(n3, "_VAE_TILE_ENC_CACHE")
+
+    class _FakeGen:
+        def __init__(self, size, dtype, layout, device, seed, generator):
+            self.size = size
+            self.dtype = dtype
+            self.layout = layout
+            self.device = device
+            self.seed = seed
+            self.last_seed = seed
+            self.generator = generator
+
+        def __call__(self, **kw):
+            return self.generate(**kw)
+
+        def generate(self, *, mean=None, std=None, **kw):
+            self.last_seed += 1
+            n = torch.randn(self.size, dtype=self.dtype, layout=self.layout, device=self.device, generator=self.generator)
+            return (n - n.mean()) / n.std()
+
+    class _FakePacked:
+        def __init__(self, shapes, seed):
+            self.size = (1, 1, sum(int(torch.tensor(s).prod()) for s in shapes))
+            self.dtype = torch.float32
+            self.layout = torch.strided
+            self.device = torch.device("cpu")
+            self.seed = seed
+            self.generator = torch.Generator(device="cpu").manual_seed(seed)
+            self.streams = [_FakeGen(s, self.dtype, self.layout, self.device, seed, self.generator) for s in shapes]
+
+        def __call__(self, **kw):
+            return torch.cat([s(**kw).reshape(1, 1, -1) for s in self.streams], dim=-1)
+
+    shapes = [(1, 4, 8, 8), (1, 2, 16)]
+    ref_p = _FakePacked(shapes, seed=7919)
+    ref_outs = [ref_p() for _ in range(4)]
+
+    fake_mod = types.ModuleType("fake_res4lyf_noise_classes")
+    fake_mod.GaussianNoiseGenerator = _FakeGen
+    fake_mod.PackedNoiseGenerator = _FakePacked
+    assert n3._patch_noise_generator_module(fake_mod) is True
+    fast_p = _FakePacked(shapes, seed=7919)
+    # RES4LYF passes sigma/sigma_next kwargs on every step; prefetch must stay active AND bit-exact!
+    fast_outs = [fast_p(sigma=torch.tensor(0.9 - 0.1 * i), sigma_next=torch.tensor(0.8 - 0.1 * i)) for i in range(4)]
+    assert getattr(fast_p, "_h3_pf_state", None) is not None, "PackedNoiseGenerator prefetch skipped sigma/sigma_next kwargs!"
+    for i, (r, f) in enumerate(zip(ref_outs, fast_outs)):
+        assert torch.equal(r, f), f"PackedNoiseGenerator prefetch step {i} diverged!"
+
+
+def test_wave2b_floor2_shm_fast_stitch_mod_cache_and_lofi1_48():
+    """Wave 2B red-first: /dev/shm VAE zero-copy + security, vectorized stitcher parity, mod_dev cache, LOFI 1..48."""
+    from pathlib import Path
+    import h3_3card_nodes as n3
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+    stack_src = (eng_dir / "h6_stack_fast.py").read_text(encoding="utf-8")
+    assert "LOFI_MM_BLK_START = 1" in stack_src
+    assert "LOFI_MM_BLK_END = 48" in stack_src
+    assert "RS_BUF_CACHE_MAX = 2" in stack_src
+    assert "_mod_dev_cache" in stack_src
+
+    srv_src = (eng_dir / "h6_server_fast.py").read_text(encoding="utf-8")
+    assert "class _VaeShmPool" in srv_src
+    assert "O_NOFOLLOW" in srv_src
+
+    vae_src = (eng_dir / "h7_vae_fast.py").read_text(encoding="utf-8")
+    assert "out_packed: torch.Tensor | None = None" in vae_src
+
+    # Verify strict SHM name containment rejects traversal & symlinks (CWE-22)
+    assert callable(getattr(n3, "_validate_vae_shm_name", None))
+    assert n3._validate_vae_shm_name("h3_vae_z_shm_1000_123_0.bin") == "/dev/shm/h3_vae_z_shm_1000_123_0.bin"
+    for bad in ("../etc/passwd", "/dev/shm/other", "h3_vae_z_shm_a/b.bin", "evil.bin", ""):
+        try:
+            n3._validate_vae_shm_name(bad)
+            raise AssertionError(f"Expected ValueError for unsafe shm name {bad!r}")
+        except ValueError:
+            pass
+
+    # Verify concurrent AV thread policy does not throttle process to 1 thread
+    assert int(n3.AUDIO_VAE_CONCURRENT_OMP_THREADS) >= 2
+    assert int(n3.VAE_DECODE_CONCURRENT_THREADS) >= 4
+
+    # Verify vectorized in-place stitcher matches reference blend() bit-accurately (<1e-6)
+    assert callable(getattr(n3, "_stitch_decoded_tiles_fast", None))
+    torch.manual_seed(42)
+    outs = torch.randn(6, 16, 48, dtype=torch.bfloat16)  # 2x3 grid of 4x4 spatial patches (p=2, pt=2, c=3 -> 24? Wait: 2*2*2*3=24)
+    outs = torch.randn(6, 16, 24, dtype=torch.bfloat16)
+    meta = (1, 1, 4, 4, 16, torch.float32)  # lt=1, lh=4, lw=4, pt=2, p=2 -> tile [1,3,2,8,8]
+    y_idx, y_ov = [0, 6], [2]   # height = 14
+    x_idx, x_ov = [0, 6, 12], [2, 2]  # width = 20
+
+    class _FakeDec:
+        out_channels = 3
+        patch_size_t = 2
+        patch_size = 2
+
+    class _FakeModel:
+        def blend(self, a, b, ov, dim):
+            w = torch.arange(ov, dtype=a.dtype) / ov
+            sh = [1] * a.ndim
+            sh[dim] = ov
+            w = w.view(*sh)
+            sa = [slice(None)] * a.ndim; sa[dim] = slice(-ov, None)
+            sb = [slice(None)] * b.ndim; sb[dim] = slice(0, ov)
+            out = b.clone()
+            out[tuple(sb)] = a[tuple(sa)] * (1.0 - w) + out[tuple(sb)] * w
+            return out
+
+    dec = _FakeDec()
+    mdl = _FakeModel()
+    # Reference stitch
+    ref = torch.empty(1, 3, 2, 14, 20, dtype=torch.float32)
+    row_tails = []
+    oy = 0
+    k = 0
+    for i in range(len(y_idx)):
+        nt = []
+        ltail = None
+        ox = 0
+        for j in range(len(x_idx)):
+            t = n3._vae_tile_epilogue(dec, outs[k], meta, torch.device("cpu"))
+            k += 1
+            if i < len(y_idx) - 1:
+                nt.append(t[..., -y_ov[i] :, :].clone())
+            nlt = t[..., :, -x_ov[j] :].clone() if j < len(x_idx) - 1 else None
+            if i > 0:
+                t = mdl.blend(row_tails[j], t, y_ov[i - 1], dim=-2)
+            if j > 0:
+                t = mdl.blend(ltail, t, x_ov[j - 1], dim=-1)
+            ltail = nlt
+            if i < len(y_idx) - 1:
+                t = t[..., : -y_ov[i], :]
+            if j < len(x_idx) - 1:
+                t = t[..., :, : -x_ov[j]]
+            ref[..., oy : oy + t.shape[-2], ox : ox + t.shape[-1]].copy_(t)
+            ox += t.shape[-1]
+        row_tails = nt
+        oy += t.shape[-2]
+
+    got = n3._stitch_decoded_tiles_fast(dec, outs, [meta] * 6, y_idx, y_ov, x_idx, x_ov, 14, 20, torch.device("cpu"))
+    assert got.shape == ref.shape
+    max_diff = (got - ref).abs().max().item()
+    assert max_diff < 1e-5, f"Fast VAE stitcher diverged from reference blend: max_diff={max_diff}"
+
+
+def test_wave2d_revert_oncard_adaln_and_zero_copy_pre_yuv_pipeline():
+    """Wave 2D red-first: revert oncard_adaln, keep bookend concat + inner K=48, zero-copy imgs[0], pre-YUV stream."""
+    from pathlib import Path
+    import h3_3card_nodes as n3
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+    stack_src = (eng_dir / "h6_stack_fast.py").read_text(encoding="utf-8")
+
+    # Revert gate: dead oncard_adaln (slower + 0.893 a_pcc) must be removed; keep bookend concat & inner K=64
+    assert "H6_ONCARD_ADALN" not in stack_src
+    assert "def build_adaln_dev_weight(" not in stack_src
+    assert "int(at_in.shape[-2]) <= S_tile" in stack_src
+    assert "SPARSE_LONG_SEQ_INNER_K = 64" in stack_src
+    assert "adaptive_delta_logit_for_plan" in stack_src
+
+    # Host zero-copy THWC view contract (no concurrent YUV thread contention during VAE decode)
+    assert n3.FAST_MP4_THREADS == 8
+    node = n3.TTMiniMaxH3DecodeAV()
+    # Non-contiguous 5D BTHWC tensor (exact shape/stride returned by ComfyUI VAE.decode movedim(1,-1))
+    base_bcthw = torch.linspace(0.0, 1.0, 3 * 5 * 16 * 16).reshape(1, 3, 5, 16, 16)
+    non_contig_5d = base_bcthw.movedim(1, -1)
+    assert not non_contig_5d.is_contiguous()
+    aud_btc = torch.zeros((1, 320, 2), dtype=torch.float32)
+
+    class _FakeVV:
+        def decode(self, samples):
+            return non_contig_5d
+
+    class _FakeAV:
+        audio_sample_rate = 32000
+        def decode(self, samples):
+            return aud_btc
+
+    _vid, imgs, _aud = node.decode({"samples": torch.zeros(1, 24, 2, 1, 1), "audio_samples": torch.zeros(1, 32, 10)}, _FakeVV(), _FakeAV())
+    assert imgs.shape == (5, 16, 16, 3)
+    assert imgs.data_ptr() == non_contig_5d.data_ptr(), "TTMiniMaxH3DecodeAV copied 1.52GB 5D tensor instead of zero-copy imgs[0]!"
+
+    # Also verify direct local MP4 read with CWE-22 + symlink rejection in h3_video_api.py
+    import h3_video_api as api
+    assert callable(getattr(api, "_safe_read_under", None))
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        good = root / (api.TEMP_PREFIX + "ok.mp4")
+        good.write_bytes(b"ftypmp42")
+        assert api._safe_read_under(root, "", good.name) == b"ftypmp42"
+        # Reject traversal, non-TEMP_PREFIX, and symlinks
+        evil = root / "other.mp4"
+        evil.write_bytes(b"nope")
+        assert api._safe_read_under(root, "", "other.mp4") is None
+        assert api._safe_read_under(root, "..", good.name) is None
+        sym = root / (api.TEMP_PREFIX + "sym.mp4")
+        sym.symlink_to(good)
+        assert api._safe_read_under(root, "", sym.name) is None
+
+
+
+
+def test_wave2g_sync_prefolded_mod_dev_zero_contention_and_quality_gate():
+    """Wave 2G red-first: revert OpenMP/YUV thread contention, keep pre-folded CPU mod_dev, sharded FinalLayer, tmpfs MP4."""
+    import ast
+    from pathlib import Path
+    import torch.nn.functional as F
+    import h3_video_api as api
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+    stack_src = (eng_dir / "h6_stack_fast.py").read_text(encoding="utf-8")
+    nodes_src = (Path(TOOLS_DIR) / "h3_3card_nodes.py").read_text(encoding="utf-8")
+
+    # 1. Revert gates: no TF32 oncard_mod_dev AND no _mod_prep_pool OpenMP contention during run_io
+    assert "H6_ONCARD_MOD_DEV" not in stack_src
+    assert "_adaln_dev_w_f32" not in stack_src
+    assert "_mod_prep_pool" not in stack_src
+    assert "def build_adaln_prefolded_cpu_weight(" in stack_src
+    # 2. Keep bit-exact tile-aligned 4x sharded FinalLayer
+    assert "ab_t <= self.S_half" in stack_src
+    assert "aa_t = (aa // TILE) * TILE" in stack_src
+    # 3. Revert gate: no concurrent yuv_sink during Concurrent AV decode (+5.8s CPU contention); keep tmpfs MP4
+    assert "_h3_yuv_sink" not in nodes_src
+    assert "_DECODE_AV_STREAM_CTX" not in nodes_src
+    assert "_h3_pre_yuv_frames" not in nodes_src
+    assert "FAST_MP4_TMPFS_DIR" in nodes_src
+    assert api.POLL_INTERVAL_S <= 0.05
+
+    # 4. Verify exact FP32/BF16 numerical parity of build_adaln_prefolded_cpu_weight vs stock F.linear
+    tree = ast.parse(stack_src)
+    ns: dict = {
+        "torch": torch,
+        "MODALITY_NUM": 3,
+        "MOD_CHUNKS": 6,
+        "MOD_SH_MSA": 0,
+        "MOD_SC_MSA": 1,
+        "MOD_GA_MSA": 2,
+        "MOD_SH_MLP": 3,
+        "MOD_SC_MLP": 4,
+        "MOD_GM_MLP": 5,
+        "HID": 5376,
+        "ADALN_IN_DIM": 8,
+    }
+    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "build_adaln_prefolded_cpu_weight")
+    exec("from __future__ import annotations\n" + ast.get_source_segment(stack_src, fn_node), ns)
+
+    torch.manual_seed(29)
+    nb, hid, n_t, n_rows = 3, 64, 3, 7
+    adaln = [(torch.randn(3 * 6 * hid, 8) * 0.2, torch.randn(3 * 6 * hid) * 0.2) for _ in range(nb)]
+    n1 = [torch.randn(hid) * 0.5 + 1.0 for _ in range(nb)]
+    n2 = [torch.randn(hid) * 0.5 + 1.0 for _ in range(nb)]
+    t_emb = torch.randn(n_t, 8)
+
+    w_fold = ns["build_adaln_prefolded_cpu_weight"](adaln, n1, n2, hid=hid)
+    assert w_fold.shape == (9, nb * 3 * 6 * hid) and w_fold.dtype == torch.float32
+    t_aug = torch.cat([t_emb, torch.ones(n_t, 1, dtype=torch.float32)], dim=1)
+    y = torch.mm(t_aug, w_fold).view(n_t, nb, 3, 6, hid).permute(1, 0, 2, 3, 4).reshape(nb, n_t * 3, 6, hid)[:, :n_rows]
+
+    for i in range(nb):
+        ad_w, ad_b = adaln[i]
+        chunks = F.linear(t_emb, ad_w, ad_b).reshape(n_t * 3, 6 * hid).chunk(6, dim=-1)
+        for slot in range(6):
+            ref = chunks[slot][:n_rows]
+            if slot == 1:
+                ref = (1.0 + ref) * n1[i].unsqueeze(0)
+            elif slot == 4:
+                ref = (1.0 + ref) * n2[i].unsqueeze(0)
+            diff = (y[i, :, slot] - ref).abs().max().item()
+            assert diff < 1e-5, f"blk {i} slot {slot} diverged: max_diff={diff}"
+
+
+def test_saudit_vae_shm_dtype_allowlist_bounds_and_server_resize_safety():
+    """/saudit VULN-1 & VULN-3 red-first repro: reject arbitrary torch getattr dtype, bad shape/nbytes, and verify server SHM ownership+resize."""
+    import ast
+    from pathlib import Path
+    import h3_3card_nodes as n3
+
+    # VULN-1a: _open_vae_shm_view must reject non-allowlisted dtype like 'load' or 'nn' BEFORE touching /dev/shm
+    shm_name = f"{n3.VAE_SHM_PREFIX}test_vuln1_{os.getpid()}.bin"
+    shm_path = Path(n3.VAE_SHM_DIR) / shm_name
+    try:
+        shm_path.write_bytes(b"\x00" * 64)
+        with pytest.raises(ValueError, match="dtype|Unsupported"):
+            n3._open_vae_shm_view({"name": shm_name, "shape": [2, 2], "dtype": "load", "nbytes": 8})
+        # VULN-1b: reject negative/zero shape dims and mismatched nbytes
+        with pytest.raises(ValueError, match="shape|nbytes|positive"):
+            n3._open_vae_shm_view({"name": shm_name, "shape": [0, 4], "dtype": "bfloat16", "nbytes": 0})
+        with pytest.raises(ValueError, match="nbytes|mismatch"):
+            n3._open_vae_shm_view({"name": shm_name, "shape": [2, 2], "dtype": "bfloat16", "nbytes": 64})
+    finally:
+        try:
+            shm_path.unlink()
+        except OSError:
+            pass
+
+    # VULN-1c + VULN-3: source invariants (lstat/S_ISREG/uid checks + del out_packed after _send in h6_server_fast.py)
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+    nodes_src = (Path(TOOLS_DIR) / "h3_3card_nodes.py").read_text(encoding="utf-8")
+    srv_src = (eng_dir / "h6_server_fast.py").read_text(encoding="utf-8")
+    assert "_VAE_SHM_DTYPES" in nodes_src
+    assert "os.lstat(path)" in nodes_src
+    assert "S_ISREG" in nodes_src
+    assert "S_ISREG" in srv_src
+    assert "del out_packed" in srv_src

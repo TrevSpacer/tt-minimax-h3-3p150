@@ -1,17 +1,21 @@
-# tt-minimax-h3-3p150 — MiniMax H3 20.11B Audio-Video DiT on 3× Tenstorrent Blackhole P150 (2× DiT/VAE + 1× Qwen3-VL)
+# tt-minimax-h3-3p150 — MiniMax H3 20.11B Audio-Video DiT on 2×–4× Tenstorrent Blackhole P150
 
-**Created by [TrevSpacer](https://github.com/TrevSpacer)** · Licensed under [TrevSpacer Source-Available License 1.0 (Apache-2.0 base, No Anthropic / Claude)](LICENSE) · Target Hardware: **2× Tenstorrent Blackhole P150 (`MeshShape(1, 2)`, QSFP-DD `TP=2`)** *(+ optional 3rd P150 for resident Qwen3-VL-32B)*
+**Created by [TrevSpacer](https://github.com/TrevSpacer)** · Licensed under [TrevSpacer Source-Available License 1.0 (Apache-2.0 base, No Anthropic / Claude)](LICENSE) · Target Hardware: **4× Blackhole P150 K4 Ring (`MeshShape(1, 4)`, `TP=4` Unified 11-Model Engine)** or **2× Blackhole P150 (`MeshShape(1, 2)`, `TP=2`)** *(+ optional 3rd P150 for resident Qwen3-VL-32B)*
 
-**Live Links:** [GitHub Tag `v3.1.0`](https://github.com/TrevSpacer/tt-minimax-h3-3p150/tree/v3.1.0) · [Hugging Face (`tt-model-catalog`)](https://huggingface.co/TrevSpacer/minimax-h3_p150x3) · [Sister 1× P150 FLUX 3 Port](https://github.com/TrevSpacer/tt-flux3-1p150)
+**Live Links:** [GitHub Tag `v3.2.0`](https://github.com/TrevSpacer/tt-minimax-h3-3p150/tree/v3.2.0) · [Hugging Face (`tt-model-catalog`)](https://huggingface.co/TrevSpacer/minimax-h3_p150x3) · [Sister 1× P150 FLUX 3 Port](https://github.com/TrevSpacer/tt-flux3-1p150)
 
-Run **MiniMax H3 (`fl2va`, `t2va`, and full multi-reference `ref2va` + 3D Blender playblasts)** with synchronized 24fps video and 32 kHz stereo audio natively on **2× Tenstorrent Blackhole P150 cards** — built directly on stock `ttnn==0.81.1` + unmodified `tt-metal v0.81.1` with **zero wheel rebuilds** and **zero edits to upstream `tt_dit`**:
+Run **MiniMax H3 (`fl2va`, `t2va`, and full multi-reference `ref2va` + 3D Blender playblasts)** with synchronized 24fps video and 32 kHz stereo audio natively on **Tenstorrent Blackhole P150 cards** — built directly on stock `ttnn==0.81.1` + unmodified `tt-metal v0.81.1` with **zero wheel rebuilds** and **zero edits to upstream `tt_dit`**:
 
-- **`89.0–91.7 s` (`1.48–1.53 min`)** for `1280×704 × 141 frames` (5.9 s @ 24fps + stereo audio) — **`4.95×` faster** than `pristine_bf16` gold (`440.9 s`), **`~63 s`** in unguided daily tier
-- **`166.1 s` (`2.77 min`)** for `1280×704 × 243 frames` pure-sparse (`10` st APG), or **`340.1 s`** (`1.51×` vs `515 s` BF16 gold, `ewarp 0.01012` vs `0.01090`) in default **Hybrid Dense-Early (`σ ≥ 0.80`) → Sparse-Late** `243f` cinema quality mode (`0.00799` warp with vetted FLUX 3 anchor)
-- **`133.2 s` cold / `119.9 s` cached** on full **`ref2va` Multi-Ref + 39f Blender clay playblast + ref audio** (`0%` clay leakage, `0` temporal spikes, `2.61×–2.90×` faster than `348.2 s` BF16 gold)
-- **`185–189 s` cold / `169.3 s` cached** at **max multi-ref load (`9` pictures + `3` videos + `3` audios, `S = 66,366`)**
-- **`416 TFLOPS` sustained end-to-end across 2× P150b** (**`54.0%`** precision-weighted MFU of 100% zero-overhead FPU peak @ `1140 MHz` `135 W` cap; **`74.5%`** FPU utilization on `FC1+SwiGLU`, **`72.2%`** on Dense SDPA) with **`18.4–19.0 GiB/card` FREE DRAM**
-- Includes **6 JIT-compiled Blackhole C++ `ttnn.generic_op` kernels**, **Card `TP=2` BF16 `TokenRefiner`**, **`DP=2` Video VAE Encoder & Decoder (`56.14 dB`)**, optional **Card 2 resident Qwen3-VL-32B HTTP server** (exact FP32 CPU ViT + all-50 LM Attention `BF16` `HiFi4`, `0.55 s` `fl2va`, `58.3 s` boot), drop-in **ComfyUI custom nodes + native templates**, and **`55/55` card-free unit tests**
+- **NEW in `v3.2.0` — Unified 4× Blackhole P150 K4 Ring Engine (`MeshShape(1, 4)`, `FABRIC_1D_RING`, `num_links=2`):**
+  - **`47.34–48.93 s` E2E (`0.79–0.82 min`)** for `1280×704 × 141 frames` (5.9 s @ 24fps + 32 kHz stereo audio, `sub90_cinema_v3` 15 DiT evals) — **`9.31×` faster** than `pristine_bf16` gold (`440.9 s`), **`1.91×` (`+91.1%`) faster** than 3-card (`90.48 s`), with **zero malformation** (`bible` `ewarp_mean=0.00744, SSIM=0.9806`; `anime` `ewarp_max=0.08722, 0 spikes, SSIM=0.9847`)
+  - **11 Models Co-Resident on ONE `MeshDevice(1, 4)` (`~11.0 GiB/card` / `44 GiB` total FREE DRAM, zero weight reloads):** MiniMax H3 `TP=4` 50-block DiT (`2.60 s/eval`) + `TP=4` `TokenRefiner` + `DP=4` Video VAE Dec (`4.62–4.72 s` concurrent with CPU Audio VAE!) & Enc + `TP=4` Qwen3-VL-32B LM + **100% On-Card `TP=4` Exact FP32 27L ViT (`PCC=0.999983`)** + optional **Co-Resident `TP=4` FLUX 3 2K `ultra` (`3.90 s`, `trace_hit=True`)** + **`TP=4` 9B Qwen3.5 PUP (`46.1 tok/s`, `21.69 ms/tok`)** + 27L PUP ViT
+  - **Floor 2 Blackhole Silicon & Pipeline Upgrades:** `dim=2` contiguous Ring `reduce_scatter_minimal_async` (`2.02 ms` vs `3.22 ms`, `0.0` diff), `high_bw_all_gather(dim=2, L=2)` (`2.01 ms`), 4× tile-aligned sharded `FinalLayer` (`13.03 ms` vs `40.64 ms`, `3.12×`, `0.0` diff), `H3_ACMRMS_MCAST` NOC multicast, pre-folded contiguous FP32 CPU AdaLN GEMM (`14.72 ms`), 1-wave `DP=4` VAE `b_card=7` (`VAE_BATCH_MAX_S=2112`, `pc_sdpa_q160`, on-device FP32 `z_embed`, 2-slot `/dev/shm` zero-copy mmap), `TTMiniMaxH3DecodeAV` concurrent Video+Audio decode, local tmpfs `+faststart` MP4 mux (`0.74 s` vs `3.0 s`), and `ref2va 141f` Blender `0` spikes (`ewarp_mean=0.00795`, `0%` clay bleed)
+- **2× / 3× Blackhole P150 Mode (`MeshShape(1, 2)`, `TP=2`, fully preserved):**
+  - **`89.0–91.7 s` (`1.48–1.53 min`)** for `1280×704 × 141 frames` (**`4.95×`** vs `440.9 s` BF16 gold; **`~63 s`** unguided daily tier)
+  - **`166.1 s` (`2.77 min`)** for `1280×704 × 243 frames` pure-sparse (`10` st APG), or **`340.1 s`** (`1.51×` vs `515 s` BF16 gold) in default **Hybrid Dense-Early (`σ ≥ 0.80`) → Sparse-Late** `243f` cinema mode
+  - **`133.2 s` cold / `119.9 s` cached** on full **`ref2va` Multi-Ref + 39f Blender clay playblast + ref audio** (`0%` clay leakage, `0` spikes), and **`185–189 s` cold / `169.3 s` cached** at max load (`9` pics + `3` vids + `3` audios, `S = 66,366`)
+  - **`416 TFLOPS` sustained** (`54.0%` precision-weighted MFU on 2× P150b @ `1140 MHz` `135 W` cap) with **`18.4–19.0 GiB/card` FREE DRAM**
+- Includes **JIT-compiled Blackhole C++ `ttnn.generic_op` kernels**, drop-in **ComfyUI custom nodes + native templates**, guarded loopback HTTP gateway (`h3_video_api.py`), and **`91/91` card-free unit & license tests**
 
 | `fl2va` Close-Up Face (`141f`, Gold `440.9 s` vs v3 `89.0 s`, 1:1 Crops) | `ref2va` 4-Ref + 39f Blender Clay (`141f`, Gold `348.2 s` vs v3 `133 s`, `0%` Clay) |
 |---|---|
@@ -42,7 +46,8 @@ All measurements taken on **2× Blackhole P150b (`110` active Tensix cores/card 
 | `pristine_bf16` Gold | `fl2va` `141f`, `res_2m` 16st `eta=0.25`, APG `σ≥0.82` `stride=1` | 29 | `~13.9 s` | `440.2–440.9 s` (`7.35 min`) | `1.00×` | Pure BF16 reference master |
 | `bfp8_fast` Dense `HiFi2` | `fl2va` `141f`, `res_2m` 16st `eta=0.25`, APG `σ≥0.82` `stride=1` | 29 | `9.88 s` | `354.6 s` (`5.91 min`) | `1.24×` | 100% dense `HiFi2` SDPA + L1 SRAM ops |
 | `bfp8_turbo` Guided | `fl2va` `141f`, `res_2m` 12st `eta=0.25`, APG `σ≥0.82` `stride=2` | 19 | `9.0–9.2 s` | `215.4 s` (`3.59 min`) | `2.05×` | 64-aligned `LoFi` SDPA blks `8..41` |
-| **`bfp8_sparse` v3 (Default)** | **`fl2va` `141f`, `res_2m` 10st `eta=0.25`, APG `cfg_v=1.6` `σ≥0.98` `stride=2`** | **15** | **`4.96–5.25 s`** | **`89.0–91.7 s` (`1.48–1.53 min`)** | **`4.80×–4.95×`** | Face `89.0 s` (`ewarp 0.00735`), Anime `90.2 s` (`0` phantom), Torches `91.7 s` (`0` spk) |
+| **`bfp8_sparse` v3.2 (4× P150 K4)** | **`fl2va` `141f`, `TP=4` Ring + `DP=4` VAE + Concurrent AV + tmpfs MP4** | **15** | **`2.60–2.71 s`** | **`47.34–48.93 s` (`0.79–0.82 min`)** | **`9.01×–9.31×`** | Face `47.34 s` (`ewarp 0.00744`), Anime `48.93 s` (`ewarp_max 0.08722`, `0` spk); `+91%` vs 3-card |
+| **`bfp8_sparse` v3 (2×/3× P150)** | **`fl2va` `141f`, `res_2m` 10st `eta=0.25`, APG `cfg_v=1.6` `σ≥0.98` `stride=2`** | **15** | **`4.96–5.25 s`** | **`89.0–91.7 s` (`1.48–1.53 min`)** | **`4.80×–4.95×`** | Face `89.0 s` (`ewarp 0.00735`), Anime `90.2 s` (`0` phantom), Torches `91.7 s` (`0` spk) |
 | **`bfp8_sparse` v3 `243f` (10.1 s)** | **`fl2va` `243f`, `res_2m` 10st `eta=0.25`, APG `σ≥0.98` `stride=2`** | **15** | **`9.25–9.48 s`** | **`166.1 s` (`2.77 min`)** | **`3.17×` (vs S2) / `~5.8×` (APG)** | `den 145.4 s`, `dec 20.7 s`, `shTail 0.958`, sharper than `526 s` BF16 gold at `f=242` |
 | **`ref2va` B1 Multi-Ref + Blender** | **`4` imgs + `39f` Blender clay + `1` audio (`141f`, `S=50,842`)** | **15** | **`7.20–7.53 s`** | **`133.2 s` cold / `119.9 s` cached** | **`2.61×–2.90×`** | vs `348.2 s` gold: `0` spk, `ewarp 0.00666` (`-27.7%`), `0%` clay leakage |
 | **`ref2va` B2 MAX-LOAD** | **`9` imgs + `3` vids (`39f+22f+22f`) + `3` audios (`141f`, `S=66,366`)** | **15** | **`10.45–10.94 s`** | **`185–189 s` cold / `169.3 s` cached** | — | 3-way parallel cond `21.0 s` cold / `8.0 s` prompt-edit / `0.94 s` cached; `0%` clay |
@@ -102,7 +107,26 @@ python tt_minimax_h3/h6_server_fast.py \
   --ready /tmp/tt_minimax_h3_h6.ready
 ```
 
-### 3. *(Optional)* Start the 3rd-Card Qwen3-VL-32B Encoder (Card 2)
+### 2b. Unified 4× Blackhole P150 K4 Ring Mode (`TP=4`, 11 Co-Resident Models)
+
+On a **4× Blackhole P150 K4 Ring** rig (`TT_VISIBLE_DEVICES=0,1,2,3`), pass `--tp 4 --num-links 2 --qwen3vl-ckpt ... --qwen3vl-vit-device card` (and optionally `--flux3-model-dir ... --flux3-pup-dir ... --flux3-port 8199 --flux3-warmup`) to run all MiniMax H3 models + optional co-resident FLUX 3 2K & 9B PUP on **one unified `MeshDevice(1, 4)`** with `~11.0 GiB/card` free DRAM:
+
+```bash
+export TT_METAL_HOME=/path/to/tt-metal   # v0.81.1 checkout
+export TT_VISIBLE_DEVICES=0,1,2,3
+export OMP_NUM_THREADS=8
+
+python tt_minimax_h3/h6_server_fast.py \
+  --ckpt /path/to/minimax_h3_fl2va_pruned_bf16.safetensors \
+  --vae-ckpt /path/to/minimax_h3_video_vae_fp16.safetensors \
+  --profile bfp8_sparse --oncard both --tp 4 --num-links 2 \
+  --qwen3vl-ckpt /path/to/qwen3vl_32b_minimax_h3_bf16.safetensors \
+  --qwen3vl-port 8198 --qwen3vl-vit-device card \
+  --sock /tmp/tt_minimax_h3_h6.sock \
+  --ready /tmp/tt_minimax_h3_h6.ready
+```
+
+### 3. *(Optional)* Start the 3rd-Card Qwen3-VL-32B Encoder (Card 2, 3-Card Mode)
 
 If you have a 3rd P150, run Qwen3-VL-32B resident on Card 2 (`58.3 s` boot, `~2.2 GiB` host RAM for exact FP32 CPU ViT + `2.90 GiB` free Card 2 DRAM with all-50 LM Attention `BF16` `HiFi4`, `0.55 s` `fl2va` cached; pass `--vit-device card --no-attn-bf16` for legacy 0-host-RAM on-card ViT):
 

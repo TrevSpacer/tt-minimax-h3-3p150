@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tt-minimax-h3-3p150"
-version = "3.1.0"
-description = "Sub-90s MiniMax H3 20.11B Audio-Video DiT runtime, 6 custom Blackhole C++ generic_op kernels, DP=2 VAE, optional 3rd-card Qwen3-VL-32B, and ComfyUI nodes for 2x Tenstorrent Blackhole P150."
+version = "3.2.0"
+description = "Sub-48s (4x P150 K4) / Sub-90s (2x-3x P150) MiniMax H3 20.11B Audio-Video DiT runtime, custom Blackhole C++ generic_op kernels, DP=2/4 VAE, on-card TP=4 Qwen3-VL-32B, co-resident TP=4 FLUX 3 + 9B PUP, and ComfyUI nodes for Tenstorrent Blackhole P150."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "TrevSpacer" }]

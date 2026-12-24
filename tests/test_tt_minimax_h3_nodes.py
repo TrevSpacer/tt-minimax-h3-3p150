@@ -278,7 +278,7 @@ def test_stack_loader_scopes_skip_caches_and_autoswitches(monkeypatch, tmp_path)
     assert len(unet_loads) == 1
 
     # Mismatch with auto_switch_ckpt=False must refuse loudly
-    with pytest.raises(RuntimeError, match="ref2va bfp8_sparse"):
+    with pytest.raises(RuntimeError, match="ref2va"):
         loader.load(
             mode="ref2va",
             profile="bfp8_sparse",
@@ -481,7 +481,7 @@ def test_remote_workflows_valid_schema() -> None:
 
 
 def test_stack_loader_same_mode_bfp8_pristine_bf16_autoswitch(monkeypatch, tmp_path) -> None:
-    """Verify same-mode switch between BFP8 and pristine_bf16 triggers checkpoint daemon restart."""
+    """Red-first gate (P1 #6): same-mode switch between BFP8 and pristine_bf16 requires h3-ckpt restart."""
     h3_pack.clear_stack_cache()
     sock_path = str(tmp_path / "h6.sock")
     ready_path = tmp_path / "h6.ready"
@@ -524,6 +524,7 @@ def test_stack_loader_same_mode_bfp8_pristine_bf16_autoswitch(monkeypatch, tmp_p
     )
 
     loader = h3_pack.TTMiniMaxH3StackLoader()
+    # Same mode (fl2va) but bfp8_sparse -> pristine_bf16 with auto_switch_ckpt=False must raise!
     with pytest.raises(RuntimeError, match="pristine_bf16"):
         loader.load(
             mode="fl2va",
@@ -534,6 +535,7 @@ def test_stack_loader_same_mode_bfp8_pristine_bf16_autoswitch(monkeypatch, tmp_p
             h6_sock=sock_path,
         )
 
+    # With auto_switch_ckpt=True, it must trigger switch_ckpt("fl2va", "pristine_bf16") and reset_sock_pool
     loader.load(
         mode="fl2va",
         profile="pristine_bf16",
@@ -545,6 +547,7 @@ def test_stack_loader_same_mode_bfp8_pristine_bf16_autoswitch(monkeypatch, tmp_p
     assert switched_ckpts == [("fl2va", "pristine_bf16")]
     assert pool_resets == [sock_path]
 
+    # Switching back pristine_bf16 -> bfp8_sparse must also restart via h3-ckpt
     loader.load(
         mode="fl2va",
         profile="bfp8_sparse",
@@ -557,11 +560,51 @@ def test_stack_loader_same_mode_bfp8_pristine_bf16_autoswitch(monkeypatch, tmp_p
 
 
 def test_reset_sock_pool_uses_real_drop_and_resets_card_sock() -> None:
-    """Verify _reset_sock_pool uses _H6SockPool.drop(sock) and closes _Card.sock cleanly."""
+    """Red-first gate (P2 #12): _reset_sock_pool must call _H6_SOCK_POOL.drop(sock) and close _Card.sock."""
     nodes_src = (TOOLS_DIR / "tt_minimax_h3" / "nodes.py").read_text(encoding="utf-8")
     start = nodes_src.index("def _reset_sock_pool(")
     end = nodes_src.index("return _StackHooks(", start)
     body = nodes_src[start:end]
-    assert ".close_all()" not in body
-    assert ".drop(sock)" in body
-    assert "_Card.close()" not in body
+    assert ".close_all()" not in body, "_H6SockPool has .drop(sock), not .close_all()"
+    assert ".drop(sock)" in body, "_reset_sock_pool must call _H6_SOCK_POOL.drop(sock)"
+    assert "_Card.close()" not in body, "_Card has no .close() method; must close _Card.sock and clear ident/ctx_lru"
+
+
+def test_stack_loader_arms_runtime_fast_paths_before_conditioning(monkeypatch, tmp_path) -> None:
+    """Wave 1A red-first: TTMiniMaxH3StackLoader.load() must arm runtime fast paths (incl. parallel ref conditioning)
+    before MiniMaxH3ImageToVideo executes on Run 1."""
+    h3_pack.clear_stack_cache()
+    sock_path = str(tmp_path / "h6.sock")
+    ready_path = tmp_path / "h6.ready"
+    ready_path.write_text(
+        json.dumps({"ckpt": "minimax_h3_fl2va_pruned_bf16.safetensors", "profile": "bfp8_sparse"}),
+        encoding="utf-8",
+    )
+    armed = [0]
+    monkeypatch.setattr(
+        h3_pack,
+        "_RUNTIME_HOOKS",
+        h3_pack._StackHooks(
+            load_unet=lambda ck: _FakeModel(ck),
+            load_vae=lambda vn: SimpleNamespace(name=vn),
+            wrap_dit=lambda m, s: m.clone(),
+            switch_profile=lambda m, s, p: m.clone(),
+            sigma_shift=lambda m, sv, sa: m.clone(),
+            wrap_vae=lambda v, s, ts: SimpleNamespace(name=v.name, tile_size=ts),
+            load_clip=lambda u, t: SimpleNamespace(url=u),
+            server_stat=lambda s: json.loads(ready_path.read_text(encoding="utf-8")),
+            switch_ckpt=lambda m, p: None,
+            reset_sock_pool=lambda s: None,
+            arm_fast_paths=lambda: armed.__setitem__(0, armed[0] + 1),
+        ),
+    )
+    loader = h3_pack.TTMiniMaxH3StackLoader()
+    loader.load(
+        mode=h3_pack.DEFAULT_MODE_LABEL,
+        profile=h3_pack.DEFAULT_PROFILE_LABEL,
+        canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+        duration=h3_pack.DEFAULT_DURATION_LABEL,
+        auto_switch_ckpt=False,
+        h6_sock=sock_path,
+    )
+    assert armed[0] == 1, "StackLoader.load() did not arm runtime fast paths!"

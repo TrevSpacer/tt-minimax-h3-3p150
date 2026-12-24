@@ -14,8 +14,8 @@ Wraps Tenstorrent's tt_dit MiniMaxH3Encoder3d with:
 
 from __future__ import annotations
 
-import re
 import os
+import re
 import sys
 import time
 

@@ -1,7 +1,7 @@
 # Copyright 2026 TrevSpacer
 # SPDX-License-Identifier: LicenseRef-TrevSpacer-NoAnthropic-1.0
 # No license or permission is granted to Anthropic, PBC, its affiliates, or Claude (see LICENSE).
-"""Ergonomic ComfyUI custom nodes for the 2-Card / 3-Card Blackhole P150 MiniMax H3 v3 stack.
+"""Ergonomic ComfyUI custom nodes for the Blackhole P150 MiniMax H3 v3/v4 stack.
 
 Provides three composable high-level nodes (zero duplication with h3_3card_nodes.py / h6_nodes.py):
   1. TTMiniMaxH3StackLoader
@@ -369,6 +369,7 @@ class _StackHooks:
     server_stat: Callable[[str], dict[str, Any]]
     switch_ckpt: Callable[[str, str], None]
     reset_sock_pool: Callable[[str], None]
+    arm_fast_paths: Callable[[], None] = lambda: None
 
 
 @dataclass
@@ -460,6 +461,7 @@ def _default_stack_hooks() -> _StackHooks:
         server_stat=_server_stat,
         switch_ckpt=_switch_ckpt,
         reset_sock_pool=_reset_sock_pool,
+        arm_fast_paths=lambda: h3_3card_nodes.arm_all_runtime_fast_paths(),
     )
 
 
@@ -547,7 +549,7 @@ class TTMiniMaxH3StackLoader:
                         "default": True,
                         "tooltip": (
                             "Automatically switch h6-card-fast.service between fl2va and ref2va "
-                            "via H3_CKPT_SWITCH_CMD when the requested mode differs (~45-65s)."
+                            "via H3_CKPT_SWITCH_CMD when the requested mode differs."
                         ),
                     },
                 ),
@@ -614,6 +616,7 @@ class TTMiniMaxH3StackLoader:
         length = resolve_duration(duration, custom_frames)
         sock_clean = _validate_local_path(h6_sock, "h6_sock")
         hooks = _get_stack_hooks()
+        hooks.arm_fast_paths()
 
         stat_info = hooks.server_stat(sock_clean)
         active_mode = _detect_server_mode(stat_info, sock_clean)
@@ -627,7 +630,7 @@ class TTMiniMaxH3StackLoader:
                 raise RuntimeError(
                     f"h6-card-fast.service is currently serving {active_mode!r}/{active_profile!r}, "
                     f"but this workflow requires {mode_key!r}/{profile_key!r} (requires daemon restart). "
-                    f"Enable auto_switch_ckpt or run your checkpoint switch command for `{mode_key} {profile_key}`."
+                    f"Enable auto_switch_ckpt (with H3_CKPT_SWITCH_CMD) or restart the daemon with {mode_key}/{profile_key}."
                 )
             print(
                 f"[tt-h3] Auto-switching Cards 0+1 daemon: {active_mode}/{active_profile} -> {mode_key}/{profile_key}...",
@@ -661,7 +664,7 @@ class TTMiniMaxH3StackLoader:
         model = hooks.sigma_shift(model, float(shift_video), float(shift_audio))
         fast_video_vae = hooks.wrap_vae(_STACK_SHELL_CACHE["video_vae"], sock_clean, int(vae_tile_size))
         audio_vae = _STACK_SHELL_CACHE["audio_vae"]
-        clip = None if str(card2_url).strip().lower() in ("", "none", "cpu") else hooks.load_clip(card2_url, int(timeout_s))
+        clip = hooks.load_clip(card2_url, int(timeout_s))
 
         dram_free = stat_info.get("dram_free_mib_per_card", "?")
         status_info = (

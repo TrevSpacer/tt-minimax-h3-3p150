@@ -50,9 +50,15 @@ SPARSE_BLK_TILES = 8
 SPARSE_BLK_TOKS = SPARSE_BLK_TILES * TILE_SIZE
 SPARSE_Q_BLK_TILES = 8
 SPARSE_Q_BLK_TOKS = SPARSE_Q_BLK_TILES * TILE_SIZE
+SPARSE_Q_BLK_TILES_TP4 = 8
+SPARSE_GROUP_MAX_TP4 = 1
+SPARSE_GROUP_MIN_SEQ = 24000
 SPARSE_MAX_CHUNKS = 1024
 SPARSE_GROUP_MAX = 1
 SPARSE_GROUP_TWO = 1
+ACMRMS_MCAST_MIN_ROWS = 2
+ACMRMS_MCAST_SEM_READY = 0
+ACMRMS_MCAST_SEM_DONE = 1
 SPARSE_MAX_ROUTE_SEGS = 24
 SPARSE_FALLBACK_PREF_BLKS = 20
 SPARSE_ROUTE_SEG_STRIDE = 4
@@ -78,6 +84,8 @@ SPARSE_TIER_MED_NK = 180
 SPARSE_TIER_MAX_NK = 320
 SPARSE_K_EARLY_FL2VA = 48
 SPARSE_K_MID_FL2VA = 36
+SPARSE_K_EARLY_FL2VA_TP4 = 44
+SPARSE_K_MID_FL2VA_TP4 = 32
 SPARSE_K_EARLY_MED = 56
 SPARSE_K_MID_MED = 48
 SPARSE_K_EARLY_MAX = 72
@@ -106,6 +114,7 @@ SPARSE_ADAPTIVE_K_MIN_FL2VA = 20
 SPARSE_ADAPTIVE_K_MIN_MED = 32
 SPARSE_ADAPTIVE_K_MIN_MAX = 44
 SPARSE_ADAPTIVE_DELTA_LOGIT = 2.0
+SPARSE_ADAPTIVE_DELTA_LOGIT_FL2VA = 2.0
 SPARSE_HDIM_SQRT = 128.0 ** 0.5
 SPARSE_CB_QK_IM = 24
 SPARSE_CB_OUT_A = 25
@@ -138,6 +147,53 @@ AR_CB_OUT_H = 17
 AR_BATCH = 4
 AR_IO_PAGES = 8
 
+QKV_NRS_HEAD_DIM = 128
+QKV_NRS_HD_T = 4
+QKV_NRS_HGRP_DEFAULT = 1
+QKV_NRS_HGRP_CANDIDATES = (QKV_NRS_HGRP_DEFAULT, 7, 8, 4, 2)
+
+QWEN_GQA_HD_T = 4
+QWEN_GQA_CB_Q = 0
+QWEN_GQA_CB_K = 1
+QWEN_GQA_CB_V = 2
+QWEN_GQA_CB_WQ = 3
+QWEN_GQA_CB_WK = 4
+QWEN_GQA_CB_COS = 5
+QWEN_GQA_CB_SIN = 6
+QWEN_GQA_CB_SC = 7
+QWEN_GQA_CB_EPS = 8
+QWEN_GQA_CB_SQ = 9
+QWEN_GQA_CB_RSTD = 10
+QWEN_GQA_CB_XN = 11
+QWEN_GQA_CB_XNORM = 12
+QWEN_GQA_CB_TMP = 13
+QWEN_GQA_CB_ROTS = 14
+QWEN_GQA_CB_OQ = 16
+QWEN_GQA_CB_OK = 17
+QWEN_GQA_CB_OV = 18
+
+GELU_TANH_CB_IN = 0
+GELU_TANH_CB_OUT = 16
+GELU_TANH_CHUNK = 4
+QKV_NRS_CB_Q = 0
+QKV_NRS_CB_K = 1
+QKV_NRS_CB_V = 2
+QKV_NRS_CB_WQ = 3
+QKV_NRS_CB_WK = 4
+QKV_NRS_CB_COS = 5
+QKV_NRS_CB_SIN = 6
+QKV_NRS_CB_TMAT = 7
+QKV_NRS_CB_SC = 8
+QKV_NRS_CB_EPS = 9
+QKV_NRS_CB_SQ = 10
+QKV_NRS_CB_RSTD = 11
+QKV_NRS_CB_XN = 12
+QKV_NRS_CB_XROT = 13
+QKV_NRS_CB_TMP = 14
+QKV_NRS_CB_OQ = 16
+QKV_NRS_CB_OK = 17
+QKV_NRS_CB_OV = 18
+
 V_SPLIT_CHUNK = 8
 V_CB_IN = 0
 V_CB_OUT = 16
@@ -149,6 +205,7 @@ ACM_CB_TMP = 3
 ACM_CB_OUT = 16
 ACM_STREAM_PAGES = 8
 ACM_BATCH = 4
+ACM_BATCH_CANDIDATES = (8, 7, 6, 4, 2, 1)
 
 FUSED_CB_G = 0
 FUSED_CB_W = 1
@@ -346,6 +403,7 @@ void kernel_main() {
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t p_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t g_addr = get_common_arg_val<uint32_t>(2);
+    const uint32_t g_off = get_common_arg_val<uint32_t>(3);
     const uint32_t tb_x = get_tile_size(cb_x);
     const uint32_t tb_p = get_tile_size(cb_p);
     const uint32_t tb_g = get_tile_size(cb_g);
@@ -361,7 +419,7 @@ void kernel_main() {
 
         cb_reserve_back(cb_g, W_t);
         uint32_t lg = get_write_ptr(cb_g);
-        uint32_t g_base = seg * W_t;
+        uint32_t g_base = (g_off + seg) * W_t;
         for (uint32_t c = 0; c < W_t; ++c) {
             noc_async_read_tile(g_base + c, g_acc, lg);
             lg += tb_g;
@@ -404,17 +462,17 @@ void kernel_main() {
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_p = get_compile_time_arg_val(1);
     constexpr uint32_t cb_g = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_tmp = get_compile_time_arg_val(3);
-    constexpr uint32_t cb_out = get_compile_time_arg_val(4);
-    constexpr uint32_t W_t = get_compile_time_arg_val(5);
-    constexpr uint32_t BATCH = get_compile_time_arg_val(6);
+    constexpr uint32_t cb_out = get_compile_time_arg_val(3);
+    constexpr uint32_t W_t = get_compile_time_arg_val(4);
+    constexpr uint32_t BATCH = get_compile_time_arg_val(5);
 
     const uint32_t r_start = get_arg_val<uint32_t>(0);
     const uint32_t r_end = get_arg_val<uint32_t>(1);
     const uint32_t n_runs = get_arg_val<uint32_t>(2);
     if (r_start >= r_end || n_runs == 0) return;
 
-    compute_kernel_hw_startup(cb_p, cb_g, cb_tmp);
+    compute_kernel_hw_startup(cb_p, cb_g, cb_out);
+    pack_reconfig_data_format(cb_out);
 
     uint32_t r_cur = r_start;
     for (uint32_t run = 0; run < n_runs; ++run) {
@@ -424,32 +482,19 @@ void kernel_main() {
         for (uint32_t r = r_cur; r < run_end; ++r) {
             for (uint32_t c = 0; c < W_t; c += BATCH) {
                 cb_wait_front(cb_p, BATCH);
-                cb_reserve_back(cb_tmp, BATCH);
-                reconfig_data_format(cb_p, cb_g);
-                pack_reconfig_data_format(cb_tmp);
-                mul_init(cb_p, cb_g);
+                cb_wait_front(cb_x, BATCH);
+                cb_reserve_back(cb_out, BATCH);
+
                 tile_regs_acquire();
+                reconfig_data_format(cb_p, cb_g);
+                mul_init(cb_p, cb_g);
                 for (uint32_t i = 0; i < BATCH; ++i) {
                     mul_tiles(cb_p, cb_g, i, c + i, i);
                 }
-                tile_regs_commit();
-                tile_regs_wait();
+                reconfig_data_format_srca(cb_x);
+                add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_x);
                 for (uint32_t i = 0; i < BATCH; ++i) {
-                    pack_tile(i, cb_tmp);
-                }
-                tile_regs_release();
-                cb_pop_front(cb_p, BATCH);
-                cb_push_back(cb_tmp, BATCH);
-
-                cb_wait_front(cb_x, BATCH);
-                cb_wait_front(cb_tmp, BATCH);
-                cb_reserve_back(cb_out, BATCH);
-                reconfig_data_format(cb_x, cb_tmp);
-                pack_reconfig_data_format(cb_out);
-                add_init(cb_x, cb_tmp);
-                tile_regs_acquire();
-                for (uint32_t i = 0; i < BATCH; ++i) {
-                    add_tiles(cb_x, cb_tmp, i, i, i);
+                    add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_x, i, i);
                 }
                 tile_regs_commit();
                 tile_regs_wait();
@@ -457,8 +502,9 @@ void kernel_main() {
                     pack_tile(i, cb_out);
                 }
                 tile_regs_release();
+
+                cb_pop_front(cb_p, BATCH);
                 cb_pop_front(cb_x, BATCH);
-                cb_pop_front(cb_tmp, BATCH);
                 cb_push_back(cb_out, BATCH);
             }
         }
@@ -495,10 +541,11 @@ void kernel_main() {
                 noc_async_write_tile(row_base + c + i, out_acc, lout);
                 lout += tile_bytes;
             }
-            noc_async_write_barrier();
+            noc_async_writes_flushed();
             cb_pop_front(cb_out, BATCH);
         }
     }
+    noc_async_write_barrier();
 }
 """
 
@@ -536,6 +583,9 @@ void kernel_main() {
     const uint32_t b_addr = get_common_arg_val<uint32_t>(4);
     const uint32_t sc_addr = get_common_arg_val<uint32_t>(5);
     const uint32_t eps_addr = get_common_arg_val<uint32_t>(6);
+    const uint32_t g_off = get_common_arg_val<uint32_t>(7);
+    const uint32_t w_off = get_common_arg_val<uint32_t>(8);
+    const uint32_t b_off = get_common_arg_val<uint32_t>(9);
 
     const uint32_t tb_x = get_tile_size(cb_x);
     const uint32_t tb_p = get_tile_size(cb_p);
@@ -563,7 +613,9 @@ void kernel_main() {
     for (uint32_t run = 0; run < n_runs; ++run) {
         const uint32_t seg = get_arg_val<uint32_t>(3 + 2 * run);
         const uint32_t run_end = get_arg_val<uint32_t>(4 + 2 * run);
-        const uint32_t seg_base = seg * W_t;
+        const uint32_t g_base = (g_off + seg) * W_t;
+        const uint32_t w_base = (w_off + seg) * W_t;
+        const uint32_t b_base = (b_off + seg) * W_t;
 
         // Pin dg[seg] and dw[seg] in L1 SRAM for the entire run!
         cb_reserve_back(cb_g, W_t);
@@ -571,8 +623,8 @@ void kernel_main() {
         uint32_t lg = get_write_ptr(cb_g);
         uint32_t lw = get_write_ptr(cb_w);
         for (uint32_t c = 0; c < W_t; ++c) {
-            noc_async_read_tile(seg_base + c, g_acc, lg);
-            noc_async_read_tile(seg_base + c, w_acc, lw);
+            noc_async_read_tile(g_base + c, g_acc, lg);
+            noc_async_read_tile(w_base + c, w_acc, lw);
             lg += tb_g;
             lw += tb_g;
         }
@@ -604,7 +656,7 @@ void kernel_main() {
                 cb_reserve_back(cb_b, BATCH);
                 uint32_t lb = get_write_ptr(cb_b);
                 for (uint32_t i = 0; i < BATCH; ++i) {
-                    noc_async_read_tile(seg_base + c + i, b_acc, lb);
+                    noc_async_read_tile(b_base + c + i, b_acc, lb);
                     lb += tb_g;
                 }
                 noc_async_read_barrier();
@@ -905,8 +957,8 @@ _FUSED_ACMRMS_PIN_READER_CPP = _FUSED_ACMRMS_READER_CPP.replace(
         uint32_t lg = get_write_ptr(cb_g);
         uint32_t lw = get_write_ptr(cb_w);
         for (uint32_t c = 0; c < W_t; ++c) {
-            noc_async_read_tile(seg_base + c, g_acc, lg);
-            noc_async_read_tile(seg_base + c, w_acc, lw);
+            noc_async_read_tile(g_base + c, g_acc, lg);
+            noc_async_read_tile(w_base + c, w_acc, lw);
             lg += tb_g;
             lw += tb_g;
         }
@@ -921,10 +973,10 @@ _FUSED_ACMRMS_PIN_READER_CPP = _FUSED_ACMRMS_READER_CPP.replace(
         uint32_t lw = get_write_ptr(cb_w);
         uint32_t lb = get_write_ptr(cb_b);
         for (uint32_t c = 0; c < W_t; ++c) {
-            noc_async_read_tile(seg_base + c, g_acc, lg);
-            noc_async_read_tile(seg_base + c, w_acc, lw);
+            noc_async_read_tile(g_base + c, g_acc, lg);
+            noc_async_read_tile(w_base + c, w_acc, lw);
             if (c < PIN_T) {
-                noc_async_read_tile(seg_base + c, b_acc, lb);
+                noc_async_read_tile(b_base + c, b_acc, lb);
                 lb += tb_g;
             }
             lg += tb_g;
@@ -940,7 +992,7 @@ _FUSED_ACMRMS_PIN_READER_CPP = _FUSED_ACMRMS_READER_CPP.replace(
                 cb_reserve_back(cb_b, BATCH);
                 uint32_t lb = get_write_ptr(cb_b);
                 for (uint32_t i = 0; i < BATCH; ++i) {
-                    noc_async_read_tile(seg_base + c + i, b_acc, lb);
+                    noc_async_read_tile(b_base + c + i, b_acc, lb);
                     lb += tb_g;
                 }
                 noc_async_read_barrier();
@@ -951,7 +1003,7 @@ _FUSED_ACMRMS_PIN_READER_CPP = _FUSED_ACMRMS_READER_CPP.replace(
                 cb_reserve_back(cb_x, BATCH);
                 uint32_t lb = get_write_ptr(cb_x);
                 for (uint32_t i = 0; i < BATCH; ++i) {
-                    noc_async_read_tile(seg_base + c + i, b_acc, lb);
+                    noc_async_read_tile(b_base + c + i, b_acc, lb);
                     lb += tb_g;
                 }
                 noc_async_read_barrier();
@@ -1005,6 +1057,88 @@ _FUSED_ACMRMS_PIN_COMPUTE_CPP = _FUSED_ACMRMS_COMPUTE_CPP.replace(
 ).replace(
     "cb_pop_front(cb_w, W_t);",
     "cb_pop_front(cb_w, W_t);\n        cb_pop_front(cb_b, PIN_T);",
+)
+
+
+_FUSED_ACMRMS_PIN_MCAST_READER_CPP = _FUSED_ACMRMS_PIN_READER_CPP.replace(
+    """    const uint32_t b_off = get_common_arg_val<uint32_t>(9);""",
+    """    const uint32_t b_off = get_common_arg_val<uint32_t>(9);
+    const uint32_t mc_x0 = get_common_arg_val<uint32_t>(10);
+    const uint32_t mc_y0 = get_common_arg_val<uint32_t>(11);
+    const uint32_t mc_x1 = get_common_arg_val<uint32_t>(12);
+    const uint32_t mc_y1 = get_common_arg_val<uint32_t>(13);
+    const uint32_t mc_num_rx = get_common_arg_val<uint32_t>(14);
+    const uint32_t mc_role = get_arg_val<uint32_t>(3 + 2 * n_runs);
+    const uint32_t sem_ready_addr = get_semaphore(0);
+    const uint32_t sem_done_addr = get_semaphore(1);
+    volatile tt_l1_ptr uint32_t* sem_ready_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_ready_addr);
+    volatile tt_l1_ptr uint32_t* sem_done_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_done_addr);""",
+).replace(
+    """        // Pin dg[seg], dw[seg], and db[seg][0..PIN_T) in L1 SRAM (1,493 KiB < 1,507 KiB, -71.4% db DRAM reads!)
+        cb_reserve_back(cb_g, W_t);
+        cb_reserve_back(cb_w, W_t);
+        cb_reserve_back(cb_b, PIN_T);
+        uint32_t lg = get_write_ptr(cb_g);
+        uint32_t lw = get_write_ptr(cb_w);
+        uint32_t lb = get_write_ptr(cb_b);
+        for (uint32_t c = 0; c < W_t; ++c) {
+            noc_async_read_tile(g_base + c, g_acc, lg);
+            noc_async_read_tile(w_base + c, w_acc, lw);
+            if (c < PIN_T) {
+                noc_async_read_tile(b_base + c, b_acc, lb);
+                lb += tb_g;
+            }
+            lg += tb_g;
+            lw += tb_g;
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_g, W_t);
+        cb_push_back(cb_w, W_t);
+        cb_push_back(cb_b, PIN_T);""",
+    """        // Pin dg[seg], dw[seg], and db[seg][0..PIN_T) via 1-to-N Blackhole NOC multicast (cuts ~100 MB DRAM reads/call!)
+        cb_reserve_back(cb_g, W_t);
+        cb_reserve_back(cb_w, W_t);
+        cb_reserve_back(cb_b, PIN_T);
+        const uint32_t lg0 = get_write_ptr(cb_g);
+        const uint32_t lw0 = get_write_ptr(cb_w);
+        const uint32_t lb0 = get_write_ptr(cb_b);
+        if (mc_role == 2 && run == 0) {
+            noc_semaphore_inc(get_noc_addr(mc_x0, mc_y0, sem_ready_addr), 1);
+            noc_semaphore_wait(sem_done_ptr, 1);
+            noc_semaphore_set(sem_done_ptr, 0);
+        } else {
+            uint32_t lg = lg0, lw = lw0, lb = lb0;
+            for (uint32_t c = 0; c < W_t; ++c) {
+                noc_async_read_tile(g_base + c, g_acc, lg);
+                noc_async_read_tile(w_base + c, w_acc, lw);
+                if (c < PIN_T) {
+                    noc_async_read_tile(b_base + c, b_acc, lb);
+                    lb += tb_g;
+                }
+                lg += tb_g;
+                lw += tb_g;
+            }
+            noc_async_read_barrier();
+            if (mc_role == 1 && run == 0 && mc_num_rx > 0) {
+                noc_semaphore_wait(sem_ready_ptr, mc_num_rx);
+                noc_semaphore_set(sem_ready_ptr, 1);
+                auto mcast_addr = [&](uint32_t l1_addr) -> uint64_t {
+                    return (noc_index == 0)
+                        ? get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, l1_addr)
+                        : get_noc_multicast_addr(mc_x1, mc_y1, mc_x0, mc_y0, l1_addr);
+                };
+                noc_async_write_multicast(lg0, mcast_addr(lg0), W_t * tb_g, mc_num_rx, false);
+                noc_async_write_multicast(lw0, mcast_addr(lw0), W_t * tb_g, mc_num_rx, false);
+                noc_async_write_multicast(lb0, mcast_addr(lb0), PIN_T * tb_g, mc_num_rx, false);
+                noc_async_write_barrier();
+                noc_semaphore_set_multicast(sem_ready_addr, mcast_addr(sem_done_addr), mc_num_rx, false);
+                noc_async_write_barrier();
+                noc_semaphore_set(sem_ready_ptr, 0);
+            }
+        }
+        cb_push_back(cb_g, W_t);
+        cb_push_back(cb_w, W_t);
+        cb_push_back(cb_b, PIN_T);""",
 )
 
 _KV_GATHER_READER_CPP = r"""
@@ -1775,6 +1909,13 @@ static FORCE_INLINE int16_t bf16_to_ord(uint16_t u) {
     return (u & 0x8000u) ? static_cast<int16_t>(~(u & 0x7FFFu)) : static_cast<int16_t>(u);
 }
 
+static FORCE_INLINE float bf16_to_f32(uint16_t u) {
+    uint32_t bits = static_cast<uint32_t>(u) << 16;
+    float f;
+    __builtin_memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
 static FORCE_INLINE float ord_to_f32(int16_t o) {
     uint16_t u = (o < 0) ? static_cast<uint16_t>((~o) | 0x8000u) : static_cast<uint16_t>(o);
     uint32_t bits = static_cast<uint32_t>(u) << 16;
@@ -1854,7 +1995,8 @@ void kernel_main() {
     constexpr uint32_t cb_in = get_compile_time_arg_val(8);
     constexpr uint32_t cb_out = get_compile_time_arg_val(9);
     constexpr uint32_t ADAPTIVE_K = get_compile_time_arg_val(10);
-    constexpr auto sc_args = TensorAccessorArgs<11>();
+    constexpr uint32_t k_group = get_compile_time_arg_val(11);
+    constexpr auto sc_args = TensorAccessorArgs<12>();
     constexpr auto out_args = TensorAccessorArgs<sc_args.next_compile_time_args_offset()>();
 
     const uint32_t r_start = get_arg_val<uint32_t>(0);
@@ -1923,10 +2065,22 @@ void kernel_main() {
 
         if constexpr (q_per_group == 2) {
             if (q1 != q0) {
+                // Relative-peak normalization: Softmax is shift-invariant per query row, so compare
+                // each chunk's logit deficit below its own query's peak; high-peak q1 can never starve q0!
+                int16_t m0_ord = -32768;
+                int16_t m1_ord = -32768;
                 for (uint32_t k = 0; k < max_k; ++k) {
                     const int16_t v0 = bf16_to_ord(s0_ptr[k]);
                     const int16_t v1 = bf16_to_ord(s1_ptr[k]);
-                    s_ord[k] = (v1 > v0) ? v1 : v0;
+                    if (v0 > m0_ord) m0_ord = v0;
+                    if (v1 > m1_ord) m1_ord = v1;
+                }
+                const float max0 = ord_to_f32(m0_ord);
+                const float max1 = ord_to_f32(m1_ord);
+                for (uint32_t k = 0; k < max_k; ++k) {
+                    const float r0 = bf16_to_f32(s0_ptr[k]) - max0;
+                    const float r1 = bf16_to_f32(s1_ptr[k]) - max1;
+                    s_ord[k] = f32_to_ord((r1 > r0) ? r1 : r0);
                     forced[k] = 0;
                 }
             } else {
@@ -2078,7 +2232,9 @@ void kernel_main() {
                 if (n_f + n_above >= min_target) {
                     for (uint32_t j = 0; j < filled; ++j) {
                         if (top_val[j] >= thresh_ord) {
-                            o_ptr[n_f++] = static_cast<uint32_t>(top_idx[j]);
+                            const uint32_t idx = static_cast<uint32_t>(top_idx[j]);
+                            forced[idx] = 1;
+                            o_ptr[n_f++] = idx;
                         }
                     }
                 } else {
@@ -2096,7 +2252,26 @@ void kernel_main() {
                         sift_down_sz(0, top_val[cur_sz], top_idx[cur_sz], cur_sz);
                     }
                     for (uint32_t j = 0; j < want_extra; ++j) {
-                        o_ptr[n_f++] = static_cast<uint32_t>(top_idx[j]);
+                        const uint32_t idx = static_cast<uint32_t>(top_idx[j]);
+                        forced[idx] = 1;
+                        o_ptr[n_f++] = idx;
+                    }
+                }
+                if constexpr (k_group > 1) {
+                    while (((n_f + 1) % k_group) != 0 && n_f < budget) {
+                        int16_t best_v = -32768;
+                        uint32_t best_k = 0;
+                        bool found = false;
+                        for (uint32_t k = 0; k < max_k; ++k) {
+                            if (!forced[k] && (!found || s_ord[k] > best_v)) {
+                                best_v = s_ord[k];
+                                best_k = k;
+                                found = true;
+                            }
+                        }
+                        if (!found) break;
+                        forced[best_k] = 1;
+                        o_ptr[n_f++] = best_k;
                     }
                 }
             } else {
@@ -2412,6 +2587,967 @@ void kernel_main() {
 }
 """
 
+
+_QKV_NRS_READER_CPP = r"""
+#include <stdint.h>
+#include "api/dataflow/dataflow_api.h"
+
+void kernel_main() {
+    constexpr uint32_t cb_q = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_k = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_v = get_compile_time_arg_val(2);
+    constexpr uint32_t cb_wq = get_compile_time_arg_val(3);
+    constexpr uint32_t cb_wk = get_compile_time_arg_val(4);
+    constexpr uint32_t cb_cos = get_compile_time_arg_val(5);
+    constexpr uint32_t cb_sin = get_compile_time_arg_val(6);
+    constexpr uint32_t cb_tmat = get_compile_time_arg_val(7);
+    constexpr uint32_t cb_sc = get_compile_time_arg_val(8);
+    constexpr uint32_t cb_eps = get_compile_time_arg_val(9);
+    constexpr uint32_t NH = get_compile_time_arg_val(10);
+    constexpr uint32_t HD_T = get_compile_time_arg_val(11);
+    constexpr uint32_t HGRP = get_compile_time_arg_val(12);
+    constexpr uint32_t W_T = NH * HD_T;
+    constexpr uint32_t TGRP = HGRP * HD_T;
+    constexpr auto q_args = TensorAccessorArgs<13>();
+    constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
+    constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
+    constexpr auto wq_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
+    constexpr auto wk_args = TensorAccessorArgs<wq_args.next_compile_time_args_offset()>();
+    constexpr auto cos_args = TensorAccessorArgs<wk_args.next_compile_time_args_offset()>();
+    constexpr auto sin_args = TensorAccessorArgs<cos_args.next_compile_time_args_offset()>();
+    constexpr auto tmat_args = TensorAccessorArgs<sin_args.next_compile_time_args_offset()>();
+    constexpr auto sc_args = TensorAccessorArgs<tmat_args.next_compile_time_args_offset()>();
+    constexpr auto eps_args = TensorAccessorArgs<sc_args.next_compile_time_args_offset()>();
+
+    const uint32_t r_start = get_arg_val<uint32_t>(0);
+    const uint32_t n_rows = get_arg_val<uint32_t>(1);
+    if (n_rows == 0) return;
+    const uint32_t r_end = r_start + n_rows;
+
+    const uint32_t tb_in = get_tile_size(cb_q);
+    const uint32_t tb_w = get_tile_size(cb_wq);
+    const uint32_t tb_fp32 = get_tile_size(cb_cos);
+
+    const auto q_acc = TensorAccessor(q_args, get_common_arg_val<uint32_t>(0), tb_in);
+    const auto k_acc = TensorAccessor(k_args, get_common_arg_val<uint32_t>(1), tb_in);
+    const auto v_acc = TensorAccessor(v_args, get_common_arg_val<uint32_t>(2), tb_in);
+    const auto wq_acc = TensorAccessor(wq_args, get_common_arg_val<uint32_t>(3), tb_w);
+    const auto wk_acc = TensorAccessor(wk_args, get_common_arg_val<uint32_t>(4), tb_w);
+    const auto cos_acc = TensorAccessor(cos_args, get_common_arg_val<uint32_t>(5), tb_fp32);
+    const auto sin_acc = TensorAccessor(sin_args, get_common_arg_val<uint32_t>(6), tb_fp32);
+    const auto tmat_acc = TensorAccessor(tmat_args, get_common_arg_val<uint32_t>(7), tb_w);
+    const auto sc_acc = TensorAccessor(sc_args, get_common_arg_val<uint32_t>(8), tb_fp32);
+    const auto eps_acc = TensorAccessor(eps_args, get_common_arg_val<uint32_t>(9), tb_fp32);
+
+    cb_reserve_back(cb_wq, HD_T);
+    cb_reserve_back(cb_wk, HD_T);
+    cb_reserve_back(cb_tmat, 1);
+    cb_reserve_back(cb_sc, 1);
+    cb_reserve_back(cb_eps, 1);
+    uint32_t lwq = get_write_ptr(cb_wq), lwk = get_write_ptr(cb_wk);
+    for (uint32_t c = 0; c < HD_T; ++c) {
+        noc_async_read_tile(c, wq_acc, lwq);
+        noc_async_read_tile(c, wk_acc, lwk);
+        lwq += tb_w;
+        lwk += tb_w;
+    }
+    noc_async_read_tile(0, tmat_acc, get_write_ptr(cb_tmat));
+    noc_async_read_tile(0, sc_acc, get_write_ptr(cb_sc));
+    noc_async_read_tile(0, eps_acc, get_write_ptr(cb_eps));
+    noc_async_read_barrier();
+    cb_push_back(cb_wq, HD_T);
+    cb_push_back(cb_wk, HD_T);
+    cb_push_back(cb_tmat, 1);
+    cb_push_back(cb_sc, 1);
+    cb_push_back(cb_eps, 1);
+
+    for (uint32_t r = r_start; r < r_end; ++r) {
+        const uint32_t row_base = r * W_T;
+        const uint32_t cs_base = r * HD_T;
+
+        cb_reserve_back(cb_cos, HD_T);
+        cb_reserve_back(cb_sin, HD_T);
+        uint32_t lcos = get_write_ptr(cb_cos), lsin = get_write_ptr(cb_sin);
+        for (uint32_t c = 0; c < HD_T; ++c) {
+            noc_async_read_tile(cs_base + c, cos_acc, lcos);
+            noc_async_read_tile(cs_base + c, sin_acc, lsin);
+            lcos += tb_fp32;
+            lsin += tb_fp32;
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_cos, HD_T);
+        cb_push_back(cb_sin, HD_T);
+
+        for (uint32_t hg = 0; hg < NH; hg += HGRP) {
+            const uint32_t gb = row_base + hg * HD_T;
+            cb_reserve_back(cb_q, TGRP);
+            uint32_t lq = get_write_ptr(cb_q);
+            for (uint32_t i = 0; i < TGRP; ++i) {
+                noc_async_read_tile(gb + i, q_acc, lq);
+                lq += tb_in;
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_q, TGRP);
+
+            cb_reserve_back(cb_k, TGRP);
+            uint32_t lk = get_write_ptr(cb_k);
+            for (uint32_t i = 0; i < TGRP; ++i) {
+                noc_async_read_tile(gb + i, k_acc, lk);
+                lk += tb_in;
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_k, TGRP);
+
+            cb_reserve_back(cb_v, TGRP);
+            uint32_t lv = get_write_ptr(cb_v);
+            for (uint32_t i = 0; i < TGRP; ++i) {
+                noc_async_read_tile(gb + i, v_acc, lv);
+                lv += tb_in;
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_v, TGRP);
+        }
+    }
+}
+"""
+
+_QKV_NRS_COMPUTE_CPP = r"""
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/reduce.h"
+#include "api/compute/bcast.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/matmul.h"
+#include "api/compute/tile_move_copy.h"
+
+template <uint32_t HGRP, uint32_t HD_T>
+FORCE_INLINE void process_head_group(
+    uint32_t cb_in, uint32_t cb_w, uint32_t cb_cos, uint32_t cb_sin,
+    uint32_t cb_tmat, uint32_t cb_sc, uint32_t cb_eps,
+    uint32_t cb_sq, uint32_t cb_rstd, uint32_t cb_xn, uint32_t cb_xrot, uint32_t cb_tmp, uint32_t cb_out) {
+    constexpr uint32_t TGRP = HGRP * HD_T;
+    cb_wait_front(cb_in, TGRP);
+
+    // 1. x^2 -> cb_tmp[0..TGRP-1]
+    reconfig_data_format(cb_in, cb_in);
+    pack_reconfig_data_format(cb_tmp);
+    mul_init(cb_in, cb_in);
+    cb_reserve_back(cb_tmp, TGRP);
+    for (uint32_t t = 0; t < TGRP; t += 4) {
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < 4; ++i) mul_tiles(cb_in, cb_in, t + i, t + i, i);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < 4; ++i) pack_tile(i, cb_tmp);
+        tile_regs_release();
+    }
+    cb_push_back(cb_tmp, TGRP);
+    cb_wait_front(cb_tmp, TGRP);
+
+    // 2. Reduce HD_T tiles per head -> cb_sq[0..HGRP-1]
+    reconfig_data_format(cb_sc, cb_tmp);
+    pack_reconfig_data_format(cb_sq);
+    reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_tmp, cb_sc, cb_sq);
+    cb_reserve_back(cb_sq, HGRP);
+    for (uint32_t h = 0; h < HGRP; ++h) {
+        uint32_t hb = h * HD_T;
+        tile_regs_acquire();
+        for (uint32_t c = 0; c < HD_T; ++c)
+            reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_tmp, cb_sc, hb + c, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_sq);
+        tile_regs_release();
+    }
+    reduce_uninit();
+    cb_pop_front(cb_tmp, TGRP);
+    cb_push_back(cb_sq, HGRP);
+    cb_wait_front(cb_sq, HGRP);
+
+    // 3. +eps + rsqrt -> cb_rstd[0..HGRP-1]
+    reconfig_data_format(cb_sq, cb_eps);
+    pack_reconfig_data_format(cb_rstd);
+    add_init(cb_sq, cb_eps);
+    cb_reserve_back(cb_rstd, HGRP);
+    for (uint32_t h = 0; h < HGRP; h += 4) {
+        uint32_t n = (HGRP - h < 4) ? (HGRP - h) : 4;
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < n; ++i) add_tiles(cb_sq, cb_eps, h + i, 0, i);
+        rsqrt_tile_init();
+        for (uint32_t i = 0; i < n; ++i) rsqrt_tile(i);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < n; ++i) pack_tile(i, cb_rstd);
+        tile_regs_release();
+    }
+    cb_pop_front(cb_sq, HGRP);
+    cb_push_back(cb_rstd, HGRP);
+    cb_wait_front(cb_rstd, HGRP);
+
+    // 4. x * rstd (col-bcast) -> cb_xn[0..TGRP-1]
+    reconfig_data_format(cb_in, cb_rstd);
+    pack_reconfig_data_format(cb_xn);
+    mul_bcast_cols_init(cb_in, cb_rstd);
+    cb_reserve_back(cb_xn, TGRP);
+    for (uint32_t h = 0; h < HGRP; ++h) {
+        uint32_t hb = h * HD_T;
+        tile_regs_acquire();
+        for (uint32_t c = 0; c < HD_T; ++c) mul_tiles_bcast_cols(cb_in, cb_rstd, hb + c, h, c);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t c = 0; c < HD_T; ++c) pack_tile(c, cb_xn);
+        tile_regs_release();
+    }
+    cb_pop_front(cb_in, TGRP);
+    cb_pop_front(cb_rstd, HGRP);
+    cb_push_back(cb_xn, TGRP);
+    cb_wait_front(cb_xn, TGRP);
+
+    // 5. x_rms * w (32-row replicated weight) -> cb_xrot[0..TGRP-1]
+    reconfig_data_format(cb_xn, cb_w);
+    pack_reconfig_data_format(cb_xrot);
+    mul_init(cb_xn, cb_w);
+    cb_reserve_back(cb_xrot, TGRP);
+    for (uint32_t h = 0; h < HGRP; ++h) {
+        uint32_t hb = h * HD_T;
+        tile_regs_acquire();
+        for (uint32_t c = 0; c < HD_T; ++c) mul_tiles(cb_xn, cb_w, hb + c, c, c);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t c = 0; c < HD_T; ++c) pack_tile(c, cb_xrot);
+        tile_regs_release();
+    }
+    cb_pop_front(cb_xn, TGRP);
+    cb_push_back(cb_xrot, TGRP);
+    cb_wait_front(cb_xrot, TGRP);
+
+    // 6. rot = normed @ trans_mat -> cb_xn[0..TGRP-1]
+    reconfig_data_format(cb_tmat, cb_xrot);
+    pack_reconfig_data_format(cb_xn);
+    matmul_block_init(cb_xrot, cb_tmat, 0, 1, HD_T, 1);
+    cb_reserve_back(cb_xn, TGRP);
+    for (uint32_t h = 0; h < HGRP; ++h) {
+        tile_regs_acquire();
+        matmul_block(cb_xrot, cb_tmat, h * HD_T, 0, 0, 0, 1, HD_T, 1);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t c = 0; c < HD_T; ++c) pack_tile(c, cb_xn);
+        tile_regs_release();
+    }
+    cb_push_back(cb_xn, TGRP);
+    cb_wait_front(cb_xn, TGRP);
+
+    // 7. normed * cos -> cb_tmp
+    reconfig_data_format(cb_xrot, cb_cos);
+    pack_reconfig_data_format(cb_tmp);
+    mul_init(cb_xrot, cb_cos);
+    cb_reserve_back(cb_tmp, TGRP);
+    for (uint32_t h = 0; h < HGRP; ++h) {
+        uint32_t hb = h * HD_T;
+        tile_regs_acquire();
+        for (uint32_t c = 0; c < HD_T; ++c) mul_tiles(cb_xrot, cb_cos, hb + c, c, c);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t c = 0; c < HD_T; ++c) pack_tile(c, cb_tmp);
+        tile_regs_release();
+    }
+    cb_pop_front(cb_xrot, TGRP);
+    cb_push_back(cb_tmp, TGRP);
+    cb_wait_front(cb_tmp, TGRP);
+
+    // 8. rot * sin -> cb_xrot
+    reconfig_data_format(cb_xn, cb_sin);
+    pack_reconfig_data_format(cb_xrot);
+    mul_init(cb_xn, cb_sin);
+    cb_reserve_back(cb_xrot, TGRP);
+    for (uint32_t h = 0; h < HGRP; ++h) {
+        uint32_t hb = h * HD_T;
+        tile_regs_acquire();
+        for (uint32_t c = 0; c < HD_T; ++c) mul_tiles(cb_xn, cb_sin, hb + c, c, c);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t c = 0; c < HD_T; ++c) pack_tile(c, cb_xrot);
+        tile_regs_release();
+    }
+    cb_pop_front(cb_xn, TGRP);
+    cb_push_back(cb_xrot, TGRP);
+    cb_wait_front(cb_xrot, TGRP);
+
+    // 9. cb_tmp + cb_xrot -> cb_out
+    reconfig_data_format(cb_tmp, cb_xrot);
+    pack_reconfig_data_format(cb_out);
+    add_init(cb_tmp, cb_xrot);
+    cb_reserve_back(cb_out, TGRP);
+    for (uint32_t t = 0; t < TGRP; t += 4) {
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < 4; ++i) add_tiles(cb_tmp, cb_xrot, t + i, t + i, i);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < 4; ++i) pack_tile(i, cb_out);
+        tile_regs_release();
+    }
+    cb_pop_front(cb_tmp, TGRP);
+    cb_pop_front(cb_xrot, TGRP);
+    cb_push_back(cb_out, TGRP);
+}
+
+void kernel_main() {
+    constexpr uint32_t cb_q = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_k = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_v = get_compile_time_arg_val(2);
+    constexpr uint32_t cb_wq = get_compile_time_arg_val(3);
+    constexpr uint32_t cb_wk = get_compile_time_arg_val(4);
+    constexpr uint32_t cb_cos = get_compile_time_arg_val(5);
+    constexpr uint32_t cb_sin = get_compile_time_arg_val(6);
+    constexpr uint32_t cb_tmat = get_compile_time_arg_val(7);
+    constexpr uint32_t cb_sc = get_compile_time_arg_val(8);
+    constexpr uint32_t cb_eps = get_compile_time_arg_val(9);
+    constexpr uint32_t cb_sq = get_compile_time_arg_val(10);
+    constexpr uint32_t cb_rstd = get_compile_time_arg_val(11);
+    constexpr uint32_t cb_xn = get_compile_time_arg_val(12);
+    constexpr uint32_t cb_xrot = get_compile_time_arg_val(13);
+    constexpr uint32_t cb_tmp = get_compile_time_arg_val(14);
+    constexpr uint32_t cb_oq = get_compile_time_arg_val(15);
+    constexpr uint32_t cb_ok = get_compile_time_arg_val(16);
+    constexpr uint32_t cb_ov = get_compile_time_arg_val(17);
+    constexpr uint32_t NH = get_compile_time_arg_val(18);
+    constexpr uint32_t HD_T = get_compile_time_arg_val(19);
+    constexpr uint32_t HGRP = get_compile_time_arg_val(20);
+    constexpr uint32_t TGRP = HGRP * HD_T;
+
+    const uint32_t r_start = get_arg_val<uint32_t>(0);
+    const uint32_t n_rows = get_arg_val<uint32_t>(1);
+    if (n_rows == 0) return;
+    const uint32_t r_end = r_start + n_rows;
+
+    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_xrot, cb_tmat, cb_xn);
+    matmul_init(cb_xrot, cb_tmat);
+    compute_kernel_hw_startup(cb_q, cb_q, cb_tmp);
+
+    cb_wait_front(cb_wq, HD_T);
+    cb_wait_front(cb_wk, HD_T);
+    cb_wait_front(cb_tmat, 1);
+    cb_wait_front(cb_sc, 1);
+    cb_wait_front(cb_eps, 1);
+
+    for (uint32_t r = r_start; r < r_end; ++r) {
+        cb_wait_front(cb_cos, HD_T);
+        cb_wait_front(cb_sin, HD_T);
+        for (uint32_t hg = 0; hg < NH; hg += HGRP) {
+            process_head_group<HGRP, HD_T>(cb_q, cb_wq, cb_cos, cb_sin, cb_tmat, cb_sc, cb_eps, cb_sq, cb_rstd, cb_xn, cb_xrot, cb_tmp, cb_oq);
+            process_head_group<HGRP, HD_T>(cb_k, cb_wk, cb_cos, cb_sin, cb_tmat, cb_sc, cb_eps, cb_sq, cb_rstd, cb_xn, cb_xrot, cb_tmp, cb_ok);
+            cb_wait_front(cb_v, TGRP);
+            reconfig_data_format(cb_v, cb_v);
+            pack_reconfig_data_format(cb_ov);
+            copy_init(cb_v);
+            cb_reserve_back(cb_ov, TGRP);
+            for (uint32_t t = 0; t < TGRP; t += 4) {
+                tile_regs_acquire();
+                for (uint32_t i = 0; i < 4; ++i) copy_tile(cb_v, t + i, i);
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t i = 0; i < 4; ++i) pack_tile(i, cb_ov);
+                tile_regs_release();
+            }
+            cb_pop_front(cb_v, TGRP);
+            cb_push_back(cb_ov, TGRP);
+        }
+        cb_pop_front(cb_cos, HD_T);
+        cb_pop_front(cb_sin, HD_T);
+    }
+    cb_pop_front(cb_wq, HD_T);
+    cb_pop_front(cb_wk, HD_T);
+    cb_pop_front(cb_tmat, 1);
+    cb_pop_front(cb_sc, 1);
+    cb_pop_front(cb_eps, 1);
+}
+"""
+
+_QKV_NRS_WRITER_CPP = r"""
+#include <stdint.h>
+#include "api/dataflow/dataflow_api.h"
+
+void kernel_main() {
+    constexpr uint32_t cb_oq = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_ok = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_ov = get_compile_time_arg_val(2);
+    constexpr uint32_t St = get_compile_time_arg_val(3);
+    constexpr uint32_t NH = get_compile_time_arg_val(4);
+    constexpr uint32_t HD_T = get_compile_time_arg_val(5);
+    constexpr uint32_t HGRP = get_compile_time_arg_val(6);
+    constexpr uint32_t TGRP = HGRP * HD_T;
+    constexpr auto oq_args = TensorAccessorArgs<7>();
+    constexpr auto ok_args = TensorAccessorArgs<oq_args.next_compile_time_args_offset()>();
+    constexpr auto ov_args = TensorAccessorArgs<ok_args.next_compile_time_args_offset()>();
+
+    const uint32_t r_start = get_arg_val<uint32_t>(0);
+    const uint32_t n_rows = get_arg_val<uint32_t>(1);
+    if (n_rows == 0) return;
+    const uint32_t r_end = r_start + n_rows;
+
+    const uint32_t tb_oq = get_tile_size(cb_oq);
+    const uint32_t tb_ok = get_tile_size(cb_ok);
+    const uint32_t tb_ov = get_tile_size(cb_ov);
+
+    const auto oq_acc = TensorAccessor(oq_args, get_common_arg_val<uint32_t>(0), tb_oq);
+    const auto ok_acc = TensorAccessor(ok_args, get_common_arg_val<uint32_t>(1), tb_ok);
+    const auto ov_acc = TensorAccessor(ov_args, get_common_arg_val<uint32_t>(2), tb_ov);
+
+    const uint32_t head_stride = St * HD_T;
+    for (uint32_t r = r_start; r < r_end; ++r) {
+        for (uint32_t hg = 0; hg < NH; hg += HGRP) {
+            cb_wait_front(cb_oq, TGRP);
+            uint32_t lq = get_read_ptr(cb_oq);
+            for (uint32_t h = 0; h < HGRP; ++h) {
+                uint32_t dst_base = (hg + h) * head_stride + r * HD_T;
+                for (uint32_t c = 0; c < HD_T; ++c) {
+                    noc_async_write_tile(dst_base + c, oq_acc, lq);
+                    lq += tb_oq;
+                }
+            }
+            noc_async_write_barrier();
+            cb_pop_front(cb_oq, TGRP);
+
+            cb_wait_front(cb_ok, TGRP);
+            uint32_t lk = get_read_ptr(cb_ok);
+            for (uint32_t h = 0; h < HGRP; ++h) {
+                uint32_t dst_base = (hg + h) * head_stride + r * HD_T;
+                for (uint32_t c = 0; c < HD_T; ++c) {
+                    noc_async_write_tile(dst_base + c, ok_acc, lk);
+                    lk += tb_ok;
+                }
+            }
+            noc_async_write_barrier();
+            cb_pop_front(cb_ok, TGRP);
+
+            cb_wait_front(cb_ov, TGRP);
+            uint32_t lv = get_read_ptr(cb_ov);
+            for (uint32_t h = 0; h < HGRP; ++h) {
+                uint32_t dst_base = (hg + h) * head_stride + r * HD_T;
+                for (uint32_t c = 0; c < HD_T; ++c) {
+                    noc_async_write_tile(dst_base + c, ov_acc, lv);
+                    lv += tb_ov;
+                }
+            }
+            noc_async_write_barrier();
+            cb_pop_front(cb_ov, TGRP);
+        }
+    }
+}
+"""
+
+
+
+_QWEN_GQA_READER_CPP = r"""
+#include <stdint.h>
+#include "api/dataflow/dataflow_api.h"
+
+void kernel_main() {
+    constexpr uint32_t cb_q = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_k = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_v = get_compile_time_arg_val(2);
+    constexpr uint32_t cb_wq = get_compile_time_arg_val(3);
+    constexpr uint32_t cb_wk = get_compile_time_arg_val(4);
+    constexpr uint32_t cb_cos = get_compile_time_arg_val(5);
+    constexpr uint32_t cb_sin = get_compile_time_arg_val(6);
+    constexpr uint32_t cb_sc = get_compile_time_arg_val(7);
+    constexpr uint32_t cb_eps = get_compile_time_arg_val(8);
+    constexpr uint32_t NH_Q = get_compile_time_arg_val(9);
+    constexpr uint32_t NH_KV = get_compile_time_arg_val(10);
+    constexpr uint32_t HD_T = get_compile_time_arg_val(11);
+    constexpr uint32_t Q_T = NH_Q * HD_T;
+    constexpr uint32_t KV_T = NH_KV * HD_T;
+    constexpr uint32_t W_T = Q_T + 2 * KV_T;
+    constexpr auto qkv_args = TensorAccessorArgs<12>();
+    constexpr auto wq_args = TensorAccessorArgs<qkv_args.next_compile_time_args_offset()>();
+    constexpr auto wk_args = TensorAccessorArgs<wq_args.next_compile_time_args_offset()>();
+    constexpr auto cos_args = TensorAccessorArgs<wk_args.next_compile_time_args_offset()>();
+    constexpr auto sin_args = TensorAccessorArgs<cos_args.next_compile_time_args_offset()>();
+    constexpr auto sc_args = TensorAccessorArgs<sin_args.next_compile_time_args_offset()>();
+    constexpr auto eps_args = TensorAccessorArgs<sc_args.next_compile_time_args_offset()>();
+
+    const uint32_t r_start = get_arg_val<uint32_t>(0);
+    const uint32_t n_rows = get_arg_val<uint32_t>(1);
+    if (n_rows == 0) return;
+    const uint32_t r_end = r_start + n_rows;
+
+    const uint32_t tb_bf16 = get_tile_size(cb_q);
+    const uint32_t tb_fp32 = get_tile_size(cb_cos);
+
+    const auto qkv_acc = TensorAccessor(qkv_args, get_common_arg_val<uint32_t>(0), tb_bf16);
+    const auto wq_acc = TensorAccessor(wq_args, get_common_arg_val<uint32_t>(1), tb_bf16);
+    const auto wk_acc = TensorAccessor(wk_args, get_common_arg_val<uint32_t>(2), tb_bf16);
+    const auto cos_acc = TensorAccessor(cos_args, get_common_arg_val<uint32_t>(3), tb_fp32);
+    const auto sin_acc = TensorAccessor(sin_args, get_common_arg_val<uint32_t>(4), tb_fp32);
+    const auto sc_acc = TensorAccessor(sc_args, get_common_arg_val<uint32_t>(5), tb_fp32);
+    const auto eps_acc = TensorAccessor(eps_args, get_common_arg_val<uint32_t>(6), tb_fp32);
+
+    cb_reserve_back(cb_wq, HD_T);
+    cb_reserve_back(cb_wk, HD_T);
+    cb_reserve_back(cb_sc, 1);
+    cb_reserve_back(cb_eps, 1);
+    uint32_t lwq = get_write_ptr(cb_wq), lwk = get_write_ptr(cb_wk);
+    for (uint32_t c = 0; c < HD_T; ++c) {
+        noc_async_read_tile(c, wq_acc, lwq);
+        noc_async_read_tile(c, wk_acc, lwk);
+        lwq += tb_bf16;
+        lwk += tb_bf16;
+    }
+    noc_async_read_tile(0, sc_acc, get_write_ptr(cb_sc));
+    noc_async_read_tile(0, eps_acc, get_write_ptr(cb_eps));
+    noc_async_read_barrier();
+    cb_push_back(cb_wq, HD_T);
+    cb_push_back(cb_wk, HD_T);
+    cb_push_back(cb_sc, 1);
+    cb_push_back(cb_eps, 1);
+
+    for (uint32_t r = r_start; r < r_end; ++r) {
+        const uint32_t row_base = r * W_T;
+        const uint32_t cs_base = r * HD_T;
+
+        cb_reserve_back(cb_cos, HD_T);
+        cb_reserve_back(cb_sin, HD_T);
+        uint32_t lcos = get_write_ptr(cb_cos), lsin = get_write_ptr(cb_sin);
+        for (uint32_t c = 0; c < HD_T; ++c) {
+            noc_async_read_tile(cs_base + c, cos_acc, lcos);
+            noc_async_read_tile(cs_base + c, sin_acc, lsin);
+            lcos += tb_fp32;
+            lsin += tb_fp32;
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_cos, HD_T);
+        cb_push_back(cb_sin, HD_T);
+
+        for (uint32_t h = 0; h < NH_Q; ++h) {
+            const uint32_t gb = row_base + h * HD_T;
+            cb_reserve_back(cb_q, HD_T);
+            uint32_t lq = get_write_ptr(cb_q);
+            for (uint32_t c = 0; c < HD_T; ++c) {
+                noc_async_read_tile(gb + c, qkv_acc, lq);
+                lq += tb_bf16;
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_q, HD_T);
+        }
+        for (uint32_t h = 0; h < NH_KV; ++h) {
+            const uint32_t gb = row_base + Q_T + h * HD_T;
+            cb_reserve_back(cb_k, HD_T);
+            uint32_t lk = get_write_ptr(cb_k);
+            for (uint32_t c = 0; c < HD_T; ++c) {
+                noc_async_read_tile(gb + c, qkv_acc, lk);
+                lk += tb_bf16;
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_k, HD_T);
+        }
+        for (uint32_t h = 0; h < NH_KV; ++h) {
+            const uint32_t gb = row_base + Q_T + KV_T + h * HD_T;
+            cb_reserve_back(cb_v, HD_T);
+            uint32_t lv = get_write_ptr(cb_v);
+            for (uint32_t c = 0; c < HD_T; ++c) {
+                noc_async_read_tile(gb + c, qkv_acc, lv);
+                lv += tb_bf16;
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_v, HD_T);
+        }
+    }
+}
+"""
+
+_QWEN_GQA_COMPUTE_CPP = r"""
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/reduce.h"
+#include "api/compute/bcast.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/eltwise_unary/negative.h"
+#include "api/compute/tile_move_copy.h"
+
+FORCE_INLINE void process_gqa_head_4t(
+    uint32_t cb_in, uint32_t cb_w, uint32_t cb_cos, uint32_t cb_sin,
+    uint32_t cb_sc, uint32_t cb_eps,
+    uint32_t cb_sq, uint32_t cb_rstd, uint32_t cb_xn, uint32_t cb_xnorm,
+    uint32_t cb_tmp, uint32_t cb_rots, uint32_t cb_out) {
+    cb_wait_front(cb_in, 4);
+
+    // 1. x^2 -> cb_tmp[0..3]
+    reconfig_data_format(cb_in, cb_in);
+    pack_reconfig_data_format(cb_tmp);
+    mul_init(cb_in, cb_in);
+    cb_reserve_back(cb_tmp, 4);
+    tile_regs_acquire();
+    for (uint32_t i = 0; i < 4; ++i) mul_tiles(cb_in, cb_in, i, i, i);
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t i = 0; i < 4; ++i) pack_tile(i, cb_tmp);
+    tile_regs_release();
+    cb_push_back(cb_tmp, 4);
+    cb_wait_front(cb_tmp, 4);
+
+    // 2. Reduce 4 tiles -> cb_sq[0]
+    reconfig_data_format(cb_sc, cb_tmp);
+    pack_reconfig_data_format(cb_sq);
+    reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_tmp, cb_sc, cb_sq);
+    cb_reserve_back(cb_sq, 1);
+    tile_regs_acquire();
+    for (uint32_t c = 0; c < 4; ++c)
+        reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_tmp, cb_sc, c, 0, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, cb_sq);
+    tile_regs_release();
+    reduce_uninit();
+    cb_pop_front(cb_tmp, 4);
+    cb_push_back(cb_sq, 1);
+    cb_wait_front(cb_sq, 1);
+
+    // 3. +eps + exact FP32 rsqrt -> cb_rstd[0]
+    reconfig_data_format(cb_sq, cb_eps);
+    pack_reconfig_data_format(cb_rstd);
+    add_init(cb_sq, cb_eps);
+    cb_reserve_back(cb_rstd, 1);
+    tile_regs_acquire();
+    add_tiles(cb_sq, cb_eps, 0, 0, 0);
+    rsqrt_tile_init();
+    rsqrt_tile(0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, cb_rstd);
+    tile_regs_release();
+    cb_pop_front(cb_sq, 1);
+    cb_push_back(cb_rstd, 1);
+    cb_wait_front(cb_rstd, 1);
+
+    // 4. x * rstd -> cb_xn[0..3]
+    reconfig_data_format(cb_in, cb_rstd);
+    pack_reconfig_data_format(cb_xn);
+    mul_bcast_cols_init(cb_in, cb_rstd);
+    cb_reserve_back(cb_xn, 4);
+    tile_regs_acquire();
+    for (uint32_t c = 0; c < 4; ++c) mul_tiles_bcast_cols(cb_in, cb_rstd, c, 0, c);
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t c = 0; c < 4; ++c) pack_tile(c, cb_xn);
+    tile_regs_release();
+    cb_pop_front(cb_in, 4);
+    cb_pop_front(cb_rstd, 1);
+    cb_push_back(cb_xn, 4);
+    cb_wait_front(cb_xn, 4);
+
+    // 5. x_rms * w -> cb_xnorm[0..3]
+    reconfig_data_format(cb_xn, cb_w);
+    pack_reconfig_data_format(cb_xnorm);
+    mul_init(cb_xn, cb_w);
+    cb_reserve_back(cb_xnorm, 4);
+    tile_regs_acquire();
+    for (uint32_t c = 0; c < 4; ++c) mul_tiles(cb_xn, cb_w, c, c, c);
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t c = 0; c < 4; ++c) pack_tile(c, cb_xnorm);
+    tile_regs_release();
+    cb_pop_front(cb_xn, 4);
+    cb_push_back(cb_xnorm, 4);
+    cb_wait_front(cb_xnorm, 4);
+
+    // 6. x_norm * cos -> cb_tmp[0..3]
+    reconfig_data_format(cb_xnorm, cb_cos);
+    pack_reconfig_data_format(cb_tmp);
+    mul_init(cb_xnorm, cb_cos);
+    cb_reserve_back(cb_tmp, 4);
+    tile_regs_acquire();
+    for (uint32_t c = 0; c < 4; ++c) mul_tiles(cb_xnorm, cb_cos, c, c, c);
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t c = 0; c < 4; ++c) pack_tile(c, cb_tmp);
+    tile_regs_release();
+    cb_push_back(cb_tmp, 4);
+    cb_wait_front(cb_tmp, 4);
+
+    // 7. zero-jrot exact half-rotated sin term: [-x2*s0, -x3*s1, +x0*s2, +x1*s3] -> cb_rots[0..3]
+    reconfig_data_format(cb_xnorm, cb_sin);
+    pack_reconfig_data_format(cb_rots);
+    mul_init(cb_xnorm, cb_sin);
+    cb_reserve_back(cb_rots, 4);
+    tile_regs_acquire();
+    mul_tiles(cb_xnorm, cb_sin, 2, 0, 0);
+    mul_tiles(cb_xnorm, cb_sin, 3, 1, 1);
+    mul_tiles(cb_xnorm, cb_sin, 0, 2, 2);
+    mul_tiles(cb_xnorm, cb_sin, 1, 3, 3);
+    negative_tile_init();
+    negative_tile(0);
+    negative_tile(1);
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t c = 0; c < 4; ++c) pack_tile(c, cb_rots);
+    tile_regs_release();
+    cb_pop_front(cb_xnorm, 4);
+    cb_push_back(cb_rots, 4);
+    cb_wait_front(cb_rots, 4);
+
+    // 8. cb_tmp + cb_rots -> cb_out[0..3]
+    reconfig_data_format(cb_tmp, cb_rots);
+    pack_reconfig_data_format(cb_out);
+    add_init(cb_tmp, cb_rots);
+    cb_reserve_back(cb_out, 4);
+    tile_regs_acquire();
+    for (uint32_t c = 0; c < 4; ++c) add_tiles(cb_tmp, cb_rots, c, c, c);
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t c = 0; c < 4; ++c) pack_tile(c, cb_out);
+    tile_regs_release();
+    cb_pop_front(cb_tmp, 4);
+    cb_pop_front(cb_rots, 4);
+    cb_push_back(cb_out, 4);
+}
+
+void kernel_main() {
+    constexpr uint32_t cb_q = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_k = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_v = get_compile_time_arg_val(2);
+    constexpr uint32_t cb_wq = get_compile_time_arg_val(3);
+    constexpr uint32_t cb_wk = get_compile_time_arg_val(4);
+    constexpr uint32_t cb_cos = get_compile_time_arg_val(5);
+    constexpr uint32_t cb_sin = get_compile_time_arg_val(6);
+    constexpr uint32_t cb_sc = get_compile_time_arg_val(7);
+    constexpr uint32_t cb_eps = get_compile_time_arg_val(8);
+    constexpr uint32_t cb_sq = get_compile_time_arg_val(9);
+    constexpr uint32_t cb_rstd = get_compile_time_arg_val(10);
+    constexpr uint32_t cb_xn = get_compile_time_arg_val(11);
+    constexpr uint32_t cb_xnorm = get_compile_time_arg_val(12);
+    constexpr uint32_t cb_tmp = get_compile_time_arg_val(13);
+    constexpr uint32_t cb_rots = get_compile_time_arg_val(14);
+    constexpr uint32_t cb_oq = get_compile_time_arg_val(15);
+    constexpr uint32_t cb_ok = get_compile_time_arg_val(16);
+    constexpr uint32_t cb_ov = get_compile_time_arg_val(17);
+    constexpr uint32_t NH_Q = get_compile_time_arg_val(18);
+    constexpr uint32_t NH_KV = get_compile_time_arg_val(19);
+
+    const uint32_t n_rows = get_arg_val<uint32_t>(1);
+    if (n_rows == 0) return;
+
+    compute_kernel_hw_startup(cb_q, cb_q, cb_tmp);
+
+    cb_wait_front(cb_wq, 4);
+    cb_wait_front(cb_wk, 4);
+    cb_wait_front(cb_sc, 1);
+    cb_wait_front(cb_eps, 1);
+
+    for (uint32_t r = 0; r < n_rows; ++r) {
+        cb_wait_front(cb_cos, 4);
+        cb_wait_front(cb_sin, 4);
+        for (uint32_t h = 0; h < NH_Q; ++h) {
+            process_gqa_head_4t(cb_q, cb_wq, cb_cos, cb_sin, cb_sc, cb_eps, cb_sq, cb_rstd, cb_xn, cb_xnorm, cb_tmp, cb_rots, cb_oq);
+        }
+        for (uint32_t h = 0; h < NH_KV; ++h) {
+            process_gqa_head_4t(cb_k, cb_wk, cb_cos, cb_sin, cb_sc, cb_eps, cb_sq, cb_rstd, cb_xn, cb_xnorm, cb_tmp, cb_rots, cb_ok);
+        }
+        for (uint32_t h = 0; h < NH_KV; ++h) {
+            cb_wait_front(cb_v, 4);
+            reconfig_data_format(cb_v, cb_v);
+            pack_reconfig_data_format(cb_ov);
+            copy_init(cb_v);
+            cb_reserve_back(cb_ov, 4);
+            tile_regs_acquire();
+            for (uint32_t c = 0; c < 4; ++c) copy_tile(cb_v, c, c);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t c = 0; c < 4; ++c) pack_tile(c, cb_ov);
+            tile_regs_release();
+            cb_pop_front(cb_v, 4);
+            cb_push_back(cb_ov, 4);
+        }
+        cb_pop_front(cb_cos, 4);
+        cb_pop_front(cb_sin, 4);
+    }
+    cb_pop_front(cb_wq, 4);
+    cb_pop_front(cb_wk, 4);
+    cb_pop_front(cb_sc, 1);
+    cb_pop_front(cb_eps, 1);
+}
+"""
+
+_QWEN_GQA_WRITER_CPP = r"""
+#include <stdint.h>
+#include "api/dataflow/dataflow_api.h"
+
+void kernel_main() {
+    constexpr uint32_t cb_oq = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_ok = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_ov = get_compile_time_arg_val(2);
+    constexpr uint32_t St = get_compile_time_arg_val(3);
+    constexpr uint32_t NH_Q = get_compile_time_arg_val(4);
+    constexpr uint32_t NH_KV = get_compile_time_arg_val(5);
+    constexpr uint32_t HD_T = get_compile_time_arg_val(6);
+    constexpr auto oq_args = TensorAccessorArgs<7>();
+    constexpr auto ok_args = TensorAccessorArgs<oq_args.next_compile_time_args_offset()>();
+    constexpr auto ov_args = TensorAccessorArgs<ok_args.next_compile_time_args_offset()>();
+
+    const uint32_t r_start = get_arg_val<uint32_t>(0);
+    const uint32_t n_rows = get_arg_val<uint32_t>(1);
+    if (n_rows == 0) return;
+    const uint32_t r_end = r_start + n_rows;
+
+    const uint32_t tb_oq = get_tile_size(cb_oq);
+    const uint32_t tb_ok = get_tile_size(cb_ok);
+    const uint32_t tb_ov = get_tile_size(cb_ov);
+
+    const auto oq_acc = TensorAccessor(oq_args, get_common_arg_val<uint32_t>(0), tb_oq);
+    const auto ok_acc = TensorAccessor(ok_args, get_common_arg_val<uint32_t>(1), tb_ok);
+    const auto ov_acc = TensorAccessor(ov_args, get_common_arg_val<uint32_t>(2), tb_ov);
+
+    const uint32_t head_stride = St * HD_T;
+    for (uint32_t r = r_start; r < r_end; ++r) {
+        for (uint32_t h = 0; h < NH_Q; ++h) {
+            cb_wait_front(cb_oq, HD_T);
+            uint32_t lq = get_read_ptr(cb_oq);
+            uint32_t dst_base = h * head_stride + r * HD_T;
+            for (uint32_t c = 0; c < HD_T; ++c) {
+                noc_async_write_tile(dst_base + c, oq_acc, lq);
+                lq += tb_oq;
+            }
+            noc_async_write_barrier();
+            cb_pop_front(cb_oq, HD_T);
+        }
+        for (uint32_t h = 0; h < NH_KV; ++h) {
+            cb_wait_front(cb_ok, HD_T);
+            uint32_t lk = get_read_ptr(cb_ok);
+            uint32_t dst_base = h * head_stride + r * HD_T;
+            for (uint32_t c = 0; c < HD_T; ++c) {
+                noc_async_write_tile(dst_base + c, ok_acc, lk);
+                lk += tb_ok;
+            }
+            noc_async_write_barrier();
+            cb_pop_front(cb_ok, HD_T);
+        }
+        for (uint32_t h = 0; h < NH_KV; ++h) {
+            cb_wait_front(cb_ov, HD_T);
+            uint32_t lv = get_read_ptr(cb_ov);
+            uint32_t dst_base = h * head_stride + r * HD_T;
+            for (uint32_t c = 0; c < HD_T; ++c) {
+                noc_async_write_tile(dst_base + c, ov_acc, lv);
+                lv += tb_ov;
+            }
+            noc_async_write_barrier();
+            cb_pop_front(cb_ov, HD_T);
+        }
+    }
+}
+"""
+
+_GELU_TANH_READER_CPP = r"""
+#include <stdint.h>
+#include "api/dataflow/dataflow_api.h"
+
+void kernel_main() {
+    constexpr uint32_t cb_in = get_compile_time_arg_val(0);
+    constexpr uint32_t CHUNK = get_compile_time_arg_val(1);
+    constexpr auto in_args = TensorAccessorArgs<2>();
+
+    const uint32_t start_tile = get_arg_val<uint32_t>(0);
+    const uint32_t num_tiles = get_arg_val<uint32_t>(1);
+    if (num_tiles == 0) return;
+
+    const uint32_t tb = get_tile_size(cb_in);
+    const auto in_acc = TensorAccessor(in_args, get_common_arg_val<uint32_t>(0), tb);
+
+    uint32_t done = 0;
+    uint32_t idx = start_tile;
+    while (done < num_tiles) {
+        uint32_t n = (num_tiles - done < CHUNK) ? (num_tiles - done) : CHUNK;
+        cb_reserve_back(cb_in, n);
+        uint32_t l1 = get_write_ptr(cb_in);
+        for (uint32_t i = 0; i < n; ++i) {
+            noc_async_read_tile(idx++, in_acc, l1);
+            l1 += tb;
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_in, n);
+        done += n;
+    }
+}
+"""
+
+_GELU_TANH_COMPUTE_CPP = r"""
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/eltwise_unary/gelu.h"
+
+void kernel_main() {
+    constexpr uint32_t cb_in = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_out = get_compile_time_arg_val(1);
+    constexpr uint32_t CHUNK = get_compile_time_arg_val(2);
+    const uint32_t num_tiles = get_arg_val<uint32_t>(1);
+    if (num_tiles == 0) return;
+
+    compute_kernel_hw_startup(cb_in, cb_out);
+    copy_tile_to_dst_init_short(cb_in);
+    gelu_tanh_tile_init<false>();
+
+    uint32_t done = 0;
+    while (done < num_tiles) {
+        uint32_t n = (num_tiles - done < CHUNK) ? (num_tiles - done) : CHUNK;
+        cb_wait_front(cb_in, n);
+        cb_reserve_back(cb_out, n);
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < n; ++i) {
+            copy_tile(cb_in, i, i);
+            gelu_tanh_tile<true, false>(i);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < n; ++i) {
+            pack_tile(i, cb_out);
+        }
+        tile_regs_release();
+        cb_pop_front(cb_in, n);
+        cb_push_back(cb_out, n);
+        done += n;
+    }
+}
+"""
+
+_GELU_TANH_WRITER_CPP = r"""
+#include <stdint.h>
+#include "api/dataflow/dataflow_api.h"
+
+void kernel_main() {
+    constexpr uint32_t cb_out = get_compile_time_arg_val(0);
+    constexpr uint32_t CHUNK = get_compile_time_arg_val(1);
+    constexpr auto out_args = TensorAccessorArgs<2>();
+
+    const uint32_t start_tile = get_arg_val<uint32_t>(0);
+    const uint32_t num_tiles = get_arg_val<uint32_t>(1);
+    if (num_tiles == 0) return;
+
+    const uint32_t tb = get_tile_size(cb_out);
+    const auto out_acc = TensorAccessor(out_args, get_common_arg_val<uint32_t>(0), tb);
+
+    uint32_t done = 0;
+    uint32_t idx = start_tile;
+    while (done < num_tiles) {
+        uint32_t n = (num_tiles - done < CHUNK) ? (num_tiles - done) : CHUNK;
+        cb_wait_front(cb_out, n);
+        uint32_t l1 = get_read_ptr(cb_out);
+        for (uint32_t i = 0; i < n; ++i) {
+            noc_async_write_tile(idx++, out_acc, l1);
+            l1 += tb;
+        }
+        noc_async_write_barrier();
+        cb_pop_front(cb_out, n);
+        done += n;
+    }
+}
+"""
+
 _KERNEL_SOURCES = {
     "h3_v_reader.cpp": _V_READER_CPP,
     "h3_v_compute.cpp": _V_COMPUTE_CPP,
@@ -2423,6 +3559,7 @@ _KERNEL_SOURCES = {
     "h3_acmrms_compute.cpp": _FUSED_ACMRMS_COMPUTE_CPP,
     "h3_acmrms_writer.cpp": _FUSED_ACMRMS_WRITER_CPP,
     "h3_acmrms_pin_reader.cpp": _FUSED_ACMRMS_PIN_READER_CPP,
+    "h3_acmrms_pin_mcast_reader.cpp": _FUSED_ACMRMS_PIN_MCAST_READER_CPP,
     "h3_acmrms_pin_compute.cpp": _FUSED_ACMRMS_PIN_COMPUTE_CPP,
     "h3_kvg_reader.cpp": _KV_GATHER_READER_CPP,
     "h3_kvg_writer.cpp": _KV_GATHER_WRITER_CPP,
@@ -2438,6 +3575,15 @@ _KERNEL_SOURCES = {
     "h3_add_rms_reader.cpp": _ADD_RMS_READER_CPP,
     "h3_add_rms_compute.cpp": _ADD_RMS_COMPUTE_CPP,
     "h3_add_rms_writer.cpp": _ADD_RMS_WRITER_CPP,
+    "h3_qkv_nrs_reader.cpp": _QKV_NRS_READER_CPP,
+    "h3_qkv_nrs_compute.cpp": _QKV_NRS_COMPUTE_CPP,
+    "h3_qkv_nrs_writer.cpp": _QKV_NRS_WRITER_CPP,
+    "h3_qwen_gqa_reader.cpp": _QWEN_GQA_READER_CPP,
+    "h3_qwen_gqa_compute.cpp": _QWEN_GQA_COMPUTE_CPP,
+    "h3_qwen_gqa_writer.cpp": _QWEN_GQA_WRITER_CPP,
+    "h3_gelu_tanh_reader.cpp": _GELU_TANH_READER_CPP,
+    "h3_gelu_tanh_compute.cpp": _GELU_TANH_COMPUTE_CPP,
+    "h3_gelu_tanh_writer.cpp": _GELU_TANH_WRITER_CPP,
 }
 
 
@@ -2473,20 +3619,29 @@ def _stable_prog_hash(key: tuple) -> int:
     return int.from_bytes(hashlib.blake2b(repr(key).encode("utf-8"), digest_size=8).digest(), "little")
 
 
-def sparse_sdpa_geometry(s_logical: int, s_tensor: int, k_active: int) -> dict[str, int]:
-    """Exact tile/chunk/super-chunk geometry for zero-copy S_pad Sq=512 Sk=512 grouped sparse SDPA."""
+def sparse_sdpa_geometry(
+    s_logical: int,
+    s_tensor: int,
+    k_active: int,
+    *,
+    sq_blk_tiles: int | None = None,
+    group_max: int | None = None,
+) -> dict[str, int]:
+    """Exact tile/chunk/super-chunk geometry for zero-copy S_pad grouped sparse SDPA (Sq=256/512, Sk=256/512)."""
     s_logical = int(s_logical)
     s_tensor = int(s_tensor)
     k_active = int(k_active)
+    sq_req = SPARSE_Q_BLK_TILES if sq_blk_tiles is None else int(sq_blk_tiles)
+    g_max = SPARSE_GROUP_MAX if group_max is None else int(group_max)
     tensor_st = s_tensor // TILE_SIZE
     valid_st_logical = (s_logical + TILE_SIZE - 1) // TILE_SIZE
     n_k = (valid_st_logical + SPARSE_BLK_TILES - 1) // SPARSE_BLK_TILES
-    sq_chunk_t = SPARSE_Q_BLK_TILES if tensor_st >= SPARSE_Q_BLK_TILES else SPARSE_BLK_TILES
+    sq_chunk_t = sq_req if tensor_st >= sq_req else SPARSE_BLK_TILES
     q_per_group = sq_chunk_t // SPARSE_BLK_TILES
     q_num_chunks = (tensor_st + sq_chunk_t - 1) // sq_chunk_t
     last_valid_tiles = valid_st_logical - (n_k - 1) * SPARSE_BLK_TILES
-    if k_active % SPARSE_GROUP_MAX == 0:
-        group = SPARSE_GROUP_MAX
+    if g_max > 1 and (k_active % g_max) == 0:
+        group = g_max
     elif k_active % SPARSE_GROUP_TWO == 0:
         group = SPARSE_GROUP_TWO
     else:
@@ -2530,6 +3685,9 @@ def build_multiref_route_plan(
     ref_meta: list[dict] | None = None,
     k_override: int | None = None,
     is_hi: bool = False,
+    sq_blk_tiles: int | None = None,
+    group_max: int | None = None,
+    tp4_fast: bool = False,
 ) -> dict:
     """Build hierarchical multi-ref sparse routing descriptor for t2va / fl2va / full max-load ref2va.
 
@@ -2541,8 +3699,10 @@ def build_multiref_route_plan(
     s_tensor = int(s_tensor)
     tensor_st = s_tensor // TILE_SIZE
     valid_st_logical = (s_logical + TILE_SIZE - 1) // TILE_SIZE
+    sq_req = SPARSE_Q_BLK_TILES if sq_blk_tiles is None else int(sq_blk_tiles)
+    g_max = SPARSE_GROUP_MAX if group_max is None else int(group_max)
     n_k = (valid_st_logical + SPARSE_BLK_TILES - 1) // SPARSE_BLK_TILES
-    sq_chunk_t = SPARSE_Q_BLK_TILES if tensor_st >= SPARSE_Q_BLK_TILES else SPARSE_BLK_TILES
+    sq_chunk_t = sq_req if tensor_st >= sq_req else SPARSE_BLK_TILES
     q_per_group = sq_chunk_t // SPARSE_BLK_TILES
     q_num_chunks = (tensor_st + sq_chunk_t - 1) // sq_chunk_t
     max_k = max(1, n_k - 1)
@@ -2550,8 +3710,14 @@ def build_multiref_route_plan(
     if k_override is not None:
         k_early = k_mid = int(k_override)
     elif n_k <= SPARSE_TIER_MED_NK:
-        k_early = SPARSE_K_HI_FL2VA if is_hi else SPARSE_K_EARLY_FL2VA
-        k_mid = SPARSE_K_HI_FL2VA if is_hi else SPARSE_K_MID_FL2VA
+        if is_hi:
+            k_early = k_mid = SPARSE_K_HI_FL2VA
+        elif tp4_fast:
+            k_early = SPARSE_K_EARLY_FL2VA_TP4
+            k_mid = SPARSE_K_MID_FL2VA_TP4
+        else:
+            k_early = SPARSE_K_EARLY_FL2VA
+            k_mid = SPARSE_K_MID_FL2VA
     elif n_k <= SPARSE_TIER_MAX_NK:
         k_early = SPARSE_K_HI_MED if is_hi else SPARSE_K_EARLY_MED
         k_mid = SPARSE_K_HI_MED if is_hi else SPARSE_K_MID_MED
@@ -2640,6 +3806,9 @@ def build_multiref_route_plan(
     if k_override is None and n_img_segs >= REF_IMG_MANY_THRESH:
         k_early = max(k_early, SPARSE_K_HI_MAX if is_hi else SPARSE_K_EARLY_MAX)
         k_mid = max(k_mid, SPARSE_K_HI_MAX if is_hi else SPARSE_K_MID_MAX)
+    elif k_override is None and tp4_fast and not is_hi and (n_vid_segs > 0 or img_quota > 0):
+        k_early = max(k_early, SPARSE_K_EARLY_FL2VA)
+        k_mid = max(k_mid, SPARSE_K_MID_FL2VA)
 
     vid_win = REF_VID_WINDOW_SINGLE if n_vid_segs <= 1 else REF_VID_WINDOW_MULTI
     f_lo, f_hi = SPARSE_FRAME_STRIDE_HD_K if s_logical >= SPARSE_HD_SEQ_THRESH_K else SPARSE_FRAME_STRIDE_SD_K
@@ -2648,6 +3817,8 @@ def build_multiref_route_plan(
         "s_logical": s_logical,
         "s_tensor": s_tensor,
         "n_k": n_k,
+        "sq_blk_tiles": sq_req,
+        "group_max": g_max,
         "sq_chunk_t": sq_chunk_t,
         "q_per_group": q_per_group,
         "q_num_chunks": q_num_chunks,
@@ -2686,6 +3857,17 @@ def adaptive_k_min_for_plan(plan: dict, k_active: int) -> int:
     return min(int(k_active), floor_k)
 
 
+def adaptive_delta_logit_for_plan(plan: dict, default_delta: float = SPARSE_ADAPTIVE_DELTA_LOGIT) -> float:
+    """Use tighter 1.5-logit adaptive pruning on fl2va tier while preserving full 2.0-logit safety on ref2va/multi-ref."""
+    n_k = int(plan["n_k"])
+    n_imgs = int(plan.get("n_img_segs", 0))
+    n_vids = int(plan.get("n_vid_segs", 0))
+    img_q = int(plan.get("img_quota", 0))
+    if n_imgs >= REF_IMG_MANY_THRESH or img_q > 0 or n_vids > 0 or n_k > SPARSE_TIER_MED_NK:
+        return float(default_delta)
+    return float(SPARSE_ADAPTIVE_DELTA_LOGIT_FL2VA)
+
+
 def _ord_to_f32(o: int) -> float:
     u = ((~o) & 0x7FFF) | 0x8000 if o < 0 else (o & 0x7FFF)
     return struct.unpack("<f", struct.pack("<I", u << 16))[0]
@@ -2704,6 +3886,7 @@ def simulate_multiref_route_row(
     *,
     adaptive_k_min: int | None = None,
     adaptive_delta_raw: float | None = None,
+    k_group: int = 1,
 ) -> list[int]:
     """Exact bit-for-bit Python mirror of h3_topk_multiref_router.cpp for one (head, q_group_idx) row.
 
@@ -2728,7 +3911,12 @@ def simulate_multiref_route_row(
         o0 = _bf16_ord_list(scores_in[q0], max_k)
         if q_per_group == 2 and q1 != q0:
             o1 = _bf16_ord_list(scores_in[q1], max_k)
-            sc = [b if b > a else a for a, b in zip(o0, o1)]
+            max0 = _ord_to_f32(max(o0)) if o0 else 0.0
+            max1 = _ord_to_f32(max(o1)) if o1 else 0.0
+            sc = [
+                _f32_to_ord(max(_ord_to_f32(a) - max0, _ord_to_f32(b) - max1))
+                for a, b in zip(o0, o1)
+            ]
         else:
             sc = o0
     else:
@@ -2862,19 +4050,86 @@ def simulate_multiref_route_row(
             k_min_c = max(2, min(int(k_active), int(adaptive_k_min)))
             min_target = max(1, k_min_c - 1)
             if len(out) + len(above) >= min_target:
-                out.extend(above)
+                for idx in above:
+                    forced[idx] = True
+                    out.append(idx)
             else:
                 want_extra = min(len(ti), min_target - len(out))
                 ranked = sorted(zip(tv, ti), key=lambda p: p[0], reverse=True)
-                out.extend(idx for _v, idx in ranked[:want_extra])
+                for _v, idx in ranked[:want_extra]:
+                    forced[idx] = True
+                    out.append(idx)
+            kg = max(1, int(k_group))
+            if kg > 1:
+                while ((len(out) + 1) % kg) != 0 and len(out) < budget:
+                    best_k = -1
+                    best_v = -32768
+                    for k_i in range(max_k):
+                        if not forced[k_i] and (best_k < 0 or sc[k_i] > best_v):
+                            best_v = sc[k_i]
+                            best_k = k_i
+                    if best_k < 0:
+                        break
+                    forced[best_k] = True
+                    out.append(best_k)
         else:
             out.extend(ti)
     out.append(max_k)
     return out
 
 
+
+
+def plan_rle_row_mcast(
+    per_core_summary: list[tuple[int, int, int, int]],
+    nx: int,
+    ny: int,
+) -> dict[str, int] | None:
+    """Find largest contiguous core-row band [y0..y1] where every core has n_runs==1 and identical seg."""
+    row_seg: list[int | None] = [None] * ny
+    grid_map = {(int(x), int(y)): (int(nr), int(seg)) for x, y, nr, seg in per_core_summary}
+    for y in range(ny):
+        seg0 = None
+        pure = True
+        for x in range(nx):
+            nr, seg = grid_map.get((x, y), (0, -1))
+            if nr != 1:
+                pure = False
+                break
+            if seg0 is None:
+                seg0 = seg
+            elif seg != seg0:
+                pure = False
+                break
+        if pure and seg0 is not None:
+            row_seg[y] = seg0
+    best: dict[str, int] | None = None
+    y = 0
+    while y < ny:
+        if row_seg[y] is None:
+            y += 1
+            continue
+        seg = row_seg[y]
+        y0 = y
+        while y + 1 < ny and row_seg[y + 1] == seg:
+            y += 1
+        y1 = y
+        nrows = y1 - y0 + 1
+        if nrows >= ACMRMS_MCAST_MIN_ROWS:
+            cand = {"y0": y0, "y1": y1, "seg": int(seg), "num_rx": nrows * nx - 1}
+            if best is None or cand["num_rx"] > best["num_rx"]:
+                best = cand
+        y += 1
+    return best
+
+
+BH_DEFAULT_NCORES = 110
+
+
 class H3BlackholeKernels:
-    """Cached MeshProgramDescriptor builders & RLE segment dispatch for TP=2 Blackhole MiniMax H3."""
+    """Cached MeshProgramDescriptor builders & RLE segment dispatch for TP=2/TP=4 Blackhole MiniMax H3."""
+
+    ncores: int = BH_DEFAULT_NCORES
 
     def __init__(self, mesh, dim: int, eps: float = DEFAULT_EPS, kernel_dir: str = DEFAULT_KERNEL_DIR):
         self.mesh = mesh
@@ -2913,6 +4168,7 @@ class H3BlackholeKernels:
         self._sc_head_devs: dict[int, ttnn.Tensor] = {}
         self._rt_tiles: dict[int, list] = {}
         self._meta_cache: dict[tuple, tuple] = {}
+        self._mcast_rle_cache: dict[int, tuple[list, list] | None] = {}
 
     def _tile_rt(self, total_tiles: int) -> list:
         rt = self._rt_tiles.get(total_tiles)
@@ -2967,6 +4223,71 @@ class H3BlackholeKernels:
                 if pad > 0:
                     args.extend([0] * pad)
         return per_dev_rle, per_dev_writer
+
+    def _empty_like_or_new(self, ref: ttnn.Tensor, dtype) -> ttnn.Tensor:
+        if getattr(ref, "dtype", None) == dtype and hasattr(ttnn, "empty_like"):
+            return ttnn.empty_like(ref)
+        return ttnn.empty(
+            tuple(ref.shape),
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    def _get_mcast_rle(self, per_dev_rle: list) -> tuple[list, list] | None:
+        key = id(per_dev_rle)
+        if key in self._mcast_rle_cache:
+            return self._mcast_rle_cache[key]
+        if not hasattr(self.mesh, "worker_core_from_logical_core"):
+            return None
+        per_dev_mc_rle: list = []
+        per_dev_mc_args: list[list[int]] = []
+        any_mcast = False
+        for d_rt in per_dev_rle:
+            summary = []
+            for coord, args in d_rt:
+                nr = int(args[2])
+                seg0 = int(args[3]) if nr >= 1 else -1
+                summary.append((int(coord.x), int(coord.y), nr, seg0))
+            mc = plan_rle_row_mcast(summary, self.nx, self.ny)
+            mc_rt = []
+            if mc is not None:
+                any_mcast = True
+                y0, y1, num_rx = mc["y0"], mc["y1"], mc["num_rx"]
+                c0 = self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(0, y0))
+                c1 = self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(self.nx - 1, y1))
+                per_dev_mc_args.append([int(c0.x), int(c0.y), int(c1.x), int(c1.y), int(num_rx)])
+                for coord, args in d_rt:
+                    cx, cy = int(coord.x), int(coord.y)
+                    nr = int(args[2])
+                    if cy == y0 and cx == 0:
+                        role = 1
+                    elif y0 <= cy <= y1:
+                        role = 2
+                    else:
+                        role = 0
+                    new_args = list(args)
+                    pos = 3 + 2 * nr
+                    if pos < len(new_args):
+                        new_args[pos] = role
+                    else:
+                        new_args.append(role)
+                    mc_rt.append((coord, new_args))
+            else:
+                per_dev_mc_args.append([0, 0, 0, 0, 0])
+                for coord, args in d_rt:
+                    mc_rt.append((coord, list(args) + [0]))
+            max_len = max(len(a) for _, a in mc_rt)
+            for _c, a in mc_rt:
+                if len(a) < max_len:
+                    a.extend([0] * (max_len - len(a)))
+            per_dev_mc_rle.append(mc_rt)
+        res = (per_dev_mc_rle, per_dev_mc_args) if any_mcast else None
+        if len(self._mcast_rle_cache) > 16:
+            self._mcast_rle_cache.clear()
+        self._mcast_rle_cache[key] = res
+        return res
 
     def _cb(self, idx: int, fmt, page: int, pages: int) -> ttnn.CBDescriptor:
         return ttnn.CBDescriptor(
@@ -3054,47 +4375,44 @@ class H3BlackholeKernels:
         p_sp: ttnn.Tensor,
         dg_tbl: ttnn.Tensor,
         rle_pair: tuple[list, list],
+        *,
+        g_off: int = 0,
     ) -> ttnn.Tensor:
-        """Row-coalesced out = x_sp + p_sp * dg_tbl[seg(r)] with per-device RLE segment map (p_sp BF16 or BFP8!)."""
+        """1-pass DST-reuse row-coalesced out = x_sp + p_sp * dg_tbl[seg(r)] (0.93ms on dim=3 W_t=42!)."""
         per_dev_rle, per_dev_w = rle_pair
         seq_len = int(x_sp.shape[-2])
         dim = int(x_sp.shape[-1])
         st = (seq_len + TILE_SIZE - 1) // TILE_SIZE
         w_t = dim // TILE_SIZE
+        batch = next((b for b in ACM_BATCH_CANDIDATES if (w_t % b) == 0), 1)
         p_dt = p_sp.dtype
         p_tb = _tile_bytes(p_dt)
-
-        out = ttnn.empty(
-            tuple(x_sp.shape),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        r_ct = (
-            [ACM_CB_X, ACM_CB_P, ACM_CB_G, w_t, ACM_BATCH]
-            + ttnn.TensorAccessorArgs(x_sp).get_compile_time_args()
-            + ttnn.TensorAccessorArgs(p_sp).get_compile_time_args()
-            + ttnn.TensorAccessorArgs(dg_tbl).get_compile_time_args()
-        )
-        w_ct = [ACM_CB_OUT, w_t, ACM_BATCH] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-        c_ct = [ACM_CB_X, ACM_CB_P, ACM_CB_G, ACM_CB_TMP, ACM_CB_OUT, w_t, ACM_BATCH]
-        cbs = [
-            self._cb(ACM_CB_X, ttnn.bfloat16, BF16_TILE_BYTES, ACM_STREAM_PAGES),
-            self._cb(ACM_CB_P, p_dt, p_tb, ACM_STREAM_PAGES),
-            self._cb(ACM_CB_G, ttnn.bfloat16, BF16_TILE_BYTES, w_t),
-            self._cb(ACM_CB_TMP, ttnn.bfloat16, BF16_TILE_BYTES, ACM_STREAM_PAGES),
-            self._cb(ACM_CB_OUT, ttnn.bfloat16, BF16_TILE_BYTES, ACM_STREAM_PAGES),
-        ]
         p_bit = 1 if p_dt == ttnn.bfloat8_b else 0
         pad_runs = (len(per_dev_rle[0][0][1]) - 3) // DOUBLE_BUF
-        prog_hash = (
-            (HASH_TAG_ACM << HASH_SHIFT_TAG)
-            | (pad_runs << HASH_SHIFT_PAD)
-            | (st << HASH_SHIFT_ST)
-            | (w_t << HASH_SHIFT_WT)
-            | p_bit
-        )
+
+        out = self._empty_like_or_new(x_sp, ttnn.bfloat16)
+        key = ("acm_1p_v2", pad_runs, st, w_t, p_bit, batch)
+        cached = self._meta_cache.get(key)
+        if cached is None:
+            r_ct = (
+                [ACM_CB_X, ACM_CB_P, ACM_CB_G, w_t, batch]
+                + ttnn.TensorAccessorArgs(x_sp).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(p_sp).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(dg_tbl).get_compile_time_args()
+            )
+            w_ct = [ACM_CB_OUT, w_t, batch] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+            c_ct = [ACM_CB_X, ACM_CB_P, ACM_CB_G, ACM_CB_OUT, w_t, batch]
+            stream_pages = DOUBLE_BUF * batch
+            cbs = [
+                self._cb(ACM_CB_X, ttnn.bfloat16, BF16_TILE_BYTES, stream_pages),
+                self._cb(ACM_CB_P, p_dt, p_tb, stream_pages),
+                self._cb(ACM_CB_G, ttnn.bfloat16, BF16_TILE_BYTES, w_t),
+                self._cb(ACM_CB_OUT, ttnn.bfloat16, BF16_TILE_BYTES, stream_pages),
+            ]
+            prog_hash = _stable_prog_hash(key)
+            cached = (r_ct, w_ct, c_ct, cbs, prog_hash)
+            self._meta_cache[key] = cached
+        r_ct, w_ct, c_ct, cbs, prog_hash = cached
 
         x_addrs, p_addrs, g_addrs, o_addrs = _dev_addrs(x_sp), _dev_addrs(p_sp), _dev_addrs(dg_tbl), _dev_addrs(out)
         mpd = ttnn.MeshProgramDescriptor()
@@ -3105,7 +4423,7 @@ class H3BlackholeKernels:
                 core_ranges=self.core_grid,
                 compile_time_args=r_ct,
                 runtime_args=per_dev_rle[d],
-                common_runtime_args=[x_addrs[d], p_addrs[d], g_addrs[d]],
+                common_runtime_args=[x_addrs[d], p_addrs[d], g_addrs[d], int(g_off)],
                 config=ttnn.ReaderConfigDescriptor(),
             )
             writer = ttnn.KernelDescriptor(
@@ -3146,6 +4464,10 @@ class H3BlackholeKernels:
         db_tbl: ttnn.Tensor,
         rle_pair: tuple[list, list],
         out_dtype,
+        *,
+        g_off: int = 0,
+        w_off: int = 0,
+        b_off: int = 0,
     ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """Fused addcmul + Full-FP32 RMSNorm + AdaLN keeping x_new, dg, dw in L1 SRAM (p_sp BF16 or BFP8!)."""
         per_dev_rle, per_dev_w = rle_pair
@@ -3157,33 +4479,39 @@ class H3BlackholeKernels:
         p_tb = _tile_bytes(p_dt)
         out_tb = _tile_bytes(out_dtype)
 
-        out_x = ttnn.empty(
-            tuple(x_sp.shape),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        out_h = ttnn.empty(
-            tuple(x_sp.shape),
-            dtype=out_dtype,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        out_x = self._empty_like_or_new(x_sp, ttnn.bfloat16)
+        out_h = self._empty_like_or_new(p_sp if p_sp.dtype == out_dtype else x_sp, out_dtype)
         p_bit = 1 if p_dt == ttnn.bfloat8_b else 0
         o_bit = 1 if out_dtype == ttnn.bfloat8_b else 0
         pin_t = (
             (min(w_t, FUSED_PIN_DB_TILES) // FUSED_BATCH) * FUSED_BATCH
-            if (p_bit == 1 and o_bit == 1 and w_t <= FUSED_PIN_MAX_WT and (w_t % FUSED_BATCH) == 0)
+            if (
+                p_bit == 1
+                and o_bit == 1
+                and w_t <= FUSED_PIN_MAX_WT
+                and (w_t % FUSED_BATCH) == 0
+                and st >= DOUBLE_BUF * self.ncores
+            )
             else 0
         )
+        mc_info = (
+            self._get_mcast_rle(per_dev_rle)
+            if (pin_t > 0 and os.environ.get("H3_ACMRMS_MCAST", "1").strip() != "0")
+            else None
+        )
+        use_mcast = 1 if mc_info is not None else 0
         io_pages = FUSED_IO_PAGES
         cb_b_pages = pin_t if pin_t > 0 else io_pages
-        r_src = self.paths["h3_acmrms_pin_reader.cpp" if pin_t > 0 else "h3_acmrms_reader.cpp"]
+        if pin_t > 0 and use_mcast:
+            r_src = self.paths["h3_acmrms_pin_mcast_reader.cpp"]
+        elif pin_t > 0:
+            r_src = self.paths["h3_acmrms_pin_reader.cpp"]
+        else:
+            r_src = self.paths["h3_acmrms_reader.cpp"]
         c_src = self.paths["h3_acmrms_pin_compute.cpp" if pin_t > 0 else "h3_acmrms_compute.cpp"]
-        pad_runs = (len(per_dev_rle[0][0][1]) - 3) // DOUBLE_BUF
-        key = ("acmrms", pad_runs, st, w_t, p_bit, o_bit, pin_t)
+        rle_use = mc_info[0] if use_mcast else per_dev_rle
+        pad_runs = (len(rle_use[0][0][1]) - 3) // DOUBLE_BUF
+        key = ("acmrms", pad_runs, st, w_t, p_bit, o_bit, pin_t, use_mcast)
         cached = self._meta_cache.get(key)
         if cached is None:
             r_ct_head = [
@@ -3231,7 +4559,7 @@ class H3BlackholeKernels:
                 self._cb(FUSED_CB_OUT_X, ttnn.bfloat16, BF16_TILE_BYTES, io_pages),
                 self._cb(FUSED_CB_OUT_H, out_dtype, out_tb, io_pages),
             ]
-            prog_hash = _stable_prog_hash(("acmrms_v3", pad_runs, st, w_t, p_bit, o_bit, pin_t))
+            prog_hash = _stable_prog_hash(("acmrms_v4", pad_runs, st, w_t, p_bit, o_bit, pin_t, use_mcast))
             comp_cfg = ttnn.ComputeConfigDescriptor(
                 math_fidelity=ttnn.MathFidelity.HiFi4,
                 math_approx_mode=False,
@@ -3246,17 +4574,39 @@ class H3BlackholeKernels:
         g_addrs, w_addrs, b_addrs = _dev_addrs(dg_tbl), _dev_addrs(dw_tbl), _dev_addrs(db_tbl)
         sc_addrs, eps_addrs = _dev_addrs(self.sc_dev), _dev_addrs(self.eps_dev)
         ox_addrs, oh_addrs = _dev_addrs(out_x), _dev_addrs(out_h)
+        sems = (
+            [
+                ttnn.SemaphoreDescriptor(
+                    id=ACMRMS_MCAST_SEM_READY,
+                    core_type=ttnn.CoreType.WORKER,
+                    core_ranges=self.core_grid,
+                    initial_value=0,
+                ),
+                ttnn.SemaphoreDescriptor(
+                    id=ACMRMS_MCAST_SEM_DONE,
+                    core_type=ttnn.CoreType.WORKER,
+                    core_ranges=self.core_grid,
+                    initial_value=0,
+                ),
+            ]
+            if use_mcast
+            else []
+        )
         mpd = ttnn.MeshProgramDescriptor()
         for d in range(self.mesh_cols):
+            c_args = [
+                x_addrs[d], p_addrs[d], g_addrs[d], w_addrs[d], b_addrs[d], sc_addrs[d], eps_addrs[d],
+                int(g_off), int(w_off), int(b_off),
+            ]
+            if use_mcast:
+                c_args.extend(mc_info[1][d])
             reader = ttnn.KernelDescriptor(
                 kernel_source=r_src,
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=self.core_grid,
                 compile_time_args=r_ct,
-                runtime_args=per_dev_rle[d],
-                common_runtime_args=[
-                    x_addrs[d], p_addrs[d], g_addrs[d], w_addrs[d], b_addrs[d], sc_addrs[d], eps_addrs[d],
-                ],
+                runtime_args=rle_use[d],
+                common_runtime_args=c_args,
                 config=ttnn.ReaderConfigDescriptor(),
             )
             writer = ttnn.KernelDescriptor(
@@ -3273,11 +4623,11 @@ class H3BlackholeKernels:
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=self.core_grid,
                 compile_time_args=c_ct,
-                runtime_args=per_dev_rle[d],
+                runtime_args=rle_use[d],
                 common_runtime_args=[],
                 config=comp_cfg,
             )
-            prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=[], cbs=cbs)
+            prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=sems, cbs=cbs)
             prog.custom_program_hash = prog_hash
             coord = ttnn.MeshCoordinate(0, d)
             mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
@@ -3649,6 +4999,8 @@ class H3BlackholeKernels:
         f_lo = int(plan["f_lo"])
         f_hi = int(plan["f_hi"])
         use_adapt = 1 if (adaptive_k_min is not None and adaptive_delta_raw is not None) else 0
+        g_max = int(plan.get("group_max", SPARSE_GROUP_MAX))
+        k_group = g_max if (g_max > 1 and (k_active % g_max) == 0) else 1
         out_cols = (k_active + 1) if use_adapt else k_active
         out = ttnn.empty(
             (b_sz, nh, q_num_chunks, out_cols),
@@ -3657,12 +5009,12 @@ class H3BlackholeKernels:
             device=self.mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        key = ("topk_mr_v2", nh, q_num_chunks, q_per_group, n_k, n_k_pad, k_active, f_lo, f_hi, use_adapt)
+        key = ("topk_mr_v4", nh, q_num_chunks, q_per_group, n_k, n_k_pad, k_active, f_lo, f_hi, use_adapt, k_group)
         cached = self._meta_cache.get(key)
         if cached is None:
             rt = self._tile_rt(nh * q_num_chunks)
             r_ct = (
-                [nh, q_num_chunks, q_per_group, n_k, n_k_pad, k_active, f_lo, f_hi, TOPK_CB_SC, TOPK_CB_OUT, use_adapt]
+                [nh, q_num_chunks, q_per_group, n_k, n_k_pad, k_active, f_lo, f_hi, TOPK_CB_SC, TOPK_CB_OUT, use_adapt, k_group]
                 + ttnn.TensorAccessorArgs(scores_rm).get_compile_time_args()
                 + ttnn.TensorAccessorArgs(out).get_compile_time_args()
             )
@@ -3724,11 +5076,13 @@ class H3BlackholeKernels:
         k_active: int,
         *,
         adaptive_k: bool = False,
+        sq_blk_tiles: int | None = None,
+        group_max: int | None = None,
     ) -> ttnn.Tensor:
         """Zero-copy odd-S block-sparse HiFi2 FlashAttention-2 with optional per-(head,q) dynamic K + strided balancing."""
         b_sz, nqh, s_tensor, dim = [int(x) for x in q.shape]
         dh_t = dim // TILE_SIZE
-        g = sparse_sdpa_geometry(s_logical, s_tensor, k_active)
+        g = sparse_sdpa_geometry(s_logical, s_tensor, k_active, sq_blk_tiles=sq_blk_tiles, group_max=group_max)
         tensor_st = g["tensor_st"]
         valid_st_logical = g["valid_st_logical"]
         sq_chunk_t = g["sq_chunk_t"]
@@ -3952,8 +5306,13 @@ class H3BlackholeKernels:
                 plan["segs"] = [(0, min(n_pref, plan["n_k"] - 1), SEG_TEXT, 0)]
                 plan["text_tail_force"] = max(n_pref, TEXT_TAIL_FORCE_DEFAULT)
         use_adapt = (adaptive_k_min is not None and adaptive_delta_raw is not None)
+        sq_bt = plan.get("sq_blk_tiles")
+        g_max = plan.get("group_max")
         if cached_idx is not None:
-            return self.sparse_sdpa_hifi2(q, k, v, cached_idx, s_logical=s_logical, k_active=k_active, adaptive_k=use_adapt)
+            return self.sparse_sdpa_hifi2(
+                q, k, v, cached_idx, s_logical=s_logical, k_active=k_active,
+                adaptive_k=use_adapt, sq_blk_tiles=sq_bt, group_max=g_max,
+            )
         idx_tt = self.route_sparse_indices(
             q,
             k,
@@ -3963,7 +5322,10 @@ class H3BlackholeKernels:
             adaptive_k_min=adaptive_k_min,
             adaptive_delta_raw=adaptive_delta_raw,
         )
-        out = self.sparse_sdpa_hifi2(q, k, v, idx_tt, s_logical=s_logical, k_active=k_active, adaptive_k=use_adapt)
+        out = self.sparse_sdpa_hifi2(
+            q, k, v, idx_tt, s_logical=s_logical, k_active=k_active,
+            adaptive_k=use_adapt, sq_blk_tiles=sq_bt, group_max=g_max,
+        )
         ttnn.deallocate(idx_tt)
         return out
 
@@ -3972,13 +5334,18 @@ class H3BlackholeKernels:
         x_4d: ttnn.Tensor,
         p_4d: ttnn.Tensor,
         w_4d: ttnn.Tensor,
+        out_dtype=None,
     ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        """L1-resident fused out_x = x + p (BF16), out_h = rmsnorm(out_x, w) -> BFP8 (zero DRAM bounce of y!)."""
+        """L1-resident fused out_x = x + p (BF16), out_h = rmsnorm(out_x, w) -> BFP8 or BF16 (zero DRAM bounce of y!)."""
+        if out_dtype is None:
+            out_dtype = ttnn.bfloat8_b
         seq_len = int(x_4d.shape[-2])
         dim = int(x_4d.shape[-1])
         st = (seq_len + TILE_SIZE - 1) // TILE_SIZE
         w_t = dim // TILE_SIZE
         sc_d = self._get_sc_head_dev(dim)
+        out_tb = _tile_bytes(out_dtype)
+        out_bit = 1 if out_dtype == ttnn.bfloat8_b else 0
         out_x = ttnn.empty(
             tuple(x_4d.shape),
             dtype=ttnn.bfloat16,
@@ -3988,12 +5355,12 @@ class H3BlackholeKernels:
         )
         out_h = ttnn.empty(
             tuple(x_4d.shape),
-            dtype=ttnn.bfloat8_b,
+            dtype=out_dtype,
             layout=ttnn.TILE_LAYOUT,
             device=self.mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        key = ("add_rms", st, w_t)
+        key = ("add_rms", st, w_t, out_bit)
         cached = self._meta_cache.get(key)
         if cached is None:
             rt = self._tile_rt(st)
@@ -4027,7 +5394,7 @@ class H3BlackholeKernels:
                 self._cb(AR_CB_TMP, ttnn.float32, FP32_TILE_BYTES, AR_BATCH),
                 self._cb(AR_CB_XNEW, ttnn.bfloat16, BF16_TILE_BYTES, w_t),
                 self._cb(AR_CB_OUT_X, ttnn.bfloat16, BF16_TILE_BYTES, AR_IO_PAGES),
-                self._cb(AR_CB_OUT_H, ttnn.bfloat8_b, BFP8_TILE_BYTES, AR_IO_PAGES),
+                self._cb(AR_CB_OUT_H, out_dtype, out_tb, AR_IO_PAGES),
             ]
             comp = ttnn.KernelDescriptor(
                 kernel_source=self.paths["h3_add_rms_compute.cpp"],
@@ -4076,3 +5443,409 @@ class H3BlackholeKernels:
             mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
         out_h_ret = ttnn.generic_op([x_4d, p_4d, w_4d, sc_d, self.eps_dev, out_x, out_h], mpd)
         return out_x, out_h_ret
+
+    def qkv_nrs_bfp8(
+        self,
+        q_1: ttnn.Tensor,
+        k_1: ttnn.Tensor,
+        v_1: ttnn.Tensor,
+        wq_32: ttnn.Tensor,
+        wk_32: ttnn.Tensor,
+        cos_fp32: ttnn.Tensor,
+        sin_fp32: ttnn.Tensor,
+        tmat_bf16: ttnn.Tensor,
+        num_heads: int,
+        out_dtype=None,
+        kv_dtype=None,
+        out_seq_len: int | None = None,
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
+        """Fused per-head Full-FP32 RMSNorm + shared-cos/sin RoPE + Q/K/V head-split (BF16 or BFP8 inputs!)."""
+        if out_dtype is None:
+            out_dtype = ttnn.bfloat8_b
+        if kv_dtype is None:
+            kv_dtype = out_dtype
+        if num_heads <= 0:
+            raise ValueError(f"num_heads must be > 0, got {num_heads}")
+        seq_in = int(q_1.shape[-2])
+        seq_len = seq_in if out_seq_len is None else int(out_seq_len)
+        if seq_len <= 0 or seq_len > seq_in:
+            raise ValueError(f"out_seq_len={seq_len} must be in [1, {seq_in}]")
+        dim = int(q_1.shape[-1])
+        if (dim % num_heads) != 0:
+            raise ValueError(f"q_1 width {dim} is not divisible by num_heads={num_heads}")
+        hd = dim // num_heads
+        if hd <= 0 or (hd % TILE_SIZE) != 0:
+            raise ValueError(f"head_dim must be a positive multiple of {TILE_SIZE}, got {hd}")
+        st = (seq_len + TILE_SIZE - 1) // TILE_SIZE
+        hd_t = hd // TILE_SIZE
+        hgrp = next((g for g in QKV_NRS_HGRP_CANDIDATES if (num_heads % g) == 0), 1)
+        tgrp = hgrp * hd_t
+        in_dt = q_1.dtype
+        in_tb = _tile_bytes(in_dt)
+        in_bit = 1 if in_dt == ttnn.bfloat8_b else 0
+        q_tb = _tile_bytes(out_dtype)
+        kv_tb = _tile_bytes(kv_dtype)
+        q_bit = 1 if out_dtype == ttnn.bfloat8_b else 0
+        kv_bit = 1 if kv_dtype == ttnn.bfloat8_b else 0
+        sc_d = self._get_sc_head_dev(hd)
+
+        oq = ttnn.empty(
+            (1, num_heads, seq_len, hd),
+            dtype=out_dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        ok = ttnn.empty(
+            (1, num_heads, seq_len, hd),
+            dtype=kv_dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        ov = ttnn.empty(
+            (1, num_heads, seq_len, hd),
+            dtype=kv_dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+        key = ("qkv_nrs_v2", st, num_heads, hd_t, hgrp, in_bit, q_bit, kv_bit)
+        cached = self._meta_cache.get(key)
+        if cached is None:
+            rt = self._tile_rt(st)
+            r_ct = (
+                [
+                    QKV_NRS_CB_Q, QKV_NRS_CB_K, QKV_NRS_CB_V, QKV_NRS_CB_WQ, QKV_NRS_CB_WK,
+                    QKV_NRS_CB_COS, QKV_NRS_CB_SIN, QKV_NRS_CB_TMAT, QKV_NRS_CB_SC, QKV_NRS_CB_EPS,
+                    num_heads, hd_t, hgrp,
+                ]
+                + ttnn.TensorAccessorArgs(q_1).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(k_1).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(v_1).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(wq_32).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(wk_32).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(cos_fp32).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(sin_fp32).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(tmat_bf16).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(sc_d).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(self.eps_dev).get_compile_time_args()
+            )
+            c_ct = [
+                QKV_NRS_CB_Q, QKV_NRS_CB_K, QKV_NRS_CB_V, QKV_NRS_CB_WQ, QKV_NRS_CB_WK,
+                QKV_NRS_CB_COS, QKV_NRS_CB_SIN, QKV_NRS_CB_TMAT, QKV_NRS_CB_SC, QKV_NRS_CB_EPS,
+                QKV_NRS_CB_SQ, QKV_NRS_CB_RSTD, QKV_NRS_CB_XN, QKV_NRS_CB_XROT, QKV_NRS_CB_TMP,
+                QKV_NRS_CB_OQ, QKV_NRS_CB_OK, QKV_NRS_CB_OV,
+                num_heads, hd_t, hgrp,
+            ]
+            w_ct = (
+                [QKV_NRS_CB_OQ, QKV_NRS_CB_OK, QKV_NRS_CB_OV, st, num_heads, hd_t, hgrp]
+                + ttnn.TensorAccessorArgs(oq).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(ok).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(ov).get_compile_time_args()
+            )
+            cbs = [
+                self._cb(QKV_NRS_CB_Q, in_dt, in_tb, DOUBLE_BUF * tgrp),
+                self._cb(QKV_NRS_CB_K, in_dt, in_tb, DOUBLE_BUF * tgrp),
+                self._cb(QKV_NRS_CB_V, in_dt, in_tb, DOUBLE_BUF * tgrp),
+                self._cb(QKV_NRS_CB_WQ, ttnn.bfloat16, BF16_TILE_BYTES, hd_t),
+                self._cb(QKV_NRS_CB_WK, ttnn.bfloat16, BF16_TILE_BYTES, hd_t),
+                self._cb(QKV_NRS_CB_COS, ttnn.float32, FP32_TILE_BYTES, DOUBLE_BUF * hd_t),
+                self._cb(QKV_NRS_CB_SIN, ttnn.float32, FP32_TILE_BYTES, DOUBLE_BUF * hd_t),
+                self._cb(QKV_NRS_CB_TMAT, ttnn.bfloat16, BF16_TILE_BYTES, 1),
+                self._cb(QKV_NRS_CB_SC, ttnn.float32, FP32_TILE_BYTES, 1),
+                self._cb(QKV_NRS_CB_EPS, ttnn.float32, FP32_TILE_BYTES, 1),
+                self._cb(QKV_NRS_CB_SQ, ttnn.float32, FP32_TILE_BYTES, hgrp),
+                self._cb(QKV_NRS_CB_RSTD, ttnn.float32, FP32_TILE_BYTES, hgrp),
+                self._cb(QKV_NRS_CB_XN, ttnn.float32, FP32_TILE_BYTES, tgrp),
+                self._cb(QKV_NRS_CB_XROT, ttnn.float32, FP32_TILE_BYTES, tgrp),
+                self._cb(QKV_NRS_CB_TMP, ttnn.float32, FP32_TILE_BYTES, tgrp),
+                self._cb(QKV_NRS_CB_OQ, out_dtype, q_tb, DOUBLE_BUF * tgrp),
+                self._cb(QKV_NRS_CB_OK, kv_dtype, kv_tb, DOUBLE_BUF * tgrp),
+                self._cb(QKV_NRS_CB_OV, kv_dtype, kv_tb, DOUBLE_BUF * tgrp),
+            ]
+            comp = ttnn.KernelDescriptor(
+                kernel_source=self.paths["h3_qkv_nrs_compute.cpp"],
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=self.core_grid,
+                compile_time_args=c_ct,
+                runtime_args=rt,
+                common_runtime_args=[],
+                config=ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.HiFi4,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=True,
+                    dst_full_sync_en=False,
+                ),
+            )
+            prog_hash = _stable_prog_hash(key)
+            cached = (rt, r_ct, w_ct, cbs, comp, prog_hash)
+            self._meta_cache[key] = cached
+        rt, r_ct, w_ct, cbs, comp, prog_hash = cached
+
+        qa, ka, va = _dev_addrs(q_1), _dev_addrs(k_1), _dev_addrs(v_1)
+        wqa, wka = _dev_addrs(wq_32), _dev_addrs(wk_32)
+        cosa, sina, tmata = _dev_addrs(cos_fp32), _dev_addrs(sin_fp32), _dev_addrs(tmat_bf16)
+        sca, epsa = _dev_addrs(sc_d), _dev_addrs(self.eps_dev)
+        oqa, oka, ova = _dev_addrs(oq), _dev_addrs(ok), _dev_addrs(ov)
+
+        mpd = ttnn.MeshProgramDescriptor()
+        for d in range(self.mesh_cols):
+            reader = ttnn.KernelDescriptor(
+                kernel_source=self.paths["h3_qkv_nrs_reader.cpp"],
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=self.core_grid,
+                compile_time_args=r_ct,
+                runtime_args=rt,
+                common_runtime_args=[
+                    qa[d], ka[d], va[d], wqa[d], wka[d], cosa[d], sina[d], tmata[d], sca[d], epsa[d],
+                ],
+                config=ttnn.ReaderConfigDescriptor(),
+            )
+            writer = ttnn.KernelDescriptor(
+                kernel_source=self.paths["h3_qkv_nrs_writer.cpp"],
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=self.core_grid,
+                compile_time_args=w_ct,
+                runtime_args=rt,
+                common_runtime_args=[oqa[d], oka[d], ova[d]],
+                config=ttnn.WriterConfigDescriptor(),
+            )
+            prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=[], cbs=cbs)
+            prog.custom_program_hash = prog_hash
+            coord = ttnn.MeshCoordinate(0, d)
+            mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+        ov_ret = ttnn.generic_op(
+            [q_1, k_1, v_1, wq_32, wk_32, cos_fp32, sin_fp32, tmat_bf16, sc_d, self.eps_dev, oq, ok, ov],
+            mpd,
+        )
+        return oq, ok, ov_ret
+
+
+    def qwen_gqa_qkv_nrs(
+        self,
+        qkv_4d: ttnn.Tensor,
+        wq_32: ttnn.Tensor,
+        wk_32: ttnn.Tensor,
+        cos_fp32: ttnn.Tensor,
+        sin_fp32: ttnn.Tensor,
+        nh_q: int,
+        nh_kv: int,
+        out_dtype=None,
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
+        """Single-launch fused GQA split + per-head Full-FP32 RMSNorm + zero-jrot half-rotated FP32 RoPE."""
+        if out_dtype is None:
+            out_dtype = ttnn.bfloat16
+        if nh_q <= 0 or nh_kv <= 0:
+            raise ValueError(f"nh_q and nh_kv must be > 0, got nh_q={nh_q}, nh_kv={nh_kv}")
+        seq_len = int(qkv_4d.shape[-2])
+        width = int(qkv_4d.shape[-1])
+        expected_w = (nh_q + 2 * nh_kv) * QKV_NRS_HEAD_DIM
+        if width != expected_w:
+            raise ValueError(f"qkv_4d width {width} != expected {expected_w} for nh_q={nh_q}, nh_kv={nh_kv}")
+        st = (seq_len + TILE_SIZE - 1) // TILE_SIZE
+        out_tb = _tile_bytes(out_dtype)
+        out_bit = 1 if out_dtype == ttnn.bfloat8_b else 0
+        sc_d = self._get_sc_head_dev(QKV_NRS_HEAD_DIM)
+
+        oq = ttnn.empty(
+            (1, nh_q, seq_len, QKV_NRS_HEAD_DIM),
+            dtype=out_dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        ok = ttnn.empty(
+            (1, nh_kv, seq_len, QKV_NRS_HEAD_DIM),
+            dtype=out_dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        ov = ttnn.empty(
+            (1, nh_kv, seq_len, QKV_NRS_HEAD_DIM),
+            dtype=out_dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+        key = ("qwen_gqa_v1", st, nh_q, nh_kv, out_bit)
+        cached = self._meta_cache.get(key)
+        if cached is None:
+            rt = self._tile_rt(st)
+            r_ct = (
+                [
+                    QWEN_GQA_CB_Q, QWEN_GQA_CB_K, QWEN_GQA_CB_V, QWEN_GQA_CB_WQ, QWEN_GQA_CB_WK,
+                    QWEN_GQA_CB_COS, QWEN_GQA_CB_SIN, QWEN_GQA_CB_SC, QWEN_GQA_CB_EPS,
+                    nh_q, nh_kv, QWEN_GQA_HD_T,
+                ]
+                + ttnn.TensorAccessorArgs(qkv_4d).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(wq_32).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(wk_32).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(cos_fp32).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(sin_fp32).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(sc_d).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(self.eps_dev).get_compile_time_args()
+            )
+            c_ct = [
+                QWEN_GQA_CB_Q, QWEN_GQA_CB_K, QWEN_GQA_CB_V, QWEN_GQA_CB_WQ, QWEN_GQA_CB_WK,
+                QWEN_GQA_CB_COS, QWEN_GQA_CB_SIN, QWEN_GQA_CB_SC, QWEN_GQA_CB_EPS,
+                QWEN_GQA_CB_SQ, QWEN_GQA_CB_RSTD, QWEN_GQA_CB_XN, QWEN_GQA_CB_XNORM,
+                QWEN_GQA_CB_TMP, QWEN_GQA_CB_ROTS,
+                QWEN_GQA_CB_OQ, QWEN_GQA_CB_OK, QWEN_GQA_CB_OV,
+                nh_q, nh_kv,
+            ]
+            w_ct = (
+                [QWEN_GQA_CB_OQ, QWEN_GQA_CB_OK, QWEN_GQA_CB_OV, st, nh_q, nh_kv, QWEN_GQA_HD_T]
+                + ttnn.TensorAccessorArgs(oq).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(ok).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(ov).get_compile_time_args()
+            )
+            cbs = [
+                self._cb(QWEN_GQA_CB_Q, ttnn.bfloat16, BF16_TILE_BYTES, DOUBLE_BUF * QWEN_GQA_HD_T),
+                self._cb(QWEN_GQA_CB_K, ttnn.bfloat16, BF16_TILE_BYTES, DOUBLE_BUF * QWEN_GQA_HD_T),
+                self._cb(QWEN_GQA_CB_V, ttnn.bfloat16, BF16_TILE_BYTES, DOUBLE_BUF * QWEN_GQA_HD_T),
+                self._cb(QWEN_GQA_CB_WQ, ttnn.bfloat16, BF16_TILE_BYTES, QWEN_GQA_HD_T),
+                self._cb(QWEN_GQA_CB_WK, ttnn.bfloat16, BF16_TILE_BYTES, QWEN_GQA_HD_T),
+                self._cb(QWEN_GQA_CB_COS, ttnn.float32, FP32_TILE_BYTES, DOUBLE_BUF * QWEN_GQA_HD_T),
+                self._cb(QWEN_GQA_CB_SIN, ttnn.float32, FP32_TILE_BYTES, DOUBLE_BUF * QWEN_GQA_HD_T),
+                self._cb(QWEN_GQA_CB_SC, ttnn.float32, FP32_TILE_BYTES, 1),
+                self._cb(QWEN_GQA_CB_EPS, ttnn.float32, FP32_TILE_BYTES, 1),
+                self._cb(QWEN_GQA_CB_SQ, ttnn.float32, FP32_TILE_BYTES, 1),
+                self._cb(QWEN_GQA_CB_RSTD, ttnn.float32, FP32_TILE_BYTES, 1),
+                self._cb(QWEN_GQA_CB_XN, ttnn.float32, FP32_TILE_BYTES, QWEN_GQA_HD_T),
+                self._cb(QWEN_GQA_CB_XNORM, ttnn.float32, FP32_TILE_BYTES, QWEN_GQA_HD_T),
+                self._cb(QWEN_GQA_CB_TMP, ttnn.float32, FP32_TILE_BYTES, QWEN_GQA_HD_T),
+                self._cb(QWEN_GQA_CB_ROTS, ttnn.float32, FP32_TILE_BYTES, QWEN_GQA_HD_T),
+                self._cb(QWEN_GQA_CB_OQ, out_dtype, out_tb, DOUBLE_BUF * QWEN_GQA_HD_T),
+                self._cb(QWEN_GQA_CB_OK, out_dtype, out_tb, DOUBLE_BUF * QWEN_GQA_HD_T),
+                self._cb(QWEN_GQA_CB_OV, out_dtype, out_tb, DOUBLE_BUF * QWEN_GQA_HD_T),
+            ]
+            comp = ttnn.KernelDescriptor(
+                kernel_source=self.paths["h3_qwen_gqa_compute.cpp"],
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=self.core_grid,
+                compile_time_args=c_ct,
+                runtime_args=rt,
+                common_runtime_args=[],
+                config=ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.HiFi4,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=True,
+                    dst_full_sync_en=False,
+                ),
+            )
+            prog_hash = _stable_prog_hash(key)
+            cached = (rt, r_ct, w_ct, cbs, comp, prog_hash)
+            self._meta_cache[key] = cached
+        rt, r_ct, w_ct, cbs, comp, prog_hash = cached
+
+        qkva = _dev_addrs(qkv_4d)
+        wqa, wka = _dev_addrs(wq_32), _dev_addrs(wk_32)
+        cosa, sina = _dev_addrs(cos_fp32), _dev_addrs(sin_fp32)
+        sca, epsa = _dev_addrs(sc_d), _dev_addrs(self.eps_dev)
+        oqa, oka, ova = _dev_addrs(oq), _dev_addrs(ok), _dev_addrs(ov)
+
+        mpd = ttnn.MeshProgramDescriptor()
+        for d in range(self.mesh_cols):
+            reader = ttnn.KernelDescriptor(
+                kernel_source=self.paths["h3_qwen_gqa_reader.cpp"],
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=self.core_grid,
+                compile_time_args=r_ct,
+                runtime_args=rt,
+                common_runtime_args=[qkva[d], wqa[d], wka[d], cosa[d], sina[d], sca[d], epsa[d]],
+                config=ttnn.ReaderConfigDescriptor(),
+            )
+            writer = ttnn.KernelDescriptor(
+                kernel_source=self.paths["h3_qwen_gqa_writer.cpp"],
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=self.core_grid,
+                compile_time_args=w_ct,
+                runtime_args=rt,
+                common_runtime_args=[oqa[d], oka[d], ova[d]],
+                config=ttnn.WriterConfigDescriptor(),
+            )
+            prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=[], cbs=cbs)
+            prog.custom_program_hash = prog_hash
+            coord = ttnn.MeshCoordinate(0, d)
+            mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+        ov_ret = ttnn.generic_op(
+            [qkv_4d, wq_32, wk_32, cos_fp32, sin_fp32, sc_d, self.eps_dev, oq, ok, ov],
+            mpd,
+        )
+        return oq, ok, ov_ret
+
+    def gelu_tanh_fp32(self, x_4d: ttnn.Tensor) -> ttnn.Tensor:
+        """Exact Full-FP32 tanh-GELU matching F.gelu(x, approximate='tanh') via Blackhole SFPU gelu_tanh_tile."""
+        shp = [int(v) for v in x_4d.shape]
+        h_t = (shp[-2] + TILE_SIZE - 1) // TILE_SIZE
+        w_t = (shp[-1] + TILE_SIZE - 1) // TILE_SIZE
+        lead = 1
+        for v in shp[:-2]:
+            lead *= v
+        total_tiles = lead * h_t * w_t
+        out = ttnn.empty(
+            tuple(shp),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        key = ("gelu_tanh_fp32", total_tiles)
+        cached = self._meta_cache.get(key)
+        if cached is None:
+            rt = self._tile_rt(total_tiles)
+            r_ct = [GELU_TANH_CB_IN, GELU_TANH_CHUNK] + ttnn.TensorAccessorArgs(x_4d).get_compile_time_args()
+            c_ct = [GELU_TANH_CB_IN, GELU_TANH_CB_OUT, GELU_TANH_CHUNK]
+            w_ct = [GELU_TANH_CB_OUT, GELU_TANH_CHUNK] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+            cbs = [
+                self._cb(GELU_TANH_CB_IN, ttnn.float32, FP32_TILE_BYTES, DOUBLE_BUF * GELU_TANH_CHUNK),
+                self._cb(GELU_TANH_CB_OUT, ttnn.float32, FP32_TILE_BYTES, DOUBLE_BUF * GELU_TANH_CHUNK),
+            ]
+            comp = ttnn.KernelDescriptor(
+                kernel_source=self.paths["h3_gelu_tanh_compute.cpp"],
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=self.core_grid,
+                compile_time_args=c_ct,
+                runtime_args=rt,
+                common_runtime_args=[],
+                config=ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.HiFi4,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=True,
+                    dst_full_sync_en=False,
+                ),
+            )
+            prog_hash = _stable_prog_hash(key)
+            cached = (rt, r_ct, w_ct, cbs, comp, prog_hash)
+            self._meta_cache[key] = cached
+        rt, r_ct, w_ct, cbs, comp, prog_hash = cached
+        xa, oa = _dev_addrs(x_4d), _dev_addrs(out)
+        mpd = ttnn.MeshProgramDescriptor()
+        for d in range(self.mesh_cols):
+            reader = ttnn.KernelDescriptor(
+                kernel_source=self.paths["h3_gelu_tanh_reader.cpp"],
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=self.core_grid,
+                compile_time_args=r_ct,
+                runtime_args=rt,
+                common_runtime_args=[xa[d]],
+                config=ttnn.ReaderConfigDescriptor(),
+            )
+            writer = ttnn.KernelDescriptor(
+                kernel_source=self.paths["h3_gelu_tanh_writer.cpp"],
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=self.core_grid,
+                compile_time_args=w_ct,
+                runtime_args=rt,
+                common_runtime_args=[oa[d]],
+                config=ttnn.WriterConfigDescriptor(),
+            )
+            prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=[], cbs=cbs)
+            prog.custom_program_hash = prog_hash
+            coord = ttnn.MeshCoordinate(0, d)
+            mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+        return ttnn.generic_op([x_4d, out], mpd)

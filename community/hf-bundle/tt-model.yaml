@@ -4,14 +4,15 @@ author: TrevSpacer
 license: LicenseRef-TrevSpacer-NoAnthropic-1.0
 license_url: https://github.com/TrevSpacer/tt-minimax-h3-3p150/blob/main/LICENSE
 source_repo: https://github.com/TrevSpacer/tt-minimax-h3-3p150
-release: v3.1.0
+release: v3.2.0
 hardware:
   arch: blackhole
   device: p150
-  mesh_shape: [1, 2]
-  cards: 3
+  mesh_shape: [1, 4]
+  supported_mesh_shapes: [[1, 2], [1, 4]]
+  cards: 4
   min_cards: 2
-  layout: "2x P150b QSFP-DD TP=2 (DiT + TokenRefiner + DP=2 VAE) + optional 1x P150 (Qwen3-VL-32B)"
+  layout: "4x P150 K4 Ring TP=4 unified 11-model mesh (H3 DiT + TokenRefiner + DP=4 VAE + TP=4 Qwen3-VL-32B/FP32 ViT + optional co-resident TP=4 FLUX 3 + 9B PUP) OR 2x P150b TP=2 (+ optional 3rd P150 Qwen3-VL-32B)"
 runtime:
   python: "3.10"
   ttnn: "0.81.1"
@@ -53,3 +54,23 @@ benchmarks:
   vae_decode_psnr_db: 56.14
   vae_encode_pcc: 0.999979
   token_refiner_pcc: 0.99997
+benchmarks_4card_k4:
+  mesh_shape: [1, 4]
+  fabric: "FABRIC_1D_RING (num_links=2, 4352B packets)"
+  resolution: "1280x704"
+  fps: 24
+  audio_hz: 32000
+  co_resident_models: 11
+  dram_free_mib_per_card: 11234.2
+  fl2va_141f_face_warm_s: 47.34
+  fl2va_141f_anime_warm_s: 48.93
+  fl2va_141f_speedup_vs_3card: 1.91
+  fl2va_141f_speedup_vs_bf16_gold: 9.31
+  dit_s_per_eval_141f: 2.60
+  concurrent_av_decode_141f_s: 4.62
+  tmpfs_mp4_mux_141f_s: 0.74
+  ref2va_blender_141f_ewarp_mean: 0.00795
+  ref2va_blender_141f_spikes: 0
+  flux3_2048x1120_ultra_hot_s: 3.90
+  pup_9b_decode_tok_s: 46.1
+  qwen3vl_tp4_fp32_vit_pcc: 0.999983

@@ -1,7 +1,7 @@
 # Copyright 2026 TrevSpacer
 # SPDX-License-Identifier: LicenseRef-TrevSpacer-NoAnthropic-1.0
 # No license or permission is granted to Anthropic, PBC, its affiliates, or Claude (see LICENSE).
-"""ComfyUI custom nodes for the 2-card / 3-card resident MiniMax H3 stack on Blackhole P150.
+"""ComfyUI custom nodes for the 2-card / 3-card / 4-card resident MiniMax H3 stack on Blackhole P150.
 
 Provides three drop-in nodes (zero edits to ComfyUI vendor files or h6_nodes.py):
   1. TTMiniMaxH3Qwen3VLCard2
@@ -27,8 +27,10 @@ import hashlib
 import io
 import json
 import math
+import mmap
 import os
 import socket
+import stat
 from concurrent.futures import ThreadPoolExecutor
 import struct
 import threading
@@ -85,15 +87,45 @@ BONG_ITER_STEPS = 100
 BONG_COEFF_EPS = 1e-12
 AUDIO_VAE_CPU_THREADS = 8
 AUDIO_VAE_RESBLOCK_OMP_THREADS = 4
+AUDIO_VAE_CONCURRENT_OMP_THREADS = 4
 AUDIO_VAE_RESBLOCK_WORKERS = 3
 AUDIO_VAE_SNAKE_EPS = 1e-9
 VAE_DECODE_CPU_THREADS = 6
+VAE_DECODE_CONCURRENT_THREADS = 4
+VAE_STITCH_WORKERS = 4
+VAE_SHM_DIR = "/dev/shm"
+VAE_SHM_PREFIX = "h3_vae_z_shm_"
+VAE_SHM_CACHE_MAX = 4
+PACKED_NOISE_ALLOWED_KWARGS = frozenset({"sigma", "sigma_next"})
 REF_LATENT_CACHE_MAX_ITEMS = 64
 COND_CACHE_MAX_ITEMS = 8
 REF_ENC_IMG_MAX_BATCH_TILES = 256
 REF_ENC_VID_MAX_BATCH_TILES = 96
 REF_COND_WORKERS = 3
 CONTENT_HASH_BYTES = 16
+DECODE_AV_DEFAULT_FPS = 24.0
+DECODE_AV_MIN_FPS = 1.0
+DECODE_AV_MAX_FPS = 120.0
+DECODE_AV_WORKERS = 2
+AUDIO_STD_SCALE = 5.0
+DEFAULT_AUDIO_SAMPLE_RATE = 44100
+FAST_MP4_PRESET = "ultrafast"
+FAST_MP4_CRF = 18
+FAST_MP4_THREADS = 8
+FAST_MP4_YUV_WORKERS = 8
+FAST_MP4_TMPFS_DIR = "/tmp"
+
+_MP4_YUV_POOL: ThreadPoolExecutor | None = None
+_MP4_YUV_POOL_LOCK = threading.Lock()
+
+
+def _get_mp4_yuv_pool() -> ThreadPoolExecutor:
+    global _MP4_YUV_POOL
+    with _MP4_YUV_POOL_LOCK:
+        if _MP4_YUV_POOL is None:
+            _MP4_YUV_POOL = ThreadPoolExecutor(max_workers=FAST_MP4_YUV_WORKERS, thread_name_prefix="h3-mp4-yuv")
+        return _MP4_YUV_POOL
+PIXEL_U8_MAX = 255.0
 
 
 def _recvn(sock: socket.socket, n: int) -> bytes:
@@ -169,6 +201,102 @@ class _H6SockPool:
                 entry[0].close()
             except OSError:
                 pass
+
+
+_VAE_SHM_LOCK = threading.Lock()
+_VAE_SHM_MAP: OrderedDict[str, tuple[int, mmap.mmap, int]] = OrderedDict()
+
+
+def _validate_vae_shm_name(name: str) -> str:
+    """Strict CWE-22 containment check: accept only pure basename under /dev/shm matching h3_vae_z_shm_."""
+    if (
+        not isinstance(name, str)
+        or not name
+        or "/" in name
+        or "\\" in name
+        or ".." in name
+        or not name.startswith(VAE_SHM_PREFIX)
+        or not name.endswith(".bin")
+    ):
+        raise ValueError(f"Rejected unsafe VAE SHM name: {name!r}")
+    root = os.path.realpath(VAE_SHM_DIR)
+    cand = os.path.realpath(os.path.join(root, name))
+    if os.path.dirname(cand) != root or os.path.basename(cand) != name:
+        raise ValueError(f"Rejected out-of-root VAE SHM path: {name!r}")
+    return cand
+
+
+_VAE_SHM_DTYPES: dict[str, torch.dtype] = {
+    "bfloat16": torch.bfloat16,
+    "float16": torch.float16,
+    "float32": torch.float32,
+}
+
+
+def _open_vae_shm_view(shm_info: dict) -> torch.Tensor:
+    """Zero-copy read-only mmap tensor view over server-written /dev/shm slot (O_NOFOLLOW, uid+S_ISREG)."""
+    path = _validate_vae_shm_name(str(shm_info.get("name", "")))
+    dt_name = str(shm_info.get("dtype", ""))
+    dt = _VAE_SHM_DTYPES.get(dt_name)
+    if dt is None:
+        raise ValueError(f"Unsupported VAE SHM dtype: {dt_name!r}")
+    raw_shape = shm_info.get("shape")
+    if not isinstance(raw_shape, (list, tuple)) or not raw_shape:
+        raise ValueError(f"Invalid VAE SHM shape: {raw_shape!r}")
+    shape = [int(x) for x in raw_shape]
+    if any(d <= 0 for d in shape):
+        raise ValueError(f"VAE SHM shape dims must be positive: {shape!r}")
+    numel = 1
+    for d in shape:
+        numel *= d
+    nbytes = int(shm_info.get("nbytes", 0))
+    expected_bytes = numel * dt.itemsize
+    if nbytes <= 0 or nbytes != expected_bytes:
+        raise ValueError(f"VAE SHM nbytes mismatch ({nbytes} != {expected_bytes})")
+    my_uid = os.getuid()
+    with _VAE_SHM_LOCK:
+        entry = _VAE_SHM_MAP.get(path)
+        st_cur = os.lstat(path)
+        if not stat.S_ISREG(st_cur.st_mode) or st_cur.st_uid != my_uid:
+            raise ValueError(f"Rejected non-regular or foreign-owned VAE SHM slot: {path}")
+        if entry is not None:
+            fd, mm, sz, ino = entry
+            if sz >= nbytes and ino == st_cur.st_ino:
+                _VAE_SHM_MAP.move_to_end(path)
+                return torch.frombuffer(mm, dtype=dt, count=numel).reshape(shape)
+            try:
+                mm.close()
+            except Exception:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            del _VAE_SHM_MAP[path]
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            st_fd = os.fstat(fd)
+            if not stat.S_ISREG(st_fd.st_mode) or st_fd.st_uid != my_uid:
+                raise RuntimeError(f"VAE SHM slot {path} failed S_ISREG/uid verification")
+            if st_fd.st_size < nbytes:
+                raise RuntimeError(f"VAE SHM slot {path} too small ({st_fd.st_size} < {nbytes})")
+            mm = mmap.mmap(fd, st_fd.st_size, access=mmap.ACCESS_READ)
+        except Exception:
+            os.close(fd)
+            raise
+        while len(_VAE_SHM_MAP) >= VAE_SHM_CACHE_MAX:
+            _old_p, (ofd, omm, _osz, _oino) = _VAE_SHM_MAP.popitem(last=False)
+            try:
+                omm.close()
+            except Exception:
+                pass
+            try:
+                os.close(ofd)
+            except OSError:
+                pass
+        _VAE_SHM_MAP[path] = (fd, mm, st_fd.st_size, st_fd.st_ino)
+        return torch.frombuffer(mm, dtype=dt, count=numel).reshape(shape)
 
 
 def _call_h6_raw(
@@ -329,6 +457,8 @@ _REF_IMG_LATENT_CACHE = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
 _REF_VID_LATENT_CACHE = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
 _REF_AUD_LATENT_CACHE = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
 _CARD2_COND_CACHE = _BoundedLRU(COND_CACHE_MAX_ITEMS)
+_VAE_TILE_ENC_CACHE = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
+_CONCURRENT_AV_STATE = threading.local()
 
 
 def clear_ref_conditioning_caches() -> None:
@@ -337,6 +467,7 @@ def clear_ref_conditioning_caches() -> None:
     _REF_VID_LATENT_CACHE.clear()
     _REF_AUD_LATENT_CACHE.clear()
     _CARD2_COND_CACHE.clear()
+    _VAE_TILE_ENC_CACHE.clear()
 
 
 def _card2_tokens_cache_key(url: str, tokens: dict) -> tuple:
@@ -851,6 +982,7 @@ def _patch_audio_vae_module_classes(mod) -> bool:
                 or self.training
                 or x.device.type != "cpu"
                 or self.num_kernels <= 1
+                or getattr(_CONCURRENT_AV_STATE, "active", False)
                 or os.environ.get("H3_AUDIO_PAR_RESBLOCKS", "1").strip() == "0"
             ):
                 return orig_bv_fwd(self, x)
@@ -866,11 +998,17 @@ def _patch_audio_vae_module_classes(mod) -> bool:
                 for i_up in range(len(self.ups[i])):
                     x = self.ups[i][i_up](x)
                 base = i * self.num_kernels
-                with _CpuThreadCap(AUDIO_VAE_RESBLOCK_OMP_THREADS):
+                if getattr(_CONCURRENT_AV_STATE, "active", False):
                     futs = [pool.submit(_run_rb, self.resblocks[base + j], x) for j in range(1, self.num_kernels)]
                     xs = self.resblocks[base](x)
                     for fut in futs:
                         xs.add_(fut.result())
+                else:
+                    with _CpuThreadCap(AUDIO_VAE_RESBLOCK_OMP_THREADS):
+                        futs = [pool.submit(_run_rb, self.resblocks[base + j], x) for j in range(1, self.num_kernels)]
+                        xs = self.resblocks[base](x)
+                        for fut in futs:
+                            xs.add_(fut.result())
                 x = xs.div_(self.num_kernels)
             x = self.activation_post(x)
             return self.conv_post(x).clamp_(-1.0, 1.0)
@@ -884,7 +1022,8 @@ def _patch_audio_vae_module_classes(mod) -> bool:
         orig_dec = vae_cls.decode
 
         def fast_audio_decode(self, z):
-            with _CpuThreadCap(AUDIO_VAE_CPU_THREADS):
+            thr = AUDIO_VAE_CONCURRENT_OMP_THREADS if getattr(_CONCURRENT_AV_STATE, "active", False) else AUDIO_VAE_CPU_THREADS
+            with _CpuThreadCap(thr):
                 return orig_dec(self, z)
 
         fast_audio_decode._h3_thr_capped = True
@@ -941,10 +1080,11 @@ def _decode_temporal_pipelined(model, z: torch.Tensor, output_buffer: torch.Tens
         if part_frames <= 0:
             return
         part = model._finalize_pixels(part)
-        copy_frames = min(part_frames, max(0, dec.shape[2] - write_pos[0]))
+        dst_start = write_pos[0]
+        copy_frames = min(part_frames, max(0, dec.shape[2] - dst_start))
         if copy_frames > 0:
-            dec[:, :, write_pos[0] : write_pos[0] + copy_frames, :, :].copy_(part[:, :, :copy_frames, :, :])
-            write_pos[0] += copy_frames
+            dec[:, :, dst_start : dst_start + copy_frames, :, :].copy_(part[:, :, :copy_frames, :, :])
+            write_pos[0] = dst_start + copy_frames
 
     def _consume_chunk(chunk_idx: int, clip_dec: torch.Tensor) -> None:
         for j in range(split_count):
@@ -1033,6 +1173,96 @@ def _vae_tile_epilogue(dec, out_x: torch.Tensor, meta: tuple, device) -> torch.T
     o = o.view(b, lt, lh, lw, dec.out_channels, dec.patch_size_t, dec.patch_size, dec.patch_size)
     o = o.permute(*UNPATCHIFY_PERM).contiguous()
     return o.reshape(b, dec.out_channels, lt * dec.patch_size_t, lh * dec.patch_size, lw * dec.patch_size)
+
+
+_VAE_STITCH_POOL: ThreadPoolExecutor | None = None
+_VAE_STITCH_POOL_LOCK = threading.Lock()
+
+
+def _get_vae_stitch_pool() -> ThreadPoolExecutor:
+    global _VAE_STITCH_POOL
+    with _VAE_STITCH_POOL_LOCK:
+        if _VAE_STITCH_POOL is None:
+            _VAE_STITCH_POOL = ThreadPoolExecutor(max_workers=VAE_STITCH_WORKERS, thread_name_prefix="h3-vae-stitch")
+        return _VAE_STITCH_POOL
+
+
+def _stitch_decoded_tiles_fast(
+    dec,
+    outs,
+    metas: list[tuple],
+    y_idx: list[int],
+    y_overlap: list[int],
+    x_idx: list[int],
+    x_overlap: list[int],
+    height: int,
+    width: int,
+    z_device,
+) -> torch.Tensor:
+    """Parallel-epilogue zero-clone in-place spatial tile stitcher (exact match to comfy MiniMax VAE blend())."""
+    n_rows = len(y_idx)
+    n_cols = len(x_idx)
+    n_tiles = n_rows * n_cols
+    meta0 = metas[0]
+    b, lt, _lh, _lw, _np, out_dt = meta0
+    t_frames = lt * dec.patch_size_t
+    canvas = torch.empty((b, dec.out_channels, t_frames, height, width), dtype=out_dt, device=z_device)
+
+    def _ep(idx: int) -> torch.Tensor:
+        return _vae_tile_epilogue(dec, outs[idx], metas[idx], z_device)
+
+    if n_tiles >= 4 and z_device.type == "cpu":
+        tiles = list(_get_vae_stitch_pool().map(_ep, range(n_tiles)))
+    else:
+        tiles = [_ep(k) for k in range(n_tiles)]
+
+    w_cache: dict[tuple[int, int], torch.Tensor] = {}
+
+    def _ramp(ov: int, dim: int) -> torch.Tensor:
+        key = (ov, dim)
+        w = w_cache.get(key)
+        if w is None:
+            r = torch.arange(ov, device=z_device, dtype=out_dt) / ov
+            sh = [1, 1, 1, 1, 1]
+            sh[dim] = ov
+            w = r.view(*sh)
+            w_cache[key] = w
+        return w
+
+    out_y = 0
+    for i in range(n_rows):
+        out_x = 0
+        row_h = 0
+        for j in range(n_cols):
+            t = tiles[i * n_cols + j]
+            th, tw = int(t.shape[-2]), int(t.shape[-1])
+            y_trim = y_overlap[i] if i < n_rows - 1 else 0
+            x_trim = x_overlap[j] if j < n_cols - 1 else 0
+            eff_h = th - y_trim
+            eff_w = tw - x_trim
+            dst = canvas[..., out_y : out_y + eff_h, out_x : out_x + eff_w]
+            dst.copy_(t[..., :eff_h, :eff_w])
+            if i > 0:
+                prev_t = tiles[(i - 1) * n_cols + j]
+                ov_y = min(y_overlap[i - 1], eff_h, int(prev_t.shape[-2]))
+                y0 = int(prev_t.shape[-2]) - y_overlap[i - 1]
+                wy = _ramp(ov_y, -2)
+                prev_y = prev_t[..., y0 : y0 + ov_y, :eff_w]
+                dst_y = dst[..., :ov_y, :]
+                # Exact match to comfy blend(): a * (1 - w) + b * w == lerp(a, b, w)
+                dst_y.mul_(wy).add_(prev_y * (1.0 - wy))
+            if j > 0:
+                prev_t = tiles[i * n_cols + (j - 1)]
+                ov_x = min(x_overlap[j - 1], eff_w, int(prev_t.shape[-1]))
+                x0 = int(prev_t.shape[-1]) - x_overlap[j - 1]
+                wx = _ramp(ov_x, -1)
+                prev_x = prev_t[..., :eff_h, x0 : x0 + ov_x]
+                dst_x = dst[..., :, :ov_x]
+                dst_x.mul_(wx).add_(prev_x * (1.0 - wx))
+            out_x += eff_w
+            row_h = eff_h
+        out_y += row_h
+    return canvas
 
 
 class TTMiniMaxH3FastVAE:
@@ -1132,17 +1362,23 @@ class TTMiniMaxH3FastVAE:
                         metas.append(meta0)
                 z_packed = torch.stack(z_tiles, dim=0).contiguous()
                 t0 = time.perf_counter()
+                use_shm = os.environ.get("H3_VAE_SHM", "1").strip() != "0" and os.path.isdir(VAE_SHM_DIR)
                 try:
-                    _, resp = _call_h6_raw(
+                    hdr_r, resp = _call_h6_raw(
                         model._h3_fast_sock,
                         "vae_batch_z",
                         {"z_packed": z_packed, "r_shared": r_shared},
-                        extra_hdr={"n": len(z_tiles)},
+                        extra_hdr={"n": len(z_tiles), "shm": use_shm},
                     )
-                    outs = resp["o_packed"]
+                    if hdr_r.get("shm"):
+                        outs = _open_vae_shm_view(hdr_r["shm"])
+                        tag_z = "packed_z+shm"
+                    else:
+                        outs = resp["o_packed"]
+                        tag_z = "packed_z"
                     dt = time.perf_counter() - t0
                     print(
-                        f"[h3-3card] DP=2 VAE tiled_decode (packed_z): {len(z_tiles)} tiles in {dt:.2f}s "
+                        f"[h3-3card] DP=2 VAE tiled_decode ({tag_z}): {len(z_tiles)} tiles in {dt:.2f}s "
                         f"({dt * 1000.0 / max(1, len(z_tiles)):.1f} ms/tile eff)",
                         flush=True,
                     )
@@ -1190,36 +1426,9 @@ class TTMiniMaxH3FastVAE:
 
         @torch.no_grad()
         def _decode_chunk_stitch(outs, metas, y_idx, y_overlap, x_idx, x_overlap, height, width, z_device):
-            canvas = None
-            row_tails = []
-            out_y = 0
-            idx = 0
-            for i in range(len(y_idx)):
-                new_tails = []
-                left_tail = None
-                out_x = 0
-                for j in range(len(x_idx)):
-                    tile = _vae_tile_epilogue(dec, outs[idx], metas[idx], z_device)
-                    idx += 1
-                    if i < len(y_idx) - 1:
-                        new_tails.append(tile[..., -y_overlap[i] :, :].clone())
-                    next_left_tail = tile[..., :, -x_overlap[j] :].clone() if j < len(x_idx) - 1 else None
-                    if i > 0:
-                        tile = model.blend(row_tails[j], tile, y_overlap[i - 1], dim=-2)
-                    if j > 0:
-                        tile = model.blend(left_tail, tile, x_overlap[j - 1], dim=-1)
-                    left_tail = next_left_tail
-                    if i < len(y_idx) - 1:
-                        tile = tile[..., : -y_overlap[i], :]
-                    if j < len(x_idx) - 1:
-                        tile = tile[..., :, : -x_overlap[j]]
-                    if canvas is None:
-                        canvas = torch.empty(*tile.shape[:-2], height, width, dtype=tile.dtype, device=tile.device)
-                    canvas[..., out_y : out_y + tile.shape[-2], out_x : out_x + tile.shape[-1]].copy_(tile)
-                    out_x += tile.shape[-1]
-                row_tails = new_tails
-                out_y += tile.shape[-2]
-            return canvas
+            return _stitch_decoded_tiles_fast(
+                dec, outs, metas, y_idx, y_overlap, x_idx, x_overlap, height, width, z_device
+            )
 
         @torch.no_grad()
         def batched_tiled_decode(z: torch.Tensor) -> torch.Tensor:
@@ -1242,6 +1451,20 @@ class TTMiniMaxH3FastVAE:
                 or any(xl != VAE_ENC_TILE_HW for xl in x_len)
             ):
                 return orig_tiled_encode(x)
+
+            enc_key = (
+                ("tile_enc", id(model), int(x.shape[2]), int(height), int(width), _tensor_content_hash(x))
+                if _ref_cache_enabled()
+                else None
+            )
+            if enc_key is not None:
+                hit = _VAE_TILE_ENC_CACHE.get(enc_key)
+                if hit is not None:
+                    print(
+                        f"[h3-3card] DP=2 VAE tiled_encode cache HIT ({len(y_idx) * len(x_idx)}x{x.shape[2]}f, 0.00s)",
+                        flush=True,
+                    )
+                    return hit.to(dtype=x.dtype, device=x.device)
 
             tiles = []
             for i_pos, i_len in zip(y_idx, y_len):
@@ -1281,7 +1504,10 @@ class TTMiniMaxH3FastVAE:
                         tile = tile[..., :, : -latent_x_overlap[j]]
                     result_row.append(tile)
                 result_rows.append(torch.cat(result_row, dim=-1))
-            return torch.cat(result_rows, dim=-2)
+            out_mom = torch.cat(result_rows, dim=-2)
+            if enc_key is not None:
+                _VAE_TILE_ENC_CACHE.put(enc_key, out_mom.detach().cpu())
+            return out_mom
 
         dec.forward = single_forward
         dec._h6_patched = True
@@ -1506,9 +1732,7 @@ class TTMiniMaxH3AVGuider:
         apg_norm_threshold: float,
         uncond_reuse_stride: int = DEFAULT_UNCOND_REUSE_STRIDE,
     ):
-        _install_fast_bong_iter()
-        _install_audio_vae_thread_cap()
-        _install_parallel_ref_conditioning()
+        arm_all_runtime_fast_paths()
         guider = _make_av_guider(
             model,
             positive,
@@ -1902,8 +2126,10 @@ def _install_parallel_ref_conditioning() -> bool:
     except Exception:
         return False
 
+    patched_any = False
     ref_cls = getattr(nmh3, "MiniMaxH3ReferenceToVideo", None)
     if ref_cls is not None and not getattr(ref_cls.execute, "_h3_parallel_cond", False):
+        patched_any = True
         @classmethod
         def fast_ref_execute(
             cls,
@@ -1990,6 +2216,7 @@ def _install_parallel_ref_conditioning() -> bool:
 
     img_cls = getattr(nmh3, "MiniMaxH3ImageToVideo", None)
     if img_cls is not None and not getattr(img_cls.execute, "_h3_parallel_cond", False):
+        patched_any = True
         @classmethod
         def fast_i2v_execute(cls, clip, vae, prompt, width, height, length, first_frame=None, last_frame=None):
             latent, frame_count = nmh3._empty_av_latent(width, height, length)
@@ -2041,19 +2268,429 @@ def _install_parallel_ref_conditioning() -> bool:
         fast_i2v_execute.__func__._h3_parallel_cond = True
         img_cls.execute = fast_i2v_execute
 
-    print("[h3-3card] Parallel 3-way ref2va/fl2va conditioning + batched VAE + LRU cache ARMED", flush=True)
+    if patched_any:
+        print("[h3-3card] Parallel 3-way ref2va/fl2va conditioning + batched VAE + LRU cache ARMED", flush=True)
     return True
 
 
-_install_fast_bong_iter()
-_install_audio_vae_thread_cap()
-_install_parallel_ref_conditioning()
+def _install_fast_video_save() -> bool:
+    """Idempotently accelerate ComfyUI VideoFromComponents.save_to for default 8-bit H.264 MP4 muxing.
+
+    Replaces single-threaded per-frame uint8 + swscale + x264 medium (~2.4-3.0s for 141f 1280x704)
+    with vectorized uint8 + parallel RGB->YUV420P + multithreaded x264 veryfast CRF 18 (~0.6-0.7s,
+    higher visual fidelity than default CRF 23). Falls back to stock save_to on 10-bit or custom CRF.
+    """
+    try:
+        import av
+        from fractions import Fraction
+        import comfy_api.latest._input_impl.video_types as vt
+        from comfy_api.latest import Types
+    except Exception:
+        return False
+
+    vfc_cls = getattr(vt, "VideoFromComponents", None)
+    if vfc_cls is None or getattr(vfc_cls.save_to, "_h3_fast_mp4", False):
+        return bool(vfc_cls is not None)
+    orig_save = vfc_cls.save_to
+
+    def fast_save_to(
+        self,
+        path,
+        format=Types.VideoContainer.AUTO,
+        codec=Types.VideoCodec.AUTO,
+        metadata=None,
+        bit_depth=None,
+        crf=None,
+    ):
+        eff_depth = self.get_bit_depth() if bit_depth is None else bit_depth
+        if (
+            os.environ.get("H3_FAST_MP4", "1").strip() == "0"
+            or eff_depth >= 10
+            or crf is not None
+            or codec not in (Types.VideoCodec.AUTO, Types.VideoCodec.H264)
+            or format not in (Types.VideoContainer.AUTO, Types.VideoContainer.MP4)
+        ):
+            return orig_save(self, path, format=format, codec=codec, metadata=metadata, bit_depth=bit_depth, crf=crf)
+
+        import shutil
+        import tempfile
+
+        comps = self.get_components()
+        images = comps.images
+        audio = comps.audio
+        frame_rate = Fraction(round(float(comps.frame_rate) * 1000), 1000)
+        preset = os.environ.get("H3_FAST_MP4_PRESET", FAST_MP4_PRESET).strip() or FAST_MP4_PRESET
+        crf_val = os.environ.get("H3_FAST_MP4_CRF", str(FAST_MP4_CRF)).strip() or str(FAST_MP4_CRF)
+
+        t0 = time.perf_counter()
+        tmp_stage_path: str | None = None
+        mux_target = path
+        tmp_dir = os.environ.get("H3_FAST_MP4_TMPFS_DIR", FAST_MP4_TMPFS_DIR).strip()
+        if isinstance(path, (str, os.PathLike)) and tmp_dir and os.path.isdir(tmp_dir):
+            fd, tmp_stage_path = tempfile.mkstemp(prefix="h3_mp4_", suffix=".mp4", dir=tmp_dir)
+            os.close(fd)
+            mux_target = tmp_stage_path
+        open_kwargs = vt.mp4_output_open_kwargs(mux_target, format, codec)
+
+        try:
+            with av.open(mux_target, **open_kwargs) as output:
+                if metadata is not None:
+                    for key, value in metadata.items():
+                        output.metadata[key] = json.dumps(value)
+
+                video_stream = output.add_stream("h264", rate=frame_rate)
+                video_stream.width = int(images.shape[2])
+                video_stream.height = int(images.shape[1])
+                video_stream.pix_fmt = "yuv420p"
+                video_stream.thread_type = "FRAME"
+                video_stream.thread_count = FAST_MP4_THREADS
+                video_stream.options = {
+                    "preset": preset,
+                    "crf": crf_val,
+                    "threads": str(FAST_MP4_THREADS),
+                }
+
+                audio_sample_rate = 1
+                audio_stream = None
+                waveform = None
+                layout = "stereo"
+                if audio:
+                    audio_sample_rate = int(audio["sample_rate"])
+                    waveform = audio["waveform"]
+                    max_samples = math.ceil((audio_sample_rate / frame_rate) * images.shape[0])
+                    waveform = waveform[0, :, :max_samples]
+                    layout = {1: "mono", 2: "stereo", 6: "5.1"}.get(int(waveform.shape[0]), "stereo")
+                    audio_stream = output.add_stream("aac", rate=audio_sample_rate, layout=layout)
+
+                n_frames = int(images.shape[0])
+                imgs_cpu = images.detach().cpu()
+
+                def _rgb_to_yuv(idx: int):
+                    f_u8 = imgs_cpu[idx].mul(PIXEL_U8_MAX).clamp_(0.0, PIXEL_U8_MAX).to(torch.uint8).contiguous().numpy()
+                    return av.VideoFrame.from_ndarray(f_u8, format="rgb24").reformat(format="yuv420p")
+
+                pool = _get_mp4_yuv_pool()
+                for frame in pool.map(_rgb_to_yuv, range(n_frames)):
+                    for packet in video_stream.encode(frame):
+                        output.mux(packet)
+
+                for packet in video_stream.encode(None):
+                    output.mux(packet)
+
+                if audio_stream is not None and waveform is not None:
+                    aframe = av.AudioFrame.from_ndarray(
+                        waveform.detach().float().cpu().contiguous().numpy(),
+                        format="fltp",
+                        layout=layout,
+                    )
+                    aframe.sample_rate = audio_sample_rate
+                    aframe.pts = 0
+                    for packet in audio_stream.encode(aframe):
+                        output.mux(packet)
+                    for packet in audio_stream.encode(None):
+                        output.mux(packet)
+            if tmp_stage_path is not None:
+                shutil.copyfile(tmp_stage_path, os.fspath(path))
+        finally:
+            if tmp_stage_path is not None:
+                try:
+                    os.unlink(tmp_stage_path)
+                except OSError:
+                    pass
+
+        dt = time.perf_counter() - t0
+        print(
+            f"[h3-3card] Fast H.264 MP4 mux ({int(images.shape[0])}f {int(images.shape[2])}x{int(images.shape[1])}, "
+            f"preset={preset} crf={crf_val}): {dt:.2f}s",
+            flush=True,
+        )
+
+    fast_save_to._h3_fast_mp4 = True
+    vfc_cls.save_to = fast_save_to
+    print(
+        f"[h3-3card] Fast MP4 muxer ARMED (preset={FAST_MP4_PRESET}, crf={FAST_MP4_CRF}, threads={FAST_MP4_THREADS})",
+        flush=True,
+    )
+    return True
+
+
+_NOISE_PREFETCH_POOL: ThreadPoolExecutor | None = None
+_NOISE_PREFETCH_LOCK = threading.Lock()
+
+
+def _get_noise_prefetch_pool() -> ThreadPoolExecutor:
+    global _NOISE_PREFETCH_POOL
+    with _NOISE_PREFETCH_LOCK:
+        if _NOISE_PREFETCH_POOL is None:
+            _NOISE_PREFETCH_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-noise-pf")
+        return _NOISE_PREFETCH_POOL
+
+
+def _patch_noise_generator_module(mod) -> bool:
+    """Idempotently patch GaussianNoiseGenerator & PackedNoiseGenerator on a RES4LYF noise_classes module."""
+    gng_cls = getattr(mod, "GaussianNoiseGenerator", None)
+    png_cls = getattr(mod, "PackedNoiseGenerator", None)
+    if gng_cls is None:
+        return False
+    patched_any = False
+
+    def _produce_one(size, dtype, layout, device, generator):
+        n = torch.randn(size, dtype=dtype, layout=layout, device=device, generator=generator)
+        return (n - n.mean()) / n.std()
+
+    def _produce_packed(stream_specs, b_sz, generator):
+        parts = [_produce_one(sz, dt, lay, dev, generator).reshape(b_sz, 1, -1) for sz, dt, lay, dev in stream_specs]
+        return torch.cat(parts, dim=-1)
+
+    if not getattr(gng_cls.generate, "_h3_async_pf", False):
+        orig_gen = gng_cls.generate
+
+        def fast_gaussian_generate(self, *, mean=None, std=None, **kwargs):
+            if os.environ.get("H3_ASYNC_NOISE", "1").strip() == "0" or getattr(self, "_h3_in_packed", False):
+                return orig_gen(self, mean=mean, std=std, **kwargs)
+            dev = getattr(self, "device", None)
+            can_pf = (
+                mean is None
+                and std is None
+                and not kwargs
+                and dev is not None
+                and getattr(dev, "type", "") == "cpu"
+                and getattr(self, "generator", None) is not None
+            )
+            pending = getattr(self, "_h3_pf_state", None)
+            if not can_pf:
+                if pending is not None:
+                    try:
+                        pending[1].result()
+                    except Exception:
+                        pass
+                    self._h3_pf_state = None
+                return orig_gen(self, mean=mean, std=std, **kwargs)
+
+            sig = (tuple(self.size), self.dtype, self.layout, self.device, id(self.generator), int(self.last_seed))
+            if pending is not None and pending[0] == sig:
+                out = pending[1].result()
+                self.last_seed += 1
+            else:
+                if pending is not None:
+                    try:
+                        pending[1].result()
+                    except Exception:
+                        pass
+                self._h3_pf_state = None
+                out = orig_gen(self, mean=mean, std=std, **kwargs)
+
+            next_sig = (tuple(self.size), self.dtype, self.layout, self.device, id(self.generator), int(self.last_seed))
+            fut = _get_noise_prefetch_pool().submit(
+                _produce_one, self.size, self.dtype, self.layout, self.device, self.generator
+            )
+            self._h3_pf_state = (next_sig, fut)
+            return out
+
+        fast_gaussian_generate._h3_async_pf = True
+        gng_cls.generate = fast_gaussian_generate
+        patched_any = True
+
+    if png_cls is not None and not getattr(png_cls.__call__, "_h3_async_pf", False):
+        orig_packed_call = png_cls.__call__
+
+        def fast_packed_call(self, **kwargs):
+            streams = getattr(self, "streams", ())
+            for s in streams:
+                s._h3_in_packed = True
+            gen = getattr(self, "generator", None)
+            dev = getattr(self, "device", None)
+            can_pf = (
+                os.environ.get("H3_ASYNC_NOISE", "1").strip() != "0"
+                and (not kwargs or set(kwargs.keys()) <= PACKED_NOISE_ALLOWED_KWARGS)
+                and bool(streams)
+                and gen is not None
+                and dev is not None
+                and getattr(dev, "type", "") == "cpu"
+                and all(type(s) is gng_cls and getattr(s, "generator", None) is gen for s in streams)
+            )
+            pending = getattr(self, "_h3_pf_state", None)
+            if not can_pf:
+                if pending is not None:
+                    try:
+                        pending[1].result()
+                    except Exception:
+                        pass
+                    self._h3_pf_state = None
+                return orig_packed_call(self, **kwargs)
+
+            specs = tuple((tuple(s.size), s.dtype, s.layout, s.device) for s in streams)
+            seeds = tuple(int(s.last_seed) for s in streams)
+            sig = (specs, id(gen), seeds)
+            if pending is not None and pending[0] == sig:
+                out = pending[1].result()
+                for s in streams:
+                    s.last_seed += 1
+            else:
+                if pending is not None:
+                    try:
+                        pending[1].result()
+                    except Exception:
+                        pass
+                self._h3_pf_state = None
+                out = orig_packed_call(self, **kwargs)
+
+            next_sig = (specs, id(gen), tuple(int(s.last_seed) for s in streams))
+            fut = _get_noise_prefetch_pool().submit(_produce_packed, specs, int(self.size[0]), gen)
+            self._h3_pf_state = (next_sig, fut)
+            return out
+
+        fast_packed_call._h3_async_pf = True
+        png_cls.__call__ = fast_packed_call
+        patched_any = True
+
+    return patched_any
+
+
+def _install_async_gaussian_noise_prefetch() -> bool:
+    """Idempotently prefetch RES4LYF Gaussian/PackedNoiseGenerator CPU torch.randn on a background thread.
+
+    Overlaps ~65 ms/step CPU PRNG behind the 2.0-2.9s P150 DiT eval with bit-exact generator parity.
+    """
+    import sys
+
+    mod_found = None
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is not None and mod_name.endswith("noise_classes") and hasattr(mod, "GaussianNoiseGenerator"):
+            mod_found = mod
+            break
+    if mod_found is None:
+        for pkg in ("RES4LYF.beta.noise_classes", "custom_nodes.RES4LYF.beta.noise_classes"):
+            try:
+                mod = __import__(pkg, fromlist=["GaussianNoiseGenerator"])
+                if hasattr(mod, "GaussianNoiseGenerator"):
+                    mod_found = mod
+                    break
+            except Exception:
+                continue
+    if mod_found is None:
+        return False
+    if _patch_noise_generator_module(mod_found):
+        print("[h3-3card] Async bit-exact Gaussian+PackedNoiseGenerator CPU prefetch ARMED", flush=True)
+    return True
+
+
+def arm_all_runtime_fast_paths() -> None:
+    """Idempotently arm all host-side MiniMax H3 runtime optimizations before Run 1 conditioning."""
+    _install_fast_bong_iter()
+    _install_audio_vae_thread_cap()
+    _install_parallel_ref_conditioning()
+    _install_fast_video_save()
+    _install_async_gaussian_noise_prefetch()
+
+
+def _decode_audio_latent_exact(audio_vae, samples: dict) -> dict:
+    """Exact mirror of ComfyUI comfy_extras/nodes_audio.py:vae_decode_audio."""
+    if "audio_samples" in samples:
+        a_lat = samples["audio_samples"]
+    else:
+        lat = samples["samples"]
+        a_lat = lat.unbind()[-1] if getattr(lat, "is_nested", False) else lat
+    audio = audio_vae.decode(a_lat).movedim(-1, 1)
+    std = torch.std(audio, dim=[1, 2], keepdim=True) * AUDIO_STD_SCALE
+    std[std < 1.0] = 1.0
+    audio = audio / std
+    vae_sr = getattr(
+        audio_vae,
+        "audio_sample_rate_output",
+        getattr(audio_vae, "audio_sample_rate", DEFAULT_AUDIO_SAMPLE_RATE),
+    )
+    sr = samples["sample_rate"] if "sample_rate" in samples else vae_sr
+    return {"waveform": audio, "sample_rate": int(sr)}
+
+
+def _build_comfy_video_from_components(images: torch.Tensor, audio: dict, fps: float):
+    """Wrap decoded (images, audio, fps) into ComfyUI VideoFromComponents (returns None outside ComfyUI)."""
+    try:
+        from fractions import Fraction
+        from comfy_api.latest import InputImpl, Types
+
+        return InputImpl.VideoFromComponents(
+            Types.VideoComponents(images=images, audio=audio, frame_rate=Fraction(round(float(fps) * 1000), 1000)),
+            bit_depth=8,
+        )
+    except Exception:
+        return None
+
+
+class TTMiniMaxH3DecodeAV:
+    """Concurrent Video VAE (4x Blackhole P150) + Audio VAE (CPU) decoder + Video bundler (bit-exact)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "samples": ("LATENT",),
+                "video_vae": ("VAE",),
+                "audio_vae": ("VAE",),
+            },
+            "optional": {
+                "fps": (
+                    "FLOAT",
+                    {
+                        "default": DECODE_AV_DEFAULT_FPS,
+                        "min": DECODE_AV_MIN_FPS,
+                        "max": DECODE_AV_MAX_FPS,
+                        "step": 0.5,
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("VIDEO", "IMAGE", "AUDIO")
+    RETURN_NAMES = ("video", "images", "audio")
+    FUNCTION = "decode"
+    CATEGORY = "MinimaxH3/3Card"
+
+    def decode(self, samples: dict, video_vae, audio_vae, fps: float = DECODE_AV_DEFAULT_FPS):
+        arm_all_runtime_fast_paths()
+        lat = samples["samples"]
+        v_lat = lat.unbind()[0] if getattr(lat, "is_nested", False) else lat
+        in_inf_mode = torch.is_inference_mode_enabled()
+
+        def _run_video():
+            with torch.inference_mode(in_inf_mode), torch.no_grad():
+                imgs = video_vae.decode(v_lat)
+                if imgs.ndim == 5:
+                    imgs = imgs[0] if imgs.shape[0] == 1 else imgs.reshape(-1, imgs.shape[-3], imgs.shape[-2], imgs.shape[-1])
+                return imgs
+
+        def _run_audio():
+            _CONCURRENT_AV_STATE.active = True
+            try:
+                with torch.inference_mode(in_inf_mode), torch.no_grad():
+                    return _decode_audio_latent_exact(audio_vae, samples)
+            finally:
+                _CONCURRENT_AV_STATE.active = False
+
+        t0 = time.perf_counter()
+        with _CpuThreadCap(VAE_DECODE_CONCURRENT_THREADS):
+            with ThreadPoolExecutor(max_workers=DECODE_AV_WORKERS, thread_name_prefix="h3-dec-av") as pool:
+                f_aud = pool.submit(_run_audio)
+                images = _run_video()
+                audio = f_aud.result()
+        dt = time.perf_counter() - t0
+        print(
+            f"[h3-3card] Concurrent AV decode ({int(images.shape[0])}f video + audio overlapped): {dt:.2f}s total",
+            flush=True,
+        )
+        video = _build_comfy_video_from_components(images, audio, float(fps))
+        return (video, images, audio)
+
+
+arm_all_runtime_fast_paths()
 
 NODE_CLASS_MAPPINGS = {
     "TTMiniMaxH3Qwen3VLCard2": TTMiniMaxH3Qwen3VLCard2,
     "TTMiniMaxH3FastVAE": TTMiniMaxH3FastVAE,
     "TTMiniMaxH3ProfileSwitch": TTMiniMaxH3ProfileSwitch,
     "TTMiniMaxH3AVGuider": TTMiniMaxH3AVGuider,
+    "TTMiniMaxH3DecodeAV": TTMiniMaxH3DecodeAV,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -2061,4 +2698,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "TTMiniMaxH3FastVAE": "MiniMax H3 · Fast DP=2 Video VAE (Cards 0,1)",
     "TTMiniMaxH3ProfileSwitch": "MiniMax H3 · Card Server Profile Check",
     "TTMiniMaxH3AVGuider": "MiniMax H3 · AV Sigma-Windowed APG/CFG Guider",
+    "TTMiniMaxH3DecodeAV": "MiniMax H3 · Parallel Video+Audio VAE Decode",
 }

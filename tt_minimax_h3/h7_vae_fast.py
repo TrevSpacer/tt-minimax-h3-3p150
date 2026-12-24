@@ -16,11 +16,12 @@ Replaces h7_vae.H3VAEDecoder (~41 s/clip, TP=2, num_links=1) with a ZERO-CCL Dat
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import mmap
-import struct
 import os
+import struct
 import sys
 import time
 
@@ -54,7 +55,7 @@ PROGRESS_LOG_STEP = 12
 VAE_LOFI_BLK_START = 1
 VAE_LOFI_BLK_END = 34
 VAE_MAX_BATCH_PER_CARD = 18
-VAE_BATCH_MAX_S = 2048
+VAE_BATCH_MAX_S = 2112
 VAE_ROPE_SIG_DIGEST_BYTES = 16
 
 
@@ -65,6 +66,19 @@ def _vae_rope_sig(rope_table: torch.Tensor, s_len: int) -> tuple[int, bytes]:
 
 VAE_NUM_REG_TOKENS = 4
 VAE_NUM_SUFFIX_TOKENS = 1 + VAE_NUM_REG_TOKENS
+VAE_Z_CHANNELS = 24
+VAE_Z_EMBED_K = TILE
+
+
+def build_vae_z_embed_weight(
+    z_fold_w: torch.Tensor, z_fold_b: torch.Tensor, suf_tokens_bf16: torch.Tensor
+) -> torch.Tensor:
+    """Pack [z_fold_w.T (24), z_fold_b (1), suf_tokens (5), zeros (2)] into one [1, 1, 32, 2048] FP32 tile weight."""
+    w_ext = torch.zeros(VAE_Z_EMBED_K, VAE_DIM, dtype=torch.float32)
+    w_ext[:VAE_Z_CHANNELS] = z_fold_w.float().t()
+    w_ext[VAE_Z_CHANNELS] = z_fold_b.float()
+    w_ext[VAE_Z_CHANNELS + 1 : VAE_Z_CHANNELS + 1 + VAE_NUM_SUFFIX_TOKENS] = suf_tokens_bf16.float()
+    return w_ext.reshape(1, 1, VAE_Z_EMBED_K, VAE_DIM).contiguous()
 
 # Swept Blackhole 0.81.1 VAE tuning constants
 VAE_MM_M_BLK = 4
@@ -76,7 +90,8 @@ VAE_MM_M_BLK_LARGE = 8
 VAE_MM_M_BLK_QKV_LARGE = 16
 VAE_LARGE_S_THRESH = 4096
 VAE_SDPA_CHUNK_SMALL = 192
-VAE_SDPA_Q_LARGE = 256
+VAE_SDPA_Q_TILE_MULT = 160
+VAE_SDPA_Q_LARGE = 128
 VAE_SDPA_K_LARGE = 512
 
 _DTYPE_MAP = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32}
@@ -114,6 +129,7 @@ class H3FastVAEDecoder:
         self,
         ckpt: str,
         *,
+        tp: int = 2,
         blocks: int = VAE_BLOCKS,
         mesh: ttnn.MeshDevice | None = None,
         l1_small_size: int = L1_SMALL_BYTES,
@@ -122,14 +138,15 @@ class H3FastVAEDecoder:
         self.ckpt = ckpt
         self.nblocks = blocks
         self.verbose = verbose
-        self.layout = "fused_dp2_081"
         self._own_mesh = mesh is None
         if mesh is None:
-            ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-            mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), l1_small_size=l1_small_size)
+            fabric_cfg = ttnn.FabricConfig.FABRIC_1D_RING if tp == 4 else ttnn.FabricConfig.FABRIC_1D
+            ttnn.set_fabric_config(fabric_cfg)
+            mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, tp), l1_small_size=l1_small_size)
         self.mesh = mesh
         self.grid = mesh.compute_with_storage_grid_size()
         self.tp = int(mesh.get_num_devices())
+        self.layout = f"fused_dp{self.tp}_081"
 
         self.ck_hifi2 = ttnn.init_device_compute_kernel_config(
             mesh.arch(),
@@ -186,7 +203,24 @@ class H3FastVAEDecoder:
         self.cos_tt: ttnn.Tensor | None = None
         self.sin_tt: ttnn.Tensor | None = None
         self.pc_sdpa: ttnn.SDPAProgramConfig | None = None
+        self.pc_sdpa_large = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=self.grid,
+            q_chunk_size=VAE_SDPA_Q_LARGE,
+            k_chunk_size=VAE_SDPA_K_LARGE,
+            exp_approx_mode=False,
+        )
+        self.pc_sdpa_q160 = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=self.grid,
+            q_chunk_size=VAE_SDPA_Q_TILE_MULT,
+            k_chunk_size=VAE_SDPA_K_LARGE,
+            exp_approx_mode=False,
+        )
         self._batch_ctx: dict[tuple, tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]] = {}
+        self._z_tmpl_cache: dict[tuple[int, int, int], torch.Tensor] = {}
+        self._d2h_pool: concurrent.futures.ThreadPoolExecutor | None = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=self.tp) if self.tp >= 2 else None
+        )
+        self.z_ext_w_f32: ttnn.Tensor | None = None
 
         self.W: list[dict[str, ttnn.Tensor]] = []
         self.st = _STReader(ckpt)
@@ -230,6 +264,9 @@ class H3FastVAEDecoder:
         self.suf_tokens_bf16 = torch.cat(
             [reg_t, torch.zeros(1, VAE_DIM, dtype=torch.float32)], dim=0
         ).to(torch.bfloat16).contiguous()
+        self.z_ext_w_f32 = self._rep(
+            build_vae_z_embed_weight(self.z_fold_w, self.z_fold_b, self.suf_tokens_bf16), ttnn.float32
+        )
 
         for i in range(self.nblocks):
             p = f"decoder.transformer_blocks.{i}."
@@ -275,7 +312,7 @@ class H3FastVAEDecoder:
             )
             if self.verbose and (i + 1) % PROGRESS_LOG_STEP == 0:
                 print(
-                    f"  [h3-vae-fast] DP=2 resident: {i + 1}/{self.nblocks} blocks "
+                    f"  [h3-vae-fast] DP={self.tp} resident: {i + 1}/{self.nblocks} blocks "
                     f"({time.perf_counter() - t0:.1f}s)",
                     flush=True,
                 )
@@ -355,6 +392,15 @@ class H3FastVAEDecoder:
         is_large = eff_s >= VAE_LARGE_S_THRESH
         mm_cfg = self.mm_cfg_large if is_large else self.mm_cfg_small
         mm_qkv = self.mm_cfg_qkv_large if is_large else self.mm_cfg_small
+        if is_large:
+            if (S_pad % VAE_SDPA_Q_TILE_MULT == 0) and getattr(self, "pc_sdpa_q160", None) is not None:
+                pc_sdpa = self.pc_sdpa_q160
+            elif self.pc_sdpa_large is not None:
+                pc_sdpa = self.pc_sdpa_large
+            else:
+                pc_sdpa = self.pc_sdpa
+        else:
+            pc_sdpa = self.pc_sdpa
         if b_card > 1:
             cos_use, sin_use, cu_use = self._get_batch_ctx(b_card)
         else:
@@ -395,7 +441,7 @@ class H3FastVAEDecoder:
 
                 if b_card > 1:
                     at = ttnn.transformer.scaled_dot_product_attention(
-                        q, k, v, is_causal=False, cu_window_seqlens=cu_use, program_config=self.pc_sdpa,
+                        q, k, v, is_causal=False, cu_window_seqlens=cu_use, program_config=pc_sdpa,
                         compute_kernel_config=self.ck_hifi2, output_concat_heads=True,
                     )
                     at_f = at
@@ -407,7 +453,7 @@ class H3FastVAEDecoder:
                     else:
                         qv, kv, vv = q, k, v
                     at = ttnn.transformer.scaled_dot_product_attention(
-                        qv, kv, vv, is_causal=False, program_config=self.pc_sdpa,
+                        qv, kv, vv, is_causal=False, program_config=pc_sdpa,
                         compute_kernel_config=self.ck_hifi2, output_concat_heads=True,
                     )
                     at_f = ttnn.reshape(at, full_s, full_s) if S < S_pad else at
@@ -421,7 +467,7 @@ class H3FastVAEDecoder:
                     at_in = at_f
                 o_p = ttnn.experimental.minimal_matmul(
                     at_in, b["out_w"], bias_tensor=b["out_b"],
-                    config=mm_cfg, dtype=ttnn.bfloat16, compute_kernel_config=ck_mm,
+                    config=mm_qkv, dtype=ttnn.bfloat16, compute_kernel_config=ck_mm,
                 )
                 if at_in is at_f:
                     ttnn.deallocate(at)
@@ -441,7 +487,7 @@ class H3FastVAEDecoder:
                 ttnn.deallocate(h2)
                 f2 = ttnn.experimental.minimal_matmul(
                     f1, b["ff2_w"], bias_tensor=b["ff2_b"],
-                    config=mm_cfg, dtype=ttnn.bfloat16, compute_kernel_config=ck_mm,
+                    config=mm_qkv, dtype=ttnn.bfloat16, compute_kernel_config=ck_mm,
                 )
                 ttnn.deallocate(f1)
                 if idx + 1 < len(self.W):
@@ -475,50 +521,28 @@ class H3FastVAEDecoder:
         ttnn.deallocate(out_tt)
         return out
 
-    def run_pair(
+    def run_group_dp(
         self,
-        x0: torch.Tensor,
-        x1: torch.Tensor,
+        xs_per_card: list[list[torch.Tensor]],
         rope_table: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """DP=2 parallel decode of TWO same-geometry tiles simultaneously (Card 0 = x0, Card 1 = x1, ZERO CCL!)."""
-        S = int(x0.shape[0])
-        assert int(x1.shape[0]) == S, f"run_pair requires matching tile length, got {S} vs {x1.shape[0]}"
+    ) -> list[list[torch.Tensor]]:
+        """DP=N multi-tile batched decode across len(xs_per_card) <= self.tp cards (zero-padded unused tail shards)."""
+        n_active = len(xs_per_card)
+        if n_active < 1 or n_active > self.tp:
+            raise ValueError(f"run_group_dp expects 1..{self.tp} card groups, got {n_active}")
+        b_card = len(xs_per_card[0])
+        if b_card < 1 or any(len(xs) != b_card for xs in xs_per_card):
+            raise ValueError("run_group_dp requires matching non-empty batch size per active card")
+        S = int(xs_per_card[0][0].shape[0])
         self._set_context(rope_table, S)
-        x_both = torch.zeros(self.tp, 1, self.S_pad, VAE_DIM, dtype=torch.bfloat16)
-        x_both[0, 0, :S] = x0.to(torch.bfloat16)
-        x_both[1, 0, :S] = x1.to(torch.bfloat16)
+        x_all = torch.zeros(self.tp, 1, b_card * self.S_pad, VAE_DIM, dtype=torch.bfloat16)
+        for c in range(n_active):
+            for bi in range(b_card):
+                if int(xs_per_card[c][bi].shape[0]) != S:
+                    raise ValueError(f"run_group_dp length mismatch: {xs_per_card[c][bi].shape[0]} vs {S}")
+                x_all[c, 0, bi * self.S_pad : bi * self.S_pad + S] = xs_per_card[c][bi].to(torch.bfloat16)
         x_tt = ttnn.from_torch(
-            x_both,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.mesh,
-            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
-        )
-        out_tt = self._run_mesh_tensor(x_tt)
-        devs = ttnn.get_device_tensors(out_tt)
-        o0 = ttnn.to_torch(devs[0]).reshape(-1, self.out_dim)[:S].contiguous()
-        o1 = ttnn.to_torch(devs[1]).reshape(-1, self.out_dim)[:S].contiguous()
-        ttnn.deallocate(out_tt)
-        return o0, o1
-
-    def run_group(
-        self,
-        xs_c0: list[torch.Tensor],
-        xs_c1: list[torch.Tensor],
-        rope_table: torch.Tensor,
-    ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
-        """DP=2 multi-tile batched decode: B tiles packed per card via cu_window_seqlens (ZERO CCL!)."""
-        b_card = len(xs_c0)
-        assert len(xs_c1) == b_card and b_card >= 1
-        S = int(xs_c0[0].shape[0])
-        self._set_context(rope_table, S)
-        x_both = torch.zeros(self.tp, 1, b_card * self.S_pad, VAE_DIM, dtype=torch.bfloat16)
-        for bi in range(b_card):
-            x_both[0, 0, bi * self.S_pad : bi * self.S_pad + S] = xs_c0[bi].to(torch.bfloat16)
-            x_both[1, 0, bi * self.S_pad : bi * self.S_pad + S] = xs_c1[bi].to(torch.bfloat16)
-        x_tt = ttnn.from_torch(
-            x_both,
+            x_all,
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             device=self.mesh,
@@ -526,16 +550,35 @@ class H3FastVAEDecoder:
         )
         out_tt = self._run_mesh_tensor(x_tt, b_card=b_card)
         devs = ttnn.get_device_tensors(out_tt)
-        o0_all = ttnn.to_torch(devs[0]).reshape(b_card, self.S_pad, self.out_dim)
-        o1_all = ttnn.to_torch(devs[1]).reshape(b_card, self.S_pad, self.out_dim)
+        results: list[list[torch.Tensor]] = []
+        for c in range(n_active):
+            oc_all = ttnn.to_torch(devs[c]).reshape(b_card, self.S_pad, self.out_dim)
+            results.append([oc_all[bi, :S].contiguous() for bi in range(b_card)])
         ttnn.deallocate(out_tt)
-        return (
-            [o0_all[bi, :S].contiguous() for bi in range(b_card)],
-            [o1_all[bi, :S].contiguous() for bi in range(b_card)],
-        )
+        return results
+
+    def run_pair(
+        self,
+        x0: torch.Tensor,
+        x1: torch.Tensor,
+        rope_table: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """DP parallel decode of TWO same-geometry tiles simultaneously (Card 0 = x0, Card 1 = x1, ZERO CCL!)."""
+        o0s, o1s = self.run_group_dp([[x0], [x1]], rope_table)
+        return o0s[0], o1s[0]
+
+    def run_group(
+        self,
+        xs_c0: list[torch.Tensor],
+        xs_c1: list[torch.Tensor],
+        rope_table: torch.Tensor,
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        """DP=2 backward-compatible multi-tile batched decode wrapper around run_group_dp."""
+        o0s, o1s = self.run_group_dp([xs_c0, xs_c1], rope_table)
+        return o0s, o1s
 
     def run_batch(self, tiles: list[tuple[torch.Tensor, torch.Tensor]]) -> list[torch.Tensor]:
-        """Decode an arbitrary list of (x_embedded, rope_table) tiles using DP=2 multi-tile batching."""
+        """Decode an arbitrary list of (x_embedded, rope_table) tiles using DP=self.tp multi-tile batching."""
         n = len(tiles)
         outputs: list[torch.Tensor | None] = [None] * n
         groups: dict[tuple, list[int]] = {}
@@ -546,80 +589,188 @@ class H3FastVAEDecoder:
             s_len = int(tiles[idxs[0]][0].shape[0])
             can_multi = self.tp >= 2 and s_len <= VAE_BATCH_MAX_S
             pos = 0
-            while pos + 1 < len(idxs) and self.tp >= 2:
-                rem_pairs = (len(idxs) - pos) // 2
-                b_card = min(VAE_MAX_BATCH_PER_CARD, rem_pairs) if can_multi else 1
-                if b_card > 1:
-                    i0s = idxs[pos : pos + b_card]
-                    i1s = idxs[pos + b_card : pos + 2 * b_card]
-                    o0s, o1s = self.run_group(
-                        [tiles[k][0] for k in i0s],
-                        [tiles[k][0] for k in i1s],
-                        tiles[i0s[0]][1],
-                    )
-                    for k, o in zip(i0s, o0s):
+            while pos + self.tp <= len(idxs) and self.tp >= 2:
+                rem_waves = (len(idxs) - pos) // self.tp
+                b_card = min(VAE_MAX_BATCH_PER_CARD, rem_waves) if can_multi else 1
+                card_idxs = [idxs[pos + c * b_card : pos + (c + 1) * b_card] for c in range(self.tp)]
+                card_outs = self.run_group_dp(
+                    [[tiles[k][0] for k in ci] for ci in card_idxs],
+                    tiles[card_idxs[0][0]][1],
+                )
+                for ci, co in zip(card_idxs, card_outs):
+                    for k, o in zip(ci, co):
                         outputs[k] = o
-                    for k, o in zip(i1s, o1s):
-                        outputs[k] = o
-                    pos += 2 * b_card
-                else:
-                    i0, i1 = idxs[pos], idxs[pos + 1]
-                    o0, o1 = self.run_pair(tiles[i0][0], tiles[i1][0], tiles[i0][1])
-                    outputs[i0] = o0
-                    outputs[i1] = o1
-                    pos += 2
-            if pos < len(idxs):
+                pos += self.tp * b_card
+            rem = len(idxs) - pos
+            if rem == 1:
                 i_last = idxs[pos]
                 outputs[i_last] = self.run(tiles[i_last][0], tiles[i_last][1])
+            elif rem > 1:
+                tail_idxs = idxs[pos:]
+                tail_outs = self.run_group_dp([[tiles[k][0]] for k in tail_idxs], tiles[tail_idxs[0]][1])
+                for k, co in zip(tail_idxs, tail_outs):
+                    outputs[k] = co[0]
         return [o for o in outputs if o is not None]
 
-    def run_batch_z(self, z_packed: torch.Tensor, rope_table: torch.Tensor) -> torch.Tensor:
-        """Fast packed DP=2 decode directly from raw z_tiles [N, n_patch, 24] -> [N, n_patch, 3072] BF16.
+    def _get_z_tmpl(self, b_card: int, n_patch: int) -> torch.Tensor:
+        cache = getattr(self, "_z_tmpl_cache", None)
+        if cache is None:
+            cache = {}
+            self._z_tmpl_cache = cache
+        key = (b_card, n_patch, self.S_pad)
+        tmpl = cache.get(key)
+        if tmpl is None:
+            if len(cache) >= 4:
+                cache.clear()
+            tmpl = torch.zeros(self.tp, b_card, self.S_pad, VAE_Z_EMBED_K, dtype=torch.float32)
+            tmpl[:, :, :n_patch, VAE_Z_CHANNELS] = 1.0
+            for r in range(VAE_NUM_SUFFIX_TOKENS):
+                tmpl[:, :, n_patch + r, VAE_Z_CHANNELS + 1 + r] = 1.0
+            cache[key] = tmpl
+        return tmpl
 
-        Eliminates 86x input socket traffic + client CPU prologue + 28x per-tile output splits.
+    def _dev_embed_z(self, z_slice: torch.Tensor, b_card: int, n_patch: int, n_active: int) -> ttnn.Tensor:
+        """On-device K=32 HiFi4 matmul: post_quant_conv + x_embedder + bias + suffix tokens (~1.8ms vs 87ms CPU!)."""
+        tmpl = self._get_z_tmpl(b_card, n_patch)
+        if n_active == self.tp:
+            tmpl[:, :, :n_patch, :VAE_Z_CHANNELS] = z_slice.view(self.tp, b_card, n_patch, VAE_Z_CHANNELS).float()
+        else:
+            tmpl = tmpl.clone()
+            tmpl[n_active:] = 0.0
+            for c in range(n_active):
+                tmpl[c, :, :n_patch, :VAE_Z_CHANNELS] = z_slice[c * b_card : (c + 1) * b_card].float()
+        z_tt = ttnn.from_torch(
+            tmpl.reshape(self.tp, 1, b_card * self.S_pad, VAE_Z_EMBED_K),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+        )
+        xf = ttnn.linear(z_tt, self.z_ext_w_f32, compute_kernel_config=self.ck_hifi4)
+        ttnn.deallocate(z_tt)
+        xb = ttnn.typecast(xf, ttnn.bfloat16)
+        ttnn.deallocate(xf)
+        return xb
+
+    def _read_mesh_shards(
+        self,
+        out_tt: ttnn.Tensor,
+        n_active: int,
+        b_card: int,
+        n_patch: int,
+        out_packed: torch.Tensor | None = None,
+        pos: int = 0,
+    ) -> list[torch.Tensor] | None:
+        """On-device multicore untilize (~0.5ms) + parallel multi-card PCIe D2H directly into out_packed."""
+        src_tt = out_tt
+        if hasattr(ttnn, "untilize"):
+            src_tt = ttnn.untilize(out_tt, use_multicore=True)
+            ttnn.deallocate(out_tt)
+        try:
+            devs = ttnn.get_device_tensors(src_tt)[:n_active]
+
+            def _fetch(args: tuple[int, ttnn.Tensor]) -> torch.Tensor | None:
+                c_idx, d_t = args
+                oc = ttnn.to_torch(d_t).reshape(b_card, self.S_pad, self.out_dim)[:, :n_patch, :]
+                if out_packed is not None:
+                    out_packed[pos + c_idx * b_card : pos + (c_idx + 1) * b_card].copy_(oc)
+                    return None
+                return oc
+
+            items = list(enumerate(devs))
+            if n_active > 1:
+                pool = getattr(self, "_d2h_pool", None)
+                if pool is None:
+                    pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.tp)
+                    self._d2h_pool = pool
+                res = list(pool.map(_fetch, items))
+            else:
+                res = [_fetch(items[0])]
+            return None if out_packed is not None else res
+        finally:
+            ttnn.deallocate(src_tt)
+
+    def run_batch_z(
+        self,
+        z_packed: torch.Tensor,
+        rope_table: torch.Tensor,
+        *,
+        out_packed: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Fast packed DP=self.tp decode directly from raw z_tiles [N, n_patch, 24] -> [N, n_patch, 3072] BF16.
+
+        Eliminates 86x input socket traffic + host F.linear/staging (on-device K=32 HiFi4 embed) +
+        CPU untile (on-device multicore untilize + parallel multi-card D2H into optional caller-owned /dev/shm buffer).
         """
-        n_tiles, n_patch, _c = z_packed.shape
+        n_tiles, n_patch, n_ch = z_packed.shape
         S = n_patch + VAE_NUM_SUFFIX_TOKENS
         self._set_context(rope_table, S)
-        out_packed = torch.empty((n_tiles, n_patch, self.out_dim), dtype=torch.bfloat16)
+        exp_shape = (n_tiles, n_patch, self.out_dim)
+        if out_packed is None or tuple(out_packed.shape) != exp_shape or out_packed.dtype != torch.bfloat16:
+            out_packed = torch.empty(exp_shape, dtype=torch.bfloat16)
         can_multi = self.tp >= 2 and S <= VAE_BATCH_MAX_S
+        use_dev_emb = (getattr(self, "z_ext_w_f32", None) is not None) and (n_ch == VAE_Z_CHANNELS)
+        h_all = None if use_dev_emb else F.linear(z_packed.float(), self.z_fold_w, self.z_fold_b).to(torch.bfloat16)
 
-        # Vectorized folded post_quant_conv + x_embedder across all tiles on CPU (~8 ms total for 28 tiles!)
-        h_all = F.linear(z_packed.float(), self.z_fold_w, self.z_fold_b).to(torch.bfloat16)
         pos = 0
-        while pos + 1 < n_tiles and self.tp >= 2:
-            rem_pairs = (n_tiles - pos) // 2
-            b_card = min(VAE_MAX_BATCH_PER_CARD, rem_pairs) if can_multi else 1
-            x_both = torch.empty(self.tp, b_card, self.S_pad, VAE_DIM, dtype=torch.bfloat16)
-            x_both[0, :, :n_patch, :] = h_all[pos : pos + b_card]
-            x_both[1, :, :n_patch, :] = h_all[pos + b_card : pos + 2 * b_card]
-            x_both[:, :, n_patch:S, :] = self.suf_tokens_bf16
-            if self.S_pad > S:
-                x_both[:, :, S:, :].zero_()
-            x_tt = ttnn.from_torch(
-                x_both.reshape(self.tp, 1, b_card * self.S_pad, VAE_DIM),
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                device=self.mesh,
-                mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
-            )
+        while pos + self.tp <= n_tiles and self.tp >= 2:
+            rem_waves = (n_tiles - pos) // self.tp
+            b_card = min(VAE_MAX_BATCH_PER_CARD, rem_waves) if can_multi else 1
+            if use_dev_emb:
+                x_tt = self._dev_embed_z(z_packed[pos : pos + self.tp * b_card], b_card, n_patch, self.tp)
+            else:
+                x_all = torch.zeros(self.tp, b_card, self.S_pad, VAE_DIM, dtype=torch.bfloat16)
+                for c in range(self.tp):
+                    x_all[c, :, :n_patch, :] = h_all[pos + c * b_card : pos + (c + 1) * b_card]
+                    x_all[c, :, n_patch:S, :] = self.suf_tokens_bf16
+                x_tt = ttnn.from_torch(
+                    x_all.reshape(self.tp, 1, b_card * self.S_pad, VAE_DIM),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.mesh,
+                    mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+                )
             out_tt = self._run_mesh_tensor(x_tt, b_card=b_card)
-            devs = ttnn.get_device_tensors(out_tt)
-            o0 = ttnn.to_torch(devs[0]).reshape(b_card, self.S_pad, self.out_dim)[:, :n_patch, :]
-            o1 = ttnn.to_torch(devs[1]).reshape(b_card, self.S_pad, self.out_dim)[:, :n_patch, :]
-            ttnn.deallocate(out_tt)
-            out_packed[pos : pos + b_card] = o0
-            out_packed[pos + b_card : pos + 2 * b_card] = o1
-            pos += 2 * b_card
-        if pos < n_tiles:
-            x_pad = torch.zeros(1, 1, self.S_pad, VAE_DIM, dtype=torch.bfloat16)
-            x_pad[0, 0, :n_patch] = h_all[pos]
-            x_pad[0, 0, n_patch:S] = self.suf_tokens_bf16
-            x_tt = self._rep(x_pad)
+            self._read_mesh_shards(out_tt, self.tp, b_card, n_patch, out_packed=out_packed, pos=pos)
+            pos += self.tp * b_card
+
+        rem = n_tiles - pos
+        if rem > 1 and self.tp >= 2:
+            if use_dev_emb:
+                x_tt = self._dev_embed_z(z_packed[pos : pos + rem], 1, n_patch, rem)
+            else:
+                x_tail = torch.zeros(self.tp, 1, self.S_pad, VAE_DIM, dtype=torch.bfloat16)
+                for c in range(rem):
+                    x_tail[c, 0, :n_patch, :] = h_all[pos + c]
+                    x_tail[c, 0, n_patch:S, :] = self.suf_tokens_bf16
+                x_tt = ttnn.from_torch(
+                    x_tail,
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.mesh,
+                    mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+                )
+            out_tt = self._run_mesh_tensor(x_tt, b_card=1)
+            self._read_mesh_shards(out_tt, rem, 1, n_patch, out_packed=out_packed, pos=pos)
+        elif rem == 1:
+            if use_dev_emb:
+                z1 = torch.zeros(1, 1, self.S_pad, VAE_Z_EMBED_K, dtype=torch.float32)
+                z1[0, 0, :n_patch, :VAE_Z_CHANNELS] = z_packed[pos].float()
+                z1[0, 0, :n_patch, VAE_Z_CHANNELS] = 1.0
+                for r in range(VAE_NUM_SUFFIX_TOKENS):
+                    z1[0, 0, n_patch + r, VAE_Z_CHANNELS + 1 + r] = 1.0
+                z_tt = self._rep(z1, ttnn.float32)
+                xf = ttnn.linear(z_tt, self.z_ext_w_f32, compute_kernel_config=self.ck_hifi4)
+                ttnn.deallocate(z_tt)
+                x_tt = ttnn.typecast(xf, ttnn.bfloat16)
+                ttnn.deallocate(xf)
+            else:
+                x_pad = torch.zeros(1, 1, self.S_pad, VAE_DIM, dtype=torch.bfloat16)
+                x_pad[0, 0, :n_patch] = h_all[pos]
+                x_pad[0, 0, n_patch:S] = self.suf_tokens_bf16
+                x_tt = self._rep(x_pad)
             out_tt = self._run_mesh_tensor(x_tt)
-            o_last = ttnn.to_torch(ttnn.get_device_tensors(out_tt)[0]).reshape(-1, self.out_dim)[:n_patch]
-            ttnn.deallocate(out_tt)
-            out_packed[pos] = o_last
+            self._read_mesh_shards(out_tt, 1, 1, n_patch, out_packed=out_packed, pos=pos)
         return out_packed
 
     def close(self) -> None:
@@ -634,7 +785,11 @@ class H3FastVAEDecoder:
             ttnn.deallocate(self.bh_kernels.eps_dev)
             ttnn.deallocate(self.bh_kernels.sc_pool256_dev)
             self.bh_kernels = None
-        for attr in ("cos_tt", "sin_tt", "tmat_tt", "ones_gate", "no_w", "no_b", "po_w", "po_b"):
+        if getattr(self, "_d2h_pool", None) is not None:
+            self._d2h_pool.shutdown(wait=True)
+            self._d2h_pool = None
+        self._z_tmpl_cache.clear()
+        for attr in ("cos_tt", "sin_tt", "tmat_tt", "ones_gate", "no_w", "no_b", "po_w", "po_b", "z_ext_w_f32"):
             t = getattr(self, attr, None)
             if t is not None:
                 ttnn.deallocate(t)

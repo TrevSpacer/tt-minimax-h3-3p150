@@ -62,6 +62,8 @@ LM_ROPE_DIMS = (24, 20, 20)
 DEFAULT_BF16_LM_LAYERS = (6, 43)
 DEFAULT_VIT_DEVICE = "cpu"
 VALID_VIT_DEVICES = ("cpu", "card")
+VALID_QWEN_TP_SIZES = (1, 4)
+DEFAULT_QWEN_CCL_LINKS = 2
 DEFAULT_LM_FIDELITY = "HiFi4"
 DEFAULT_ATTN_BF16 = True
 DEFAULT_CPU_VIT_THREADS = 32
@@ -69,6 +71,10 @@ DEFAULT_CPU_VIT_THREADS = 32
 VIT_DIM = 1152
 VIT_FFN = 4304
 VIT_FFN_PAD = 4320                         # next multiple of 32 (16 zero cols; GELU(0)=0 exact)
+VIT_FFN_PAD_TP4 = 4352                     # next multiple of 4*32=128 (48 zero cols; GELU(0)=0 exact)
+VIT_ATTN_MASK_NEG_INF_F32 = -1e9
+VIT_GELU_TANH_COEFF = 0.044715
+VIT_GELU_SQRT_2_OVER_PI = 0.7978845608028654
 VIT_HEADS = 16
 VIT_HEAD_DIM = 72
 VIT_HEAD_DIM_PAD = 96                      # next multiple of 32 (24 zero lanes; dot+scale exact)
@@ -149,6 +155,161 @@ def interleave_swiglu_weight(w_gate_t: torch.Tensor, w_up_t: torch.Tensor) -> to
     g_tiles = w_gate_t.reshape(k_dim, n_tiles, TILE_SIZE)
     u_tiles = w_up_t.reshape(k_dim, n_tiles, TILE_SIZE)
     return torch.stack((g_tiles, u_tiles), dim=2).reshape(k_dim, 2 * n_dim).contiguous()
+
+
+def shard_qwen3vl_layer_weights(
+    wq: torch.Tensor,
+    wk: torch.Tensor,
+    wv: torch.Tensor,
+    wo: torch.Tensor,
+    wgate: torch.Tensor,
+    wup: torch.Tensor,
+    wdown: torch.Tensor,
+    tp: int = 1,
+    fuse_swiglu: bool = True,
+) -> dict[str, list[torch.Tensor]]:
+    """Partition one Qwen3-VL LM layer's weights for Megatron TP=tp (returns per-card transposed [K, N] lists)."""
+    if tp not in VALID_QWEN_TP_SIZES:
+        raise ValueError(f"Unsupported Qwen3-VL tp={tp}; expected one of {VALID_QWEN_TP_SIZES}")
+    q_dim = int(wq.shape[0])
+    kv_dim = int(wk.shape[0])
+    ffn_dim = int(wgate.shape[0])
+    if (q_dim % tp) != 0 or (kv_dim % tp) != 0 or (ffn_dim % tp) != 0:
+        raise ValueError(f"Weight dims (q={q_dim}, kv={kv_dim}, ffn={ffn_dim}) not divisible by tp={tp}")
+    q_c = q_dim // tp
+    kv_c = kv_dim // tp
+    ffn_c = ffn_dim // tp
+
+    w_qkv: list[torch.Tensor] = []
+    w_o: list[torch.Tensor] = []
+    w_down: list[torch.Tensor] = []
+    w_gu: list[torch.Tensor] = []
+    w_gate: list[torch.Tensor] = []
+    w_up: list[torch.Tensor] = []
+
+    for c in range(tp):
+        qkv_c = torch.cat(
+            (
+                wq[c * q_c : (c + 1) * q_c],
+                wk[c * kv_c : (c + 1) * kv_c],
+                wv[c * kv_c : (c + 1) * kv_c],
+            ),
+            dim=0,
+        ).T.contiguous()
+        w_qkv.append(qkv_c)
+        w_o.append(wo[:, c * q_c : (c + 1) * q_c].T.contiguous())
+        w_down.append(wdown[:, c * ffn_c : (c + 1) * ffn_c].T.contiguous())
+        g_c = wgate[c * ffn_c : (c + 1) * ffn_c].T.contiguous()
+        u_c = wup[c * ffn_c : (c + 1) * ffn_c].T.contiguous()
+        if fuse_swiglu:
+            w_gu.append(interleave_swiglu_weight(g_c, u_c))
+        else:
+            w_gate.append(g_c)
+            w_up.append(u_c)
+
+    out: dict[str, list[torch.Tensor]] = {"w_qkv": w_qkv, "w_o": w_o, "w_down": w_down}
+    if fuse_swiglu:
+        out["w_gu"] = w_gu
+    else:
+        out["w_gate"] = w_gate
+        out["w_up"] = w_up
+    return out
+
+
+
+
+def shard_qwen3vl_vit_block_weights(
+    wqkv: torch.Tensor,
+    bqkv: torch.Tensor,
+    wproj: torch.Tensor,
+    bproj: torch.Tensor,
+    wfc1: torch.Tensor,
+    bfc1: torch.Tensor,
+    wfc2: torch.Tensor,
+    bfc2: torch.Tensor,
+    tp: int = 1,
+) -> dict[str, Any]:
+    """Partition one Qwen3-VL ViT block's weights for Megatron TP=tp (returns transposed [K, N] shard lists)."""
+    if tp not in VALID_QWEN_TP_SIZES:
+        raise ValueError(f"Unsupported ViT tp={tp}; expected one of {VALID_QWEN_TP_SIZES}")
+    if (VIT_HEADS % tp) != 0:
+        raise ValueError(f"VIT_HEADS={VIT_HEADS} not divisible by tp={tp}")
+    nh_c = VIT_HEADS // tp
+    ffn_pad = VIT_FFN_PAD_TP4 if tp > 1 else VIT_FFN_PAD
+    ffn_c = ffn_pad // tp
+
+    wqkv_r = wqkv.reshape(QKV_PARTS, VIT_HEADS, VIT_HEAD_DIM, VIT_DIM)
+    bqkv_r = bqkv.reshape(QKV_PARTS, VIT_HEADS, VIT_HEAD_DIM)
+    wproj_r = wproj.reshape(VIT_DIM, VIT_HEADS, VIT_HEAD_DIM)
+
+    wfc1_p = torch.zeros((ffn_pad, VIT_DIM), dtype=wfc1.dtype)
+    wfc1_p[:VIT_FFN, :] = wfc1
+    bfc1_p = torch.zeros((ffn_pad,), dtype=bfc1.dtype)
+    bfc1_p[:VIT_FFN] = bfc1
+    wfc2_p = torch.zeros((VIT_DIM, ffn_pad), dtype=wfc2.dtype)
+    wfc2_p[:, :VIT_FFN] = wfc2
+
+    qkv_w: list[torch.Tensor] = []
+    qkv_b: list[torch.Tensor] = []
+    proj_w: list[torch.Tensor] = []
+    fc1_w: list[torch.Tensor] = []
+    fc1_b: list[torch.Tensor] = []
+    fc2_w: list[torch.Tensor] = []
+
+    for c in range(tp):
+        h0, h1 = c * nh_c, (c + 1) * nh_c
+        wq_c = torch.zeros((QKV_PARTS, nh_c, VIT_HEAD_DIM_PAD, VIT_DIM), dtype=wqkv.dtype)
+        wq_c[:, :, :VIT_HEAD_DIM, :] = wqkv_r[:, h0:h1, :, :]
+        qkv_w.append(wq_c.reshape(QKV_PARTS * nh_c * VIT_HEAD_DIM_PAD, VIT_DIM).T.contiguous())
+
+        bq_c = torch.zeros((QKV_PARTS, nh_c, VIT_HEAD_DIM_PAD), dtype=bqkv.dtype)
+        bq_c[:, :, :VIT_HEAD_DIM] = bqkv_r[:, h0:h1, :]
+        qkv_b.append(bq_c.reshape(1, QKV_PARTS * nh_c * VIT_HEAD_DIM_PAD).contiguous())
+
+        wp_c = torch.zeros((VIT_DIM, nh_c, VIT_HEAD_DIM_PAD), dtype=wproj.dtype)
+        wp_c[:, :, :VIT_HEAD_DIM] = wproj_r[:, h0:h1, :]
+        proj_w.append(wp_c.reshape(VIT_DIM, nh_c * VIT_HEAD_DIM_PAD).T.contiguous())
+
+        f0, f1 = c * ffn_c, (c + 1) * ffn_c
+        fc1_w.append(wfc1_p[f0:f1, :].T.contiguous())
+        fc1_b.append(bfc1_p[f0:f1].reshape(1, ffn_c).contiguous())
+        fc2_w.append(wfc2_p[:, f0:f1].T.contiguous())
+
+    return {
+        "qkv_w": qkv_w,
+        "qkv_b": qkv_b,
+        "proj_w": proj_w,
+        "proj_b": bproj.reshape(1, 1, 1, VIT_DIM).contiguous(),
+        "fc1_w": fc1_w,
+        "fc1_b": fc1_b,
+        "fc2_w": fc2_w,
+        "fc2_b": bfc2.reshape(1, 1, 1, VIT_DIM).contiguous(),
+    }
+
+
+def shard_qwen3vl_vit_merger_weights(
+    fc1_w: torch.Tensor,
+    fc1_b: torch.Tensor,
+    fc2_w: torch.Tensor,
+    fc2_b: torch.Tensor,
+    tp: int = 1,
+) -> dict[str, Any]:
+    """Partition one Qwen3-VL ViT merger's weights for Megatron TP=tp."""
+    if tp not in VALID_QWEN_TP_SIZES:
+        raise ValueError(f"Unsupported ViT merger tp={tp}; expected one of {VALID_QWEN_TP_SIZES}")
+    mid = int(fc1_w.shape[0])
+    if (mid % tp) != 0:
+        raise ValueError(f"Merger mid dim {mid} not divisible by tp={tp}")
+    mid_c = mid // tp
+    w1_list = [fc1_w[c * mid_c : (c + 1) * mid_c, :].T.contiguous() for c in range(tp)]
+    b1_list = [fc1_b[c * mid_c : (c + 1) * mid_c].reshape(1, mid_c).contiguous() for c in range(tp)]
+    w2_list = [fc2_w[:, c * mid_c : (c + 1) * mid_c].T.contiguous() for c in range(tp)]
+    return {
+        "fc1_w": w1_list,
+        "fc1_b": b1_list,
+        "fc2_w": w2_list,
+        "fc2_b": fc2_b.reshape(1, 1, 1, int(fc2_w.shape[0])).contiguous(),
+    }
 
 
 class MmapSafetensors:
@@ -472,13 +633,15 @@ def dram_mib(device) -> dict[str, float]:
         return {}
 
 
-def _validate_card2_config(vit_device: str, attn_bf16: bool) -> None:
-    """Validate Card 2 ViT placement and LM attention precision against the 32 GiB DRAM budget."""
+def _validate_card2_config(vit_device: str, attn_bf16: bool, tp: int = 1) -> None:
+    """Validate ViT placement and LM attention precision against the per-card DRAM budget."""
+    if tp not in VALID_QWEN_TP_SIZES:
+        raise ValueError(f"Unsupported tp={tp}; expected one of {VALID_QWEN_TP_SIZES}")
     if vit_device not in VALID_VIT_DEVICES:
         raise ValueError(f"Unsupported vit_device {vit_device!r}; expected one of {VALID_VIT_DEVICES}")
-    if vit_device == "card" and attn_bf16:
+    if tp == 1 and vit_device == "card" and attn_bf16:
         raise ValueError(
-            "attn_bf16=True requires vit_device='cpu' so freed ViT DRAM (~2.46 GiB) fits all-50 Attention BF16 safely"
+            "attn_bf16=True requires vit_device='cpu' on tp=1 so freed ViT DRAM (~2.46 GiB) fits all-50 Attention BF16 safely"
         )
 
 
@@ -605,12 +768,28 @@ class OnCardMiniMaxQwen3VL:
         verbose: bool = True,
         vit_device: str = DEFAULT_VIT_DEVICE,
         attn_bf16: bool | None = None,
+        tp: int = 1,
+        ccl_num_links: int = DEFAULT_QWEN_CCL_LINKS,
+        use_fused_add_rmsnorm: bool = False,
+        use_fused_gqa_qkv_nrs: bool = False,
     ):
         if attn_bf16 is None:
-            attn_bf16 = DEFAULT_ATTN_BF16 if vit_device == "cpu" else False
-        _validate_card2_config(vit_device, attn_bf16)
+            attn_bf16 = DEFAULT_ATTN_BF16 if (vit_device == "cpu" or tp >= 4) else False
+        _validate_card2_config(vit_device, attn_bf16, tp=tp)
 
         self.device = device
+        self.tp = tp
+        self.lm_heads_local = LM_HEADS // tp
+        self.lm_kv_heads_local = LM_KV_HEADS // tp
+        self.vit_heads_local = VIT_HEADS // tp
+        self.ccl_num_links = ccl_num_links
+        self.use_fused_add_rmsnorm = use_fused_add_rmsnorm
+        self.use_fused_gqa_qkv_nrs = use_fused_gqa_qkv_nrs
+        self.bh_kernels = None
+        if use_fused_add_rmsnorm or use_fused_gqa_qkv_nrs or (vit_device == "card" and vit_fp32):
+            from h3_bh_kernels import H3BlackholeKernels
+
+            self.bh_kernels = H3BlackholeKernels(device, dim=LM_DIM, eps=LM_EPS)
         self.ckpt_path = ckpt_path
         self.lm_weight_dtype = lm_weight_dtype
         self.vit_device = vit_device
@@ -645,6 +824,19 @@ class OnCardMiniMaxQwen3VL:
             fp32_dest_acc_en=True,
         )
         self.kc_vit_sdpa = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+        )
+        self.kc_vit_split = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
+        self.kc_vit_sm = ttnn.init_device_compute_kernel_config(
             device.arch(),
             math_fidelity=ttnn.MathFidelity.HiFi4,
             math_approx_mode=False,
@@ -690,26 +882,242 @@ class OnCardMiniMaxQwen3VL:
         self._load()
 
     def _put(self, t: torch.Tensor, dtype=ttnn.bfloat16):
-        if dtype == ttnn.float32:
-            t = t.float()
-        return ttnn.from_torch(
-            t.contiguous(),
-            dtype=dtype,
+        if self.tp == 1:
+            if dtype == ttnn.float32:
+                t = t.float()
+            return ttnn.from_torch(
+                t.contiguous(),
+                dtype=dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        t_host = t.float().contiguous() if dtype == ttnn.float32 else t.to(torch.bfloat16).contiguous()
+        tt = ttnn.from_torch(
+            t_host,
+            dtype=ttnn.bfloat16 if dtype == ttnn.bfloat8_b else dtype,
             layout=ttnn.TILE_LAYOUT,
             device=self.device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.device),
         )
+        if dtype == ttnn.bfloat8_b:
+            t8 = ttnn.typecast(tt, ttnn.bfloat8_b)
+            ttnn.deallocate(tt)
+            return t8
+        return tt
 
-    def _vit_mm(self, a, b, bias):
-        """FP32-native ttnn.matmul for ViT when vit_fp32=True (minimal_matmul is BF16/BFP8 only)."""
-        if self.vit_fp32:
-            out = ttnn.matmul(a, b, compute_kernel_config=self.kc_exact)
-            out2 = ttnn.add(out, bias)
-            ttnn.deallocate(out)
-            return out2
-        return ttnn.experimental.minimal_matmul(
-            a, b, bias_tensor=bias, config=self.mm_cfg_exact, compute_kernel_config=self.kc_exact
+    def _put_sharded(self, parts: list[torch.Tensor], dtype=ttnn.bfloat16):
+        if self.tp == 1:
+            p0 = parts[0]
+            if p0.ndim == 2 and p0.shape[0] == 1:
+                p0 = p0.reshape(1, 1, 1, p0.shape[1])
+            return self._put(p0, dtype)
+        stacked = torch.stack(
+            [p.float().unsqueeze(0) if dtype == ttnn.float32 else p.to(torch.bfloat16).unsqueeze(0) for p in parts],
+            dim=0,
+        ).contiguous()
+        tt = ttnn.from_torch(
+            stacked,
+            dtype=ttnn.bfloat16 if dtype == ttnn.bfloat8_b else dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.device, dim=0),
         )
+        if dtype == ttnn.bfloat8_b:
+            t8 = ttnn.typecast(tt, ttnn.bfloat8_b)
+            ttnn.deallocate(tt)
+            return t8
+        return tt
+
+    def _vit_split_mm(self, a, b_bf16):
+        """Exact FP32 activation x BF16 weight matmul via (ah + al) @ b in HiFi2 FP32 dest (zero TF32 shrink!)."""
+        ah_b = ttnn.typecast(a, ttnn.bfloat16)
+        ah = ttnn.typecast(ah_b, ttnn.float32)
+        al = ttnn.subtract(a, ah)
+        ttnn.deallocate(ah)
+        al_b = ttnn.typecast(al, ttnn.bfloat16)
+        ttnn.deallocate(al)
+        o1 = ttnn.matmul(ah_b, b_bf16, dtype=ttnn.float32, compute_kernel_config=self.kc_vit_split)
+        ttnn.deallocate(ah_b)
+        o2 = ttnn.matmul(al_b, b_bf16, dtype=ttnn.float32, compute_kernel_config=self.kc_vit_split)
+        ttnn.deallocate(al_b)
+        out = ttnn.add(o1, o2)
+        ttnn.deallocate(o1)
+        ttnn.deallocate(o2)
+        return out
+
+    def _vit_split_mm_fp32(self, a, b):
+        """Exact FP32 x FP32 matmul via ah@bh + ah@bl + al@bh in HiFi2 FP32 dest."""
+        ah_b = ttnn.typecast(a, ttnn.bfloat16)
+        ah = ttnn.typecast(ah_b, ttnn.float32)
+        al_f = ttnn.subtract(a, ah)
+        ttnn.deallocate(ah)
+        al_b = ttnn.typecast(al_f, ttnn.bfloat16)
+        ttnn.deallocate(al_f)
+        bh_b = ttnn.typecast(b, ttnn.bfloat16)
+        bh = ttnn.typecast(bh_b, ttnn.float32)
+        bl_f = ttnn.subtract(b, bh)
+        ttnn.deallocate(bh)
+        bl_b = ttnn.typecast(bl_f, ttnn.bfloat16)
+        ttnn.deallocate(bl_f)
+        s1 = ttnn.matmul(ah_b, bh_b, dtype=ttnn.float32, compute_kernel_config=self.kc_vit_split)
+        s2 = ttnn.matmul(ah_b, bl_b, dtype=ttnn.float32, compute_kernel_config=self.kc_vit_split)
+        s3 = ttnn.matmul(al_b, bh_b, dtype=ttnn.float32, compute_kernel_config=self.kc_vit_split)
+        ttnn.deallocate(ah_b)
+        ttnn.deallocate(al_b)
+        ttnn.deallocate(bh_b)
+        ttnn.deallocate(bl_b)
+        s12 = ttnn.add(s1, s2)
+        ttnn.deallocate(s1)
+        ttnn.deallocate(s2)
+        out = ttnn.add(s12, s3)
+        ttnn.deallocate(s12)
+        ttnn.deallocate(s3)
+        return out
+
+    def _vit_mm(self, a, b, bias=None, all_reduce: bool = False):
+        """Exact split_mm for FP32 ViT (BF16 weights -> ~0.31 GiB/card at TP=4), optional TP all_reduce + bias."""
+        if self.vit_fp32:
+            out = self._vit_split_mm(a, b)
+            if all_reduce and self.tp > 1:
+                # Exact IEEE-754 FP32 all-reduce: all_gather (lossless DMA) + exact FP32 sum (avoids ttnn.all_reduce TF32 8.7e-4 truncation!)
+                g = ttnn.all_gather(out, dim=0, cluster_axis=1, num_links=self.ccl_num_links)
+                ttnn.deallocate(out)
+                s_len = int(g.shape[2])
+                w_dim = int(g.shape[3])
+                # Pairwise exact FP32 SFPU add over the tp shards (0.5 ULP IEEE-754 exact!)
+                parts = [ttnn.slice(g, [c, 0, 0, 0], [c + 1, 1, s_len, w_dim]) for c in range(self.tp)]
+                ttnn.deallocate(g)
+                if self.tp == 4:
+                    p01 = ttnn.add(parts[0], parts[1])
+                    p23 = ttnn.add(parts[2], parts[3])
+                    for p_t in parts:
+                        ttnn.deallocate(p_t)
+                    out = ttnn.add(p01, p23)
+                    ttnn.deallocate(p01)
+                    ttnn.deallocate(p23)
+                else:
+                    acc = parts[0]
+                    for p_t in parts[1:]:
+                        nxt = ttnn.add(acc, p_t)
+                        ttnn.deallocate(acc)
+                        ttnn.deallocate(p_t)
+                        acc = nxt
+                    out = acc
+            if bias is not None:
+                out2 = ttnn.add(out, bias)
+                ttnn.deallocate(out)
+                return out2
+            return out
+        out = ttnn.experimental.minimal_matmul(
+            a, b, bias_tensor=None if all_reduce else bias, config=self.mm_cfg_exact, compute_kernel_config=self.kc_exact
+        )
+        if all_reduce and self.tp > 1:
+            out_ar = ttnn.all_reduce(out, cluster_axis=1, num_links=self.ccl_num_links)
+            ttnn.deallocate(out)
+            out = out_ar
+            if bias is not None:
+                out2 = ttnn.add(out, bias)
+                ttnn.deallocate(out)
+                return out2
+        return out
+
+    def _vit_exact_ln(self, x, wt, bt, dim: int):
+        """IEEE-754 exact FP32 LayerNorm (ttnn.sum + exact rsqrt -> 1e-7 rmse, zero blk 09/26 drift!)."""
+        if not self.vit_fp32:
+            return ttnn.layer_norm(x, epsilon=VIT_EPS, weight=wt, bias=bt, compute_kernel_config=self.kc_exact)
+        inv_d = 1.0 / float(dim)
+        s = ttnn.sum(x, dim=-1, keepdim=True, compute_kernel_config=self.kc_exact)
+        m = ttnn.multiply(s, inv_d)
+        ttnn.deallocate(s)
+        xc = ttnn.subtract(x, m)
+        ttnn.deallocate(m)
+        sq = ttnn.multiply(xc, xc)
+        sv = ttnn.sum(sq, dim=-1, keepdim=True, compute_kernel_config=self.kc_exact)
+        ttnn.deallocate(sq)
+        v = ttnn.multiply(sv, inv_d)
+        ttnn.deallocate(sv)
+        ve = ttnn.add(v, VIT_EPS)
+        ttnn.deallocate(v)
+        rstd = ttnn.rsqrt(ve, fast_and_approximate_mode=False)
+        ttnn.deallocate(ve)
+        yn = ttnn.multiply(xc, rstd)
+        ttnn.deallocate(xc)
+        ttnn.deallocate(rstd)
+        yw = ttnn.multiply(yn, wt)
+        ttnn.deallocate(yn)
+        out = ttnn.add(yw, bt)
+        ttnn.deallocate(yw)
+        return out
+
+    def _vit_gelu_tanh(self, x):
+        """Exact IEEE-754 FP32 tanh-GELU (rmse=3.44e-8 via ttnn.tanh; avoids gelu_tanh_tile 8.9e-4 bias)."""
+        if not self.vit_fp32:
+            return ttnn.gelu(x, fast_and_approximate_mode=False)
+        x2 = ttnn.multiply(x, x)
+        x3 = ttnn.multiply(x2, x)
+        ttnn.deallocate(x2)
+        t1 = ttnn.multiply(x3, VIT_GELU_TANH_COEFF)
+        ttnn.deallocate(x3)
+        t2 = ttnn.add(x, t1)
+        ttnn.deallocate(t1)
+        u = ttnn.multiply(t2, VIT_GELU_SQRT_2_OVER_PI)
+        ttnn.deallocate(t2)
+        th = ttnn.tanh(u, fast_and_approximate_mode=False)
+        ttnn.deallocate(u)
+        th1 = ttnn.add(th, 1.0)
+        ttnn.deallocate(th)
+        hx = ttnn.multiply(x, 0.5)
+        out = ttnn.multiply(hx, th1)
+        ttnn.deallocate(hx)
+        ttnn.deallocate(th1)
+        return out
+
+    def _vit_fp32_attention(self, qr, kr, v, mask_1d, vit_scale: float):
+        """100% FP32 exact ViT attention (split QK^T -> FP32 softmax -> split P@V); 4 heads/card on TP=4!"""
+        nh = int(qr.shape[1])
+        n_pad = int(qr.shape[2])
+        head_step = min(4, nh)
+        chunks = []
+        for h0 in range(0, nh, head_step):
+            h1 = min(nh, h0 + head_step)
+            if head_step == nh:
+                qh, kh, vh = qr, kr, v
+            else:
+                qh = ttnn.slice(qr, [0, h0, 0, 0], [1, h1, n_pad, VIT_HEAD_DIM_PAD])
+                kh = ttnn.slice(kr, [0, h0, 0, 0], [1, h1, n_pad, VIT_HEAD_DIM_PAD])
+                vh = ttnn.slice(v, [0, h0, 0, 0], [1, h1, n_pad, VIT_HEAD_DIM_PAD])
+            kt = ttnn.transpose(kh, -2, -1)
+            if head_step != nh:
+                ttnn.deallocate(kh)
+            sc = self._vit_split_mm_fp32(qh, kt)
+            ttnn.deallocate(kt)
+            if head_step != nh:
+                ttnn.deallocate(qh)
+            sc_s = ttnn.multiply(sc, vit_scale)
+            ttnn.deallocate(sc)
+            if mask_1d is not None:
+                sc_m = ttnn.add(sc_s, mask_1d)
+                ttnn.deallocate(sc_s)
+                sc_s = sc_m
+            w = ttnn.softmax(sc_s, dim=-1, numeric_stable=True, compute_kernel_config=self.kc_vit_sm)
+            ttnn.deallocate(sc_s)
+            oh = self._vit_split_mm_fp32(w, vh)
+            ttnn.deallocate(w)
+            if head_step != nh:
+                ttnn.deallocate(vh)
+            chunks.append(oh)
+        if len(chunks) == 1:
+            cat = chunks[0]
+        else:
+            cat = ttnn.concat(chunks, dim=1)
+            for c in chunks:
+                ttnn.deallocate(c)
+        out = ttnn.experimental.nlp_concat_heads(cat)
+        ttnn.deallocate(cat)
+        return out
 
     def _lm_mm(self, a, b, *, kc, cfg, fuse_swiglu: bool = False):
         return ttnn.experimental.minimal_matmul(
@@ -733,122 +1141,126 @@ class OnCardMiniMaxQwen3VL:
                     print(f"[h3-qwen3vl] ViT (exact FP32 host CPU) + 4 mergers loaded in {time.perf_counter() - t0:.2f} s", flush=True)
             else:
                 self.vit_pos_embed = st.get("visual.pos_embed.weight")  # native BF16 for exact pos_embed
+                # All checkpoint ViT linear weights are native BF16 -> exact on BF16 grid for split_mm (half DRAM!)
+                vit_w_dt = ttnn.bfloat16
                 self.vit_jrot = self._put(
                     make_rotate_half_matrix(VIT_HEAD_DIM_PAD, VIT_HEAD_DIM).reshape(
                         1, 1, VIT_HEAD_DIM_PAD, VIT_HEAD_DIM_PAD
                     ),
-                    vdt,
+                    vit_w_dt,
                 )
 
                 pw = st.get("visual.patch_embed.proj.weight").reshape(VIT_DIM, -1).T.contiguous()
                 pb = st.get("visual.patch_embed.proj.bias").reshape(1, 1, 1, VIT_DIM)
-                self.vit_patch_w = self._put(pw, vdt)
+                self.vit_patch_w = self._put(pw, vit_w_dt)
                 self.vit_patch_b = self._put(pb, vdt)
 
                 for i in range(VIT_LAYERS):
                     p = f"visual.blocks.{i}."
-                    wqkv = st.get(p + "attn.qkv.weight").reshape(QKV_PARTS, VIT_HEADS, VIT_HEAD_DIM, VIT_DIM)
-                    wqkv_pad = torch.zeros((QKV_PARTS, VIT_HEADS, VIT_HEAD_DIM_PAD, VIT_DIM), dtype=wqkv.dtype)
-                    wqkv_pad[:, :, :VIT_HEAD_DIM, :] = wqkv
-                    wqkv_t = wqkv_pad.reshape(VIT_QKV_PAD_DIM, VIT_DIM).T.contiguous()
-
-                    bqkv = st.get(p + "attn.qkv.bias").reshape(QKV_PARTS, VIT_HEADS, VIT_HEAD_DIM)
-                    bqkv_pad = torch.zeros((QKV_PARTS, VIT_HEADS, VIT_HEAD_DIM_PAD), dtype=bqkv.dtype)
-                    bqkv_pad[:, :, :VIT_HEAD_DIM] = bqkv
-                    bqkv_flat = bqkv_pad.reshape(1, 1, 1, VIT_QKV_PAD_DIM)
-
-                    wproj = st.get(p + "attn.proj.weight").reshape(VIT_DIM, VIT_HEADS, VIT_HEAD_DIM)
-                    wproj_pad = torch.zeros((VIT_DIM, VIT_HEADS, VIT_HEAD_DIM_PAD), dtype=wproj.dtype)
-                    wproj_pad[:, :, :VIT_HEAD_DIM] = wproj
-                    wproj_t = wproj_pad.reshape(VIT_DIM, VIT_OUT_PAD_DIM).T.contiguous()
-                    bproj = st.get(p + "attn.proj.bias").reshape(1, 1, 1, VIT_DIM)
-
-                    wfc1 = st.get(p + "mlp.linear_fc1.weight")
-                    wfc1_pad = torch.zeros((VIT_FFN_PAD, VIT_DIM), dtype=wfc1.dtype)
-                    wfc1_pad[:VIT_FFN, :] = wfc1
-                    bfc1 = st.get(p + "mlp.linear_fc1.bias")
-                    bfc1_pad = torch.zeros((VIT_FFN_PAD,), dtype=bfc1.dtype)
-                    bfc1_pad[:VIT_FFN] = bfc1
-
-                    wfc2 = st.get(p + "mlp.linear_fc2.weight")
-                    wfc2_pad = torch.zeros((VIT_DIM, VIT_FFN_PAD), dtype=wfc2.dtype)
-                    wfc2_pad[:, :VIT_FFN] = wfc2
-                    bfc2 = st.get(p + "mlp.linear_fc2.bias").reshape(1, 1, 1, VIT_DIM)
-
+                    sh_v = shard_qwen3vl_vit_block_weights(
+                        st.get(p + "attn.qkv.weight"),
+                        st.get(p + "attn.qkv.bias"),
+                        st.get(p + "attn.proj.weight"),
+                        st.get(p + "attn.proj.bias"),
+                        st.get(p + "mlp.linear_fc1.weight"),
+                        st.get(p + "mlp.linear_fc1.bias"),
+                        st.get(p + "mlp.linear_fc2.weight"),
+                        st.get(p + "mlp.linear_fc2.bias"),
+                        tp=self.tp,
+                    )
                     self.vit_blocks.append({
                         "n1_w": self._put(st.get(p + "norm1.weight").reshape(1, 1, 1, VIT_DIM), vdt),
                         "n1_b": self._put(st.get(p + "norm1.bias").reshape(1, 1, 1, VIT_DIM), vdt),
                         "n2_w": self._put(st.get(p + "norm2.weight").reshape(1, 1, 1, VIT_DIM), vdt),
                         "n2_b": self._put(st.get(p + "norm2.bias").reshape(1, 1, 1, VIT_DIM), vdt),
-                        "qkv_w": self._put(wqkv_t, vdt),
-                        "qkv_b": self._put(bqkv_flat, vdt),
-                        "proj_w": self._put(wproj_t, vdt),
-                        "proj_b": self._put(bproj, vdt),
-                        "fc1_w": self._put(wfc1_pad.T.contiguous(), vdt),
-                        "fc1_b": self._put(bfc1_pad.reshape(1, 1, 1, VIT_FFN_PAD), vdt),
-                        "fc2_w": self._put(wfc2_pad.T.contiguous(), vdt),
-                        "fc2_b": self._put(bfc2, vdt),
+                        "qkv_w": self._put_sharded(sh_v["qkv_w"], vit_w_dt),
+                        "qkv_b": self._put_sharded(sh_v["qkv_b"], vdt),
+                        "proj_w": self._put_sharded(sh_v["proj_w"], vit_w_dt),
+                        "proj_b": self._put(sh_v["proj_b"], vdt),
+                        "fc1_w": self._put_sharded(sh_v["fc1_w"], vit_w_dt),
+                        "fc1_b": self._put_sharded(sh_v["fc1_b"], vdt),
+                        "fc2_w": self._put_sharded(sh_v["fc2_w"], vit_w_dt),
+                        "fc2_b": self._put(sh_v["fc2_b"], vdt),
                     })
 
+                msh = shard_qwen3vl_vit_merger_weights(
+                    st.get("visual.merger.linear_fc1.weight"),
+                    st.get("visual.merger.linear_fc1.bias"),
+                    st.get("visual.merger.linear_fc2.weight"),
+                    st.get("visual.merger.linear_fc2.bias"),
+                    tp=self.tp,
+                )
                 self.vit_merger = {
                     "n_w": self._put(st.get("visual.merger.norm.weight").reshape(1, 1, 1, VIT_DIM), vdt),
                     "n_b": self._put(st.get("visual.merger.norm.bias").reshape(1, 1, 1, VIT_DIM), vdt),
-                    "fc1_w": self._put(st.get("visual.merger.linear_fc1.weight").T.contiguous(), vdt),
-                    "fc1_b": self._put(st.get("visual.merger.linear_fc1.bias").reshape(1, 1, 1, VIT_MERGE_DIM), vdt),
-                    "fc2_w": self._put(st.get("visual.merger.linear_fc2.weight").T.contiguous(), vdt),
-                    "fc2_b": self._put(st.get("visual.merger.linear_fc2.bias").reshape(1, 1, 1, LM_DIM), vdt),
+                    "fc1_w": self._put_sharded(msh["fc1_w"], vit_w_dt),
+                    "fc1_b": self._put_sharded(msh["fc1_b"], vdt),
+                    "fc2_w": self._put_sharded(msh["fc2_w"], vit_w_dt),
+                    "fc2_b": self._put(msh["fc2_b"], vdt),
                 }
                 for k in range(len(VIT_DEEPSTACK_LAYERS)):
                     dp = f"visual.deepstack_merger_list.{k}."
+                    dsh = shard_qwen3vl_vit_merger_weights(
+                        st.get(dp + "linear_fc1.weight"),
+                        st.get(dp + "linear_fc1.bias"),
+                        st.get(dp + "linear_fc2.weight"),
+                        st.get(dp + "linear_fc2.bias"),
+                        tp=self.tp,
+                    )
                     self.vit_deepstack.append({
                         "n_w": self._put(st.get(dp + "norm.weight").reshape(1, 1, 1, VIT_MERGE_DIM), vdt),
                         "n_b": self._put(st.get(dp + "norm.bias").reshape(1, 1, 1, VIT_MERGE_DIM), vdt),
-                        "fc1_w": self._put(st.get(dp + "linear_fc1.weight").T.contiguous(), vdt),
-                        "fc1_b": self._put(st.get(dp + "linear_fc1.bias").reshape(1, 1, 1, VIT_MERGE_DIM), vdt),
-                        "fc2_w": self._put(st.get(dp + "linear_fc2.weight").T.contiguous(), vdt),
-                        "fc2_b": self._put(st.get(dp + "linear_fc2.bias").reshape(1, 1, 1, LM_DIM), vdt),
+                        "fc1_w": self._put_sharded(dsh["fc1_w"], vit_w_dt),
+                        "fc1_b": self._put_sharded(dsh["fc1_b"], vdt),
+                        "fc2_w": self._put_sharded(dsh["fc2_w"], vit_w_dt),
+                        "fc2_b": self._put(dsh["fc2_b"], vdt),
                     })
 
                 if self.verbose:
-                    print(f"[h3-qwen3vl] ViT ({'FP32' if self.vit_fp32 else 'BF16'} card) + 4 mergers loaded in {time.perf_counter() - t0:.2f} s", flush=True)
+                    print(f"[h3-qwen3vl] ViT (TP={self.tp} {'exact FP32' if self.vit_fp32 else 'BF16'} card) + 4 mergers loaded in {time.perf_counter() - t0:.2f} s", flush=True)
 
             for i in range(LM_LAYERS):
                 p = f"model.layers.{i}."
                 wq = st.get(p + "self_attn.q_proj.weight")
                 wk = st.get(p + "self_attn.k_proj.weight")
                 wv = st.get(p + "self_attn.v_proj.weight")
-                wqkv = torch.cat((wq, wk, wv), dim=0).T.contiguous()
-                del wq, wk, wv
+                wo = st.get(p + "self_attn.o_proj.weight")
+                wgate = st.get(p + "mlp.gate_proj.weight")
+                wup = st.get(p + "mlp.up_proj.weight")
+                wdown = st.get(p + "mlp.down_proj.weight")
+                shards = shard_qwen3vl_layer_weights(
+                    wq, wk, wv, wo, wgate, wup, wdown, tp=self.tp, fuse_swiglu=self.fuse_swiglu
+                )
+                del wq, wk, wv, wo, wgate, wup, wdown
 
-                wo = st.get(p + "self_attn.o_proj.weight").T.contiguous()
-                wgate = st.get(p + "mlp.gate_proj.weight").T.contiguous()
-                wup = st.get(p + "mlp.up_proj.weight").T.contiguous()
-                wdown = st.get(p + "mlp.down_proj.weight").T.contiguous()
                 is_exact = i in self.bf16_layers
                 attn_dt = ttnn.bfloat16 if (is_exact or self.attn_bf16) else self.lm_weight_dtype
                 mlp_dt = ttnn.bfloat16 if is_exact else self.lm_weight_dtype
 
+                qn_raw = st.get(p + "self_attn.q_norm.weight")
+                kn_raw = st.get(p + "self_attn.k_norm.weight")
                 entry: dict[str, Any] = {
                     "in_norm": self._put(st.get(p + "input_layernorm.weight").reshape(1, 1, 1, LM_DIM), ttnn.bfloat16),
                     "post_norm": self._put(st.get(p + "post_attention_layernorm.weight").reshape(1, 1, 1, LM_DIM), ttnn.bfloat16),
-                    "q_norm": self._put(st.get(p + "self_attn.q_norm.weight").reshape(1, 1, 1, LM_HEAD_DIM), ttnn.bfloat16),
-                    "k_norm": self._put(st.get(p + "self_attn.k_norm.weight").reshape(1, 1, 1, LM_HEAD_DIM), ttnn.bfloat16),
-                    "w_qkv": self._put(wqkv, attn_dt),
-                    "w_o": self._put(wo, attn_dt),
-                    "w_down": self._put(wdown, mlp_dt),
+                    "q_norm": self._put(qn_raw.reshape(1, 1, 1, LM_HEAD_DIM), ttnn.bfloat16),
+                    "k_norm": self._put(kn_raw.reshape(1, 1, 1, LM_HEAD_DIM), ttnn.bfloat16),
+                    "w_qkv": self._put_sharded(shards["w_qkv"], attn_dt),
+                    "w_o": self._put_sharded(shards["w_o"], attn_dt),
+                    "w_down": self._put_sharded(shards["w_down"], mlp_dt),
                     "kc": self.kc_exact if is_exact else self.kc_mm,
                     "cfg": self.mm_cfg_exact if is_exact else self.mm_cfg,
                 }
+                if self.use_fused_gqa_qkv_nrs:
+                    entry["q_norm32"] = self._put(qn_raw.reshape(1, 1, 1, LM_HEAD_DIM).expand(1, 1, TILE_SIZE, LM_HEAD_DIM), ttnn.bfloat16)
+                    entry["k_norm32"] = self._put(kn_raw.reshape(1, 1, 1, LM_HEAD_DIM).expand(1, 1, TILE_SIZE, LM_HEAD_DIM), ttnn.bfloat16)
                 if self.fuse_swiglu:
-                    wgu = interleave_swiglu_weight(wgate, wup)
-                    entry["w_gu"] = self._put(wgu, mlp_dt)
-                    del wgu
+                    entry["w_gu"] = self._put_sharded(shards["w_gu"], mlp_dt)
                 else:
-                    entry["w_gate"] = self._put(wgate, mlp_dt)
-                    entry["w_up"] = self._put(wup, mlp_dt)
+                    entry["w_gate"] = self._put_sharded(shards["w_gate"], mlp_dt)
+                    entry["w_up"] = self._put_sharded(shards["w_up"], mlp_dt)
 
                 self.lm_layers.append(entry)
-                del wqkv, wo, wgate, wup, wdown
+                del shards
                 if self.verbose and (i + 1) % LM_LOG_INTERVAL == 0:
                     print(f"[h3-qwen3vl] loaded LM {i + 1}/{LM_LAYERS} ({time.perf_counter() - t0:.1f} s)", flush=True)
         finally:
@@ -860,31 +1272,31 @@ class OnCardMiniMaxQwen3VL:
 
     # ---- Vision tower on card 2 ----
     def _run_merger(self, x_dev, n_real: int, m: dict[str, Any], pre_shuffle_norm: bool) -> torch.Tensor:
-        """Merge 4 adjacent spatial tokens [N_real, 1152] -> [N_real//4, 5120] on card."""
+        """Merge 4 adjacent spatial tokens [N_real, 1152] -> [N_real//4, 5120] on card (exact FP32 + TP=4)."""
         vdt = self.vit_dtype
         n_merged = n_real // (VIT_MERGE_SIZE ** 2)
         n_merged_pad = align_up(n_merged, TILE_SIZE)
         if pre_shuffle_norm:
-            xn = ttnn.layer_norm(x_dev, epsilon=VIT_EPS, weight=m["n_w"], bias=m["n_b"], compute_kernel_config=self.kc_exact)
+            xn = self._vit_exact_ln(x_dev, m["n_w"], m["n_b"], VIT_DIM)
         else:
             xn = x_dev
-        xh = ttnn.to_torch(xn).reshape(-1, VIT_DIM)[:n_real].reshape(n_merged, VIT_MERGE_DIM)
+        xh = ttnn.to_torch(ttnn.get_device_tensors(xn)[0] if self.tp > 1 else xn).reshape(-1, VIT_DIM)[:n_real].reshape(n_merged, VIT_MERGE_DIM)
         if pre_shuffle_norm:
             ttnn.deallocate(xn)
         if n_merged_pad > n_merged:
             xh = torch.cat((xh, torch.zeros((n_merged_pad - n_merged, VIT_MERGE_DIM), dtype=xh.dtype)), dim=0)
         xd = self._put(xh.reshape(1, 1, n_merged_pad, VIT_MERGE_DIM), vdt)
         if not pre_shuffle_norm:
-            xd2 = ttnn.layer_norm(xd, epsilon=VIT_EPS, weight=m["n_w"], bias=m["n_b"], compute_kernel_config=self.kc_exact)
+            xd2 = self._vit_exact_ln(xd, m["n_w"], m["n_b"], VIT_MERGE_DIM)
             ttnn.deallocate(xd)
             xd = xd2
-        h1 = self._vit_mm(xd, m["fc1_w"], m["fc1_b"])
+        h1 = self._vit_mm(xd, m["fc1_w"], m["fc1_b"], all_reduce=False)
         ttnn.deallocate(xd)
         h1a = ttnn.gelu(h1, fast_and_approximate_mode=False)
         ttnn.deallocate(h1)
-        h2 = self._vit_mm(h1a, m["fc2_w"], m["fc2_b"])
+        h2 = self._vit_mm(h1a, m["fc2_w"], m["fc2_b"], all_reduce=(self.tp > 1))
         ttnn.deallocate(h1a)
-        out_host = ttnn.to_torch(h2).reshape(-1, LM_DIM)[:n_merged].to(torch.bfloat16)
+        out_host = ttnn.to_torch(ttnn.get_device_tensors(h2)[0] if self.tp > 1 else h2).reshape(-1, LM_DIM)[:n_merged].to(torch.bfloat16)
         ttnn.deallocate(h2)
         return out_host
 
@@ -947,10 +1359,16 @@ class OnCardMiniMaxQwen3VL:
         sin_d = self._put(sin_h, vdt)
 
         attn_mask_d = None
+        mask_1d_f32 = None
         if n_pad > n_real:
-            mask_h = torch.zeros((1, 1, n_pad, n_pad), dtype=torch.bfloat16)
-            mask_h[:, :, :, n_real:] = SDPA_MASK_NEG_INF
-            attn_mask_d = self._put(mask_h, ttnn.bfloat16)
+            if self.vit_fp32:
+                mh_f32 = torch.zeros((1, 1, 1, n_pad), dtype=torch.float32)
+                mh_f32[0, 0, 0, n_real:] = VIT_ATTN_MASK_NEG_INF_F32
+                mask_1d_f32 = self._put(mh_f32, ttnn.float32)
+            else:
+                mask_h = torch.zeros((1, 1, n_pad, n_pad), dtype=torch.bfloat16)
+                mask_h[:, :, :, n_real:] = SDPA_MASK_NEG_INF
+                attn_mask_d = self._put(mask_h, ttnn.bfloat16)
             q_chunk = min(SDPA_VIT_MASKED_Q_CHUNK, n_pad)
             k_chunk = min(SDPA_VIT_MASKED_K_CHUNK, n_pad)
         else:
@@ -969,20 +1387,20 @@ class OnCardMiniMaxQwen3VL:
         ds_index_map = {layer_idx: ds_i for ds_i, layer_idx in enumerate(VIT_DEEPSTACK_LAYERS)}
 
         for i, blk in enumerate(self.vit_blocks):
-            h = ttnn.layer_norm(x, epsilon=VIT_EPS, weight=blk["n1_w"], bias=blk["n1_b"], compute_kernel_config=self.kc_exact)
-            qkv = self._vit_mm(h, blk["qkv_w"], blk["qkv_b"])
+            h = self._vit_exact_ln(x, blk["n1_w"], blk["n1_b"], VIT_DIM)
+            qkv = self._vit_mm(h, blk["qkv_w"], blk["qkv_b"], all_reduce=False)
             ttnn.deallocate(h)
 
             q, k, v = ttnn.experimental.nlp_create_qkv_heads(
                 qkv,
-                num_heads=VIT_HEADS,
-                num_kv_heads=VIT_HEADS,
+                num_heads=self.vit_heads_local,
+                num_kv_heads=self.vit_heads_local,
                 transpose_k_heads=False,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             ttnn.deallocate(qkv)
 
-            qj = ttnn.matmul(q, self.vit_jrot, compute_kernel_config=self.kc_exact)
+            qj = self._vit_split_mm(q, self.vit_jrot) if self.vit_fp32 else ttnn.matmul(q, self.vit_jrot, compute_kernel_config=self.kc_exact)
             qa = ttnn.mul(q, cos_d)
             qb = ttnn.mul(qj, sin_d)
             ttnn.deallocate(q)
@@ -991,7 +1409,7 @@ class OnCardMiniMaxQwen3VL:
             ttnn.deallocate(qa)
             ttnn.deallocate(qb)
 
-            kj = ttnn.matmul(k, self.vit_jrot, compute_kernel_config=self.kc_exact)
+            kj = self._vit_split_mm(k, self.vit_jrot) if self.vit_fp32 else ttnn.matmul(k, self.vit_jrot, compute_kernel_config=self.kc_exact)
             ka = ttnn.mul(k, cos_d)
             kb = ttnn.mul(kj, sin_d)
             ttnn.deallocate(k)
@@ -1001,56 +1419,46 @@ class OnCardMiniMaxQwen3VL:
             ttnn.deallocate(kb)
 
             if self.vit_fp32:
-                qr_s = ttnn.typecast(qr, ttnn.bfloat16)
-                kr_s = ttnn.typecast(kr, ttnn.bfloat16)
-                v_s = ttnn.typecast(v, ttnn.bfloat16)
+                attn_flat = self._vit_fp32_attention(qr, kr, v, mask_1d_f32, vit_scale)
                 ttnn.deallocate(qr)
                 ttnn.deallocate(kr)
                 ttnn.deallocate(v)
             else:
-                qr_s, kr_s, v_s = qr, kr, v
+                if attn_mask_d is not None:
+                    attn_flat = ttnn.transformer.scaled_dot_product_attention(
+                        qr, kr, v,
+                        attn_mask=attn_mask_d,
+                        is_causal=False,
+                        scale=vit_scale,
+                        program_config=sdpa_pc,
+                        compute_kernel_config=self.kc_vit_sdpa,
+                        output_concat_heads=True,
+                    )
+                else:
+                    attn_flat = ttnn.transformer.scaled_dot_product_attention(
+                        qr, kr, v,
+                        is_causal=False,
+                        scale=vit_scale,
+                        program_config=sdpa_pc,
+                        compute_kernel_config=self.kc_vit_sdpa,
+                        output_concat_heads=True,
+                    )
+                ttnn.deallocate(qr)
+                ttnn.deallocate(kr)
+                ttnn.deallocate(v)
 
-            if attn_mask_d is not None:
-                attn_b = ttnn.transformer.scaled_dot_product_attention(
-                    qr_s, kr_s, v_s,
-                    attn_mask=attn_mask_d,
-                    is_causal=False,
-                    scale=vit_scale,
-                    program_config=sdpa_pc,
-                    compute_kernel_config=self.kc_vit_sdpa,
-                    output_concat_heads=True,
-                )
-            else:
-                attn_b = ttnn.transformer.scaled_dot_product_attention(
-                    qr_s, kr_s, v_s,
-                    is_causal=False,
-                    scale=vit_scale,
-                    program_config=sdpa_pc,
-                    compute_kernel_config=self.kc_vit_sdpa,
-                    output_concat_heads=True,
-                )
-            ttnn.deallocate(qr_s)
-            ttnn.deallocate(kr_s)
-            ttnn.deallocate(v_s)
-
-            if self.vit_fp32:
-                attn_flat = ttnn.typecast(attn_b, ttnn.float32)
-                ttnn.deallocate(attn_b)
-            else:
-                attn_flat = attn_b
-
-            proj = self._vit_mm(attn_flat, blk["proj_w"], blk["proj_b"])
+            proj = self._vit_mm(attn_flat, blk["proj_w"], blk["proj_b"], all_reduce=(self.tp > 1))
             ttnn.deallocate(attn_flat)
             x2 = ttnn.add(x, proj)
             ttnn.deallocate(x)
             ttnn.deallocate(proj)
 
-            h2 = ttnn.layer_norm(x2, epsilon=VIT_EPS, weight=blk["n2_w"], bias=blk["n2_b"], compute_kernel_config=self.kc_exact)
-            fc1 = self._vit_mm(h2, blk["fc1_w"], blk["fc1_b"])
+            h2 = self._vit_exact_ln(x2, blk["n2_w"], blk["n2_b"], VIT_DIM)
+            fc1 = self._vit_mm(h2, blk["fc1_w"], blk["fc1_b"], all_reduce=False)
             ttnn.deallocate(h2)
-            fc1a = ttnn.gelu(fc1, fast_and_approximate_mode=False)
+            fc1a = self._vit_gelu_tanh(fc1)
             ttnn.deallocate(fc1)
-            fc2 = self._vit_mm(fc1a, blk["fc2_w"], blk["fc2_b"])
+            fc2 = self._vit_mm(fc1a, blk["fc2_w"], blk["fc2_b"], all_reduce=(self.tp > 1))
             ttnn.deallocate(fc1a)
             x = ttnn.add(x2, fc2)
             ttnn.deallocate(x2)
@@ -1065,6 +1473,8 @@ class OnCardMiniMaxQwen3VL:
         ttnn.deallocate(sin_d)
         if attn_mask_d is not None:
             ttnn.deallocate(attn_mask_d)
+        if mask_1d_f32 is not None:
+            ttnn.deallocate(mask_1d_f32)
         if cache is not None and ckey is not None:
             cache[ckey] = (merged, deepstack_out)
             cache.move_to_end(ckey)
@@ -1171,11 +1581,17 @@ class OnCardMiniMaxQwen3VL:
         prompt: str,
         images: list[torch.Tensor] | None = None,
         ref_items: list[dict[str, Any]] | None = None,
+        *,
+        _precomputed_seq: tuple[torch.Tensor, list[dict[str, Any]], torch.Tensor, list[torch.Tensor] | None, float] | None = None,
     ) -> dict[str, Any]:
-        """Full Qwen3-VL-32B forward on card 2 -> dict(cond [1, L, 5120] fp32, token_tags [L], timing)."""
-        t0 = time.perf_counter()
-        embeds_h, embeds_info, token_tags, ds_full = self.build_sequence(prompt, images=images, ref_items=ref_items)
-        t_vit = time.perf_counter() - t0
+        """Full Qwen3-VL-32B forward (TP=1 or TP=4) -> dict(cond [1, L, 5120] fp32, token_tags [L], timing)."""
+        if _precomputed_seq is not None:
+            embeds_h, embeds_info, token_tags, ds_full, t_vit = _precomputed_seq
+            t0 = time.perf_counter() - t_vit
+        else:
+            t0 = time.perf_counter()
+            embeds_h, embeds_info, token_tags, ds_full = self.build_sequence(prompt, images=images, ref_items=ref_items)
+            t_vit = time.perf_counter() - t0
 
         seq_len = int(embeds_h.shape[0])
         seq_pad = align_up(seq_len, TILE_SIZE)
@@ -1194,8 +1610,10 @@ class OnCardMiniMaxQwen3VL:
         ds_devs: list[Any] | None = None
         try:
             h = self._put(embeds_pad.reshape(1, 1, seq_pad, LM_DIM), ttnn.bfloat16)
-            cos_d = self._put(cos_h, ttnn.bfloat16)
-            sin_d = self._put(sin_h, ttnn.bfloat16)
+            use_gqa_fused = bool(self.use_fused_gqa_qkv_nrs and self.bh_kernels is not None)
+            rope_dt = ttnn.float32 if use_gqa_fused else ttnn.bfloat16
+            cos_d = self._put(cos_h, rope_dt)
+            sin_d = self._put(sin_h, rope_dt)
 
             if ds_full is not None:
                 ds_devs = []
@@ -1219,37 +1637,50 @@ class OnCardMiniMaxQwen3VL:
                 qkv = self._lm_mm(n, ly["w_qkv"], kc=ly_kc, cfg=ly_cfg)
                 ttnn.deallocate(n)
 
-                q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-                    qkv,
-                    num_heads=LM_HEADS,
-                    num_kv_heads=LM_KV_HEADS,
-                    transpose_k_heads=False,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                )
-                ttnn.deallocate(qkv)
+                if use_gqa_fused:
+                    qr, kr, v = self.bh_kernels.qwen_gqa_qkv_nrs(
+                        qkv,
+                        ly["q_norm32"],
+                        ly["k_norm32"],
+                        cos_d,
+                        sin_d,
+                        self.lm_heads_local,
+                        self.lm_kv_heads_local,
+                        out_dtype=ttnn.bfloat16,
+                    )
+                    ttnn.deallocate(qkv)
+                else:
+                    q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+                        qkv,
+                        num_heads=self.lm_heads_local,
+                        num_kv_heads=self.lm_kv_heads_local,
+                        transpose_k_heads=False,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    ttnn.deallocate(qkv)
 
-                qn = ttnn.rms_norm(q, epsilon=LM_EPS, weight=ly["q_norm"], compute_kernel_config=ly_kc)
-                ttnn.deallocate(q)
-                kn = ttnn.rms_norm(k, epsilon=LM_EPS, weight=ly["k_norm"], compute_kernel_config=ly_kc)
-                ttnn.deallocate(k)
+                    qn = ttnn.rms_norm(q, epsilon=LM_EPS, weight=ly["q_norm"], compute_kernel_config=ly_kc)
+                    ttnn.deallocate(q)
+                    kn = ttnn.rms_norm(k, epsilon=LM_EPS, weight=ly["k_norm"], compute_kernel_config=ly_kc)
+                    ttnn.deallocate(k)
 
-                qj = ttnn.matmul(qn, self.lm_jrot, compute_kernel_config=self.kc_exact)
-                qa = ttnn.mul(qn, cos_d)
-                qb = ttnn.mul(qj, sin_d)
-                ttnn.deallocate(qn)
-                ttnn.deallocate(qj)
-                qr = ttnn.add(qa, qb)
-                ttnn.deallocate(qa)
-                ttnn.deallocate(qb)
+                    qj = ttnn.matmul(qn, self.lm_jrot, compute_kernel_config=self.kc_exact)
+                    qa = ttnn.mul(qn, cos_d)
+                    qb = ttnn.mul(qj, sin_d)
+                    ttnn.deallocate(qn)
+                    ttnn.deallocate(qj)
+                    qr = ttnn.add(qa, qb)
+                    ttnn.deallocate(qa)
+                    ttnn.deallocate(qb)
 
-                kj = ttnn.matmul(kn, self.lm_jrot, compute_kernel_config=self.kc_exact)
-                ka = ttnn.mul(kn, cos_d)
-                kb = ttnn.mul(kj, sin_d)
-                ttnn.deallocate(kn)
-                ttnn.deallocate(kj)
-                kr = ttnn.add(ka, kb)
-                ttnn.deallocate(ka)
-                ttnn.deallocate(kb)
+                    kj = ttnn.matmul(kn, self.lm_jrot, compute_kernel_config=self.kc_exact)
+                    ka = ttnn.mul(kn, cos_d)
+                    kb = ttnn.mul(kj, sin_d)
+                    ttnn.deallocate(kn)
+                    ttnn.deallocate(kj)
+                    kr = ttnn.add(ka, kb)
+                    ttnn.deallocate(ka)
+                    ttnn.deallocate(kb)
 
                 attn_flat = ttnn.transformer.scaled_dot_product_attention(
                     qr, kr, v,
@@ -1265,12 +1696,21 @@ class OnCardMiniMaxQwen3VL:
 
                 o_proj = self._lm_mm(attn_flat, ly["w_o"], kc=ly_kc, cfg=ly_cfg)
                 ttnn.deallocate(attn_flat)
-                h2 = ttnn.add(h, o_proj)
-                ttnn.deallocate(h)
-                h = None
-                ttnn.deallocate(o_proj)
-
-                n2 = ttnn.rms_norm(h2, epsilon=LM_EPS, weight=ly["post_norm"], compute_kernel_config=ly_kc)
+                if self.tp > 1:
+                    o_proj_ar = ttnn.all_reduce(o_proj, cluster_axis=1, num_links=self.ccl_num_links)
+                    ttnn.deallocate(o_proj)
+                    o_proj = o_proj_ar
+                if self.use_fused_add_rmsnorm and self.bh_kernels is not None:
+                    h2, n2 = self.bh_kernels.add_rmsnorm_bfp8(h, o_proj, ly["post_norm"], out_dtype=ttnn.bfloat16)
+                    ttnn.deallocate(h)
+                    h = None
+                    ttnn.deallocate(o_proj)
+                else:
+                    h2 = ttnn.add(h, o_proj)
+                    ttnn.deallocate(h)
+                    h = None
+                    ttnn.deallocate(o_proj)
+                    n2 = ttnn.rms_norm(h2, epsilon=LM_EPS, weight=ly["post_norm"], compute_kernel_config=ly_kc)
                 if self.fuse_swiglu:
                     sw = self._lm_mm(n2, ly["w_gu"], kc=ly_kc, cfg=ly_cfg, fuse_swiglu=True)
                     ttnn.deallocate(n2)
@@ -1288,6 +1728,10 @@ class OnCardMiniMaxQwen3VL:
 
                 down = self._lm_mm(sw, ly["w_down"], kc=ly_kc, cfg=ly_cfg)
                 ttnn.deallocate(sw)
+                if self.tp > 1:
+                    down_ar = ttnn.all_reduce(down, cluster_axis=1, num_links=self.ccl_num_links)
+                    ttnn.deallocate(down)
+                    down = down_ar
                 h = ttnn.add(h2, down)
                 ttnn.deallocate(h2)
                 ttnn.deallocate(down)
@@ -1299,7 +1743,8 @@ class OnCardMiniMaxQwen3VL:
                     ds_devs[i] = None
                     h = h_ds
 
-            out_torch = ttnn.to_torch(h).reshape(-1, LM_DIM)[:seq_len].to(torch.float32).unsqueeze(0)
+            h_read = ttnn.get_device_tensors(h)[0] if self.tp > 1 else h
+            out_torch = ttnn.to_torch(h_read).reshape(-1, LM_DIM)[:seq_len].to(torch.float32).unsqueeze(0)
         finally:
             if h is not None:
                 ttnn.deallocate(h)
@@ -1324,13 +1769,70 @@ class OnCardMiniMaxQwen3VL:
         }
 
 
+    def close(self) -> None:
+        """Release all device-resident weights and optional kernel scratch (does not close shared MeshDevice)."""
+        if self.bh_kernels is not None:
+            self.bh_kernels.close()
+            ttnn.deallocate(self.bh_kernels.sc_dev)
+            ttnn.deallocate(self.bh_kernels.eps_dev)
+            ttnn.deallocate(self.bh_kernels.sc_pool256_dev)
+            self.bh_kernels = None
+        for attr in ("lm_jrot", "vit_jrot", "vit_patch_w", "vit_patch_b"):
+            t = getattr(self, attr, None)
+            if t is not None:
+                ttnn.deallocate(t)
+                setattr(self, attr, None)
+        for blk in self.vit_blocks:
+            for t in blk.values():
+                ttnn.deallocate(t)
+        self.vit_blocks.clear()
+        for t in self.vit_merger.values():
+            ttnn.deallocate(t)
+        self.vit_merger.clear()
+        for m in self.vit_deepstack:
+            for t in m.values():
+                ttnn.deallocate(t)
+        self.vit_deepstack.clear()
+        for ly in self.lm_layers:
+            for k, v in ly.items():
+                if k not in ("kc", "cfg") and v is not None:
+                    ttnn.deallocate(v)
+        self.lm_layers.clear()
+
+
 # ---- Persistent HTTP Daemon (t2va / fl2va / ref2va incl. Blender videos) ----
 
 def serve_http(enc: OnCardMiniMaxQwen3VL, host: str, port: int) -> None:
-    """Thread-safe persistent HTTP server on card 2; /health never blocks behind /encode."""
-    card_lock = threading.Lock()
+    """Standalone persistent HTTP server with SIGTERM/SIGINT handlers; /health never blocks behind /encode."""
+    srv = _build_qwen_http_server(enc, host, port, threading.Lock(), prio=0)
+
+    def _shutdown_handler(signum, _frame):
+        print(f"[h3-qwen3vl-http] received signal {signum}, shutting down...", flush=True)
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown_handler)
+    signal.signal(signal.SIGINT, _shutdown_handler)
+    print(f"[h3-qwen3vl-http] listening on http://{host}:{port} (GET /health, POST /encode)", flush=True)
+    srv.serve_forever()
+    srv.server_close()
+
+
+def _build_qwen_http_server(
+    enc: OnCardMiniMaxQwen3VL,
+    host: str,
+    port: int,
+    device_lock: Any,
+    prio: int = 0,
+) -> ThreadingHTTPServer:
+    """Create a thread-safe Qwen3-VL HTTP server sharing device_lock (zero signal overrides)."""
+    vit_cpu_lock = threading.Lock()
     cached_dram: list[dict[str, float]] = [dram_mib(enc.device)]
     stats = {"requests": 0, "last_s": 0.0, "boot_ts": time.time()}
+
+    def _dev_ctx():
+        if getattr(device_lock, "is_priority_lock", False):
+            return device_lock.acquire(prio)
+        return device_lock
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -1338,11 +1840,14 @@ def serve_http(enc: OnCardMiniMaxQwen3VL, host: str, port: int) -> None:
 
         def _send_json(self, code: int, payload: dict[str, Any]) -> None:
             raw = json.dumps(payload).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def do_GET(self):
             if self.path == "/health":
@@ -1351,6 +1856,7 @@ def serve_http(enc: OnCardMiniMaxQwen3VL, host: str, port: int) -> None:
                     {
                         "ok": True,
                         "service": "h3-qwen3vl-card2",
+                        "tp": getattr(enc, "tp", 1),
                         "vit_device": enc.vit_device,
                         "vit_fp32": enc.vit_fp32,
                         "attn_bf16": enc.attn_bf16,
@@ -1364,7 +1870,7 @@ def serve_http(enc: OnCardMiniMaxQwen3VL, host: str, port: int) -> None:
                         "last_s": stats["last_s"],
                         "vit_cache_entries": len(getattr(enc, "_vit_host_cache", ())),
                         "vit_cache_hits": getattr(enc, "_vit_cache_hits", 0),
-                        "busy": card_lock.locked(),
+                        "busy": device_lock.locked(),
                         "modes": ["t2va", "fl2va", "ref2va"],
                     },
                 )
@@ -1376,7 +1882,11 @@ def serve_http(enc: OnCardMiniMaxQwen3VL, host: str, port: int) -> None:
                 self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": f"unknown path {self.path}"})
                 return
             try:
-                length = int(self.headers.get("Content-Length", "0"))
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid Content-Length header"})
+                    return
                 if length <= 0 or length > MAX_HTTP_BODY_BYTES:
                     self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid Content-Length {length}"})
                     return
@@ -1391,7 +1901,6 @@ def serve_http(enc: OnCardMiniMaxQwen3VL, host: str, port: int) -> None:
                 images = req.get("images")
                 ref_items = req.get("ref_items")
 
-                # Allow file-path convenience in JSON requests
                 if images and isinstance(images[0], (str, dict)):
                     loaded_imgs = []
                     for it in images:
@@ -1403,9 +1912,16 @@ def serve_http(enc: OnCardMiniMaxQwen3VL, host: str, port: int) -> None:
                             )
                     images = loaded_imgs
 
-                with card_lock:
+                precomp = None
+                if enc.vit_device == "cpu":
+                    with vit_cpu_lock:
+                        tv0 = time.perf_counter()
+                        e_h, e_info, t_tags, ds_f = enc.build_sequence(prompt, images=images, ref_items=ref_items)
+                        precomp = (e_h, e_info, t_tags, ds_f, time.perf_counter() - tv0)
+
+                with _dev_ctx():
                     try:
-                        res = enc.encode(prompt, images=images, ref_items=ref_items)
+                        res = enc.encode(prompt, images=images, ref_items=ref_items, _precomputed_seq=precomp)
                         stats["requests"] += 1
                         stats["last_s"] = res["total_s"]
                     finally:
@@ -1424,17 +1940,22 @@ def serve_http(enc: OnCardMiniMaxQwen3VL, host: str, port: int) -> None:
             except Exception as exc:
                 self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 
-    srv = ThreadingHTTPServer((host, port), Handler)
+    return ThreadingHTTPServer((host, port), Handler)
 
-    def _shutdown_handler(signum, _frame):
-        print(f"[h3-qwen3vl-http] received signal {signum}, shutting down...", flush=True)
-        threading.Thread(target=srv.shutdown, daemon=True).start()
 
-    signal.signal(signal.SIGTERM, _shutdown_handler)
-    signal.signal(signal.SIGINT, _shutdown_handler)
-    print(f"[h3-qwen3vl-http] listening on http://{host}:{port} (GET /health, POST /encode)", flush=True)
-    srv.serve_forever()
-    srv.server_close()
+def start_http_background(
+    enc: OnCardMiniMaxQwen3VL,
+    host: str,
+    port: int,
+    device_lock: Any,
+    prio: int = 0,
+) -> tuple[ThreadingHTTPServer, threading.Thread]:
+    """Start Qwen3-VL HTTP server on a background daemon thread without touching process signals."""
+    srv = _build_qwen_http_server(enc, host, port, device_lock, prio=prio)
+    th = threading.Thread(target=srv.serve_forever, name="h3-qwen3vl-http", daemon=True)
+    th.start()
+    print(f"[h3-qwen3vl-http] background thread listening on http://{host}:{port} (GET /health, POST /encode)", flush=True)
+    return srv, th
 
 
 def run_oracle_gate(args) -> int:
@@ -1445,7 +1966,11 @@ def run_oracle_gate(args) -> int:
     if comfy_dir and comfy_dir not in sys.path:
         sys.path.insert(0, comfy_dir)
 
-    dev = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), l1_small_size=DEFAULT_L1_SMALL_BYTES)
+    if args.tp == 4:
+        rc = ttnn.FabricRouterConfig()
+        rc.max_packet_payload_size_bytes = 4352
+        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING, router_config=rc)
+    dev = ttnn.open_mesh_device(ttnn.MeshShape(1, args.tp), l1_small_size=DEFAULT_L1_SMALL_BYTES)
     try:
         bf16_layers = (
             tuple(int(x) for x in args.bf16_layers.split(",") if x.strip())
@@ -1463,6 +1988,8 @@ def run_oracle_gate(args) -> int:
             fuse_swiglu=not args.no_fuse_swiglu,
             vit_device=args.vit_device,
             attn_bf16=False if args.no_attn_bf16 else None,
+            tp=args.tp,
+            use_fused_add_rmsnorm=args.fused_add_rmsnorm,
         )
 
         cases = [
@@ -1594,6 +2121,8 @@ def main() -> int:
 
     ap = argparse.ArgumentParser(description="MiniMax H3 On-Card Qwen3-VL-32B (card 2)")
     ap.add_argument("--ckpt", default=DEFAULT_CKPT)
+    ap.add_argument("--tp", type=int, choices=list(VALID_QWEN_TP_SIZES), default=1)
+    ap.add_argument("--fused-add-rmsnorm", action="store_true", help="Fuse residual add + post_norm via Blackhole C++ kernel")
     ap.add_argument("--lm-dtype", default="bfloat8_b")
     ap.add_argument("--vit-device", choices=VALID_VIT_DEVICES, default=DEFAULT_VIT_DEVICE, help="Exact FP32 ViT on host CPU (default) or on-card fallback")
     ap.add_argument("--vit-bf16", action="store_true", help="Use BF16 ViT instead of default FP32-residual ViT (only with --vit-device card)")
@@ -1619,7 +2148,11 @@ def main() -> int:
         return run_oracle_gate(args)
 
     if args.serve_http:
-        dev = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), l1_small_size=DEFAULT_L1_SMALL_BYTES)
+        if args.tp == 4:
+            rc = ttnn.FabricRouterConfig()
+            rc.max_packet_payload_size_bytes = 4352
+            ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING, router_config=rc)
+        dev = ttnn.open_mesh_device(ttnn.MeshShape(1, args.tp), l1_small_size=DEFAULT_L1_SMALL_BYTES)
         try:
             bf16_layers = (
                 tuple(int(x) for x in args.bf16_layers.split(",") if x.strip())
@@ -1637,6 +2170,8 @@ def main() -> int:
                 fuse_swiglu=not args.no_fuse_swiglu,
                 vit_device=args.vit_device,
                 attn_bf16=False if args.no_attn_bf16 else None,
+                tp=args.tp,
+                use_fused_add_rmsnorm=args.fused_add_rmsnorm,
             )
             if args.warmup:
                 enc.encode("warmup prompt")

@@ -16,7 +16,7 @@ import urllib.request
 
 import pytest
 
-TOOLS_DIR = Path(__file__).resolve().parent.parent / "tt_minimax_h3"
+TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
@@ -266,7 +266,9 @@ def test_http_gateway_end_to_end_and_cleanup(tmp_path) -> None:
 
 
 def test_execute_generate_reports_comfy_error_and_cancels_on_timeout(tmp_path) -> None:
-    """Verify ComfyUI execution error formatting and timeout queue cancellation + cleanup."""
+    """Red-first gate (P1 #3 + P2 #13):
+    1) ComfyUI status_str != 'success' must raise RuntimeError with status messages (not NameError).
+    2) Timeout must POST /queue delete + /interrupt before unlinking staged inputs."""
     in_dir = tmp_path / "input"
     out_dir = tmp_path / "output"
     in_dir.mkdir(parents=True)
@@ -340,11 +342,11 @@ def test_execute_generate_reports_comfy_error_and_cancels_on_timeout(tmp_path) -
             job_timeout_s=0.15,
             allow_ckpt_switch=False,
         )
-        # 1. Must raise RuntimeError containing 'Simulated OOM', NEVER NameError.
+        # 1. Must raise RuntimeError containing 'Simulated OOM', NEVER NameError!
         with pytest.raises(RuntimeError, match="Simulated OOM"):
             api.execute_generate(cfg, req)
 
-        # 2. Timeout must issue /queue delete + /interrupt and clean up staged files.
+        # 2. Timeout must issue /queue delete + /interrupt and still clean up staged files
         mode_flag[0] = "hang"
         cancel_calls.clear()
         with pytest.raises(TimeoutError, match="timed out"):
@@ -355,3 +357,67 @@ def test_execute_generate_reports_comfy_error_and_cancels_on_timeout(tmp_path) -
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_poll_interval_fast_and_graph_uses_parallel_decode_av() -> None:
+    """Wave 1A red-first: gateway polls at <= 0.15s and uses concurrent TTMiniMaxH3DecodeAV."""
+    assert api.POLL_INTERVAL_S <= 0.15, f"POLL_INTERVAL_S={api.POLL_INTERVAL_S} wastes ~0.5s/job"
+    req = api.validate_generate_payload(
+        {
+            "mode": "fl2va",
+            "width": DIM_W,
+            "height": DIM_H,
+            "length": FRAMES_141,
+            "positive_prompt": "pos",
+            "negative_prompt": "neg",
+            "first_frame_b64": base64.b64encode(PNG_1X1).decode("ascii"),
+        }
+    )
+    g = api.build_comfy_graph(
+        req,
+        staged={"first_frame": "_h3api_f1.png", "last_frame": None, "ref_images": [], "ref_videos": [], "ref_audios": []},
+        output_prefix="video/_h3api_wave1a",
+        allow_ckpt_switch=True,
+    )
+    assert g["8"]["class_type"] == "TTMiniMaxH3DecodeAV"
+    assert g["8"]["inputs"]["samples"] == ["7", 0]
+    assert g["8"]["inputs"]["video_vae"] == ["1", 2]
+    assert g["8"]["inputs"]["audio_vae"] == ["1", 3]
+    assert g["11"]["inputs"]["video"] == ["8", 0]
+    assert "9" not in g and "10" not in g
+
+
+def test_saudit_safe_read_under_rejects_fifo_symlink_subdir_and_oversize(tmp_path) -> None:
+    """/saudit VULN-2 red-first repro: _safe_read_under must reject FIFOs, symlink subdirs, and oversize files."""
+    import os
+
+    root = tmp_path / "out"
+    root.mkdir()
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    secret = real_dir / (api.TEMP_PREFIX + "secret.mp4")
+    secret.write_bytes(b"ftypsecret")
+
+    # 1. Symlink subfolder pointing INSIDE root must still be rejected (no symlink path traversal/TOCTOU)
+    in_sub = root / "real_sub"
+    in_sub.mkdir()
+    in_file = in_sub / (api.TEMP_PREFIX + "ok.mp4")
+    in_file.write_bytes(b"ftypok")
+    sym_sub = root / "sym_sub"
+    sym_sub.symlink_to(in_sub)
+    assert api._safe_read_under(root, "sym_sub", in_file.name) is None, "Accepted symlink subfolder!"
+
+    # 2. FIFO (named pipe) with TEMP_PREFIX must be rejected cleanly without blocking!
+    fifo_name = api.TEMP_PREFIX + "pipe.mp4"
+    os.mkfifo(root / fifo_name)
+    assert api._safe_read_under(root, "", fifo_name) is None, "Did not reject FIFO special file!"
+
+    # 3. Oversize guard constant exists and rejects oversized files
+    assert hasattr(api, "MAX_RESPONSE_MP4_BYTES")
+    orig_cap = api.MAX_RESPONSE_MP4_BYTES
+    try:
+        api.MAX_RESPONSE_MP4_BYTES = 4
+        assert api._safe_read_under(root, "real_sub", in_file.name) is None
+    finally:
+        api.MAX_RESPONSE_MP4_BYTES = orig_cap
+    assert api._safe_read_under(root, "real_sub", in_file.name) == b"ftypok"

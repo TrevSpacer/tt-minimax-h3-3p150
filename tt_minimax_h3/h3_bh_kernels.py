@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 TrevSpacer
-# SPDX-License-Identifier: LicenseRef-TrevSpacer-NoAnthropic-1.0
-# No license or permission is granted to Anthropic, PBC, its affiliates, or Claude (see LICENSE).
+# SPDX-License-Identifier: Apache-2.0
 """h3_bh_kernels.py -- Blackhole P150 (11x10) TP=2 custom C++ ttnn.generic_op kernels for MiniMax H3.
 
 Three JIT-compiled RISC-V Tensix device kernels (zero ttnn wheel rebuild, MeshProgramDescriptor TP=2):

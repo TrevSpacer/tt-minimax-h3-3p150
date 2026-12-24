@@ -1,6 +1,5 @@
 # Copyright 2026 TrevSpacer
-# SPDX-License-Identifier: LicenseRef-TrevSpacer-NoAnthropic-1.0
-# No license or permission is granted to Anthropic, PBC, its affiliates, or Claude (see LICENSE).
+# SPDX-License-Identifier: Apache-2.0
 """ComfyUI custom nodes for the 2-card / 3-card / 4-card resident MiniMax H3 stack on Blackhole P150.
 
 Provides three drop-in nodes (zero edits to ComfyUI vendor files or h6_nodes.py):

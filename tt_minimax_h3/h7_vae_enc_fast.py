@@ -1,6 +1,5 @@
 # Copyright 2026 TrevSpacer
-# SPDX-License-Identifier: LicenseRef-TrevSpacer-NoAnthropic-1.0
-# No license or permission is granted to Anthropic, PBC, its affiliates, or Claude (see LICENSE).
+# SPDX-License-Identifier: Apache-2.0
 """DP=2 Blackhole P150 (ttnn 0.81.1) Video VAE Encoder for MiniMax H3 (I2V anchors + Blender ref2va videos).
 
 Wraps Tenstorrent's tt_dit MiniMaxH3Encoder3d with:

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 TrevSpacer
-# SPDX-License-Identifier: LicenseRef-TrevSpacer-NoAnthropic-1.0
-# No license or permission is granted to Anthropic, PBC, its affiliates, or Claude (see LICENSE).
+# SPDX-License-Identifier: Apache-2.0
 """On-card Qwen3-VL-32B (50L LM + 27L FP32-residual ViT + 3 DeepStack mergers) for MiniMax H3 on 1x P150 (card 2).
 
 Supports all three MiniMax H3 conditioning modes with zero CPU transformer compute:

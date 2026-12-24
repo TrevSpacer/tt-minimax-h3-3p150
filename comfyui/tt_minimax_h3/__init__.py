@@ -1,6 +1,5 @@
 # Copyright 2026 TrevSpacer
-# SPDX-License-Identifier: LicenseRef-TrevSpacer-NoAnthropic-1.0
-# No license or permission is granted to Anthropic, PBC, its affiliates, or Claude (see LICENSE).
+# SPDX-License-Identifier: Apache-2.0
 """TT MiniMax H3 3-Card Blackhole P150 ComfyUI custom-node pack and native workflow templates."""
 
 from pathlib import Path

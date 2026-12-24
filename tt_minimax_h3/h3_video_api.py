@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 TrevSpacer
-# SPDX-License-Identifier: LicenseRef-TrevSpacer-NoAnthropic-1.0
-# No license or permission is granted to Anthropic, PBC, its affiliates, or Claude (see LICENSE).
+# SPDX-License-Identifier: Apache-2.0
 """Guarded loopback HTTP gateway for MiniMax H3 v3 (127.0.0.1:8197).
 
 Exposes MiniMax H3 v3 (fl2va, t2va, ref2va) to sandboxed local clients

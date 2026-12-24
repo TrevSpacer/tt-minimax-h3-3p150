@@ -1,6 +1,5 @@
 # Copyright 2026 TrevSpacer
-# SPDX-License-Identifier: LicenseRef-TrevSpacer-NoAnthropic-1.0
-# No license or permission is granted to Anthropic, PBC, its affiliates, or Claude (see LICENSE).
+# SPDX-License-Identifier: Apache-2.0
 """Blackhole P150 (ttnn 0.81.1) 36-block DP=2 Video VAE Decoder for MiniMax H3.
 
 Replaces h7_vae.H3VAEDecoder (~41 s/clip, TP=2, num_links=1) with a ZERO-CCL Data-Parallel

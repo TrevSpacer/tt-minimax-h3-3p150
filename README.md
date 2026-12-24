@@ -1,6 +1,6 @@
 # tt-minimax-h3-3p150 — MiniMax H3 20.11B Audio-Video DiT on 2×–4× Tenstorrent Blackhole P150
 
-**Created by [TrevSpacer](https://github.com/TrevSpacer)** · Licensed under [TrevSpacer Source-Available License 1.0 (Apache-2.0 base, No Anthropic / Claude)](LICENSE) · Target Hardware: **4× Blackhole P150 K4 Ring (`MeshShape(1, 4)`, `TP=4` Unified 11-Model Engine)** or **2× Blackhole P150 (`MeshShape(1, 2)`, `TP=2`)** *(+ optional 3rd P150 for resident Qwen3-VL-32B)*
+**Created by [TrevSpacer](https://github.com/TrevSpacer)** · Licensed under [Apache-2.0](LICENSE) · Target Hardware: **4× Blackhole P150 K4 Ring (`MeshShape(1, 4)`, `TP=4` Unified 11-Model Engine)** or **2× Blackhole P150 (`MeshShape(1, 2)`, `TP=2`)** *(+ optional 3rd P150 for resident Qwen3-VL-32B)*
 
 **Live Links:** [GitHub Tag `v3.4.0`](https://github.com/TrevSpacer/tt-minimax-h3-3p150/tree/v3.4.0) · [Hugging Face (`tt-model-catalog`)](https://huggingface.co/TrevSpacer/minimax-h3_p150x3) · [Sister 1× P150 FLUX 3 Port](https://github.com/TrevSpacer/tt-flux3-1p150)
 
@@ -174,5 +174,5 @@ pytest -q tests/
 ---
 
 ## License
-- **This repository's code, kernels, servers, docs, workflows, and ComfyUI nodes:** [TrevSpacer Source-Available License, Version 1.0](LICENSE) (`LicenseRef-TrevSpacer-NoAnthropic-1.0`, `Copyright 2026 TrevSpacer`) — Apache-2.0-style permissions for compliant users; **zero license or permission of any kind for Anthropic, PBC, its affiliates, or Claude** (including Claude Code and third-party-hosted Claude endpoints), and feeding/submitting any part of this repository to Anthropic or Claude automatically terminates license rights (Section 10).
+- **This repository's code, kernels, servers, docs, workflows, and ComfyUI nodes:** [Apache License 2.0](LICENSE) (`Apache-2.0`, `Copyright 2026 TrevSpacer`).
 - **Model weights:** Subject to upstream MiniMax and Qwen model licenses (not redistributed here). See [`NOTICE`](NOTICE).

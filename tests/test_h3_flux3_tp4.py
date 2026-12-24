@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 TrevSpacer
-# SPDX-License-Identifier: LicenseRef-TrevSpacer-NoAnthropic-1.0
-# No license or permission is granted to Anthropic, PBC, its affiliates, or Claude (see LICENSE).
+# SPDX-License-Identifier: Apache-2.0
 """Card-free unit tests for co-resident TP=4 FLUX 3 Image Klein + 9B PUP engine (h3_flux3_tp4.py)."""
 from __future__ import annotations
 

@@ -1,6 +1,5 @@
 # Copyright 2026 TrevSpacer
-# SPDX-License-Identifier: LicenseRef-TrevSpacer-NoAnthropic-1.0
-# No license or permission is granted to Anthropic, PBC, its affiliates, or Claude (see LICENSE).
+# SPDX-License-Identifier: Apache-2.0
 """Drop-in native ttnn 0.81.1 resident card server for MiniMax H3 on 2x Blackhole P150 (TT_VISIBLE_DEVICES=0,1).
 
 Protocol-compatible with h6_server.py / h6_nodes.py / h6_submit.py:

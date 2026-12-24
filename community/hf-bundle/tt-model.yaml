@@ -1,7 +1,7 @@
 schema_version: 1
 name: minimax-h3_p150x3
 author: TrevSpacer
-license: LicenseRef-TrevSpacer-NoAnthropic-1.0
+license: Apache-2.0
 license_url: https://github.com/TrevSpacer/tt-minimax-h3-3p150/blob/main/LICENSE
 source_repo: https://github.com/TrevSpacer/tt-minimax-h3-3p150
 release: v3.4.0

@@ -1,6 +1,5 @@
 # Copyright 2026 TrevSpacer
-# SPDX-License-Identifier: LicenseRef-TrevSpacer-NoAnthropic-1.0
-# No license or permission is granted to Anthropic, PBC, its affiliates, or Claude (see LICENSE).
+# SPDX-License-Identifier: Apache-2.0
 """Blackhole P150 (ttnn 0.81.1) 50-block resident TP=2 engine for MiniMax H3 (fl2va / ref2va / t2va).
 
 Drop-in replacement for h6_stack.H3TPStack on native ttnn 0.81.1 (2x P150b, FABRIC_1D):

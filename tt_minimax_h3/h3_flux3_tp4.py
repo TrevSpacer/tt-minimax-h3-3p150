@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 TrevSpacer
-# SPDX-License-Identifier: LicenseRef-TrevSpacer-NoAnthropic-1.0
-# No license or permission is granted to Anthropic, PBC, its affiliates, or Claude (see LICENSE).
+# SPDX-License-Identifier: Apache-2.0
 """Co-Resident TP=4 FLUX 3 Image Klein + 9B Qwen3.5 PUP Engine & Drop-In :8199 HTTP Server.
 
 Shares ONE MeshDevice(1, 4) (FABRIC_1D_RING, K4 2 links/hop) with MiniMax H3 inside h6_server_fast.py

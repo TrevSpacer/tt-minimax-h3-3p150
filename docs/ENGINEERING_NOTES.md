@@ -71,3 +71,20 @@ All kernels JIT-compile directly from Python via `ttnn.generic_op` with zero `tt
 | `2 MiB` static `vm.nr_hugepages` on `1G` `/dev/hugepages` hosts | Ignored by UMD (`2048/2048` idle); size `/sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages` to `>= N_cards` instead |
 | Fixing Qwen3-VL ViT on-card (`fp32` SDPA + `tanh` GELU) | `ttnn.layer_norm` FP32 `rsqrt` (`0.15%`) alone still compounds across ViT blocks 9 & 26 to `relL2 = 3.16%` (`patch 204 cos = 0.837`); exact host-CPU FP32 ViT hits `PCC = 0.999999` and frees `2.46 GiB` Card 2 DRAM |
 | Promoting 11 whole Qwen3-VL LM layers (`0..4,6,43,45,47..49`) or 4 BF16 MLPs `(1,2,6,43)` instead of all-50 Attention `BF16` | Worse worst-token cosine (`0.70–0.79` vs `0.81–0.85` on `ref2va` video spans; `0.70–0.71` vs `0.89` on Probe F) and leaves only `1,356 MiB` peak free at `seq = 10,306` vs `2,059 MiB` |
+
+---
+
+## 4. Floor 3–4 Unified 4× Blackhole P150 K4 Silicon Laws (`v1.2.0` / `v3.4.0`, 2026-12-24)
+
+1. **9B Qwen3.5 `PUP` — On-Card `FP32/HiFi4` `chunk_gated_delta_rule` + All-81 8-Bank Sharded Decode (`7.68 ms/tok` = `130 tok/s`, `19–108×` Prefill):**
+   - `ttnn.transformer.chunk_gated_delta_rule` (`FORWARD_SUBSTITUTION`, `chunk_size=32`, `FP32/HiFi4`) moves 100% of GDN prefill on-card (eliminating 24 CPU syncs and `1.92 GiB` D2H/H2D on 10-ref): prefill drops `1.77 / 3.01 / 20.90 s → 0.093 / 0.099 / 0.193 s`.
+   - By contrast, `ttnn.transformer.fused_recurrent_gated_delta_rule` (`T=1`) is slower than our custom 64B-aligned `pup_gdn_step_tp4` paired with 8-bank `DRAM_WIDTH_SHARDED` on all remaining decode matmuls (`bfp4_mlp_range=(1, 32)`), fused L1 kernels (`pup_attn_prep_l1`, `pup_attn_gate_sh8`, `pup_swiglu_sh8`, `pup_add_rmsnorm_sh8`), and paired decode tracing.
+2. **FLUX 3 `2048×1120` `ultra` — Zero-Byte Hardware-Masked SDPA & `k_chunk % 128 == 0` Law (`2.15 s` T2I / `2.50 s` 1-Ref / `5.65 s` 10-Ref):**
+   - On Blackhole `LoFi` SDPA (`subblock_w=4`), every `k_chunk` MUST be a multiple of `128` (`256×896`, `320×640`, `384×640`).
+   - Reordering I2I tokens to `[img, txt, ref, pad]` (`S_pad` 256-aligned) with `0 B` hardware masking (`dense_sdpa_masked`), CPU-hoisted exact FP32 `temb` (evicting `377 MiB/card` weights), traced `txt_prep`, `HGRP=6` `qkv_nrs_halfsplit_bfp8`, and `w_parallel=4` sharded mid-attn VAE (`0.198–0.207 s`) yields `1.70×` faster 1-ref and `1.68×` faster 10-ref MAX-LOAD I2I.
+3. **Qwen3-VL-32B — NaN-Free Exact FP32 On-Card ViT (ZERO `reduce_tile`) & Traced Small-`M` Neg LM (`0.214 s` ViT, `37.5 ms` Neg, `0.194 s` `9p+3v` Neg):**
+   - Mixing FPU `reduce_tile` + `UnpackToDestFp32` + `sfpu_sub_bcast_col` corrupts DST with NaNs. Pure-SFPU + BRISC sign-magnitude `int32` max + 5-step `u32` butterfly shifts over BF16-split `(hi, lo)` pairs (`vit_exact_ln_fp32_v2`, `vit_qkv_rope_split_fp32`, `vit_flash_attn_fp32_split`) run 27L exact FP32 ViT in `0.214–0.242 s` (`2.3–2.6×`, `0` NaNs).
+   - `MatmulMultiCoreReuseMultiCast1DProgramConfig` (`out_subblock_h * out_subblock_w <= 4` under `fp32_dest_acc_en=True`) + single-pass L1 `qwen_swiglu_tilepairs` (`PCC=1.0000000`) + `8×2` L1 `WIDTH_SHARDED` RMSNorm + DeepStack-aware `_neg_trace_cache` (`ds_in[0..2]` + persistent same-`kv_cap` KV pool, `PREFIX_KV_MAX_LEN=16384`) cuts Neg LM to `37.5–40.8 ms` (`9p+3v` `14,329`-tok Neg `2.49 → 0.194 s`, `12.8×`). Keep all-50 BF16 LM Attn at `HiFi4` and BFP8 MLPs at `HiFi2` (`0` `L43` sink flips).
+4. **MiniMax H3 `ref2va` MAX-LOAD (`120.33 s` hot `2.27×`, `ewarp=0.00905`) & Additional Verified 4-Card K4 Dead Ends:**
+   - Gate `should_use_dense_early` on target video tokens (`v_end - v_start >= 50,000`), not total `S`, so `141f` `ref2va` B1/B2 stay 100% sparse (`-153 s` on B2 with 2× lower `ewarp` and `0%` clay).
+   - Verified dead ends on 4× P150 6-cable K4 (`num_links=2`, `ttnn 0.81.1`): `dim=3` `all_gather_minimal_matmul_async` + `minimal_matmul_strided_reduce_scatter_async` on H3/FLUX3, `SP=4 ring_joint_scaled_dot_product_attention`, `SubDevice 90/20`, `SP (RS+AG)` on LM `M=1024`, tracing 27L ViT or 50-block DiT, and `H6_SPARSE_INNER_ADAPTIVE_BK=1` (morphs anime faces).

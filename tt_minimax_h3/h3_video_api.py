@@ -4,7 +4,7 @@
 # No license or permission is granted to Anthropic, PBC, its affiliates, or Claude (see LICENSE).
 """Guarded loopback HTTP gateway for MiniMax H3 v3 (127.0.0.1:8197).
 
-Exposes MiniMax H3 v3 (fl2va, t2va, ref2va) to sandboxed local clients such as comfyfriend (:8196)
+Exposes MiniMax H3 v3 (fl2va, t2va, ref2va) to sandboxed local clients
 without exposing h6.sock, Card 2 :8198, or arbitrary ComfyUI graph execution:
   - Validates every field against strict allow-lists and byte/count caps.
   - Builds a hardcoded ComfyUI API graph using TTMiniMaxH3StackLoader + TTMiniMaxH3CinemaSampler.
@@ -372,19 +372,19 @@ def build_comfy_graph(
     next_id = 20
     if req.mode == "ref2va":
         ref_inputs: dict[str, Any] = {}
-        for idx, fname in enumerate(staged.get("ref_images", []), 1):
+        for idx, fname in enumerate(staged.get("ref_images", [])):
             nid = str(next_id)
             next_id += 1
             graph[nid] = {"class_type": "LoadImage", "inputs": {"image": fname}}
             ref_inputs[f"ref_images.ref_image_{idx}"] = [nid, 0]
-        for idx, fname in enumerate(staged.get("ref_videos", []), 1):
+        for idx, fname in enumerate(staged.get("ref_videos", [])):
             vid_id = str(next_id)
             gvc_id = str(next_id + 1)
             next_id += 2
             graph[vid_id] = {"class_type": "LoadVideo", "inputs": {"file": fname}}
             graph[gvc_id] = {"class_type": "GetVideoComponents", "inputs": {"video": [vid_id, 0]}}
             ref_inputs[f"ref_videos.ref_video_{idx}"] = [gvc_id, 0]
-        for idx, fname in enumerate(staged.get("ref_audios", []), 1):
+        for idx, fname in enumerate(staged.get("ref_audios", [])):
             aid = str(next_id)
             next_id += 1
             graph[aid] = {"class_type": "LoadAudio", "inputs": {"audio": fname}}

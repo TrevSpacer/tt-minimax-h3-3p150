@@ -100,6 +100,11 @@ class H3FastVAEEncoder:
         self.dtype = dtype
         self.ndev = mesh.get_num_devices()
         self.verbose = verbose
+        self._d2h_pool: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=self.ndev, thread_name_prefix="h7-enc-d2h")
+            if self.ndev >= 2
+            else None
+        )
 
         t0 = time.perf_counter()
         raw_sd = st.load_file(ckpt)
@@ -184,21 +189,30 @@ class H3FastVAEEncoder:
         ttnn.deallocate(x_dev)
         devs = ttnn.get_device_tensors(out_dev)
         results = []
+        pool = getattr(self, "_d2h_pool", None)
         if frames_per_card > 1:
             n_devs_used = min(self.ndev, (n_real + frames_per_card - 1) // frames_per_card)
-            host_devs = [
-                ttnn.to_torch(devs[d_idx]).float()[..., :MOMENT_CHANNELS].permute(*BTHWC_TO_BCTHW)
-                for d_idx in range(n_devs_used)
-            ]
+
+            def _fetch_1f(d_idx: int) -> torch.Tensor:
+                return ttnn.to_torch(devs[d_idx]).float()[..., :MOMENT_CHANNELS].permute(*BTHWC_TO_BCTHW)
+
+            if pool is not None and n_devs_used > 1:
+                host_devs = list(pool.map(_fetch_1f, range(n_devs_used)))
+            else:
+                host_devs = [_fetch_1f(d_idx) for d_idx in range(n_devs_used)]
             for k in range(n_real):
                 d_idx = k // frames_per_card
                 f_idx = k % frames_per_card
                 results.append(host_devs[d_idx][:, :, f_idx : f_idx + 1].contiguous())
         else:
-            for d_idx in range(n_real):
+            def _fetch_17f(d_idx: int) -> torch.Tensor:
                 t_bthwc = ttnn.to_torch(devs[d_idx]).float()
-                t_bcthw = t_bthwc[..., :MOMENT_CHANNELS].permute(*BTHWC_TO_BCTHW).contiguous()
-                results.append(t_bcthw)
+                return t_bthwc[..., :MOMENT_CHANNELS].permute(*BTHWC_TO_BCTHW).contiguous()
+
+            if pool is not None and n_real > 1:
+                results = list(pool.map(_fetch_17f, range(n_real)))
+            else:
+                results = [_fetch_17f(d_idx) for d_idx in range(n_real)]
         ttnn.deallocate(out_dev)
         return results
 
@@ -235,3 +249,6 @@ class H3FastVAEEncoder:
         # Modules hold device tensors that release cleanly when mesh closes
         self.enc_1f = None
         self.enc_17f = None
+        if getattr(self, "_d2h_pool", None) is not None:
+            self._d2h_pool.shutdown(wait=False)
+            self._d2h_pool = None

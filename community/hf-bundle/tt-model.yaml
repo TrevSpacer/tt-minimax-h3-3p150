@@ -4,7 +4,7 @@ author: TrevSpacer
 license: LicenseRef-TrevSpacer-NoAnthropic-1.0
 license_url: https://github.com/TrevSpacer/tt-minimax-h3-3p150/blob/main/LICENSE
 source_repo: https://github.com/TrevSpacer/tt-minimax-h3-3p150
-release: v3.2.0
+release: v3.3.0
 hardware:
   arch: blackhole
   device: p150
@@ -61,7 +61,8 @@ benchmarks_4card_k4:
   fps: 24
   audio_hz: 32000
   co_resident_models: 11
-  dram_free_mib_per_card: 11234.2
+  dram_free_mib_per_card: 10497.0
+  l1_small_bytes: 16384
   fl2va_141f_face_warm_s: 47.34
   fl2va_141f_anime_warm_s: 48.93
   fl2va_141f_speedup_vs_3card: 1.91
@@ -71,6 +72,14 @@ benchmarks_4card_k4:
   tmpfs_mp4_mux_141f_s: 0.74
   ref2va_blender_141f_ewarp_mean: 0.00795
   ref2va_blender_141f_spikes: 0
-  flux3_2048x1120_ultra_hot_s: 3.90
-  pup_9b_decode_tok_s: 46.1
+  flux3_2048x1120_ultra_hot_s: 2.50
+  flux3_2048x1120_ultra_vae_s: 0.22
+  flux3_2048x1120_i2i_10ref_hot_s: 9.50
+  pup_9b_decode_ms_tok: 10.88
+  pup_9b_decode_tok_s: 91.9
+  pup_9b_prefill_t2i_s: 1.77
+  pup_9b_tcap_max_tokens: 4608
   qwen3vl_tp4_fp32_vit_pcc: 0.999983
+  qwen3vl_vit_warm_s: 0.562
+  qwen3vl_lm_neg_prefix_kv_s: 0.072
+  qwen3vl_lm_9img_neg_prefix_kv_s: 0.148

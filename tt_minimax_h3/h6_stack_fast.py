@@ -20,6 +20,8 @@ Profiles:
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import concurrent.futures
 import hashlib
 import json
 import mmap
@@ -79,8 +81,8 @@ MOD_SH_MSA, MOD_SC_MSA, MOD_GA_MSA, MOD_SH_MLP, MOD_SC_MLP, MOD_GM_MLP = range(M
 NORM_SLOTS_PER_BLK = 4
 NORM_SLOT_SC1, NORM_SLOT_SH1, NORM_SLOT_SC2, NORM_SLOT_SH2 = range(NORM_SLOTS_PER_BLK)
 
-# Blackhole 0.81.1 hardware tuning constants
-L1_SMALL_BYTES = 65536
+# Blackhole 0.81.1 hardware tuning constants (16 KiB L1_SMALL holds CCL semaphores -> +48 KiB L1/core, 0 fragmentation)
+L1_SMALL_BYTES = 16384
 FABRIC_PKT_BYTES_BF16 = 8192
 FABRIC_PKT_BYTES_BFP8 = 4352
 DEFAULT_RS_NUM_LINKS = 6
@@ -197,6 +199,10 @@ SPARSE_MAX_CHUNKS = 1024
 SPARSE_DEFAULT_BOOKENDS = 2
 SPARSE_LONG_SEQ_INNER_MIN_S = 36000
 SPARSE_LONG_SEQ_INNER_K = 64
+SPARSE_LONG_INNER_ADAPT_MIN_K = 44
+TXT_SP_CACHE_MAX = 2
+TXT_HASH_DIGEST_BYTES = 16
+D2H_POOL_MIN_TP = 2
 SPARSE_DENSE_EARLY_MIN_S = 56000
 SPARSE_DENSE_EARLY_SIGMA = 0.80
 SPARSE_DEFAULT_ROUTE_REUSE_STRIDE = 1
@@ -590,8 +596,11 @@ class H3FastStack:
         self.sparse_f_lo, self.sparse_f_hi = SPARSE_FRAME_STRIDE_HD
         self.use_tilerow = False
         self.n_tilerows = 0
+        self.eff_rows = 0
+        self.n_mixed = 0
         self.exp_onehot_sp: ttnn.Tensor | None = None
         self.tmap_tt: ttnn.Tensor | None = None
+        self.mix_rows_tt: ttnn.Tensor | None = None
         self.rle_pair: tuple[list, list] | None = None
         self.sel_sp: ttnn.Tensor | None = None
         self.cos_tt: ttnn.Tensor | None = None
@@ -600,6 +609,14 @@ class H3FastStack:
         self.sin_pad_tt: ttnn.Tensor | None = None
         self.pc_sdpa: ttnn.SDPAProgramConfig | None = None
         self.sdpa_chunks = (SDPA_Q_CHUNK_MAX, SDPA_K_CHUNK_MAX)
+        self._mod_rm_dev_cache: dict[tuple, ttnn.Tensor] = {}
+        self._txt_sp_cache: OrderedDict[tuple, ttnn.Tensor] = OrderedDict()
+        self._d2h_pool: concurrent.futures.ThreadPoolExecutor | None = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=self.tp, thread_name_prefix="h6-d2h")
+            if self.tp >= D2H_POOL_MIN_TP
+            else None
+        )
+        self.sparse_inner_adapt = os.environ.get("H6_SPARSE_INNER_ADAPTIVE_BK", "0").strip() != "0"
 
         # Resident block weights + host-side AdaLN & static norm vectors (for folding into dynamic norm tables)
         self.W: list[dict[str, ttnn.Tensor]] = []
@@ -1071,7 +1088,7 @@ class H3FastStack:
 
     def _free_ctx_entry(self, entry: dict) -> None:
         seen_ids: set[int] = set()
-        for attr in ("exp_onehot_sp", "tmap_tt", "sel_sp", "cos_tt", "sin_tt", "cos_pad_tt", "sin_pad_tt", "bookend_zeros_at"):
+        for attr in ("exp_onehot_sp", "tmap_tt", "mix_rows_tt", "sel_sp", "cos_tt", "sin_tt", "cos_pad_tt", "sin_pad_tt", "bookend_zeros_at"):
             t = entry.get(attr)
             if t is not None and id(t) not in seen_ids:
                 seen_ids.add(id(t))
@@ -1083,7 +1100,7 @@ class H3FastStack:
             self._free_ctx_entry(entry)
         self._ctx_cache.clear()
         self._sig = None
-        for attr in ("exp_onehot_sp", "tmap_tt", "rle_pair", "sel_sp", "cos_tt", "sin_tt", "cos_pad_tt", "sin_pad_tt", "bookend_zeros_at"):
+        for attr in ("exp_onehot_sp", "tmap_tt", "mix_rows_tt", "rle_pair", "sel_sp", "cos_tt", "sin_tt", "cos_pad_tt", "sin_pad_tt", "bookend_zeros_at"):
             setattr(self, attr, None)
         for buf in self._ag_bufs.values():
             ttnn.deallocate(buf)
@@ -1099,6 +1116,14 @@ class H3FastStack:
             ttnn.deallocate(t)
         if hasattr(self, "_mod_dev_cache"):
             self._mod_dev_cache.clear()
+        for t in getattr(self, "_mod_rm_dev_cache", {}).values():
+            ttnn.deallocate(t)
+        if hasattr(self, "_mod_rm_dev_cache"):
+            self._mod_rm_dev_cache.clear()
+        for t in getattr(self, "_txt_sp_cache", {}).values():
+            ttnn.deallocate(t)
+        if hasattr(self, "_txt_sp_cache"):
+            self._txt_sp_cache.clear()
 
     def _apply_ctx_entry(self, entry: dict) -> None:
         for k, v in entry.items():
@@ -1202,8 +1227,11 @@ class H3FastStack:
         # Build tight SRAM tile-row remap + tiny on-device one-hot expander (avoids multi-GB CPU staging!)
         self.use_tilerow = False
         self.n_tilerows = 0
+        self.eff_rows = eff_rows
+        self.n_mixed = 0
         self.exp_onehot_sp = None
         self.tmap_tt = None
+        self.mix_rows_tt = None
         self.rle_pair = None
         try:
             tiles_idx = adaln_idx.reshape(self.tp, -1, TILE)
@@ -1218,6 +1246,7 @@ class H3FastStack:
                 max_mixed_tiles=n_mixed,
             )
             self.n_tilerows = eff_rows + n_mixed
+            self.n_mixed = n_mixed
             exp_rows = self.n_tilerows * TILE
             exp_idx_2 = exp_idx_h.reshape(self.tp, exp_rows).long()
             exp_oh = torch.zeros(self.tp, 1, exp_rows, self.npad, dtype=torch.bfloat16)
@@ -1233,6 +1262,14 @@ class H3FastStack:
             )
             self.tmap_tt = ttnn.from_torch(
                 tmap_h.reshape(self.tp, 1, 1, -1),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh,
+                mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+            )
+            mix_rows_h = exp_idx_h.reshape(self.tp, self.n_tilerows, TILE)[:, eff_rows:, :].to(torch.int32).contiguous()
+            self.mix_rows_tt = ttnn.from_torch(
+                mix_rows_h.reshape(self.tp, 1, n_mixed, TILE),
                 dtype=ttnn.uint32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=self.mesh,
@@ -1273,8 +1310,11 @@ class H3FastStack:
             "sparse_f_hi": self.sparse_f_hi,
             "use_tilerow": self.use_tilerow,
             "n_tilerows": self.n_tilerows,
+            "eff_rows": self.eff_rows,
+            "n_mixed": self.n_mixed,
             "exp_onehot_sp": self.exp_onehot_sp,
             "tmap_tt": self.tmap_tt,
+            "mix_rows_tt": self.mix_rows_tt,
             "rle_pair": self.rle_pair,
             "sel_sp": self.sel_sp,
             "cos_tt": self.cos_tt,
@@ -1289,26 +1329,30 @@ class H3FastStack:
         if t is None:
             return
         t_id = id(t)
-        for cached in getattr(self, "_mod_dev_cache", {}).values():
-            if id(cached) == t_id:
-                return
+        for cache_attr in ("_mod_dev_cache", "_mod_rm_dev_cache"):
+            for cached in getattr(self, cache_attr, {}).values():
+                if id(cached) == t_id:
+                    return
         ttnn.deallocate(t)
 
-    def _compute_mod_host_buf(self, t_f: torch.Tensor) -> torch.Tensor:
+    def _compute_mod_host_buf(self, t_f: torch.Tensor, *, stride_rows: int | None = None, rm_buf: bool = False) -> torch.Tensor:
         """Exact FP32->BF16 CPU AdaLN table build using contiguous pre-folded [9, nb*3*6*HID] GEMM."""
-        nb, npad = self.nblocks, self.npad
+        nb = self.nblocks
+        npad = self.npad if stride_rows is None else int(stride_rows)
         fold = self.use_tilerow
         tot_rows = nb * MOD_CHUNKS * npad
-        all_buf = getattr(self, "_mod_host_buf", None)
+        buf_attr = "_mod_rm_host_buf" if rm_buf else "_mod_host_buf"
+        prev_attr = "_mod_rm_buf_prev_avail" if rm_buf else "_mod_buf_prev_avail"
+        all_buf = getattr(self, buf_attr, None)
         n_t = int(t_f.shape[0])
         n_avail = min(self.n_rows, n_t * MODALITY_NUM)
         if all_buf is None or all_buf.shape != (tot_rows, HID):
             all_buf = torch.zeros(tot_rows, HID, dtype=torch.bfloat16)
-            self._mod_host_buf = all_buf
-            self._mod_buf_prev_avail = 0
-        elif getattr(self, "_mod_buf_prev_avail", npad) > n_avail:
-            all_buf.view(nb, MOD_CHUNKS, npad, HID)[:, :, n_avail : self._mod_buf_prev_avail].zero_()
-        self._mod_buf_prev_avail = n_avail
+            setattr(self, buf_attr, all_buf)
+            setattr(self, prev_attr, 0)
+        elif getattr(self, prev_attr, npad) > n_avail:
+            all_buf.view(nb, MOD_CHUNKS, npad, HID)[:, :, n_avail : getattr(self, prev_attr)].zero_()
+        setattr(self, prev_attr, n_avail)
 
         w_fold = getattr(self, "_adaln_wb_fold_t", None)
         if fold and w_fold is not None and int(t_f.shape[-1]) == ADALN_IN_DIM:
@@ -1358,6 +1402,33 @@ class H3FastStack:
                 all_buf[base + MOD_SC_MLP * npad : base + MOD_SC_MLP * npad + n_avail] = sc2.to(torch.bfloat16)
                 all_buf[base + MOD_GM_MLP * npad : base + MOD_GM_MLP * npad + n_avail] = chunks[MOD_GM_MLP][:n_avail].to(torch.bfloat16)
         return all_buf
+
+    def _stage_step_mods_rm(self, t_emb: torch.Tensor) -> ttnn.Tensor:
+        """Compact ROW_MAJOR AdaLN staging [1, 1, nb*6*eff_rows, HID] (4.6x smaller PCIe H2D, 0.0 diff)."""
+        nb, eff = self.nblocks, int(self.eff_rows)
+        fold = self.use_tilerow
+        t_f = t_emb.detach().cpu().float().contiguous()
+        cache = getattr(self, "_mod_rm_dev_cache", None)
+        ckey = (nb, eff, int(self.n_rows), bool(fold), t_f.shape, t_f.numpy().tobytes())
+        if cache is not None and ckey in cache:
+            mod_dev = cache.pop(ckey)
+            cache[ckey] = mod_dev
+            return mod_dev
+        all_buf = self._compute_mod_host_buf(t_f, stride_rows=eff, rm_buf=True)
+        mod_dev = ttnn.from_torch(
+            all_buf.reshape(1, 1, nb * MOD_CHUNKS * eff, HID),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+        )
+        if cache is not None:
+            while len(cache) >= MOD_DEV_CACHE_MAX:
+                _old_k, old_t = next(iter(cache.items()))
+                del cache[_old_k]
+                ttnn.deallocate(old_t)
+            cache[ckey] = mod_dev
+        return mod_dev
 
     def _stage_step_mods(self, t_emb: torch.Tensor) -> ttnn.Tensor:
         """Compute/upload all 50 blocks' tiny [n_rows, HID] AdaLN tables with 2-entry device LRU cache (0.0 diff)."""
@@ -1738,8 +1809,22 @@ class H3FastStack:
                 reuse_routes = True
             self._route_step_idx += 1
 
-        dw1 = self._expand_mod_row(mod_dev, 0, MOD_SC_MSA)
-        db1 = self._expand_mod_row(mod_dev, 0, MOD_SH_MSA)
+        use_rm_mod = (
+            getattr(self, "mix_rows_tt", None) is not None
+            and getattr(mod_dev, "layout", None) == ttnn.ROW_MAJOR_LAYOUT
+            and int(getattr(self, "eff_rows", 0)) > 0
+        )
+        eff_r = int(getattr(self, "eff_rows", 0))
+        n_mix = int(getattr(self, "n_mixed", 0))
+        n_tr = int(self.n_tilerows)
+        if use_rm_mod:
+            dw1, db1 = bh.expand_mod_rows(
+                mod_dev, self.mix_rows_tt, (MOD_SC_MSA * eff_r, MOD_SH_MSA * eff_r),
+                eff_rows=eff_r, n_mixed=n_mix, n_tilerows=n_tr,
+            )
+        else:
+            dw1 = self._expand_mod_row(mod_dev, 0, MOD_SC_MSA)
+            db1 = self._expand_mod_row(mod_dev, 0, MOD_SH_MSA)
         h = ttnn.experimental.dit_fused_distributed_rmsnorm(
             x_sp, None, self.mesh, [],
             topology=ttnn.Topology.Linear, epsilon=EPS,
@@ -1829,15 +1914,18 @@ class H3FastStack:
                         blk_k = k_early
                     use_adapt_blk = (
                         self.adaptive_k_enabled
-                        and (not is_long_inner_bk)
+                        and ((not is_long_inner_bk) or getattr(self, "sparse_inner_adapt", True))
                         and self.profile == "bfp8_sparse"
                         and self.sparse_k_override is None
                     )
-                    ak_min = (
-                        min(blk_k, self.adaptive_k_min_override)
-                        if (use_adapt_blk and self.adaptive_k_min_override is not None)
-                        else (adaptive_k_min_for_plan(plan, blk_k) if use_adapt_blk else None)
-                    )
+                    if use_adapt_blk and is_long_inner_bk:
+                        ak_min = min(blk_k, SPARSE_LONG_INNER_ADAPT_MIN_K)
+                    elif use_adapt_blk and self.adaptive_k_min_override is not None:
+                        ak_min = min(blk_k, self.adaptive_k_min_override)
+                    elif use_adapt_blk:
+                        ak_min = adaptive_k_min_for_plan(plan, blk_k)
+                    else:
+                        ak_min = None
                     eff_delta = (
                         self.adaptive_delta_logit_override
                         if self.adaptive_delta_logit_override is not None
@@ -1918,9 +2006,17 @@ class H3FastStack:
                 ttnn.deallocate(at_p)
 
                 # 5. Fused Blackhole C++ L1 SRAM addcmul + pre-FFN RMSNorm (with NOC multicast!)
-                dg = self._expand_mod_row(mod_dev, i, MOD_GA_MSA)
-                dw2 = self._expand_mod_row(mod_dev, i, MOD_SC_MLP)
-                db2 = self._expand_mod_row(mod_dev, i, MOD_SH_MLP)
+                if use_rm_mod:
+                    b_cur = i * MOD_CHUNKS * eff_r
+                    dg, dw2, db2 = bh.expand_mod_rows(
+                        mod_dev, self.mix_rows_tt,
+                        (b_cur + MOD_GA_MSA * eff_r, b_cur + MOD_SC_MLP * eff_r, b_cur + MOD_SH_MLP * eff_r),
+                        eff_rows=eff_r, n_mixed=n_mix, n_tilerows=n_tr,
+                    )
+                else:
+                    dg = self._expand_mod_row(mod_dev, i, MOD_GA_MSA)
+                    dw2 = self._expand_mod_row(mod_dev, i, MOD_SC_MLP)
+                    db2 = self._expand_mod_row(mod_dev, i, MOD_SH_MLP)
                 y, h2 = bh.addcmul_rmsnorm_tilerow(x_sp, at_rs, dg, dw2, db2, rle, ttnn.bfloat8_b)
                 self._release_rs(at_rs)
                 ttnn.deallocate(dg)
@@ -1945,14 +2041,31 @@ class H3FastStack:
                 ttnn.deallocate(f2)
 
                 # 7. Cross-block fused L1 SRAM addcmul + next block pre-attn RMSNorm (or final addcmul)
-                dgm = self._expand_mod_row(mod_dev, i, MOD_GM_MLP)
                 if i + 1 < self.nblocks:
-                    dw1_n = self._expand_mod_row(mod_dev, i + 1, MOD_SC_MSA)
-                    db1_n = self._expand_mod_row(mod_dev, i + 1, MOD_SH_MSA)
+                    if use_rm_mod:
+                        b_cur = i * MOD_CHUNKS * eff_r
+                        b_nxt = (i + 1) * MOD_CHUNKS * eff_r
+                        dgm, dw1_n, db1_n = bh.expand_mod_rows(
+                            mod_dev, self.mix_rows_tt,
+                            (b_cur + MOD_GM_MLP * eff_r, b_nxt + MOD_SC_MSA * eff_r, b_nxt + MOD_SH_MSA * eff_r),
+                            eff_rows=eff_r, n_mixed=n_mix, n_tilerows=n_tr,
+                        )
+                    else:
+                        dgm = self._expand_mod_row(mod_dev, i, MOD_GM_MLP)
+                        dw1_n = self._expand_mod_row(mod_dev, i + 1, MOD_SC_MSA)
+                        db1_n = self._expand_mod_row(mod_dev, i + 1, MOD_SH_MSA)
                     z, h = bh.addcmul_rmsnorm_tilerow(x_sp, f2_rs, dgm, dw1_n, db1_n, rle, ttnn.bfloat8_b)
                     ttnn.deallocate(dw1_n)
                     ttnn.deallocate(db1_n)
                 else:
+                    if use_rm_mod:
+                        b_cur = i * MOD_CHUNKS * eff_r
+                        (dgm,) = bh.expand_mod_rows(
+                            mod_dev, self.mix_rows_tt, (b_cur + MOD_GM_MLP * eff_r,),
+                            eff_rows=eff_r, n_mixed=n_mix, n_tilerows=n_tr,
+                        )
+                    else:
+                        dgm = self._expand_mod_row(mod_dev, i, MOD_GM_MLP)
                     z = bh.addcmul_tilerow(x_sp, f2_rs, dgm, rle)
                     h = None
                 self._release_rs(f2_rs)
@@ -2020,11 +2133,22 @@ class H3FastStack:
 
             vw_c = int(self.oc_w["vw"].shape[0])
             aw_c = int(self.oc_w["aw"].shape[0])
-            v_parts = [ttnn.to_torch(d).reshape(self.S_half, vw_c) for d in ttnn.get_device_tensors(yv)]
-            v_out = torch.cat(v_parts, dim=0)[va:vb].float().contiguous()
-            a_out = ttnn.to_torch(ttnn.get_device_tensors(ya)[0]).reshape(-1, aw_c)[aa - aa_t : ab - aa_t].float().contiguous()
-            ttnn.deallocate(yv)
-            ttnn.deallocate(ya)
+            yv_src = yv
+            if hasattr(ttnn, "untilize"):
+                yv_src = ttnn.untilize(yv, use_multicore=True)
+                ttnn.deallocate(yv)
+            try:
+                v_devs = ttnn.get_device_tensors(yv_src)
+                pool = getattr(self, "_d2h_pool", None)
+                if pool is not None and len(v_devs) > 1:
+                    v_parts = list(pool.map(lambda dt: ttnn.to_torch(dt).reshape(self.S_half, vw_c), v_devs))
+                else:
+                    v_parts = [ttnn.to_torch(dt).reshape(self.S_half, vw_c) for dt in v_devs]
+                v_out = torch.cat(v_parts, dim=0)[va:vb].float().contiguous()
+                a_out = ttnn.to_torch(ttnn.get_device_tensors(ya)[0]).reshape(-1, aw_c)[aa - aa_t : ab - aa_t].float().contiguous()
+            finally:
+                ttnn.deallocate(yv_src)
+                ttnn.deallocate(ya)
             return v_out, a_out
 
         x_full = self._all_gather_sp(x_sp)
@@ -2094,35 +2218,54 @@ class H3FastStack:
             e_bf16 = ttnn.typecast(e_fp32, ttnn.bfloat16)
             ttnn.deallocate(e_fp32)
             t_tile = _align_up(max(1, t_rows), TILE)
-            if t_tile <= S_half:
-                # Upload ONLY t_tile rows (~0.5-12 MiB) -> symmetric tile-aligned pad -> exact add into [0..t_rows)
-                txt_2 = torch.zeros(1, 1, self.tp * t_tile, HID, dtype=torch.bfloat16)
-                txt_2[0, 0, :t_rows] = d["txt"].to(torch.bfloat16)
-                txt_tiny = ttnn.from_torch(
-                    txt_2,
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=self.mesh,
-                    mesh_mapper=self._row_shard_mapper(),
-                )
-                if S_half > t_tile:
-                    txt_sp = ttnn.pad(txt_tiny, padding=[(0, 0), (0, 0), (0, S_half - t_tile), (0, 0)], value=0.0)
-                    ttnn.deallocate(txt_tiny)
-                else:
-                    txt_sp = txt_tiny
+            txt_t = d["txt"].to(torch.bfloat16).contiguous()
+            txt_digest = hashlib.blake2b(
+                memoryview(txt_t.view(torch.uint8).numpy()), digest_size=TXT_HASH_DIGEST_BYTES
+            ).digest()
+            txt_key = (S_pad, S_half, t_rows, txt_digest)
+            txt_cache = getattr(self, "_txt_sp_cache", None)
+            txt_sp = txt_cache.get(txt_key) if txt_cache is not None else None
+            if txt_sp is not None:
+                txt_cache.move_to_end(txt_key)
+                txt_cached = True
             else:
-                txt_full = torch.zeros(1, 1, S_pad, HID, dtype=torch.bfloat16)
-                txt_full[0, 0, :t_rows] = d["txt"].to(torch.bfloat16)
-                txt_sp = ttnn.from_torch(
-                    txt_full,
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=self.mesh,
-                    mesh_mapper=self._row_shard_mapper(),
-                )
+                txt_cached = False
+                if t_tile <= S_half:
+                    # Upload ONLY t_tile rows (~0.5-12 MiB) -> symmetric tile-aligned pad -> exact add into [0..t_rows)
+                    txt_2 = torch.zeros(1, 1, self.tp * t_tile, HID, dtype=torch.bfloat16)
+                    txt_2[0, 0, :t_rows] = txt_t
+                    txt_tiny = ttnn.from_torch(
+                        txt_2,
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=self.mesh,
+                        mesh_mapper=self._row_shard_mapper(),
+                    )
+                    if S_half > t_tile:
+                        txt_sp = ttnn.pad(txt_tiny, padding=[(0, 0), (0, 0), (0, S_half - t_tile), (0, 0)], value=0.0)
+                        ttnn.deallocate(txt_tiny)
+                    else:
+                        txt_sp = txt_tiny
+                else:
+                    txt_full = torch.zeros(1, 1, S_pad, HID, dtype=torch.bfloat16)
+                    txt_full[0, 0, :t_rows] = txt_t
+                    txt_sp = ttnn.from_torch(
+                        txt_full,
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=self.mesh,
+                        mesh_mapper=self._row_shard_mapper(),
+                    )
+                if txt_cache is not None:
+                    while len(txt_cache) >= TXT_SP_CACHE_MAX:
+                        _ok, old_txt = txt_cache.popitem(last=False)
+                        ttnn.deallocate(old_txt)
+                    txt_cache[txt_key] = txt_sp
+                    txt_cached = True
             x_sp = ttnn.add(e_bf16, txt_sp)
             ttnn.deallocate(e_bf16)
-            ttnn.deallocate(txt_sp)
+            if not txt_cached:
+                ttnn.deallocate(txt_sp)
         else:
             x_in = d["x"].reshape(1, 1, S, HID).to(torch.bfloat16)
             if S_pad > S:
@@ -2135,12 +2278,14 @@ class H3FastStack:
                 mesh_mapper=self._row_shard_mapper(),
             )
 
-        mod_dev = self._stage_step_mods(t_emb)
+        use_rm_stage = self._can_use_bh_fast() and getattr(self, "mix_rows_tt", None) is not None
+        mod_dev = self._stage_step_mods_rm(t_emb) if use_rm_stage else self._stage_step_mods(t_emb)
         t_stage = time.perf_counter() - t0
         try:
             t1 = time.perf_counter()
             x_sp = self._run_all_blocks(x_sp, mod_dev, sigma_v=sigma_v)
-            ttnn.synchronize_device(self.mesh)
+            if self.verbose:
+                ttnn.synchronize_device(self.mesh)
             t_blks = time.perf_counter() - t1
             t2 = time.perf_counter()
             v_out, a_out = self._run_final_dev(x_sp, t_emb)
@@ -2172,15 +2317,22 @@ class H3FastStack:
             device=self.mesh,
             mesh_mapper=self._row_shard_mapper(),
         )
-        mod_dev = self._stage_step_mods(t_emb)
+        use_rm_stage = self._can_use_bh_fast() and getattr(self, "mix_rows_tt", None) is not None
+        mod_dev = self._stage_step_mods_rm(t_emb) if use_rm_stage else self._stage_step_mods(t_emb)
         t_stage = time.perf_counter() - t0
         try:
             t1 = time.perf_counter()
             x_sp = self._run_all_blocks(x_sp, mod_dev, sigma_v=sigma_v)
-            ttnn.synchronize_device(self.mesh)
+            if self.verbose:
+                ttnn.synchronize_device(self.mesh)
             t_blks = time.perf_counter() - t1
             t2 = time.perf_counter()
-            parts = [ttnn.to_torch(d).reshape(self.S_half, HID) for d in ttnn.get_device_tensors(x_sp)]
+            pool = getattr(self, "_d2h_pool", None)
+            x_devs = ttnn.get_device_tensors(x_sp)
+            if pool is not None and len(x_devs) > 1:
+                parts = list(pool.map(lambda dt: ttnn.to_torch(dt).reshape(self.S_half, HID), x_devs))
+            else:
+                parts = [ttnn.to_torch(dt).reshape(self.S_half, HID) for dt in x_devs]
             out = torch.cat(parts, dim=0)[:S].contiguous()
             t_rd = time.perf_counter() - t2
             if self.verbose:
@@ -2225,5 +2377,8 @@ class H3FastStack:
                 ttnn.deallocate(t)
         self.W.clear()
         self.st.close()
+        if getattr(self, "_d2h_pool", None) is not None:
+            self._d2h_pool.shutdown(wait=False)
+            self._d2h_pool = None
         if self._own_mesh:
             ttnn.close_mesh_device(self.mesh)

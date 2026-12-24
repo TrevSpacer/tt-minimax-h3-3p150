@@ -129,9 +129,34 @@ def test_build_comfy_graph_covers_t2va_fl2va_and_ref2va() -> None:
     )
     assert g_ref["1"]["inputs"]["mode"] == api.MODE_KEY_TO_LABEL["ref2va"]
     assert g_ref["4"]["class_type"] == "MiniMaxH3ReferenceToVideo"
-    assert g_ref["4"]["inputs"]["ref_images.ref_image_1"][0] in g_ref
-    assert g_ref["4"]["inputs"]["ref_videos.ref_video_1"][0] in g_ref
-    assert g_ref["4"]["inputs"]["ref_audios.ref_audio_1"][0] in g_ref
+    # ComfyUI Autogrow.TemplatePrefix generates 0-based keys: ref_image_0..8, ref_video_0..2, ref_audio_0..2
+    assert g_ref["4"]["inputs"]["ref_images.ref_image_0"][0] in g_ref
+    assert g_ref["4"]["inputs"]["ref_videos.ref_video_0"][0] in g_ref
+    assert g_ref["4"]["inputs"]["ref_audios.ref_audio_0"][0] in g_ref
+
+    # Max-load 9 images + 3 videos + 3 audios must stay within 0..8 / 0..2 (never emit _9 or _3)
+    g_max = api.build_comfy_graph(
+        req_ref,
+        staged={
+            "first_frame": None,
+            "last_frame": None,
+            "ref_images": [f"_h3api_r{i}.png" for i in range(api.MAX_REF_IMAGES)],
+            "ref_videos": [f"_h3api_v{i}.mp4" for i in range(api.MAX_REF_VIDEOS)],
+            "ref_audios": [f"_h3api_a{i}.wav" for i in range(api.MAX_REF_AUDIOS)],
+        },
+        output_prefix="video/_h3api_max",
+        allow_ckpt_switch=True,
+    )
+    in4 = g_max["4"]["inputs"]
+    for i in range(api.MAX_REF_IMAGES):
+        assert in4[f"ref_images.ref_image_{i}"][0] in g_max
+    for i in range(api.MAX_REF_VIDEOS):
+        assert in4[f"ref_videos.ref_video_{i}"][0] in g_max
+    for i in range(api.MAX_REF_AUDIOS):
+        assert in4[f"ref_audios.ref_audio_{i}"][0] in g_max
+    assert f"ref_images.ref_image_{api.MAX_REF_IMAGES}" not in in4
+    assert f"ref_videos.ref_video_{api.MAX_REF_VIDEOS}" not in in4
+    assert f"ref_audios.ref_audio_{api.MAX_REF_AUDIOS}" not in in4
 
 
 def test_http_gateway_end_to_end_and_cleanup(tmp_path) -> None:

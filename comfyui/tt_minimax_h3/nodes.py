@@ -436,8 +436,8 @@ def _default_stack_hooks() -> _StackHooks:
             )
 
     def _reset_sock_pool(sock: str) -> None:
-        if hasattr(h3_3card_nodes, "_H6_SOCK_POOL"):
-            h3_3card_nodes._H6_SOCK_POOL.drop(sock)
+        if hasattr(h3_3card_nodes, "_H6SockPool"):
+            h3_3card_nodes._H6SockPool.drop(sock)
         if hasattr(h6_nodes, "_Card"):
             card = h6_nodes._Card
             if getattr(card, "sock", None) is not None:

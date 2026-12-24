@@ -502,3 +502,190 @@ def test_flux3_pup_step0_deallocates_eager_id_after_trace_capture():
 
     assert "eager" in deallocated, f"eager step-0 token leaked! deallocated={deallocated}"
     assert "traced" not in deallocated, "traced output handle must remain alive while decode_tid is active"
+
+
+def test_floor3_wave0_flux3_te_small_m_slot_cache_and_rm_vae_d2h():
+    """Floor 3 Wave 0 red-first: small-M TE configs + prompt cache, lazy trace + device RoPE cache,
+    pre-clear incompatible trace before ref/TE allocs, and coalesced ROW_MAJOR VAE conv_out D2H."""
+    from pathlib import Path
+    import numpy as np
+    import h3_flux3_tp4 as f3
+    import h3_flux3_kernels as f3k
+
+    # 1. TextEncoder small-M constants & prompt LRU cache
+    assert getattr(f3, "TE_MM_SMALL_M_BLK", None) == 2
+    assert getattr(f3, "TE_MM_SMALL_SEQ_THRESH", None) == 512
+    assert getattr(f3, "TE_PROMPT_CACHE_MAX", 0) >= 8
+
+    # 2. Vectorized BF16 RM -> uint8 exact postprocess parity vs reference float32 round-half-even
+    assert callable(getattr(f3k, "postprocess_bf16_rm_to_u8", None))
+    torch.manual_seed(7)
+    x_bf16 = (torch.randn(1, 1, 16, 24 * 3, dtype=torch.float32) * 0.7).to(torch.bfloat16)
+    got = f3k.postprocess_bf16_rm_to_u8(x_bf16, height=16, width=24)
+    ref_f = (x_bf16.float() * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0
+    ref = ref_f.round().to(torch.uint8).reshape(16, 24, 3).numpy()
+    assert got.shape == (16, 24, 3) and got.dtype == np.uint8
+    assert np.array_equal(got, ref)
+
+    # 3. Source invariants for lazy trace, persistent RoPE device cache, pre-clear before ref/TE, and RM conv_out/upsample
+    tools_dir = (Path(__file__).resolve().parent.parent / "tt_minimax_h3")
+    tp4_src = (tools_dir / "h3_flux3_tp4.py").read_text(encoding="utf-8")
+    kern_src = (tools_dir / "h3_flux3_kernels.py").read_text(encoding="utf-8")
+    assert "_rope_dev_cache" in tp4_src
+    assert "_ensure_tier_traced" in tp4_src
+    assert "postprocess_bf16_rm_to_u8" in tp4_src
+    assert "final_lat = ttnn.clone(sl[\"dev_lat\"])" not in tp4_src
+    assert "_patch_vae_rm_conv_out_and_upsample" in kern_src
+
+
+def test_floor3_wave1_pup_1d_mcast_dram_sharded_oncard_emb_and_chunkwise_gdn():
+    """Floor 3 Wave 1 red-first: chunkwise-64 WY FP32 GDN prefill exactness, non-interleaved PUP MLP sharding,
+    1D-mcast + DRAM-sharded BFP4 decode matmuls, on-card sharded embed_tokens + RoPE table + local shard argmax."""
+    from pathlib import Path
+    import h3_flux3_tp4 as f3
+
+    # 1. Exact parity of chunkwise-64 WY FP32 GDN recurrence vs sequential loop (T=147 non-multiple & T=192)
+    assert callable(getattr(f3, "gdn_prefill_chunkwise_fp32", None))
+    torch.manual_seed(17)
+    for seq_t in (147, 192):
+        nv, kd, vd = 4, 32, 32
+        q_raw = torch.randn(seq_t, nv, kd, dtype=torch.float32)
+        k_raw = torch.randn(seq_t, nv, kd, dtype=torch.float32)
+        q_n = q_raw * torch.rsqrt((q_raw * q_raw).sum(dim=-1, keepdim=True) + 1e-6) * (kd ** -0.5)
+        k_n = k_raw * torch.rsqrt((k_raw * k_raw).sum(dim=-1, keepdim=True) + 1e-6)
+        v_a = torch.randn(seq_t, nv, vd, dtype=torch.float32) * 0.5
+        log_decay = -torch.rand(seq_t, nv, dtype=torch.float32) * 0.15
+        decay_all = torch.exp(log_decay)
+        beta_all = torch.sigmoid(torch.randn(seq_t, nv, dtype=torch.float32))
+
+        # Reference sequential recurrence
+        s_ref = torch.zeros(nv, kd, vd, dtype=torch.float32)
+        o_ref = torch.empty(seq_t, nv, vd, dtype=torch.float32)
+        for t in range(seq_t):
+            s_ref = s_ref * decay_all[t, :, None, None]
+            kv = torch.bmm(k_n[t].unsqueeze(1), s_ref).squeeze(1)
+            delta = (v_a[t] - kv) * beta_all[t, :, None]
+            s_ref = s_ref + torch.bmm(k_n[t].unsqueeze(2), delta.unsqueeze(1))
+            o_ref[t] = torch.bmm(q_n[t].unsqueeze(1), s_ref).squeeze(1)
+
+        o_got, s_got = f3.gdn_prefill_chunkwise_fp32(q_n, k_n, v_a, log_decay, beta_all)
+        assert o_got.shape == o_ref.shape and s_got.shape == s_ref.shape
+        assert (o_got - o_ref).abs().max().item() < 1e-4, f"T={seq_t} o_max={(o_got - o_ref).abs().max().item()}"
+        assert (s_got - s_ref).abs().max().item() < 1e-4, f"T={seq_t} s_max={(s_got - s_ref).abs().max().item()}"
+
+    # 2. Non-interleaved [w_gate | w_up] PUP MLP sharding for 1D-mcast / DRAM-sharded matmul
+    torch.manual_seed(307)
+    d_dim, m_dim, tp = 128, 256, 4
+    wg = torch.randn(m_dim, d_dim, dtype=torch.float64)
+    wu = torch.randn(m_dim, d_dim, dtype=torch.float64)
+    wd = torch.randn(d_dim, m_dim, dtype=torch.float64)
+    sh = f3.shard_pup_mlp_weights(wg, wu, wd, tp=tp, interleaved=False)
+    x = torch.randn(2, d_dim, dtype=torch.float64)
+    ref = (F.silu(x @ wg.T) * (x @ wu.T)) @ wd.T
+    mc = m_dim // tp
+    got = torch.zeros_like(ref)
+    for c in range(tp):
+        gu = x @ sh["w_gu"][c]
+        got = got + (F.silu(gu[:, :mc]) * gu[:, mc:]) @ sh["w_down"][c]
+    assert (ref - got).abs().max().item() < 1e-9
+
+    # 3. Source invariants for Wave 1 PUP decode/prefill push
+    tp4_src = ((Path(__file__).resolve().parent.parent / "tt_minimax_h3") / "h3_flux3_tp4.py").read_text(encoding="utf-8")
+    assert "MatmulMultiCoreReuseMultiCast1DProgramConfig" in tp4_src
+    assert "MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig" in tp4_src
+    assert "emb_table_sh" in tp4_src
+    assert "dec_cos_tbl" in tp4_src and "dec_sin_tbl" in tp4_src
+    assert "plus_one" in tp4_src
+    assert "_pup_local_argmax_tp" in tp4_src
+    assert "gdn_prefill_chunkwise_fp32" in tp4_src
+
+
+def test_floor3_wave2_flux3_halfsplit_rope_sp_ccl_traced_te_and_wpar_vae():
+    """Floor 3 Wave 2 red-first: Half-Split Zero-JRot RoPE exact QK dot-product parity,
+    swept TP=4 matmul blockings, SP dim=2 Ring RS + high_bw_all_gather, traced TE, and w_parallel=4 VAE."""
+    from pathlib import Path
+    import h3_bh_kernels as bhk
+    import h3_flux3_kernels as f3k
+    import h3_flux3_tp4 as f3
+
+    # 1. Exact Half-Split Zero-JRot RoPE mathematical parity: Q_hs @ K_hs.T == Q_adj @ K_adj.T to FP64 precision
+    assert callable(getattr(bhk, "halfsplit_head_perm", None))
+    assert callable(getattr(bhk, "to_halfsplit_rope", None))
+    perm = bhk.halfsplit_head_perm(f3.FLUX3_HEAD_DIM)
+    assert list(perm[:4]) == [0, 2, 4, 6] and list(perm[64:68]) == [1, 3, 5, 7]
+
+    ids = torch.cat([f3.make_img_ids(4, 8), f3.make_txt_ids(16)], dim=0)
+    cos_adj, sin_adj = f3.build_rope_f3(ids)
+    cos_hs, sin_hs = f3.build_rope_f3(ids, half_split=True)
+    cos_hs2, sin_hs2 = bhk.to_halfsplit_rope(cos_adj, sin_adj)
+    assert torch.equal(cos_hs, cos_hs2) and torch.equal(sin_hs, sin_hs2)
+
+    torch.manual_seed(29)
+    seq_n, nh, hd = ids.shape[0], 6, f3.FLUX3_HEAD_DIM
+    q_raw = torch.randn(seq_n, nh, hd, dtype=torch.float64)
+    k_raw = torch.randn(seq_n, nh, hd, dtype=torch.float64)
+
+    def _rot_adj(x, c, s):
+        x_rot = torch.stack((-x[..., 1::2], x[..., 0::2]), dim=-1).reshape_as(x)
+        return x * c[:, None, :] + x_rot * s[:, None, :]
+
+    def _rot_hs(x_hs, c_hs, s_hs):
+        half = x_hs.shape[-1] // 2
+        x_swap = torch.cat((x_hs[..., half:], x_hs[..., :half]), dim=-1)
+        return x_hs * c_hs[:, None, :] + x_swap * s_hs[:, None, :]
+
+    q_adj = _rot_adj(q_raw, cos_adj.double(), sin_adj.double())
+    k_adj = _rot_adj(k_raw, cos_adj.double(), sin_adj.double())
+    q_hs = _rot_hs(q_raw[..., perm], cos_hs.double(), sin_hs.double())
+    k_hs = _rot_hs(k_raw[..., perm], cos_hs.double(), sin_hs.double())
+    assert (q_hs - q_adj[..., perm]).abs().max().item() < 1e-12
+    scores_adj = torch.einsum("shd,thd->hst", q_adj, k_adj)
+    scores_hs = torch.einsum("shd,thd->hst", q_hs, k_hs)
+    assert (scores_hs - scores_adj).abs().max().item() < 1e-11
+
+    # 2. Half-Split weight permutation in shard_flux3_transformer_block preserves Q*K scores & leaves V/out identical
+    d, mlp = 256, 512
+    st = {
+        "b.attn.to_q.weight": torch.randn(d, d, dtype=torch.float32),
+        "b.attn.to_k.weight": torch.randn(d, d, dtype=torch.float32),
+        "b.attn.to_v.weight": torch.randn(d, d, dtype=torch.float32),
+        "b.attn.to_out.0.weight": torch.randn(d, d, dtype=torch.float32),
+        "b.attn.norm_q.weight": torch.randn(f3.FLUX3_HEAD_DIM, dtype=torch.float32),
+        "b.attn.norm_k.weight": torch.randn(f3.FLUX3_HEAD_DIM, dtype=torch.float32),
+        "b.ff.linear_in.weight": torch.randn(2 * mlp, d, dtype=torch.float32),
+        "b.ff.linear_out.weight": torch.randn(d, mlp, dtype=torch.float32),
+    }
+    sh_adj = f3.shard_flux3_transformer_block(st, "b", tp=1, half_split=False)
+    sh_hs = f3.shard_flux3_transformer_block(st, "b", tp=1, half_split=True)
+    assert torch.equal(sh_hs["norm_q"], sh_adj["norm_q"][perm])
+    assert torch.equal(sh_hs["norm_k"], sh_adj["norm_k"][perm])
+    assert torch.equal(sh_hs["to_qkv"][0][:, 2 * d :], sh_adj["to_qkv"][0][:, 2 * d :])
+    assert torch.equal(sh_hs["proj_out"][0], sh_adj["proj_out"][0])
+
+    # 3. Source invariants for Wave 2 FLUX 3 upgrades across kernels & TP4 engine
+    tools_dir = (Path(__file__).resolve().parent.parent / "tt_minimax_h3")
+    bh_src = (tools_dir / "h3_bh_kernels.py").read_text(encoding="utf-8")
+    f3k_src = (tools_dir / "h3_flux3_kernels.py").read_text(encoding="utf-8")
+    tp4_src = (tools_dir / "h3_flux3_tp4.py").read_text(encoding="utf-8")
+    assert "def qkv_nrs_halfsplit_bfp8" in bh_src
+    assert "noc_async_writes_flushed" in f3k_src
+    assert "decode_flux3_vae_wpar" in f3k_src
+    assert callable(getattr(f3k, "decode_flux3_vae_wpar", None))
+    assert "reduce_scatter_minimal_async" in tp4_src
+    assert "high_bw_all_gather" in tp4_src
+    assert "qkv_nrs_halfsplit_bfp8" in tp4_src
+    assert "release_trace" in tp4_src and "self.textenc.release_trace()" in tp4_src
+
+
+def test_floor3_pup_tcap_fits_10ref_maxload():
+    """9B PUP KV cache capacity must fit MAX_REFS=10 max-load I2I inputs (~3,250 tokens) plus PUP_MAX_NEW=1024."""
+    import h3_flux3_tp4 as f3
+
+    max_10ref_prompt_tokens = 3300
+    assert f3.PUP_TCAP_DEFAULT >= max_10ref_prompt_tokens + f3.PUP_MAX_NEW + f3.PUP_TCAP_MARGIN
+    assert f3.PUP_TCAP_DEFAULT % f3.PUP_SDPA_DEC_K_CHUNK == 0
+    assert f3.PUP_TCAP_DEFAULT % f3.TILE_SIZE == 0
+
+
+
+

@@ -1734,7 +1734,7 @@ def test_partial_pin_db_l1_budget_and_kernel_cta_alignment() -> None:
         import h3_bh_kernels as bk  # noqa: E402
         importlib.reload(bk)
 
-        assert bk.FUSED_PIN_DB_TILES == 120
+        assert bk.FUSED_PIN_DB_TILES == 124
         assert bk.FUSED_PIN_MAX_WT == 168
         assert bk.FUSED_PIN_DB_TILES % bk.FUSED_BATCH == 0
         assert bk.V_SPLIT_CHUNK == 8
@@ -1745,7 +1745,7 @@ def test_partial_pin_db_l1_budget_and_kernel_cta_alignment() -> None:
         assert "cb_push_back(cb_b, PIN_T)" in bk._FUSED_ACMRMS_PIN_READER_CPP
         assert "for (uint32_t c = PIN_T; c < W_t; c += BATCH)" in bk._FUSED_ACMRMS_PIN_READER_CPP
 
-        # Exact CB byte footprint at w_t=168 (HID=5376), BFP8 p & out_h, IO=8 double buffering
+        # Exact CB byte footprint at w_t=168 (HID=5376), BFP8 p & out_h, IO=8 double buffering under l1_small_size=16384
         w_t = 168
         pin_t = bk.FUSED_PIN_DB_TILES
         io_p = bk.FUSED_IO_PAGES
@@ -1754,9 +1754,9 @@ def test_partial_pin_db_l1_budget_and_kernel_cta_alignment() -> None:
             + (io_p * 2) * bk.BFP8_TILE_BYTES
             + (5 + 2 * bk.FUSED_BATCH) * bk.FP32_TILE_BYTES
         )
-        # Blackhole runtime+FABRIC_1D+l1_small_size=65536 ceiling leaves ~1,395 KiB usable for CBs (total <= 1,506,816 B)
-        assert cb_bytes == 1_381_376, f"unexpected CB footprint: {cb_bytes}"
-        assert cb_bytes + 112_000 < 1_506_816
+        # Blackhole runtime+FABRIC_1D_RING+l1_small_size=16384+PUP ar_buf_8c ceiling (total <= 1,551,360 B)
+        assert cb_bytes == 1_389_568, f"unexpected CB footprint: {cb_bytes}"
+        assert cb_bytes + 114_688 < 1_551_360
     finally:
         if saved is None:
             sys.modules.pop("ttnn", None)
@@ -1771,7 +1771,7 @@ def test_long_seq_inner_bookend_constants_and_isolation() -> None:
     assert "SPARSE_LONG_SEQ_INNER_MIN_S = 36000" in src
     assert "SPARSE_LONG_SEQ_INNER_K = 64" in src
     assert "is_long_inner_bk = use_long_inner_bk and (i == 1 or i == self.nblocks - 2)" in src
-    assert "and (not is_long_inner_bk)" in src
+    assert "SPARSE_LONG_INNER_ADAPT_MIN_K = 44" in src
 
 
 def test_card2_qwen3vl_vit_host_cache_lru_and_exactness() -> None:
@@ -2157,7 +2157,7 @@ def test_h6_restart_ctx_invalidation_and_server_guard():
     import ast
     from pathlib import Path
 
-    srv_path = Path(ENGINE_DIR) / "h6_server_fast.py" if "ENGINE_DIR" in globals() else Path(ENGINE_DIR) / "h6_server_fast.py"
+    srv_path = Path(ENGINE_DIR) / "h6_server_fast.py" if "ENGINE_DIR" in globals() else Path(TOOLS_DIR) / "h6_server_fast.py"
     nodes_path = Path(TOOLS_DIR) / "h6_nodes.py"
 
     # 1. Server side: eng.set_context(...) must be inside a try/except ValueError handler,
@@ -3734,7 +3734,7 @@ def test_wave2d_revert_oncard_adaln_and_zero_copy_pre_yuv_pipeline():
     assert "adaptive_delta_logit_for_plan" in stack_src
 
     # Host zero-copy THWC view contract (no concurrent YUV thread contention during VAE decode)
-    assert n3.FAST_MP4_THREADS == 8
+    assert n3.FAST_MP4_THREADS == 16
     node = n3.TTMiniMaxH3DecodeAV()
     # Non-contiguous 5D BTHWC tensor (exact shape/stride returned by ComfyUI VAE.decode movedim(1,-1))
     base_bcthw = torch.linspace(0.0, 1.0, 3 * 5 * 16 * 16).reshape(1, 3, 5, 16, 16)
@@ -3877,3 +3877,119 @@ def test_saudit_vae_shm_dtype_allowlist_bounds_and_server_resize_safety():
     assert "S_ISREG" in nodes_src
     assert "S_ISREG" in srv_src
     assert "del out_packed" in srv_src
+
+
+def test_floor3_wave0_l1_small_zero_qwen_fast_paths_and_gqa_rt_st():
+    """Floor 3 Wave 0 red-first: l1_small_size=0, Qwen split-MM HiFi3/HiFi2, folded vit_scale, Q-chunking,
+    no-op interpolate skip, zero-copy hash, BF16 HTTP cond, coarse LM buckets, and runtime St in GQA writer."""
+    import ast
+    from pathlib import Path
+    import h3_bh_kernels as bhk
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+    stack_src = (eng_dir / "h6_stack_fast.py").read_text(encoding="utf-8")
+    vae_src = (eng_dir / "h7_vae_fast.py").read_text(encoding="utf-8")
+    qwen_src = (eng_dir / "h3_qwen3vl_card2.py").read_text(encoding="utf-8")
+
+    # 1. l1_small_size = 16384 across all 3 engines (holds CCL semaphores without L1 fragmentation; +48 KiB L1/core)
+    assert "L1_SMALL_BYTES = 16384" in stack_src
+    assert "L1_SMALL_BYTES = 16384" in vae_src
+    assert "DEFAULT_L1_SMALL_BYTES = 16384" in qwen_src
+
+    # 2. h3_qwen_gqa_writer reads St from common_runtime_args (no per-seq-len JIT recompile!)
+    assert "get_common_arg_val<uint32_t>(3)" in bhk._QWEN_GQA_WRITER_CPP
+    assert 'key = ("qwen_gqa_v2", nh_q, nh_kv, out_bit)' in (eng_dir / "h3_bh_kernels.py").read_text(encoding="utf-8")
+
+    # 3. Qwen3-VL Wave 0 fast-path invariants
+    assert "QWEN_LM_SEQ_BUCKETS = (128, 256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288)" in qwen_src
+    assert "def bucket_lm_seq_len(" in qwen_src
+    assert "kc_vit_split_hi" in qwen_src and "kc_vit_split_lo" in qwen_src
+    assert "VIT_ATTN_Q_CHUNK" in qwen_src
+    assert "memoryview(" in qwen_src
+    assert "h_bar == height and w_bar == width" in qwen_src
+    assert "to(torch.bfloat16).unsqueeze(0)" in qwen_src
+
+    # 4. Pure-Python functional verification of bucket_lm_seq_len
+    tree = ast.parse(qwen_src)
+    ns: dict = {
+        "TILE_SIZE": 32,
+        "QWEN_LM_SEQ_BUCKETS": (128, 256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288),
+        "align_up": lambda n, m=32: ((n + m - 1) // m) * m,
+    }
+    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "bucket_lm_seq_len")
+    exec("from __future__ import annotations\n" + ast.get_source_segment(qwen_src, fn_node), ns)
+    bucket_fn = ns["bucket_lm_seq_len"]
+    assert bucket_fn(1) == 128
+    assert bucket_fn(128) == 128
+    assert bucket_fn(909) == 1024
+    assert bucket_fn(1178) == 1536
+    assert bucket_fn(12288) == 12288
+    assert bucket_fn(12300) == 12320
+
+
+def test_floor3_wave3_h3_dit_vae_audio_and_host_push():
+    """Floor 3 Wave 3 red-first: 100% L1-pinned RM-mod addcmul_rmsnorm v2, L1-acc add_rms,
+    H3 txt_sp device cache + parallel FinalLayer D2H, Video VAE halfsplit QKV + trace hook,
+    VAE encoder parallel D2H, Audio VAE remove_weight_norm, and local NVMe MP4 fast path."""
+    from pathlib import Path
+    import h3_bh_kernels as bhk
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+    bh_src = (eng_dir / "h3_bh_kernels.py").read_text(encoding="utf-8")
+    stack_src = (eng_dir / "h6_stack_fast.py").read_text(encoding="utf-8")
+    vae_src = (eng_dir / "h7_vae_fast.py").read_text(encoding="utf-8")
+    enc_src = (eng_dir / "h7_vae_enc_fast.py").read_text(encoding="utf-8")
+    nodes_src = (Path(TOOLS_DIR) / "h3_3card_nodes.py").read_text(encoding="utf-8")
+
+    # 1. h3_bh_kernels: L1 db pin + single-tile L1-acc variance + noc_async_writes_flushed + parallel RM mod expander
+    assert bhk.FUSED_PIN_DB_TILES >= 124
+    assert "llk_pack_reconfig_l1_acc" in bhk._ADD_RMS_COMPUTE_CPP
+    assert "noc_async_writes_flushed()" in bhk._ADD_RMS_WRITER_CPP
+    assert "noc_async_writes_flushed()" in bhk._FUSED_ACMRMS_WRITER_CPP
+    assert "def expand_mod_rows(" in bh_src
+
+    # 2. h6_stack_fast: RM mod_dev path, 2-slot txt_sp device cache, parallel FinalLayer untilize+D2H
+    assert "_txt_sp_cache" in stack_src
+    assert "expand_mod_rows" in stack_src
+    assert "_d2h_pool" in stack_src
+
+    # 3. h7_vae_fast: TT-Metal Trace + atomic release_traces hook for FLUX 3 co-residency
+    assert "begin_trace_capture" in vae_src
+    assert "def release_traces(" in vae_src
+
+    # 4. h7_vae_enc_fast: parallel multi-card D2H for 9-pic + 3-vid ref2va
+    assert "_d2h_pool" in enc_src
+
+    # 5. h3_3card_nodes: Audio VAE remove_weight_norm + skip /tmp copy on local FS
+    assert "remove_weight_norm" in nodes_src
+    assert "_is_remote_fs" in nodes_src
+
+
+def test_floor3_wave4_qwen3vl_prefix_kv_vit_kernels_and_lm_fast_path():
+    """Floor 3 Wave 4 red-first: 1-slot causal prefix KV+hidden cache, exact FP32 ViT L1 kernels
+    (vit_tanh_gelu_fp32, vit_split_bf16_pair, vit_sum4_bias_res_fp32; vit_exact_ln_fp32 pruned after silicon NaN audit),
+    batched multi-ref ViT, LM 48 BFP8 MLP HiFi2 + small-M config + Ring CCL + fused L3..48 add_rmsnorm."""
+    from pathlib import Path
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+    bh_src = (eng_dir / "h3_bh_kernels.py").read_text(encoding="utf-8")
+    qwen_src = (eng_dir / "h3_qwen3vl_card2.py").read_text(encoding="utf-8")
+
+    # 1. Blackhole C++ exact FP32 ViT L1 kernels + flushed Qwen GQA (no broken vit_exact_ln_fp32 landmine)
+    assert "def vit_exact_ln_fp32(" not in bh_src
+    assert "def vit_tanh_gelu_fp32(" in bh_src
+    assert "def vit_split_bf16_pair(" in bh_src
+    assert "def vit_sum4_bias_res_fp32(" in bh_src
+
+    # 2. Qwen3-VL 1-slot causal prefix KV + hidden cache (Neg LM <= 0.06s!)
+    assert "_prefix_kv_cache" in qwen_src
+    assert "def clear_prefix_kv_cache(" in qwen_src
+    assert "def encode_vision_blocks_batch(" in qwen_src
+
+    # 3. LM 48 BFP8 MLPs HiFi2 (spike layers 6,43 + all-50 BF16 Attn stay HiFi4+fp32_acc) + Ring CCL + small-M
+    assert "kc_mlp_hifi2" in qwen_src
+    assert "mm_cfg_small_m" in qwen_src
+    assert "Topology.Ring" in qwen_src
+
+
+

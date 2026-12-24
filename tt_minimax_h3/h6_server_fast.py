@@ -267,6 +267,7 @@ class PriorityDeviceLock:
         self._seq = 0
         self._waiters: list[tuple[int, int]] = []
         self._on_acquire: dict[int, Any] = {}
+        self._vae_trace_release: Any = None
 
     def set_on_acquire(self, priority: int, callback) -> None:
         with self._cond:
@@ -275,12 +276,16 @@ class PriorityDeviceLock:
             else:
                 self._on_acquire[int(priority)] = callback
 
+    def set_vae_trace_release(self, callback) -> None:
+        with self._cond:
+            self._vae_trace_release = callback
+
     def locked(self) -> bool:
         with self._cond:
             return self._held
 
     @contextlib.contextmanager
-    def acquire(self, priority: int = PRIO_MINIMAX, run_hooks: bool = True):
+    def acquire(self, priority: int = PRIO_MINIMAX, run_hooks: bool = True, keep_vae_trace: bool = False):
         prio_i = int(priority)
         with self._cond:
             self._seq += 1
@@ -292,6 +297,7 @@ class PriorityDeviceLock:
                 heapq.heappop(self._waiters)
                 self._held = True
                 hook = self._on_acquire.get(prio_i) if run_hooks else None
+                vae_rel = None if (keep_vae_trace or not run_hooks) else self._vae_trace_release
             except BaseException:
                 if ticket in self._waiters:
                     self._waiters.remove(ticket)
@@ -299,6 +305,8 @@ class PriorityDeviceLock:
                     self._cond.notify_all()
                 raise
         try:
+            if vae_rel is not None:
+                vae_rel()
             if hook is not None:
                 hook()
             yield
@@ -350,9 +358,12 @@ def main() -> None:
     ap.add_argument("--trace-region-bytes", type=int, default=0)
     ap.add_argument("--cpu-threads", type=int, default=None)
     a = ap.parse_args()
+    vit_dev_hint = (
+        ("card" if a.tp >= TP4_THRESHOLD else "cpu") if a.qwen3vl_vit_device == "auto" else a.qwen3vl_vit_device
+    )
     if a.cpu_threads is not None:
         torch.set_num_threads(max(1, min(a.cpu_threads, os.cpu_count() or 1)))
-    elif a.qwen3vl_ckpt or a.flux3_model_dir:
+    elif a.qwen3vl_ckpt and vit_dev_hint == "cpu":
         torch.set_num_threads(max(1, min(SERVER_QWEN_CPU_THREADS, os.cpu_count() or 1)))
     else:
         torch.set_num_threads(SERVER_TORCH_CPU_THREADS)
@@ -459,6 +470,8 @@ def main() -> None:
             flux3_srv, flux3_th = start_flux3_http_background(
                 flux3, a.flux3_host, flux3_port, dev_lock, prio=PRIO_FLUX3
             )
+        if vae is not None and hasattr(vae, "release_traces"):
+            dev_lock.set_vae_trace_release(vae.release_traces)
         load_s = time.perf_counter() - t0
         with dev_lock.acquire(PRIO_MINIMAX, run_hooks=False):
             dram_free_mib = eng.dram_free_mib()
@@ -776,7 +789,7 @@ def main() -> None:
                         shm_req = bool(h.get("shm"))
                         shm_acq = vae_shm.acquire((n_t, n_p, vae.out_dim)) if shm_req else None
                         t1 = time.perf_counter()
-                        with dev_lock.acquire(PRIO_MINIMAX):
+                        with dev_lock.acquire(PRIO_MINIMAX, keep_vae_trace=True):
                             out_packed = vae.run_batch_z(
                                 z_packed, r_shared, out_packed=shm_acq[1] if shm_acq is not None else None
                             )

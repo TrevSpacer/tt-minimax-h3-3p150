@@ -111,9 +111,31 @@ AUDIO_STD_SCALE = 5.0
 DEFAULT_AUDIO_SAMPLE_RATE = 44100
 FAST_MP4_PRESET = "ultrafast"
 FAST_MP4_CRF = 18
-FAST_MP4_THREADS = 8
+FAST_MP4_THREADS = 16
 FAST_MP4_YUV_WORKERS = 8
 FAST_MP4_TMPFS_DIR = "/tmp"
+REMOTE_FS_TYPES = frozenset({"nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "9p"})
+PROC_MOUNTS_MIN_FIELDS = 3
+
+
+def _is_remote_fs(path: str | os.PathLike) -> bool:
+    """Return True only when `path` resides on a network/remote mount (skip /tmp staging on local NVMe)."""
+    try:
+        real = os.path.realpath(os.fspath(path))
+        best_mp = ""
+        best_fs = ""
+        with open("/proc/mounts", "r", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) < PROC_MOUNTS_MIN_FIELDS:
+                    continue
+                mp = parts[1].replace("\\040", " ")
+                if (real == mp or real.startswith(mp.rstrip("/") + "/")) and len(mp) > len(best_mp):
+                    best_mp = mp
+                    best_fs = parts[2]
+        return best_fs in REMOTE_FS_TYPES
+    except OSError:
+        return True
 
 _MP4_YUV_POOL: ThreadPoolExecutor | None = None
 _MP4_YUV_POOL_LOCK = threading.Lock()
@@ -972,11 +994,39 @@ def _patch_audio_vae_module_classes(mod) -> bool:
         lp_cls.forward = fast_lowpass1d_forward
         patched_any = True
 
+    def _strip_audio_weight_norm(root_mod) -> int:
+        """Fold BigVGAN weight_norm (weight_g/weight_v) into static weight once for faster CPU inference."""
+        if getattr(root_mod, "_h3_wn_stripped", False):
+            return 0
+        removed = 0
+        with torch.inference_mode(False), torch.no_grad():
+            for m in root_mod.modules():
+                if hasattr(m, "weight_g") and hasattr(m, "weight_v"):
+                    try:
+                        # Clone inference tensors into normal tensors first so remove_weight_norm never hits InferenceMode error
+                        if m.weight_g.is_inference() or m.weight_v.is_inference():
+                            m.weight_g = torch.nn.Parameter(m.weight_g.detach().clone(), requires_grad=False)
+                            m.weight_v = torch.nn.Parameter(m.weight_v.detach().clone(), requires_grad=False)
+                        torch.nn.utils.remove_weight_norm(m)
+                        removed += 1
+                    except Exception:
+                        pass
+                elif hasattr(m, "parametrizations") and "weight" in getattr(m, "parametrizations", {}):
+                    try:
+                        torch.nn.utils.parametrize.remove_parametrizations(m, "weight", leave_parametrized=True)
+                        removed += 1
+                    except Exception:
+                        pass
+        root_mod._h3_wn_stripped = True
+        return removed
+
     bv_cls = getattr(mod, "BigVGAN", None)
     if bv_cls is not None and not getattr(bv_cls.forward, "_h3_fast_par3", False):
         orig_bv_fwd = bv_cls.forward
 
         def fast_bigvgan_forward(self, x):
+            if not torch.is_grad_enabled() and not self.training:
+                _strip_audio_weight_norm(self)
             if (
                 torch.is_grad_enabled()
                 or self.training
@@ -2326,7 +2376,7 @@ def _install_fast_video_save() -> bool:
         tmp_stage_path: str | None = None
         mux_target = path
         tmp_dir = os.environ.get("H3_FAST_MP4_TMPFS_DIR", FAST_MP4_TMPFS_DIR).strip()
-        if isinstance(path, (str, os.PathLike)) and tmp_dir and os.path.isdir(tmp_dir):
+        if isinstance(path, (str, os.PathLike)) and tmp_dir and os.path.isdir(tmp_dir) and _is_remote_fs(path):
             fd, tmp_stage_path = tempfile.mkstemp(prefix="h3_mp4_", suffix=".mp4", dir=tmp_dir)
             os.close(fd)
             mux_target = tmp_stage_path

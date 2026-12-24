@@ -560,13 +560,14 @@ def test_stack_loader_same_mode_bfp8_pristine_bf16_autoswitch(monkeypatch, tmp_p
 
 
 def test_reset_sock_pool_uses_real_drop_and_resets_card_sock() -> None:
-    """Red-first gate (P2 #12): _reset_sock_pool must call _H6_SOCK_POOL.drop(sock) and close _Card.sock."""
+    """Red-first gate (P2 #12 + Wave 3): _reset_sock_pool must call _H6SockPool.drop(sock) and close _Card.sock."""
     nodes_src = (TOOLS_DIR / "tt_minimax_h3" / "nodes.py").read_text(encoding="utf-8")
     start = nodes_src.index("def _reset_sock_pool(")
     end = nodes_src.index("return _StackHooks(", start)
     body = nodes_src[start:end]
     assert ".close_all()" not in body, "_H6SockPool has .drop(sock), not .close_all()"
-    assert ".drop(sock)" in body, "_reset_sock_pool must call _H6_SOCK_POOL.drop(sock)"
+    assert "_H6SockPool" in body and "_H6_SOCK_POOL" not in body, "_reset_sock_pool must reference _H6SockPool, not _H6_SOCK_POOL"
+    assert ".drop(sock)" in body, "_reset_sock_pool must call _H6SockPool.drop(sock)"
     assert "_Card.close()" not in body, "_Card has no .close() method; must close _Card.sock and clear ident/ctx_lru"
 
 

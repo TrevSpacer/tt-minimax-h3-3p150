@@ -8,8 +8,8 @@ authors:
 repository-code: "https://github.com/TrevSpacer/tt-minimax-h3-3p150"
 url: "https://github.com/TrevSpacer/tt-minimax-h3-3p150"
 license-url: "https://github.com/TrevSpacer/tt-minimax-h3-3p150/blob/main/LICENSE"
-version: "3.2.0"
-date-released: "2026-12-23"
+version: "3.3.0"
+date-released: "2026-12-24"
 keywords:
   - tenstorrent
   - blackhole

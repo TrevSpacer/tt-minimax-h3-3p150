@@ -50,7 +50,7 @@ VAE_EPS = 1e-5
 TILE = 32
 QKV_CHUNKS = 3
 ST_HDR_BYTES = 8
-L1_SMALL_BYTES = 65536
+L1_SMALL_BYTES = 16384
 PROGRESS_LOG_STEP = 12
 VAE_LOFI_BLK_START = 1
 VAE_LOFI_BLK_END = 34
@@ -88,6 +88,8 @@ VAE_MM_SB_H = 2
 VAE_MM_SB_W = 4
 VAE_MM_M_BLK_LARGE = 8
 VAE_MM_M_BLK_QKV_LARGE = 16
+VAE_MM_M_BLK_FF1_LARGE = 12
+VAE_MM_N_BLK_FF1_LARGE = 16
 VAE_LARGE_S_THRESH = 4096
 VAE_SDPA_CHUNK_SMALL = 192
 VAE_SDPA_Q_TILE_MULT = 160
@@ -193,6 +195,14 @@ class H3FastVAEDecoder:
             subblock_w=VAE_MM_SB_W,
             compute_with_storage_grid_size=self.grid,
         )
+        self.mm_cfg_ff1_large = ttnn.MinimalMatmulConfig(
+            M_block_size=VAE_MM_M_BLK_FF1_LARGE,
+            K_block_size=VAE_MM_K_BLK,
+            N_block_size=VAE_MM_N_BLK_FF1_LARGE,
+            subblock_h=VAE_MM_SB_H,
+            subblock_w=VAE_MM_SB_W,
+            compute_with_storage_grid_size=self.grid,
+        )
         self.bh_kernels = H3BlackholeKernels(self.mesh, dim=VAE_DIM, eps=VAE_EPS)
         self.tmat_tt = self._rep(get_rot_transformation_mat())
         self.ones_gate = self._rep(torch.ones(1, 1, 1, VAE_DIM))
@@ -217,6 +227,9 @@ class H3FastVAEDecoder:
         )
         self._batch_ctx: dict[tuple, tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]] = {}
         self._z_tmpl_cache: dict[tuple[int, int, int], torch.Tensor] = {}
+        self.use_trace = os.environ.get("H7_VAE_TRACE", "1").strip() != "0"
+        self._traces: dict[tuple, tuple[int, ttnn.Tensor, ttnn.Tensor]] = {}
+        self._warmed_trace_keys: set[tuple] = set()
         self._d2h_pool: concurrent.futures.ThreadPoolExecutor | None = (
             concurrent.futures.ThreadPoolExecutor(max_workers=self.tp) if self.tp >= 2 else None
         )
@@ -317,6 +330,24 @@ class H3FastVAEDecoder:
                     flush=True,
                 )
 
+    def release_traces(self) -> None:
+        """Atomically release captured TT-Metal VAE traces + persistent IO buffers before FLUX 3 runs."""
+        traces = getattr(self, "_traces", None)
+        if not traces:
+            return
+        ttnn.synchronize_device(self.mesh)
+        for tid, in_x, out_rm in list(traces.values()):
+            try:
+                ttnn.release_trace(self.mesh, tid)
+            except Exception:
+                pass
+            for t in (in_x, out_rm):
+                try:
+                    ttnn.deallocate(t)
+                except Exception:
+                    pass
+        traces.clear()
+
     def _set_context(self, rope_table: torch.Tensor, S: int) -> None:
         # Hash full RoPE bytes so transposed non-square/portrait tiles with (0,0,0) endpoints never collide.
         r = rope_table.float()
@@ -325,6 +356,7 @@ class H3FastVAEDecoder:
         sig = _vae_rope_sig(r, S)
         if sig == self._ctx_sig:
             return
+        self.release_traces()
         for attr in ("cos_tt", "sin_tt"):
             t = getattr(self, attr, None)
             if t is not None:
@@ -386,12 +418,20 @@ class H3FastVAEDecoder:
         self._batch_ctx[key] = (cos_b, sin_b, cu)
         return cos_b, sin_b, cu
 
-    def _run_mesh_tensor(self, x: ttnn.Tensor, b_card: int = 1) -> ttnn.Tensor:
+    def _run_mesh_tensor(
+        self,
+        x: ttnn.Tensor,
+        b_card: int = 1,
+        *,
+        own_x: bool = True,
+        untilize_out: bool = False,
+    ) -> ttnn.Tensor:
         S, S_pad = self.S, self.S_pad
         eff_s = b_card * S_pad
         is_large = eff_s >= VAE_LARGE_S_THRESH
         mm_cfg = self.mm_cfg_large if is_large else self.mm_cfg_small
         mm_qkv = self.mm_cfg_qkv_large if is_large else self.mm_cfg_small
+        mm_ff1 = getattr(self, "mm_cfg_ff1_large", mm_cfg) if is_large else self.mm_cfg_small
         if is_large:
             if (S_pad % VAE_SDPA_Q_TILE_MULT == 0) and getattr(self, "pc_sdpa_q160", None) is not None:
                 pc_sdpa = self.pc_sdpa_q160
@@ -477,11 +517,12 @@ class H3FastVAEDecoder:
                 # L1-resident fused add + RMSNorm -> BFP8 (zero DRAM bounce of y!)
                 y, h2 = self.bh_kernels.add_rmsnorm_bfp8(x, o_p, b["n2"])
                 ttnn.deallocate(o_p)
-                ttnn.deallocate(x)
+                if own_x or idx > 0:
+                    ttnn.deallocate(x)
                 x = y
 
                 f1 = ttnn.experimental.minimal_matmul(
-                    h2, b["ff1_w"], bias_tensor=b["ff1_b"], config=mm_cfg,
+                    h2, b["ff1_w"], bias_tensor=b["ff1_b"], config=mm_ff1,
                     dtype=ttnn.bfloat8_b, compute_kernel_config=ck_mm, fuse_swiglu=True,
                 )
                 ttnn.deallocate(h2)
@@ -507,7 +548,85 @@ class H3FastVAEDecoder:
             ln, self.po_w, bias_tensor=self.po_b, config=mm_cfg, compute_kernel_config=self.ck_hifi2,
         )
         ttnn.deallocate(ln)
+        if untilize_out and hasattr(ttnn, "untilize"):
+            out_rm = ttnn.untilize(out, use_multicore=True)
+            ttnn.deallocate(out)
+            return out_rm
         return out
+
+    def _embed_z_from_dev(self, z_tt: ttnn.Tensor, *, dealloc_z: bool = True) -> ttnn.Tensor:
+        xf = ttnn.linear(z_tt, self.z_ext_w_f32, compute_kernel_config=self.ck_hifi4)
+        if dealloc_z:
+            ttnn.deallocate(z_tt)
+        xb = ttnn.typecast(xf, ttnn.bfloat16)
+        ttnn.deallocate(xf)
+        return xb
+
+    def _run_z_wave_traced(
+        self, z_slice: torch.Tensor, b_card: int, n_patch: int, n_active: int
+    ) -> tuple[ttnn.Tensor, bool, bool]:
+        """Zero-allocation hot path: copy_host_to_device_tensor -> traced (z_embed + 36 blocks + untilize)."""
+        tmpl = self._get_z_tmpl(b_card, n_patch)
+        if n_active == self.tp:
+            tmpl[:, :, :n_patch, :VAE_Z_CHANNELS] = z_slice.view(self.tp, b_card, n_patch, VAE_Z_CHANNELS).float()
+        else:
+            tmpl = tmpl.clone()
+            tmpl[n_active:] = 0.0
+            for c in range(n_active):
+                tmpl[c, :, :n_patch, :VAE_Z_CHANNELS] = z_slice[c * b_card : (c + 1) * b_card].float()
+        z_4d = tmpl.reshape(self.tp, 1, b_card * self.S_pad, VAE_Z_EMBED_K)
+        can_trace = (
+            getattr(self, "use_trace", False)
+            and hasattr(ttnn, "begin_trace_capture")
+            and hasattr(ttnn, "untilize")
+            and hasattr(ttnn, "copy_host_to_device_tensor")
+        )
+        if not can_trace:
+            x_tt = self._dev_embed_z(z_slice, b_card, n_patch, n_active)
+            return self._run_mesh_tensor(x_tt, b_card=b_card), True, False
+        tkey = (self._ctx_sig, b_card, n_patch)
+        rec = self._traces.get(tkey)
+        if rec is None:
+            if tkey not in self._warmed_trace_keys:
+                z_tt = ttnn.from_torch(
+                    z_4d,
+                    dtype=ttnn.float32,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.mesh,
+                    mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+                )
+                x_tt = self._embed_z_from_dev(z_tt, dealloc_z=True)
+                out_warm = self._run_mesh_tensor(x_tt, b_card=b_card, own_x=True, untilize_out=True)
+                ttnn.synchronize_device(self.mesh)
+                self._warmed_trace_keys.add(tkey)
+                return out_warm, True, True
+            if self._traces:
+                self.release_traces()
+            in_z = ttnn.from_torch(
+                z_4d,
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh,
+                mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+            )
+            ttnn.synchronize_device(self.mesh)
+            tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+            x_tr = self._embed_z_from_dev(in_z, dealloc_z=False)
+            out_rm = self._run_mesh_tensor(x_tr, b_card=b_card, own_x=True, untilize_out=True)
+            ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
+            self._traces[tkey] = (tid, in_z, out_rm)
+            ttnn.execute_trace(self.mesh, tid, cq_id=0, blocking=False)
+            return out_rm, False, True
+        tid, in_z, out_rm = rec
+        z_host = ttnn.from_torch(
+            z_4d,
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+        )
+        ttnn.copy_host_to_device_tensor(z_host, in_z)
+        ttnn.execute_trace(self.mesh, tid, cq_id=0, blocking=False)
+        return out_rm, False, True
 
     def run(self, x_embedded: torch.Tensor, rope_table: torch.Tensor) -> torch.Tensor:
         """Drop-in single-tile decode compatible with h7_vae.H3VAEDecoder.run."""
@@ -660,12 +779,18 @@ class H3FastVAEDecoder:
         n_patch: int,
         out_packed: torch.Tensor | None = None,
         pos: int = 0,
+        *,
+        already_rm: bool = False,
+        own_out: bool = True,
     ) -> list[torch.Tensor] | None:
         """On-device multicore untilize (~0.5ms) + parallel multi-card PCIe D2H directly into out_packed."""
         src_tt = out_tt
-        if hasattr(ttnn, "untilize"):
+        dealloc_src = own_out
+        if (not already_rm) and hasattr(ttnn, "untilize"):
             src_tt = ttnn.untilize(out_tt, use_multicore=True)
-            ttnn.deallocate(out_tt)
+            if own_out:
+                ttnn.deallocate(out_tt)
+            dealloc_src = True
         try:
             devs = ttnn.get_device_tensors(src_tt)[:n_active]
 
@@ -688,7 +813,8 @@ class H3FastVAEDecoder:
                 res = [_fetch(items[0])]
             return None if out_packed is not None else res
         finally:
-            ttnn.deallocate(src_tt)
+            if dealloc_src:
+                ttnn.deallocate(src_tt)
 
     def run_batch_z(
         self,
@@ -717,7 +843,9 @@ class H3FastVAEDecoder:
             rem_waves = (n_tiles - pos) // self.tp
             b_card = min(VAE_MAX_BATCH_PER_CARD, rem_waves) if can_multi else 1
             if use_dev_emb:
-                x_tt = self._dev_embed_z(z_packed[pos : pos + self.tp * b_card], b_card, n_patch, self.tp)
+                out_tt, own_out, already_rm = self._run_z_wave_traced(
+                    z_packed[pos : pos + self.tp * b_card], b_card, n_patch, self.tp
+                )
             else:
                 x_all = torch.zeros(self.tp, b_card, self.S_pad, VAE_DIM, dtype=torch.bfloat16)
                 for c in range(self.tp):
@@ -730,14 +858,17 @@ class H3FastVAEDecoder:
                     device=self.mesh,
                     mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
                 )
-            out_tt = self._run_mesh_tensor(x_tt, b_card=b_card)
-            self._read_mesh_shards(out_tt, self.tp, b_card, n_patch, out_packed=out_packed, pos=pos)
+                out_tt, own_out, already_rm = self._run_mesh_tensor(x_tt, b_card=b_card), True, False
+            self._read_mesh_shards(
+                out_tt, self.tp, b_card, n_patch, out_packed=out_packed, pos=pos,
+                already_rm=already_rm, own_out=own_out,
+            )
             pos += self.tp * b_card
 
         rem = n_tiles - pos
         if rem > 1 and self.tp >= 2:
             if use_dev_emb:
-                x_tt = self._dev_embed_z(z_packed[pos : pos + rem], 1, n_patch, rem)
+                out_tt, own_out, already_rm = self._run_z_wave_traced(z_packed[pos : pos + rem], 1, n_patch, rem)
             else:
                 x_tail = torch.zeros(self.tp, 1, self.S_pad, VAE_DIM, dtype=torch.bfloat16)
                 for c in range(rem):
@@ -750,8 +881,11 @@ class H3FastVAEDecoder:
                     device=self.mesh,
                     mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
                 )
-            out_tt = self._run_mesh_tensor(x_tt, b_card=1)
-            self._read_mesh_shards(out_tt, rem, 1, n_patch, out_packed=out_packed, pos=pos)
+                out_tt, own_out, already_rm = self._run_mesh_tensor(x_tt, b_card=1), True, False
+            self._read_mesh_shards(
+                out_tt, rem, 1, n_patch, out_packed=out_packed, pos=pos,
+                already_rm=already_rm, own_out=own_out,
+            )
         elif rem == 1:
             if use_dev_emb:
                 z1 = torch.zeros(1, 1, self.S_pad, VAE_Z_EMBED_K, dtype=torch.float32)
@@ -774,6 +908,7 @@ class H3FastVAEDecoder:
         return out_packed
 
     def close(self) -> None:
+        self.release_traces()
         for cos_b, sin_b, cu in self._batch_ctx.values():
             ttnn.deallocate(cos_b)
             ttnn.deallocate(sin_b)

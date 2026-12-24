@@ -86,6 +86,11 @@ VAE_ENC_FRAMES = (1, 17)
 BONG_ITER_STEPS = 100
 BONG_COEFF_EPS = 1e-12
 AUDIO_VAE_CPU_THREADS = 8
+HTTP_CONFLICT_STATUS = 409
+PIXEL_U8_SCALE = 255.0
+PIXEL_U8_ROUNDTRIP_EPS = 1e-4
+CARD2_VIT_KEY_CACHE_MAX = 256
+CARD2_MEDIA_HASH_BYTES = 16
 AUDIO_VAE_RESBLOCK_OMP_THREADS = 4
 AUDIO_VAE_CONCURRENT_OMP_THREADS = 4
 AUDIO_VAE_RESBLOCK_WORKERS = 3
@@ -479,6 +484,7 @@ _REF_IMG_LATENT_CACHE = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
 _REF_VID_LATENT_CACHE = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
 _REF_AUD_LATENT_CACHE = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
 _CARD2_COND_CACHE = _BoundedLRU(COND_CACHE_MAX_ITEMS)
+_CARD2_SERVER_MEDIA_KEYS = _BoundedLRU(CARD2_VIT_KEY_CACHE_MAX)
 _VAE_TILE_ENC_CACHE = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
 _CONCURRENT_AV_STATE = threading.local()
 
@@ -489,7 +495,58 @@ def clear_ref_conditioning_caches() -> None:
     _REF_VID_LATENT_CACHE.clear()
     _REF_AUD_LATENT_CACHE.clear()
     _CARD2_COND_CACHE.clear()
+    _CARD2_SERVER_MEDIA_KEYS.clear()
     _VAE_TILE_ENC_CACHE.clear()
+
+
+def _pack_media_for_http(t: torch.Tensor) -> tuple[torch.Tensor, bytes]:
+    """Quantize [0,1] 8-bit images losslessly to uint8 (4x smaller HTTP) and return (wire_tensor, blake2b_key)."""
+    tc = t.detach().cpu().contiguous()
+    wire = tc
+    if tc.dtype == torch.float32 and tc.numel() > 0:
+        u8 = (tc * PIXEL_U8_SCALE).round().clamp(0.0, PIXEL_U8_SCALE).to(torch.uint8)
+        if float((u8.to(torch.float32) / PIXEL_U8_SCALE - tc).abs().max().item()) < PIXEL_U8_ROUNDTRIP_EPS:
+            wire = u8
+    h = hashlib.blake2b(digest_size=CARD2_MEDIA_HASH_BYTES)
+    h.update(str((tuple(wire.shape), str(wire.dtype))).encode("ascii"))
+    h.update(memoryview(wire.view(torch.uint8).numpy()))
+    return wire, h.digest()
+
+
+def _build_card2_wire_payload(url: str, tokens: dict, *, allow_key_only: bool) -> tuple[dict, list[bytes]]:
+    """Build compact HTTP /encode payload: 2 KiB cache-key refs on server hit, else lossless uint8."""
+    sent_keys: list[bytes] = []
+    imgs_in = tokens.get("images")
+    refs_in = tokens.get("ref_items")
+    imgs_out = None
+    refs_out = None
+    if imgs_in:
+        imgs_out = []
+        for im in imgs_in:
+            if torch.is_tensor(im):
+                wire, mkey = _pack_media_for_http(im)
+                sent_keys.append(mkey)
+                if allow_key_only and _CARD2_SERVER_MEDIA_KEYS.get((url, mkey)) is not None:
+                    imgs_out.append({"media_key": mkey})
+                else:
+                    imgs_out.append({"data": wire, "media_key": mkey})
+            else:
+                imgs_out.append(im)
+    if refs_in:
+        refs_out = []
+        for item in refs_in:
+            data = item.get("data")
+            if torch.is_tensor(data) and item.get("type") in ("image", "video"):
+                wire, mkey = _pack_media_for_http(data)
+                sent_keys.append(mkey)
+                new_item = {k: v for k, v in item.items() if k != "data"}
+                new_item["media_key"] = mkey
+                if not (allow_key_only and _CARD2_SERVER_MEDIA_KEYS.get((url, mkey)) is not None):
+                    new_item["data"] = wire
+                refs_out.append(new_item)
+            else:
+                refs_out.append(item)
+    return {"prompt": str(tokens.get("prompt", "")), "images": imgs_out, "ref_items": refs_out}, sent_keys
 
 
 def _card2_tokens_cache_key(url: str, tokens: dict) -> tuple:
@@ -537,27 +594,39 @@ class _TTCard2CLIP:
                 flush=True,
             )
         else:
-            buf = io.BytesIO()
-            torch.save(tokens, buf)
-            body = buf.getvalue()
-            req = urllib.request.Request(
-                f"{self.url}/encode",
-                data=body,
-                headers={"Content-Type": "application/octet-stream"},
-                method="POST",
-            )
             t0 = time.perf_counter()
-            try:
-                with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                    raw = resp.read()
-            except urllib.error.HTTPError as exc:
-                detail = exc.read().decode("utf-8", errors="replace")
-                raise RuntimeError(f"Card 2 Qwen3-VL HTTP {exc.code} from {self.url}/encode: {detail}") from exc
-            except urllib.error.URLError as exc:
-                raise RuntimeError(
-                    f"Cannot reach Card 2 Qwen3-VL daemon at {self.url}/encode ({exc.reason}). "
-                    f"Start h3_qwen3vl_card2.py --serve-http on card 2."
-                ) from exc
+            raw = None
+            body = b""
+            sent_keys: list[bytes] = []
+            for allow_key_only in (True, False):
+                wire_payload, sent_keys = _build_card2_wire_payload(self.url, tokens, allow_key_only=allow_key_only)
+                buf = io.BytesIO()
+                torch.save(wire_payload, buf)
+                body = buf.getvalue()
+                req = urllib.request.Request(
+                    f"{self.url}/encode",
+                    data=body,
+                    headers={"Content-Type": "application/octet-stream"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                        raw = resp.read()
+                    break
+                except urllib.error.HTTPError as exc:
+                    detail = exc.read().decode("utf-8", errors="replace")
+                    if allow_key_only and exc.code == HTTP_CONFLICT_STATUS:
+                        for mk in sent_keys:
+                            _CARD2_SERVER_MEDIA_KEYS.put((self.url, mk), None)
+                        continue
+                    raise RuntimeError(f"Card 2 Qwen3-VL HTTP {exc.code} from {self.url}/encode: {detail}") from exc
+                except urllib.error.URLError as exc:
+                    raise RuntimeError(
+                        f"Cannot reach Card 2 Qwen3-VL daemon at {self.url}/encode ({exc.reason}). "
+                        f"Start h3_qwen3vl_card2.py --serve-http on card 2."
+                    ) from exc
+            for mk in sent_keys:
+                _CARD2_SERVER_MEDIA_KEYS.put((self.url, mk), True)
             res = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=False)
             cond = res["cond"].to(torch.float32).contiguous()
             tags = res["minimax_token_tags"].to(torch.int64).contiguous()
@@ -1032,7 +1101,6 @@ def _patch_audio_vae_module_classes(mod) -> bool:
                 or self.training
                 or x.device.type != "cpu"
                 or self.num_kernels <= 1
-                or getattr(_CONCURRENT_AV_STATE, "active", False)
                 or os.environ.get("H3_AUDIO_PAR_RESBLOCKS", "1").strip() == "0"
             ):
                 return orig_bv_fwd(self, x)
@@ -1858,9 +1926,19 @@ def _call_vae_encode_chunks(sock_path: str, tiles: list[torch.Tensor], max_batch
     t0 = time.perf_counter()
     for pos in range(0, len(tiles), max_batch_tiles):
         chunk = tiles[pos : pos + max_batch_tiles]
-        raw_enc = {f"t{i}": t for i, t in enumerate(chunk)}
+        same_shape = all(t.shape == chunk[0].shape and t.dtype == chunk[0].dtype for t in chunk)
+        if same_shape:
+            raw_enc = {"t_packed": torch.cat(chunk, dim=0).contiguous()}
+        else:
+            raw_enc = {f"t{i}": t for i, t in enumerate(chunk)}
         _, resp = _call_h6_raw(sock_path, "vae_encode_batch", raw_enc, extra_hdr={"n": len(chunk)})
-        moms = [resp[f"m{i}"] for i in range(len(chunk))] if "m0" in resp else resp["moments"]
+        if "m_packed" in resp:
+            mp = resp["m_packed"]
+            moms = [mp[i : i + 1] for i in range(len(chunk))]
+        elif "m0" in resp:
+            moms = [resp[f"m{i}"] for i in range(len(chunk))]
+        else:
+            moms = resp["moments"]
         out.extend(moms)
     dt = time.perf_counter() - t0
     print(

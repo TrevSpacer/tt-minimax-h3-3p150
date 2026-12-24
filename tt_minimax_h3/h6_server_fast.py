@@ -56,7 +56,7 @@ DEFAULT_QWEN3VL_TOKENIZER_DIR = os.environ.get("H3_QWEN_TOKENIZER_DIR", "models/
 DEFAULT_FLUX3_HOST = "0.0.0.0"
 DEFAULT_FLUX3_PORT = 8199
 DEFAULT_FLUX3_TRACE_BYTES = 140_000_000
-FLUX3_PUP_BFP4_MID_RANGE = (4, 28)
+FLUX3_PUP_BFP4_MID_RANGE = (1, 32)
 TP4_THRESHOLD = 4
 HTTP_JOIN_TIMEOUT_S = 5.0
 FRAME_READ_TIMEOUT_S = 60.0
@@ -268,6 +268,7 @@ class PriorityDeviceLock:
         self._waiters: list[tuple[int, int]] = []
         self._on_acquire: dict[int, Any] = {}
         self._vae_trace_release: Any = None
+        self._qwen_trace_release: Any = None
 
     def set_on_acquire(self, priority: int, callback) -> None:
         with self._cond:
@@ -280,12 +281,22 @@ class PriorityDeviceLock:
         with self._cond:
             self._vae_trace_release = callback
 
+    def set_qwen_trace_release(self, callback) -> None:
+        with self._cond:
+            self._qwen_trace_release = callback
+
     def locked(self) -> bool:
         with self._cond:
             return self._held
 
     @contextlib.contextmanager
-    def acquire(self, priority: int = PRIO_MINIMAX, run_hooks: bool = True, keep_vae_trace: bool = False):
+    def acquire(
+        self,
+        priority: int = PRIO_MINIMAX,
+        run_hooks: bool = True,
+        keep_vae_trace: bool = False,
+        keep_qwen_trace: bool = False,
+    ):
         prio_i = int(priority)
         with self._cond:
             self._seq += 1
@@ -298,6 +309,7 @@ class PriorityDeviceLock:
                 self._held = True
                 hook = self._on_acquire.get(prio_i) if run_hooks else None
                 vae_rel = None if (keep_vae_trace or not run_hooks) else self._vae_trace_release
+                qwen_rel = None if (keep_qwen_trace or not run_hooks) else self._qwen_trace_release
             except BaseException:
                 if ticket in self._waiters:
                     self._waiters.remove(ticket)
@@ -307,6 +319,8 @@ class PriorityDeviceLock:
         try:
             if vae_rel is not None:
                 vae_rel()
+            if qwen_rel is not None:
+                qwen_rel()
             if hook is not None:
                 hook()
             yield
@@ -472,6 +486,8 @@ def main() -> None:
             )
         if vae is not None and hasattr(vae, "release_traces"):
             dev_lock.set_vae_trace_release(vae.release_traces)
+        if qwen is not None and hasattr(qwen, "release_traces"):
+            dev_lock.set_qwen_trace_release(qwen.release_traces)
         load_s = time.perf_counter() - t0
         with dev_lock.acquire(PRIO_MINIMAX, run_hooks=False):
             dram_free_mib = eng.dram_free_mib()

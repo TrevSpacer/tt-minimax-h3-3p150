@@ -20,13 +20,13 @@ base_model:
 
 # TrevSpacer/minimax-h3_p150x3
 
-**Author:** [TrevSpacer](https://github.com/TrevSpacer) · **Source Repo:** [TrevSpacer/tt-minimax-h3-3p150](https://github.com/TrevSpacer/tt-minimax-h3-3p150) · **Release:** [`v3.3.0`](https://github.com/TrevSpacer/tt-minimax-h3-3p150/releases/tag/v3.3.0)
+**Author:** [TrevSpacer](https://github.com/TrevSpacer) · **Source Repo:** [TrevSpacer/tt-minimax-h3-3p150](https://github.com/TrevSpacer/tt-minimax-h3-3p150) · **Release:** [`v3.4.0`](https://github.com/TrevSpacer/tt-minimax-h3-3p150/releases/tag/v3.4.0)
 
 Multi-card **Tenstorrent Blackhole P150** runtime bundle for **MiniMax H3 20.11B Audio-Video Diffusion** (`fl2va`, `t2va`, and full multi-reference `ref2va` + 3D Blender playblasts) supporting **4× Blackhole P150 K4 Ring (`MeshShape(1, 4)`, `TP=4` Unified 11-Model Engine)** and **2×–3× Blackhole P150 (`MeshShape(1, 2)`, `TP=2`)** — built on stock `ttnn==0.81.1` + unmodified `tt-metal v0.81.1` with zero wheel rebuilds.
 
-- **4× Blackhole P150 K4 Unified Engine (`v3.3.0` Floor 3):**
-  - **`47.34–48.93 s` E2E** for `1280×704 × 141f` (`9.31×` vs `440.9 s` BF16 gold), traced `DP=4` VAE (`0.52–0.58 s/wave`), `L1_SMALL_BYTES=16384`, and 0-based ComfyUI Autogrow fix unlocking full **9-pic + 3-vid + 3-aud `ref2va` max-load** (`0%` clay bleed)
-  - **11 Co-Resident Models on ONE `MeshDevice(1, 4)` (`10,497 MiB/card` FREE DRAM):** Optional co-resident `TP=4` **FLUX 3 2K `ultra` `2.50–2.55 s` hot** (`0.20–0.22 s` `w_parallel=4` RM VAE, **`9.50 s` 10-ref MAX-LOAD 2K I2I**), **`TP=4` 9B Qwen3.5 `PUP` `90–92 tok/s` (`10.88 ms/tok`, `1.77 s` prefill, 10-ref max-load `tcap=4608`)**, and **100% on-card `TP=4` Qwen3-VL-32B** (`0.562 s` ViT, **`0.072 s` Neg LM**, **`0.148 s` 9-img Neg**, `float64 PCC=0.999973`)
+- **4× Blackhole P150 K4 Unified Engine (`v3.4.0` Floor 4):**
+  - **`47.12 s` `bible` / `49.59 s` `anime` (`0` spikes)** for `1280×704 × 141f` (`9.36×` vs `440.9 s` BF16 gold), target-video-gated `should_use_dense_early` (**`ref2va` B2 `9p+3v+3a` `120.33 s` hot [`2.27×` vs `273.68 s`]**, `ewarp=0.00905`, `0%` clay bleed), Audio BigVGAN `PAR-3RES` concurrent fix, overlapped Blocks `1..49` FP32 AdaLN
+  - **11 Co-Resident Models on ONE `MeshDevice(1, 4)` (`10,854.4 MiB/card` FREE DRAM):** Optional co-resident `TP=4` **FLUX 3 2K `ultra` `2.15–2.20 s` hot** (`0.198–0.207 s` `w_parallel=4` VAE, **`2.50 s` 1-ref I2I [`1.70×`]**, **`5.65 s` 10-ref MAX-LOAD 2K I2I [`1.68×`]**), **`TP=4` 9B Qwen3.5 `PUP` `128–130 tok/s` (`7.68 ms/tok`, 100% on-card FP32/HiFi4 GDN prefill `0.093 s` T2I / `0.193 s` 10-ref [`108×`!])**, and **100% on-card `TP=4` Qwen3-VL-32B** (`0.214–0.242 s` ViT, **`37.5–40.8 ms` traced Neg LM**, **`74–85 ms` 9-img Neg**, **`102.9 ms` LM / `0.194 s` total `9p+3v` Neg [`12.8×`]**)
 - **2× / 3× Blackhole P150 Mode (`MeshShape(1, 2)`):**
   - **Sub-90s `1280×704 × 141f`:** **`89.0–91.7 s`** (**`4.95×`** faster than `440.9 s` BF16 gold; `~63 s` unguided daily tier)
   - **Long `1280×704 × 243f`:** **`166.1 s`** (`2.77 min`) pure-sparse, or **`340.1 s`** (`1.51×` vs `515 s` BF16 gold) in default **Hybrid Dense-Early (`σ ≥ 0.80`) → Sparse-Late** cinema mode

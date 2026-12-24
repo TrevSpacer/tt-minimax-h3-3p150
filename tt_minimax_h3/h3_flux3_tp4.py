@@ -86,12 +86,22 @@ BH_SEG_MIN_SEQ = 1024
 QKV_CHUNKS = 3
 MM_BLOCK_LARGE = 8
 MM_BLOCK_M_LARGE = 16
-MM_BLOCK_M_OUT = 12
+MM_BLOCK_M_QKV_BF16 = 12
+MM_BLOCK_M_OUT = 16
+MM_BLOCK_M_OUT_BF16 = 12
+MM_BLOCK_K_MLP = 16
+MM_BLOCK_K_OUT = 12
+MM_BLOCK_K_QKV = 12
+MM_BLOCK_N_QKV_10REF = 12
 MM_BLOCK_N_MLP = 12
 MM_BLOCK_SMALL = 4
 MM_SUBBLOCK_FP32 = (2, 2)
 MM_SUBBLOCK_BF16 = (2, 4)
-FLUX3_QKV_HGRP = 3
+FLUX3_QKV_HGRP = 6
+FLUX3_I2I_PAD_MULT = 256
+FLUX3_1REF_SEQ_10K = 10240
+FLUX3_10REF_SEQ_THRESH = 16384
+FLUX3_SP_SLICE_LAST_MIN_EXTRA = 512
 SP_SHARD_DIM_4D = 2
 RS_CONTIG_NUM_WORKERS = 8
 RS_CONTIG_CHUNKS_PER_SYNC = 160
@@ -102,9 +112,14 @@ TE_TRACE_SEQ_LEN = 256
 VAE_D2H_POOL_WORKERS = 4
 SDPA_TXT_Q_CHUNK = 64
 SDPA_TXT_K_CHUNK = 128
-SDPA_K_CHUNKS_BFP8 = (1024, 768, 512, 256)
-SDPA_K_CHUNK_BF16_HI = 512
+SDPA_K_CHUNKS_BFP8 = (1024, 896, 768, 640, 512, 256)
+SDPA_K_CHUNK_BF16_HI = 768
+SDPA_K_CHUNK_BF16_MID = 512
 SDPA_K_CHUNK_BF16_LO = 256
+SDPA_Q_CHUNK_1REF = 320
+SDPA_K_CHUNK_1REF = 640
+SDPA_Q_CHUNK_10REF = 384
+SDPA_K_CHUNK_10REF = 640
 INIT_TFED_VAL = 1000.0
 INIT_TGT_VAL = 900.0
 INIT_DT_VAL = -0.1
@@ -167,14 +182,32 @@ PUP_SDPA_DEC_Q_CHUNK = 32
 PUP_SDPA_DEC_K_CHUNK = 128
 PUP_GDN_CHUNK_SIZE = 64
 PUP_DRAM_SHARD_WPB = 2
+PUP_DRAM_SHARD_WPB_1 = 1
 PUP_DRAM_SHARD_WORKERS = DEFAULT_DRAM_BANKS * PUP_DRAM_SHARD_WPB
-PUP_DRAM_IN0_BLK_W_4K = 4
+PUP_DRAM_IN0_BLK_W_4K = 8
+PUP_DRAM_IN0_BLK_W_1K = 4
+PUP_DRAM_IN0_BLK_W_3K = 6
+PUP_DRAM_IN0_BLK_W_LM = 4
 PUP_DRAM_IN0_BLK_W_MAX = 16
+PUP_DEC_TRACE_PAIR_STEPS = 4
+PUP_IN_ALL_PAD_COLS = 3328
+PUP_LM_HALF_COLS = 15616
+PUP_LM_SPLIT_PARTS = 4
+PUP_GDN_PRE_CHUNK_SIZE = 32
+PUP_GDN_PRE_QKV_COLS = 2048
+PUP_GDN_MASK_QUAD_HALF = 16
+PUP_GDN_MASK_TILES = 3
+PUP_PREFILL_BUCKETS = (256, 512, 768, 1024, 1536, 2048, 3328, 3584, 4608)
+PUP_PREFILL_M_BLOCK_SMALL = 320
+PUP_PREFILL_M_BLOCK_MED = 640
+PUP_PREFILL_M_BLOCK_LARGE = 1536
+PUP_VIT_CACHE_MAX = 32
+PUP_VIT_HASH_BYTES = 16
 PUP_1D_IBW_ATTN = 4
 PUP_1D_IBW_MLP = 8
 PUP_1D_IBW_LM = 16
 PUP_1D_SUBBLOCK_CANDS = (4, 3, 2, 1)
-PUP_DECODE_PIPE_SLOTS = 2
+PUP_DECODE_PIPE_SLOTS = 4
 PUP_LOGIT_MAX_DIMS = 4
 GDN_CHUNK_PERM = (0, 2, 1, 3)
 PUP_SHARD8_GRID_X = 8
@@ -235,7 +268,7 @@ MIB_BYTES = 1024 * 1024
 RGB_CHANNELS = 3
 NO_MID_RANGE = (999, -1)
 ULTRA_V2_NUM_STEPS = 16
-ULTRA_V2_HI_STEPS = frozenset((0, 1, 2, 3, 10, 11, 12, 13, 14, 15))
+ULTRA_V2_HI_STEPS = frozenset((0, 1, 14, 15))
 SDPA_Q_CHUNK_LARGE = 256
 M_1K_THRESHOLD = 6144
 M_SMALL_THRESHOLD = 1024
@@ -254,13 +287,14 @@ PROFILES = {
 
 TIER_SPECS = {
     "ultra_exact": dict(
-        edge_mm=("HiFi2", True),
+        edge_mm=("HiFi2", False),
         mid_mm=("LoFi", False),
-        edge_sdpa=("HiFi2", False, False),
+        edge_sdpa=("HiFi2", False, True),
         mid_sdpa=("LoFi", False, True),
-        mid_range=(2, 26),
+        mid_range=(1, 27),
         img_mid_range=(1, 4),
-        edge_xc_bfp8=False,
+        edge_xc_bfp8=True,
+        edge_bfp8_io=True,
     ),
     "balanced": dict(
         edge_mm=("HiFi2", True),
@@ -270,15 +304,17 @@ TIER_SPECS = {
         mid_range=(3, 25),
         img_mid_range=(1, 4),
         edge_xc_bfp8=False,
+        edge_bfp8_io=False,
     ),
     "fast": dict(
-        edge_mm=("HiFi2", False),
+        edge_mm=("LoFi", False),
         mid_mm=("LoFi", False),
-        edge_sdpa=("HiFi2", False, False),
-        mid_sdpa=("LoFi", True, True),
-        mid_range=(1, 27),
-        img_mid_range=(1, 4),
+        edge_sdpa=("LoFi", False, True),
+        mid_sdpa=("LoFi", False, True),
+        mid_range=(0, FLUX3_N_JOINT),
+        img_mid_range=(0, FLUX3_N_MODE),
         edge_xc_bfp8=True,
+        edge_bfp8_io=True,
     ),
 }
 TIER_SPECS["ultra"] = TIER_SPECS["ultra_exact"]
@@ -296,6 +332,16 @@ MOD_SOURCES_ZERO = (
     "single_stream_modulations.image_cond.linear.weight",
 )
 MOD_SCALE_IDX_ZERO = frozenset((1, 4, 7, 10))
+FLUX3_PNG_COMPRESS_LEVEL = 1
+REF_RAW_HASH_BYTES = 16
+
+
+def _ref_raw_cache_key(im: Image.Image, ref_area: int) -> str:
+    """Fast BLAKE2b key over raw pre-resize reference image bytes + size/mode/ref_area (skips LANCZOS on cache hit)."""
+    h = hashlib.blake2b(digest_size=REF_RAW_HASH_BYTES)
+    h.update(f"{im.size[0]}x{im.size[1]}:{im.mode}:{int(ref_area)}:".encode("ascii"))
+    h.update(im.tobytes())
+    return h.hexdigest()
 
 
 # ---- Pure Card-Free Math & Sharding Helpers ----
@@ -338,6 +384,48 @@ def build_step_tier_map(schedule_mode: str, n_steps: int) -> list[str]:
     return [tier_key] * n_steps
 
 
+def flux3_padded_layout(n_img: int, seq_l: int, n_ref: int) -> tuple[int, int, int]:
+    """Return (n_ref_pad, seq_real, seq_pad) for 256-aligned [img, txt, ref, pad] joint layout."""
+    n_ref_pad = align_up(int(n_ref), FLUX3_I2I_PAD_MULT) if int(n_ref) > 0 else 0
+    seq_real = int(n_img) + int(seq_l) + int(n_ref)
+    seq_pad = align_up(int(n_img) + int(seq_l) + n_ref_pad, FLUX3_I2I_PAD_MULT)
+    return n_ref_pad, seq_real, seq_pad
+
+
+def compute_flux3_temb_cpu(
+    t_fed: float,
+    target_fed: float,
+    time_l1_w: torch.Tensor,
+    time_l2_w: torch.Tensor,
+    guid_l1_w: torch.Tensor,
+    guid_l2_w: torch.Tensor,
+    time_mod_img_w: torch.Tensor,
+    time_mod_img_b: torch.Tensor,
+    time_mod_zero_w: torch.Tensor,
+    time_mod_zero_b: torch.Tensor,
+    dim: int = FLUX3_DIM,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Exact FP32 CPU computation of FLUX 3 timestep + guidance AdaLN modulations (evicts 377 MiB/card)."""
+    tpf = torch.exp(
+        -math.log(FLUX3_ROPE_THETA) * torch.arange(TIME_SIN_HALF_DIM, dtype=torch.float32) / float(TIME_SIN_HALF_DIM)
+    )
+
+    def _embed(val: float, l1_w: torch.Tensor, l2_w: torch.Tensor) -> torch.Tensor:
+        ang = float(val) * tpf
+        proj = torch.cat([torch.cos(ang), torch.sin(ang)], dim=-1)
+        h1 = torch.nn.functional.silu(proj @ l1_w)
+        return h1 @ l2_w
+
+    eg = _embed(target_fed, guid_l1_w, guid_l2_w)
+    e_img = torch.nn.functional.silu(_embed(t_fed, time_l1_w, time_l2_w) + eg)
+    mod_img = e_img @ time_mod_img_w + time_mod_img_b
+    e_zero = torch.nn.functional.silu(_embed(0.0, time_l1_w, time_l2_w) + eg)
+    mod_zero = e_zero @ time_mod_zero_w + time_mod_zero_b
+    mi = [mod_img[i * dim : (i + 1) * dim].contiguous() for i in range(MOD_IMG_COUNT)]
+    mz = [mod_zero[i * dim : (i + 1) * dim].contiguous() for i in range(MOD_ZERO_COUNT)]
+    return mi, mz
+
+
 def fit_ref(w: int, h: int, area: int = REF_DEFAULT_AREA) -> tuple[int, int]:
     s = min(1.0, (area / max(1, w * h)) ** 0.5)
     fw = max(ALIGN_PX, int(w * s) // ALIGN_PX * ALIGN_PX)
@@ -370,7 +458,9 @@ def make_ref_ids(ref_grids: list[tuple[int, int]]) -> torch.Tensor:
     return torch.cat(parts, dim=0)
 
 
-def build_rope_f3(ids: torch.Tensor, half_split: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+def build_rope_f3(
+    ids: torch.Tensor, half_split: bool = False, valid_len: int | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Pure-PyTorch exact Flux2PosEmbed(theta=10000, axes_dim=[32,32,32,32]) -> (cos, sin) float32 [S, 128]."""
     if ids.ndim == ROPE_BATCH_NDIM:
         ids = ids[0]
@@ -388,7 +478,10 @@ def build_rope_f3(ids: torch.Tensor, half_split: bool = False) -> tuple[torch.Te
     sin = torch.cat(sin_parts, dim=-1).contiguous()
     if half_split:
         from h3_bh_kernels import to_halfsplit_rope
-        return to_halfsplit_rope(cos, sin)
+        cos, sin = to_halfsplit_rope(cos, sin)
+    if valid_len is not None and valid_len < int(cos.shape[0]):
+        cos[int(valid_len) :] = 0.0
+        sin[int(valid_len) :] = 0.0
     return cos, sin
 
 
@@ -614,6 +707,53 @@ def pup_rope_1tok(pos3: tuple[int, int, int]) -> tuple[np.ndarray, np.ndarray]:
         c0[idx] = np.cos(f[axis])[idx]
         s0[idx] = np.sin(f[axis])[idx]
     return np.concatenate([c0, c0], axis=-1), np.concatenate([s0, s0], axis=-1)
+
+
+def pup_rope_batch(pos3: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized exact Qwen3.5 interleaved 3-axis mRoPE for [3, T] positions -> (cos, sin) [T, 64] float32."""
+    inv = 1.0 / (PUP_ROPE_THETA ** (np.arange(0, PUP_ROPE_DIM, 2, dtype=np.float32) / float(PUP_ROPE_DIM)))
+    p3 = np.asarray(pos3, dtype=np.float32)
+    f0 = p3[0][:, None] * inv[None, :]
+    c0 = np.cos(f0).astype(np.float32, copy=True)
+    s0 = np.sin(f0).astype(np.float32, copy=True)
+    for axis, off in ((1, 1), (2, 2)):
+        idx = slice(off, PUP_MROPE_SECTION[axis] * MROPE_AXES, MROPE_AXES)
+        fa = p3[axis][:, None] * inv[None, idx]
+        c0[:, idx] = np.cos(fa)
+        s0[:, idx] = np.sin(fa)
+    return np.concatenate([c0, c0], axis=-1), np.concatenate([s0, s0], axis=-1)
+
+
+def pick_pup_prefill_bucket(seq_t: int) -> int:
+    """Choose tightest padded sequence length bucket for 9B PUP prefill (always multiple of 32)."""
+    n = max(TILE_SIZE, int(seq_t))
+    for b in PUP_PREFILL_BUCKETS:
+        if n <= b:
+            return b
+    return align_up(n, TILE_SIZE)
+
+
+def pick_pup_prefill_m_block(tp_pad: int) -> int:
+    """Adaptive MinimalMatmul M_block_size so small T2I prefills saturate the 11x10 Blackhole grid."""
+    if tp_pad <= PUP_PREFILL_M_BLOCK_SMALL:
+        return 1
+    if tp_pad <= PUP_PREFILL_M_BLOCK_MED:
+        return 2
+    if tp_pad <= PUP_PREFILL_M_BLOCK_LARGE:
+        return MM_BLOCK_SMALL
+    return MM_BLOCK_LARGE
+
+
+def _make_pup_gdn_quadrant_masks() -> torch.Tensor:
+    """Build [1, 1, 32, 96] FP32 quadrant masks (Qtl, Qbr, Q10) for ttnn.transformer.chunk_gated_delta_rule."""
+    h = PUP_GDN_MASK_QUAD_HALF
+    qtl = torch.zeros((TILE_SIZE, TILE_SIZE), dtype=torch.float32)
+    qtl[:h, :h] = 1.0
+    qbr = torch.zeros((TILE_SIZE, TILE_SIZE), dtype=torch.float32)
+    qbr[h:, h:] = 1.0
+    q10 = torch.zeros((TILE_SIZE, TILE_SIZE), dtype=torch.float32)
+    q10[h:, :h] = 1.0
+    return torch.cat((qtl, qbr, q10), dim=-1).reshape(1, 1, TILE_SIZE, PUP_GDN_MASK_TILES * TILE_SIZE).contiguous()
 
 
 def _make_rot_tmat_bf16() -> torch.Tensor:
@@ -1246,11 +1386,7 @@ class Flux3TransformerTP4:
             fp32_dest_acc_en=True,
         )
         self.tmat_bf16 = _put_rep(mesh, _make_rot_tmat_bf16(), ttnn.bfloat16)
-
-        tpf = torch.exp(
-            -math.log(FLUX3_ROPE_THETA) * torch.arange(TIME_SIN_HALF_DIM, dtype=torch.float32) / float(TIME_SIN_HALF_DIM)
-        ).reshape(1, 1, 1, TIME_SIN_HALF_DIM)
-        self.time_proj_factor = _put_rep(mesh, tpf, ttnn.float32)
+        self.time_proj_factor = None
 
         t0 = time.perf_counter()
         tdir = os.path.join(model_dir, "transformer")
@@ -1259,30 +1395,28 @@ class Flux3TransformerTP4:
         for sh_name in sorted(set(idx["weight_map"].values())):
             state.update(load_file(os.path.join(tdir, sh_name)))
 
-        self.time_l1_w = _put_rep(mesh, state.pop("timestep_embedder.linear_1.weight").T, ttnn.bfloat16)
-        self.time_l2_w = _put_rep(mesh, state.pop("timestep_embedder.linear_2.weight").T, ttnn.bfloat16)
-        self.guid_l1_w = _put_rep(mesh, state.pop("target_timestep_embedder.linear_1.weight").T, ttnn.bfloat16)
-        self.guid_l2_w = _put_rep(mesh, state.pop("target_timestep_embedder.linear_2.weight").T, ttnn.bfloat16)
+        self.time_l1_w_cpu = state.pop("timestep_embedder.linear_1.weight").T.to(torch.float32).contiguous()
+        self.time_l2_w_cpu = state.pop("timestep_embedder.linear_2.weight").T.to(torch.float32).contiguous()
+        self.guid_l1_w_cpu = state.pop("target_timestep_embedder.linear_1.weight").T.to(torch.float32).contiguous()
+        self.guid_l2_w_cpu = state.pop("target_timestep_embedder.linear_2.weight").T.to(torch.float32).contiguous()
         self.x_emb_img_w = _put_rep(mesh, state.pop("x_embedders.image.weight").T, ttnn.bfloat16)
         self.x_emb_ref_w = _put_rep(mesh, state.pop("x_embedders.image_cond.weight").T, ttnn.bfloat16)
         self.ctx_emb_w = _put_rep(mesh, state.pop("context_embedder.weight").T, ttnn.bfloat16)
         self.proj_out_w = _put_rep(mesh, state.pop("proj_out.weight").T, ttnn.bfloat16)
 
-        w_mi = torch.cat([state.pop(k) for k in MOD_SOURCES_IMG], dim=0).T.contiguous()
-        b_mi = torch.cat([
-            torch.full((FLUX3_DIM,), 1.0 if i in MOD_SCALE_IDX_IMG else 0.0, dtype=torch.bfloat16)
+        self.time_mod_img_w_cpu = torch.cat([state.pop(k) for k in MOD_SOURCES_IMG], dim=0).T.to(torch.float32).contiguous()
+        self.time_mod_img_b_cpu = torch.cat([
+            torch.full((FLUX3_DIM,), 1.0 if i in MOD_SCALE_IDX_IMG else 0.0, dtype=torch.float32)
             for i in range(MOD_IMG_COUNT)
-        ]).reshape(1, 1, MOD_IMG_COUNT * FLUX3_DIM)
-        self.time_mod_img_w = _put_rep(mesh, w_mi, ttnn.bfloat16)
-        self.time_mod_img_b = _put_rep(mesh, b_mi, ttnn.bfloat16)
+        ]).contiguous()
 
-        w_mz = torch.cat([state.pop(k) for k in MOD_SOURCES_ZERO], dim=0).T.contiguous()
-        b_mz = torch.cat([
-            torch.full((FLUX3_DIM,), 1.0 if i in MOD_SCALE_IDX_ZERO else 0.0, dtype=torch.bfloat16)
+        self.time_mod_zero_w_cpu = torch.cat([state.pop(k) for k in MOD_SOURCES_ZERO], dim=0).T.to(torch.float32).contiguous()
+        self.time_mod_zero_b_cpu = torch.cat([
+            torch.full((FLUX3_DIM,), 1.0 if i in MOD_SCALE_IDX_ZERO else 0.0, dtype=torch.float32)
             for i in range(MOD_ZERO_COUNT)
-        ]).reshape(1, 1, MOD_ZERO_COUNT * FLUX3_DIM)
-        self.time_mod_zero_w = _put_rep(mesh, w_mz, ttnn.bfloat16)
-        self.time_mod_zero_b = _put_rep(mesh, b_mz, ttnn.bfloat16)
+        ]).contiguous()
+        self._cpu_sig_cache: dict[tuple, tuple[list, list, list]] = {}
+        self._dev_sig_cache: dict[tuple, dict[str, Any]] = {}
 
         def _load_group(st_prefix: str, count: int) -> list[dict[str, Any]]:
             grp = []
@@ -1359,14 +1493,18 @@ class Flux3TransformerTP4:
             )
 
         kc_safe = mk_sd("HiFi2", False)
+        edge_io8 = bool(ts.get("edge_bfp8_io", False))
         return {
             "edge": dict(
                 kc_mm=mk_mm(e_fid, e_fp32), kc_sdpa=mk_sd(es_fid, es_xa), kc_sdpa_safe=kc_safe,
+                sdpa_mf=getattr(ttnn.MathFidelity, es_fid),
                 fp32_mm=e_fp32, exp_approx=es_xa, q_bfp8=es_q8, x_c_bfp8=bool(ts["edge_xc_bfp8"]),
-                qkv_mf=ttnn.MathFidelity.HiFi4, qkv_out_bfp8=False, p_out_bfp8=False,
+                qkv_mf=ttnn.MathFidelity.HiFi2 if edge_io8 else ttnn.MathFidelity.HiFi4,
+                qkv_out_bfp8=edge_io8, p_out_bfp8=edge_io8,
             ),
             "mid": dict(
                 kc_mm=mk_mm(m_fid, m_fp32), kc_sdpa=mk_sd(ms_fid, ms_xa), kc_sdpa_safe=kc_safe,
+                sdpa_mf=getattr(ttnn.MathFidelity, ms_fid),
                 fp32_mm=m_fp32, exp_approx=ms_xa, q_bfp8=ms_q8, x_c_bfp8=True,
                 qkv_mf=ttnn.MathFidelity.HiFi2, qkv_out_bfp8=True, p_out_bfp8=True,
             ),
@@ -1374,23 +1512,36 @@ class Flux3TransformerTP4:
             "img_mid_range": ts["img_mid_range"] or NO_MID_RANGE,
         }
 
+    def _clear_dev_sig_cache(self) -> None:
+        for entry in self._dev_sig_cache.values():
+            for t_ in entry.get("owned", ()):
+                if t_ is not None and t_.is_allocated():
+                    ttnn.deallocate(t_)
+        self._dev_sig_cache.clear()
+
     def clear_trace_cache(self) -> None:
         sl = self.active_slot
-        if sl is None:
-            return
-        for tid in sl["tids"].values():
-            try:
-                ttnn.release_trace(self.mesh, tid)
-            except Exception:
-                pass
-        for t in sl["owned"]:
-            if t is not None and t.is_allocated():
-                ttnn.deallocate(t)
-        self.active_slot = None
+        if sl is not None:
+            for tid in sl["tids"].values():
+                try:
+                    ttnn.release_trace(self.mesh, tid)
+                except Exception:
+                    pass
+            for t in sl["owned"]:
+                if t is not None and t.is_allocated():
+                    ttnn.deallocate(t)
+            self.active_slot = None
+        self._clear_dev_sig_cache()
         ttnn.synchronize_device(self.mesh)
 
     def close(self) -> None:
         self.clear_trace_cache()
+        for t_tup in getattr(self, "_txt_batch_aux", {}).values():
+            for t_ in t_tup:
+                if t_ is not None and t_.is_allocated():
+                    ttnn.deallocate(t_)
+        if hasattr(self, "_txt_batch_aux"):
+            self._txt_batch_aux.clear()
         for dc, ds in self._rope_dev_cache.values():
             if dc is not None and dc.is_allocated():
                 ttnn.deallocate(dc)
@@ -1413,17 +1564,30 @@ class Flux3TransformerTP4:
                         ttnn.deallocate(t)
             grp.clear()
 
-    def _make_mm_cfg(self, seq_len: int, fp32_mm: bool, is_mlp: bool = False, is_out: bool = False):
+    def _make_mm_cfg(
+        self, seq_len: int, fp32_mm: bool, is_mlp: bool = False, is_out: bool = False, bfp8_in: bool = False,
+        is_qkv_bfp8_out: bool = False,
+    ):
         if seq_len <= M_SMALL_THRESHOLD:
-            mb, nb = MM_BLOCK_SMALL, MM_BLOCK_LARGE
+            mb, kb, nb = MM_BLOCK_SMALL, MM_BLOCK_LARGE, MM_BLOCK_LARGE
         elif fp32_mm:
-            mb, nb = MM_BLOCK_LARGE, MM_BLOCK_LARGE
+            mb, kb, nb = MM_BLOCK_LARGE, MM_BLOCK_LARGE, MM_BLOCK_LARGE
+        elif bfp8_in:
+            if is_mlp:
+                mb, kb, nb = MM_BLOCK_M_LARGE, MM_BLOCK_K_MLP, MM_BLOCK_LARGE
+            elif is_out:
+                mb, kb, nb = MM_BLOCK_M_OUT, MM_BLOCK_K_OUT, MM_BLOCK_LARGE
+            elif seq_len >= FLUX3_10REF_SEQ_THRESH:
+                mb, kb, nb = MM_BLOCK_M_QKV_BF16, MM_BLOCK_K_QKV, MM_BLOCK_N_QKV_10REF if is_qkv_bfp8_out else MM_BLOCK_LARGE
+            else:
+                mb, kb, nb = MM_BLOCK_M_LARGE, MM_BLOCK_K_QKV, MM_BLOCK_LARGE
         else:
-            mb = MM_BLOCK_M_OUT if is_out else MM_BLOCK_M_LARGE
-            nb = MM_BLOCK_N_MLP if is_mlp else MM_BLOCK_LARGE
+            mb = MM_BLOCK_M_OUT_BF16 if is_out else (MM_BLOCK_M_LARGE if is_mlp else MM_BLOCK_M_QKV_BF16)
+            kb = MM_BLOCK_LARGE
+            nb = MM_BLOCK_LARGE
         sh, sw = MM_SUBBLOCK_FP32 if fp32_mm else MM_SUBBLOCK_BF16
         return ttnn.MinimalMatmulConfig(
-            M_block_size=mb, K_block_size=MM_BLOCK_LARGE, N_block_size=nb,
+            M_block_size=mb, K_block_size=kb, N_block_size=nb,
             subblock_h=sh, subblock_w=sw, compute_with_storage_grid_size=self.grid,
         )
 
@@ -1458,77 +1622,238 @@ class Flux3TransformerTP4:
         )
         return buf
 
-    def _pick_sdpa_cfg(self, seq_len: int, q_bfp8: bool, exp_approx: bool):
+    def _pick_sdpa_chunks(self, seq_len: int, q_bfp8: bool) -> tuple[int, int]:
         if seq_len <= TXT_SDPA_THRESHOLD:
-            qc, kc = SDPA_TXT_Q_CHUNK, SDPA_TXT_K_CHUNK
-        elif q_bfp8:
-            qc = SDPA_Q_CHUNK_LARGE
-            kc = next((c for c in SDPA_K_CHUNKS_BFP8 if seq_len % c == 0), SDPA_K_CHUNKS_BFP8[-1])
+            return SDPA_TXT_Q_CHUNK, SDPA_TXT_K_CHUNK
+        if q_bfp8:
+            if seq_len >= FLUX3_10REF_SEQ_THRESH:
+                return SDPA_Q_CHUNK_10REF, SDPA_K_CHUNK_10REF
+            if seq_len == FLUX3_1REF_SEQ_10K:
+                return SDPA_Q_CHUNK_1REF, SDPA_K_CHUNK_1REF
+            kc = next((c for c in SDPA_K_CHUNKS_BFP8 if (seq_len % c) == 0), SDPA_K_CHUNKS_BFP8[-1])
+            return SDPA_Q_CHUNK_LARGE, kc
+        if (seq_len % SDPA_K_CHUNK_BF16_HI) == 0:
+            kc = SDPA_K_CHUNK_BF16_HI
+        elif (seq_len % SDPA_K_CHUNK_BF16_MID) == 0:
+            kc = SDPA_K_CHUNK_BF16_MID
         else:
-            qc = SDPA_Q_CHUNK_LARGE
-            kc = SDPA_K_CHUNK_BF16_HI if (seq_len % SDPA_K_CHUNK_BF16_HI == 0) else SDPA_K_CHUNK_BF16_LO
+            kc = SDPA_K_CHUNK_BF16_LO
+        return SDPA_Q_CHUNK_LARGE, kc
+
+    def _pick_sdpa_cfg(self, seq_len: int, q_bfp8: bool, exp_approx: bool):
+        qc, kc = self._pick_sdpa_chunks(seq_len, q_bfp8)
         return ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=(self.grid.x, self.grid.y),
             q_chunk_size=qc, k_chunk_size=kc, exp_approx_mode=exp_approx,
         )
 
-    def _run_temb(self, t_fed, target_fed, zero):
-        def embed_one(ts, l1_w, l2_w):
-            emb = ttnn.multiply(ts, self.time_proj_factor)
-            c = ttnn.cos(emb)
-            s = ttnn.sin(emb)
-            ttnn.deallocate(emb)
-            proj_f32 = ttnn.concat([c, s], dim=-1)
-            ttnn.deallocate(c)
-            ttnn.deallocate(s)
-            proj = ttnn.typecast(proj_f32, ttnn.bfloat16)
-            ttnn.deallocate(proj_f32)
-            h1 = ttnn.matmul(proj, l1_w, compute_kernel_config=self.kc_hifi4)
-            ttnn.deallocate(proj)
-            ttnn.silu(h1, output_tensor=h1)
-            h2 = ttnn.matmul(h1, l2_w, compute_kernel_config=self.kc_hifi4)
-            ttnn.deallocate(h1)
-            return h2
+    def _get_cpu_schedule_mods(self, sig: list[float]):
+        skey = tuple(sig)
+        cached = self._cpu_sig_cache.get(skey)
+        if cached is not None:
+            return cached
+        n_steps = len(sig) - 1
+        mi_all, mz_all, dt_all = [], [], []
+        for k in range(n_steps):
+            mi_k, mz_k = compute_flux3_temb_cpu(
+                fed_timestep(sig[k]),
+                fed_timestep(sig[k + 1]),
+                self.time_l1_w_cpu,
+                self.time_l2_w_cpu,
+                self.guid_l1_w_cpu,
+                self.guid_l2_w_cpu,
+                self.time_mod_img_w_cpu,
+                self.time_mod_img_b_cpu,
+                self.time_mod_zero_w_cpu,
+                self.time_mod_zero_b_cpu,
+                dim=FLUX3_DIM,
+            )
+            mi_all.append(mi_k)
+            mz_all.append(mz_k)
+            dt_all.append(float(sig[k + 1] - sig[k]))
+        cached = (mi_all, mz_all, dt_all)
+        self._cpu_sig_cache[skey] = cached
+        return cached
 
-        eg = embed_one(target_fed, self.guid_l1_w, self.guid_l2_w)
-        et_img = embed_one(t_fed, self.time_l1_w, self.time_l2_w)
-        e_img = ttnn.add(et_img, eg)
-        ttnn.deallocate(et_img)
-        ttnn.silu(e_img, output_tensor=e_img)
-        e_img3 = ttnn.reshape(e_img, (1, 1, FLUX3_DIM))
-        mod_img_raw = ttnn.matmul(e_img3, self.time_mod_img_w, compute_kernel_config=self.kc_hifi4)
-        ttnn.deallocate(e_img)
-        mod_img = ttnn.add(mod_img_raw, self.time_mod_img_b)
-        ttnn.deallocate(mod_img_raw)
+    def _get_dev_schedule_tables(
+        self, sig: list[float], has_ref: bool, use_bh_img: bool, use_bh_ref: bool, use_bh_jnt: bool, use_sp_jnt: bool,
+    ) -> dict[str, Any]:
+        dkey = (tuple(sig), bool(has_ref), bool(use_bh_img), bool(use_bh_ref), bool(use_bh_jnt), bool(use_sp_jnt))
+        cached = self._dev_sig_cache.get(dkey)
+        if cached is not None:
+            return cached
+        self._clear_dev_sig_cache()
+        mi_all, mz_all, dt_all = self._get_cpu_schedule_mods(sig)
+        n_steps = len(dt_all)
+        owned: list = []
 
-        et_zero = embed_one(zero, self.time_l1_w, self.time_l2_w)
-        e_zero = ttnn.add(et_zero, eg)
-        ttnn.deallocate(et_zero)
-        ttnn.deallocate(eg)
-        ttnn.silu(e_zero, output_tensor=e_zero)
-        e_zero3 = ttnn.reshape(e_zero, (1, 1, FLUX3_DIM))
-        mod_zero_raw = ttnn.matmul(e_zero3, self.time_mod_zero_w, compute_kernel_config=self.kc_hifi4)
-        ttnn.deallocate(e_zero)
-        mod_zero = ttnn.add(mod_zero_raw, self.time_mod_zero_b)
-        ttnn.deallocate(mod_zero_raw)
+        def _put_bf16(t: torch.Tensor):
+            d_t = _put_rep(self.mesh, t.to(torch.bfloat16).contiguous(), ttnn.bfloat16)
+            owned.append(d_t)
+            return d_t
 
-        mi = [ttnn.slice(mod_img, [0, 0, i * FLUX3_DIM], [1, 1, (i + 1) * FLUX3_DIM]) for i in range(MOD_IMG_COUNT)]
-        ttnn.deallocate(mod_img)
-        mz = [ttnn.slice(mod_zero, [0, 0, i * FLUX3_DIM], [1, 1, (i + 1) * FLUX3_DIM]) for i in range(MOD_ZERO_COUNT)]
-        ttnn.deallocate(mod_zero)
-        return mi, mz
+        def _seg1_row(v: torch.Tensor) -> torch.Tensor:
+            return v.reshape(1, 1, FLUX3_DIM).expand(1, TILE_SIZE, FLUX3_DIM)
+
+        def _seg3_rows(va: torch.Tensor, vb: torch.Tensor, vc: torch.Tensor) -> torch.Tensor:
+            return torch.cat([_seg1_row(va), _seg1_row(vb), _seg1_row(vc)], dim=1)
+
+        # Batched [n_steps, 1, FLUX3_DIM] txt_blocks modulation vectors
+        txt_sh = _put_bf16(torch.stack([mz[0] for mz in mz_all], dim=0).unsqueeze(1))
+        txt_sc = _put_bf16(torch.stack([mz[1] for mz in mz_all], dim=0).unsqueeze(1))
+        txt_g = _put_bf16(torch.stack([mz[2] for mz in mz_all], dim=0).unsqueeze(1))
+
+        steps_dev: list[dict[str, Any]] = []
+        for k in range(n_steps):
+            mi, mz = mi_all[k], mz_all[k]
+            st_d: dict[str, Any] = {}
+            dt_t = _put_rep(self.mesh, torch.tensor([[dt_all[k]]], dtype=torch.float32), ttnn.float32)
+            owned.append(dt_t)
+            st_d["dt"] = dt_t
+            if use_bh_img:
+                st_d["img_seg1"] = tuple(_put_bf16(_seg1_row(mi[i])) for i in range(MOD_SEG_STRIDE))
+            else:
+                st_d["img_fb"] = tuple(_put_bf16(mi[i].reshape(1, 1, FLUX3_DIM)) for i in range(MOD_SEG_STRIDE))
+            if has_ref:
+                r0 = MOD_REF_START_IDX
+                if use_bh_ref:
+                    st_d["ref_seg1"] = tuple(_put_bf16(_seg1_row(mz[r0 + i])) for i in range(MOD_SEG_STRIDE))
+                else:
+                    st_d["ref_fb"] = tuple(
+                        _put_bf16(mz[r0 + i].reshape(1, 1, FLUX3_DIM)) for i in range(MOD_SEG_STRIDE)
+                    )
+            ji0, jt0, jr0 = MOD_JIMG_START_IDX, MOD_JTXT_START_IDX, MOD_JREF_START_IDX
+            if use_bh_jnt:
+                # Joint order is [img, txt, ref, pad]: row 0=img, row 1=txt, row 2=ref (or txt if T2I)
+                st_d["jnt_seg3"] = tuple(
+                    _put_bf16(_seg3_rows(mi[ji0 + i], mz[jt0 + i], mz[jr0 + i] if has_ref else mz[jt0 + i]))
+                    for i in range(MOD_SEG_STRIDE)
+                )
+            else:
+                st_d["jnt_fb"] = (
+                    tuple(_put_bf16(mi[ji0 + i].reshape(1, 1, FLUX3_DIM)) for i in range(MOD_SEG_STRIDE)),
+                    tuple(_put_bf16(mz[jt0 + i].reshape(1, 1, FLUX3_DIM)) for i in range(MOD_SEG_STRIDE)),
+                    tuple(_put_bf16(mz[jr0 + i].reshape(1, 1, FLUX3_DIM)) for i in range(MOD_SEG_STRIDE)),
+                )
+            f_shape = (1, 1, 1, FLUX3_DIM) if use_sp_jnt else (1, 1, FLUX3_DIM)
+            st_d["final_sc"] = _put_bf16(mi[MOD_FINAL_SCALE_IDX].reshape(f_shape))
+            st_d["final_sh"] = _put_bf16(mi[MOD_FINAL_SHIFT_IDX].reshape(f_shape))
+            if use_bh_jnt:
+                fsh = mi[MOD_FINAL_SHIFT_IDX]
+                fsc = mi[MOD_FINAL_SCALE_IDX]
+                st_d["final_seg3"] = (
+                    _put_bf16(_seg3_rows(fsh, fsh, fsh)),
+                    _put_bf16(_seg3_rows(fsc, fsc, fsc)),
+                )
+            steps_dev.append(st_d)
+
+        entry = {"owned": owned, "txt_mods": (txt_sh, txt_sc, txt_g), "steps": steps_dev}
+        self._dev_sig_cache[dkey] = entry
+        return entry
+
+    def _run_txt_blocks_batched(self, sl: dict[str, Any], txt_mods, n_steps: int, seq_l: int):
+        """Run all 5 txt_blocks across all n_steps in one batched [n_steps, seq_l, 3072] pass (5 ARs vs 80!)."""
+        txt_sh, txt_sc, txt_g = txt_mods
+        cfg = self.tier_cfgs["ultra_exact"]["edge"]
+        total_seq = n_steps * seq_l
+        rope_c, rope_s, cu_txt = self._get_txt_batch_aux(n_steps, seq_l, sl["rope_txt_c"], sl["rope_txt_s"])
+        t = ttnn.repeat(sl["dev_prompt_emb"], (n_steps, 1, 1))
+        sdpa_pc = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=(self.grid.x, self.grid.y),
+            q_chunk_size=SDPA_TXT_Q_CHUNK,
+            k_chunk_size=SDPA_TXT_K_CHUNK,
+            exp_approx_mode=False,
+        )
+        mc_qkv = self._make_mm_cfg(total_seq, cfg["fp32_mm"], is_mlp=False, bfp8_in=cfg["x_c_bfp8"])
+        mc_mlp = self._make_mm_cfg(total_seq, cfg["fp32_mm"], is_mlp=True, bfp8_in=cfg["x_c_bfp8"])
+        mc_out = self._make_mm_cfg(total_seq, cfg["fp32_mm"], is_out=True, bfp8_in=cfg["q_bfp8"])
+        qkv_out_dt = ttnn.bfloat8_b if cfg.get("qkv_out_bfp8", False) else ttnn.bfloat16
+        q_dt = ttnn.bfloat8_b if cfg["q_bfp8"] else ttnn.bfloat16
+        mlp_dt = ttnn.bfloat8_b if cfg["q_bfp8"] else ttnn.bfloat16
+        for blk in self.txt_blocks:
+            ln = ttnn.layer_norm(t, epsilon=FLUX3_LN_EPS, compute_kernel_config=self.kc_ln)
+            sc = ttnn.multiply(ln, txt_sc)
+            ttnn.deallocate(ln)
+            ad = ttnn.add(sc, txt_sh)
+            ttnn.deallocate(sc)
+            x_c = ttnn.reshape(ad, (1, total_seq, FLUX3_DIM))
+            if cfg["x_c_bfp8"]:
+                x_c8 = ttnn.typecast(x_c, ttnn.bfloat8_b)
+                ttnn.deallocate(x_c)
+                x_c = x_c8
+            qf, kf, vf = ttnn.experimental.minimal_matmul_split(
+                x_c, blk["to_qkv_w"], chunks=QKV_CHUNKS, dim=-1, config=mc_qkv,
+                compute_kernel_config=cfg["kc_mm"], dtype=qkv_out_dt,
+            )
+            q, k, v = self.bh.qkv_nrs_halfsplit_bfp8(
+                qf, kf, vf, blk["norm_q_w32"], blk["norm_k_w32"],
+                rope_c, rope_s, self.nh_local,
+                out_dtype=q_dt, kv_dtype=ttnn.bfloat8_b,
+                hgrp=FLUX3_QKV_HGRP, math_fidelity=cfg.get("qkv_mf", ttnn.MathFidelity.HiFi4),
+            )
+            ttnn.deallocate(qf)
+            ttnn.deallocate(kf)
+            ttnn.deallocate(vf)
+            x_a_4d = ttnn.transformer.scaled_dot_product_attention(
+                q, k, v, is_causal=False, cu_window_seqlens=cu_txt,
+                program_config=sdpa_pc, compute_kernel_config=cfg["kc_sdpa_safe"], output_concat_heads=True,
+            )
+            ttnn.deallocate(q)
+            ttnn.deallocate(k)
+            ttnn.deallocate(v)
+            x_a = ttnn.squeeze(x_a_4d, 0)
+            mlp = ttnn.experimental.minimal_matmul(
+                x_c, blk["proj_mlp_w"], config=mc_mlp, compute_kernel_config=cfg["kc_mm"],
+                dtype=mlp_dt, fuse_swiglu=True,
+            )
+            ttnn.deallocate(x_c)
+            p_loc = ttnn.experimental.minimal_matmul(
+                [x_a, mlp], blk["proj_out_w"], config=mc_out,
+                compute_kernel_config=cfg["kc_mm"], dtype=ttnn.bfloat16,
+            )
+            ttnn.deallocate(x_a)
+            ttnn.deallocate(mlp)
+            p_all = _all_reduce_tp(p_loc, self.tp, self.num_links)
+            p3 = ttnn.reshape(p_all, (n_steps, seq_l, FLUX3_DIM))
+            t_next = ttnn.addcmul(t, p3, txt_g)
+            ttnn.deallocate(t)
+            ttnn.deallocate(p_all)
+            t = t_next
+        return t
+
+    def _get_txt_batch_aux(self, n_steps: int, seq_l: int, rope_txt_c, rope_txt_s):
+        key = ("txt_batch_aux", n_steps, seq_l)
+        aux = getattr(self, "_txt_batch_aux", None)
+        if aux is None:
+            aux = {}
+            self._txt_batch_aux = aux
+        cached = aux.get(key)
+        if cached is not None:
+            return cached
+        rc = ttnn.repeat(rope_txt_c, (1, 1, n_steps, 1))
+        rs = ttnn.repeat(rope_txt_s, (1, 1, n_steps, 1))
+        cu = ttnn.from_torch(
+            torch.arange(0, (n_steps + 1) * seq_l, seq_l, dtype=torch.int32),
+            dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+        )
+        aux[key] = (rc, rs, cu)
+        return rc, rs, cu
 
     def _run_block(
-        self, sl: dict[str, Any], blk, cfg, x, seq_len: int, n_img: int, n_ref: int,
+        self, sl: dict[str, Any], blk, cfg, x, seq_len: int, n_img: int, n_mid: int,
         rope_cos, rope_sin, seg_tbl, mods_fallback, last: bool, pre_xc, next_norm_dt,
         sp_mode: bool = False, x_is_full: bool = True, rs_slot: int = 0,
+        s_logical: int | None = None, sp_slice_last: bool = False,
+        final_seg3_tbl=None,
     ):
         norm_out_dt = ttnn.bfloat8_b if cfg["x_c_bfp8"] else ttnn.bfloat16
         use_bh_seg = (
             (seg_tbl is not None)
             and (seq_len >= BH_SEG_MIN_SEQ)
             and (n_img % TILE_SIZE == 0)
-            and (n_ref % TILE_SIZE == 0)
+            and (n_mid % TILE_SIZE == 0)
         )
         xc_owned = True
         if pre_xc is not None:
@@ -1541,7 +1866,7 @@ class Flux3TransformerTP4:
                 x_c = pre_xc
         elif use_bh_seg:
             b_tbl, w_tbl, _g_tbl = seg_tbl
-            x_c = self.f3k.layernorm_seg3(x, w_tbl, b_tbl, n_img, n_ref, norm_out_dt)
+            x_c = self.f3k.layernorm_seg3(x, w_tbl, b_tbl, n_img, n_mid, norm_out_dt)
         else:
             shift, scale1, _gate = mods_fallback
             ln = ttnn.layer_norm(x, epsilon=FLUX3_LN_EPS, compute_kernel_config=self.kc_ln)
@@ -1555,8 +1880,11 @@ class Flux3TransformerTP4:
             else:
                 x_c = ad
 
-        mc_qkv = self._make_mm_cfg(seq_len, cfg["fp32_mm"], is_mlp=False)
-        qkv_out_dt = ttnn.bfloat8_b if cfg.get("qkv_out_bfp8", False) else ttnn.bfloat16
+        qkv_out_bfp8 = bool(cfg.get("qkv_out_bfp8", False))
+        mc_qkv = self._make_mm_cfg(
+            seq_len, cfg["fp32_mm"], is_mlp=False, bfp8_in=cfg["x_c_bfp8"], is_qkv_bfp8_out=qkv_out_bfp8,
+        )
+        qkv_out_dt = ttnn.bfloat8_b if qkv_out_bfp8 else ttnn.bfloat16
         qf, kf, vf = ttnn.experimental.minimal_matmul_split(
             x_c, blk["to_qkv_w"], chunks=QKV_CHUNKS, dim=-1, config=mc_qkv,
             compute_kernel_config=cfg["kc_mm"], dtype=qkv_out_dt,
@@ -1573,35 +1901,54 @@ class Flux3TransformerTP4:
         ttnn.deallocate(kf)
         ttnn.deallocate(vf)
 
-        partial_q = (seq_len % SDPA_Q_CHUNK_LARGE != 0)
+        qc, kc = self._pick_sdpa_chunks(seq_len, cfg["q_bfp8"])
+        partial_q = (seq_len % qc != 0)
         use_safe = (seq_len < M_1K_THRESHOLD) or partial_q
         eff_kc_sdpa = cfg["kc_sdpa_safe"] if use_safe else cfg["kc_sdpa"]
         eff_xa = False if use_safe else cfg["exp_approx"]
-        sdpa_pc = self._pick_sdpa_cfg(seq_len, cfg["q_bfp8"], eff_xa)
-        x_a_4d = ttnn.transformer.scaled_dot_product_attention(
-            q, k, v, is_causal=False, program_config=sdpa_pc,
-            compute_kernel_config=eff_kc_sdpa, output_concat_heads=True,
-        )
+        use_masked_sdpa = (s_logical is not None) and (s_logical < seq_len) and (seq_len <= M_1K_THRESHOLD)
+        if use_masked_sdpa:
+            sdpa_mf = ttnn.MathFidelity.HiFi2 if use_safe else cfg["sdpa_mf"]
+            x_a_4d = self.bh.dense_sdpa_masked(
+                q, k, v, s_logical=s_logical, q_chunk=qc, k_chunk=kc,
+                math_fidelity=sdpa_mf, exp_approx=eff_xa, out_dtype=q_dt,
+            )
+        else:
+            sdpa_pc = ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=(self.grid.x, self.grid.y),
+                q_chunk_size=qc, k_chunk_size=kc, exp_approx_mode=eff_xa,
+            )
+            x_a_4d = ttnn.transformer.scaled_dot_product_attention(
+                q, k, v, is_causal=False, program_config=sdpa_pc,
+                compute_kernel_config=eff_kc_sdpa, output_concat_heads=True,
+            )
         ttnn.deallocate(q)
         ttnn.deallocate(k)
         ttnn.deallocate(v)
         x_a = ttnn.squeeze(x_a_4d, 0)
 
         mlp_seq = seq_len
-        if last and not sp_mode:
+        slice_last_nimg = (
+            last
+            and (n_img < seq_len)
+            and ((not sp_mode) or (sp_slice_last and (n_img % (self.tp * TILE_SIZE) == 0)))
+        )
+        if slice_last_nimg:
             x_c_s = ttnn.slice(x_c, [0, 0, 0], [1, n_img, FLUX3_DIM])
             x_a_s = ttnn.slice(x_a, [0, 0, 0], [1, n_img, FLUX3_DIM // self.tp])
-            x_s = ttnn.slice(x, [0, 0, 0], [1, n_img, FLUX3_DIM])
             if xc_owned:
                 ttnn.deallocate(x_c)
             ttnn.deallocate(x_a)
-            ttnn.deallocate(x)
-            x_c, x_a, x = x_c_s, x_a_s, x_s
+            x_c, x_a = x_c_s, x_a_s
             xc_owned = True
+            if not sp_mode:
+                x_s = ttnn.slice(x, [0, 0, 0], [1, n_img, FLUX3_DIM])
+                ttnn.deallocate(x)
+                x = x_s
             mlp_seq = n_img
 
         mlp_dt = ttnn.bfloat8_b if cfg["q_bfp8"] else ttnn.bfloat16
-        mc_mlp = self._make_mm_cfg(mlp_seq, cfg["fp32_mm"], is_mlp=True)
+        mc_mlp = self._make_mm_cfg(mlp_seq, cfg["fp32_mm"], is_mlp=True, bfp8_in=cfg["x_c_bfp8"])
         mlp = ttnn.experimental.minimal_matmul(
             x_c, blk["proj_mlp_w"], config=mc_mlp, compute_kernel_config=cfg["kc_mm"],
             dtype=mlp_dt, fuse_swiglu=True,
@@ -1609,7 +1956,7 @@ class Flux3TransformerTP4:
         if xc_owned:
             ttnn.deallocate(x_c)
 
-        mc_out = self._make_mm_cfg(mlp_seq, cfg["fp32_mm"], is_out=True)
+        mc_out = self._make_mm_cfg(mlp_seq, cfg["fp32_mm"], is_out=True, bfp8_in=cfg["q_bfp8"])
         p_out_dt = ttnn.bfloat8_b if (sp_mode and cfg.get("p_out_bfp8", False)) else ttnn.bfloat16
         p_loc = ttnn.experimental.minimal_matmul(
             [x_a, mlp], blk["proj_out_w"], config=mc_out,
@@ -1627,18 +1974,33 @@ class Flux3TransformerTP4:
         else:
             p = _all_reduce_tp(p_loc, self.tp, self.num_links)
 
+        x_owned = True
+        eff_slice_x_sp = sp_mode and x_is_full
+        if slice_last_nimg and sp_mode:
+            x_full_4d = self._all_gather_sp(sl, x)
+            ttnn.deallocate(x)
+            x = ttnn.reshape(x_full_4d, (1, seq_len, FLUX3_DIM))
+            x_owned = False
+            eff_slice_x_sp = True
+
         next_xc = None
-        if use_bh_seg and (next_norm_dt is not None) and (not last):
+        if use_bh_seg and last and (final_seg3_tbl is not None):
+            fb_tbl, fw_tbl, g_tbl = final_seg3_tbl
+            out, next_xc = self.f3k.addcmul_layernorm_seg3_v2(
+                x, p, g_tbl, fw_tbl, fb_tbl, n_img, 0 if slice_last_nimg else n_mid, ttnn.bfloat16,
+                sp_mode=sp_mode, slice_x_sp=eff_slice_x_sp,
+            )
+        elif use_bh_seg and (next_norm_dt is not None) and (not last):
             b_tbl, w_tbl, g_tbl = seg_tbl
             out, next_xc = self.f3k.addcmul_layernorm_seg3_v2(
-                x, p, g_tbl, w_tbl, b_tbl, n_img, n_ref, next_norm_dt,
-                sp_mode=sp_mode, slice_x_sp=(sp_mode and x_is_full),
+                x, p, g_tbl, w_tbl, b_tbl, n_img, n_mid, next_norm_dt,
+                sp_mode=sp_mode, slice_x_sp=eff_slice_x_sp,
             )
         elif use_bh_seg:
             _b_tbl, _w_tbl, g_tbl = seg_tbl
             out = self.f3k.addcmul_seg3(
-                x, p, g_tbl, n_img, 0 if (last and not sp_mode) else n_ref,
-                sp_mode=sp_mode, slice_x_sp=(sp_mode and x_is_full),
+                x, p, g_tbl, n_img, 0 if slice_last_nimg else n_mid,
+                sp_mode=sp_mode, slice_x_sp=eff_slice_x_sp,
             )
         else:
             gate = mods_fallback[2]
@@ -1648,202 +2010,189 @@ class Flux3TransformerTP4:
                 ttnn.deallocate(gs)
             else:
                 out = ttnn.addcmul(x, p, gate)
-        ttnn.deallocate(x)
+        if x_owned:
+            ttnn.deallocate(x)
         if p_owned:
             ttnn.deallocate(p)
         return out, next_xc
 
-    def _forward_hoisted(self, sl: dict[str, Any], tc: dict[str, Any], n_img: int, n_ref: int, seq_l: int):
-        has_ref = n_ref > 0
-        seq_s = n_img + n_ref + seq_l
-        sp_mult = self.tp * TILE_SIZE
-        mi, mz = self._run_temb(sl["dev_tfed"], sl["dev_tgt"], sl["dev_zero"])
-        try:
-            x = ttnn.matmul(sl["dev_lat"], self.x_emb_img_w, compute_kernel_config=self.kc_hifi2_acc)
-            m_img = (mi[0], mi[1], mi[2])
-            use_bh_img = (n_img >= BH_SEG_MIN_SEQ) and (n_img % TILE_SIZE == 0)
-            use_sp_img = self.use_sp and use_bh_img and (n_img % sp_mult == 0)
-            img_seg1 = self.f3k.build_seg1_tables(m_img) if use_bh_img else None
-            img_lo, img_hi = tc["img_mid_range"]
-            pre_xc = None
-            for i, blk in enumerate(self.img_blocks):
-                bcfg = tc["mid"] if (img_lo <= i < img_hi) else tc["edge"]
-                nxt_dt = None
-                if use_bh_img and (i + 1 < len(self.img_blocks)):
-                    nc = tc["mid"] if (img_lo <= (i + 1) < img_hi) else tc["edge"]
-                    nxt_dt = ttnn.bfloat8_b if nc["x_c_bfp8"] else ttnn.bfloat16
-                x, pre_xc = self._run_block(
-                    sl, blk, bcfg, x, n_img, n_img, 0, sl["rope_img_c"], sl["rope_img_s"],
-                    img_seg1, m_img, False, pre_xc, nxt_dt,
-                    sp_mode=use_sp_img, x_is_full=(i == 0), rs_slot=i,
-                )
-            if img_seg1 is not None:
-                for t_ in img_seg1:
-                    ttnn.deallocate(t_)
-            x_owned = True
-            if use_sp_img:
-                x_full_4d = self._all_gather_sp(sl, x)
-                ttnn.deallocate(x)
-                x_view = ttnn.reshape(x_full_4d, (1, n_img, FLUX3_DIM))
-                if has_ref and n_ref == n_img:
-                    x = ttnn.clone(x_view)
-                    x_owned = True
-                else:
-                    x = x_view
-                    x_owned = False
-
-            t = ttnn.clone(sl["dev_prompt_emb"])
-            m_txt = (mz[0], mz[1], mz[2])
-            for blk in self.txt_blocks:
-                t, _ = self._run_block(
-                    sl, blk, tc["edge"], t, seq_l, seq_l, 0, sl["rope_txt_c"], sl["rope_txt_s"],
-                    None, m_txt, False, None, None,
-                )
-
-            parts = [x]
-            owned_parts = [x] if x_owned else []
-            if has_ref:
-                r = ttnn.clone(sl["dev_ref_emb"])
-                m_ref = tuple(mz[MOD_REF_START_IDX : MOD_REF_START_IDX + MOD_SEG_STRIDE])
-                use_bh_ref = (n_ref >= BH_SEG_MIN_SEQ) and (n_ref % TILE_SIZE == 0)
-                use_sp_ref = self.use_sp and use_bh_ref and (n_ref % sp_mult == 0)
-                ref_seg1 = self.f3k.build_seg1_tables(m_ref) if use_bh_ref else None
-                r_lo, r_hi = tc["img_mid_range"]
-                r_pre = None
-                for i, blk in enumerate(self.ref_blocks):
-                    bcfg = tc["mid"] if (r_lo <= i < r_hi) else tc["edge"]
-                    nxt_dt = None
-                    if use_bh_ref and (i + 1 < len(self.ref_blocks)):
-                        nc = tc["mid"] if (r_lo <= (i + 1) < r_hi) else tc["edge"]
-                        nxt_dt = ttnn.bfloat8_b if nc["x_c_bfp8"] else ttnn.bfloat16
-                    r, r_pre = self._run_block(
-                        sl, blk, bcfg, r, n_ref, n_ref, 0, sl["rope_ref_c"], sl["rope_ref_s"],
-                        ref_seg1, m_ref, False, r_pre, nxt_dt,
-                        sp_mode=use_sp_ref, x_is_full=(i == 0), rs_slot=i,
-                    )
-                if ref_seg1 is not None:
-                    for t_ in ref_seg1:
-                        ttnn.deallocate(t_)
-                if use_sp_ref:
-                    r_full_4d = self._all_gather_sp(sl, r)
-                    ttnn.deallocate(r)
-                    r = ttnn.reshape(r_full_4d, (1, n_ref, FLUX3_DIM))
-                else:
-                    owned_parts.append(r)
-                parts.append(r)
-            parts.append(t)
-            owned_parts.append(t)
-
-            seq = ttnn.concat(parts, dim=1)
-            for pt in owned_parts:
-                ttnn.deallocate(pt)
-
-            j_img = tuple(mi[MOD_JIMG_START_IDX : MOD_JIMG_START_IDX + MOD_SEG_STRIDE])
-            j_txt = tuple(mz[MOD_JTXT_START_IDX : MOD_JTXT_START_IDX + MOD_SEG_STRIDE])
-            j_ref = tuple(mz[MOD_JREF_START_IDX : MOD_JREF_START_IDX + MOD_SEG_STRIDE])
-            use_bh_joint = (seq_s >= BH_SEG_MIN_SEQ) and (n_img % TILE_SIZE == 0) and (n_ref % TILE_SIZE == 0)
-            use_sp_joint = self.use_sp and use_bh_joint and (seq_s % sp_mult == 0)
-            seg3_tbl = None
-            tok_fb = None
-            if use_bh_joint:
-                seg3_tbl = self.f3k.build_seg3_tables(j_img, j_ref if has_ref else None, j_txt)
+    def _copy_step_mods(self, sl: dict[str, Any], st_d: dict[str, Any]) -> None:
+        ttnn.copy(st_d["dt"], sl["dev_dt"])
+        if not sl["use_bh_jnt"]:
+            ttnn.copy(st_d["final_sc"], sl["dev_fsc"])
+            ttnn.copy(st_d["final_sh"], sl["dev_fsh"])
+        if sl["use_bh_img"]:
+            for src, dst in zip(st_d["img_seg1"], sl["dev_img_seg1"]):
+                ttnn.copy(src, dst)
+        else:
+            for src, dst in zip(st_d["img_fb"], sl["dev_img_fb"]):
+                ttnn.copy(src, dst)
+        if sl["has_ref"]:
+            if sl["use_bh_ref"]:
+                for src, dst in zip(st_d["ref_seg1"], sl["dev_ref_seg1"]):
+                    ttnn.copy(src, dst)
             else:
-                r_img = ttnn.concat(list(j_img), dim=-1)
-                r_txt = ttnn.concat(list(j_txt), dim=-1)
-                r_ref = ttnn.concat(list(j_ref), dim=-1) if has_ref else ttnn.zeros_like(r_img)
-                mods3 = ttnn.concat([r_img, r_ref, r_txt], dim=1)
-                ttnn.deallocate(r_img)
-                ttnn.deallocate(r_ref)
-                ttnn.deallocate(r_txt)
-                mods_pad = ttnn.pad(mods3, [(0, 0), (0, ONEHOT_K - SEG3_ROWS), (0, 0)], value=0.0)
-                ttnn.deallocate(mods3)
-                tok = ttnn.matmul(sl["onehot"], mods_pad, compute_kernel_config=self.kc_hifi4)
-                ttnn.deallocate(mods_pad)
-                tok_fb = (
-                    ttnn.slice(tok, [0, 0, 0], [1, seq_s, FLUX3_DIM]),
-                    ttnn.slice(tok, [0, 0, FLUX3_DIM], [1, seq_s, 2 * FLUX3_DIM]),
-                    ttnn.slice(tok, [0, 0, 2 * FLUX3_DIM], [1, seq_s, SEG3_ROWS * FLUX3_DIM]),
-                )
-                ttnn.deallocate(tok)
+                for src, dst in zip(st_d["ref_fb"], sl["dev_ref_fb"]):
+                    ttnn.copy(src, dst)
+        if sl["use_bh_jnt"]:
+            for src, dst in zip(st_d["jnt_seg3"], sl["dev_jnt_seg3"]):
+                ttnn.copy(src, dst)
+            for src, dst in zip(st_d["final_seg3"], sl["dev_final_seg3"]):
+                ttnn.copy(src, dst)
+        else:
+            for src_g, dst_g in zip(st_d["jnt_fb"], sl["dev_jnt_fb"]):
+                for src, dst in zip(src_g, dst_g):
+                    ttnn.copy(src, dst)
 
-            j_lo, j_hi = tc["mid_range"]
-            j_pre = None
-            for i, blk in enumerate(self.joint_blocks):
-                is_last = (i + 1 == len(self.joint_blocks))
-                bcfg = tc["mid"] if (j_lo <= i < j_hi) else tc["edge"]
+    def _forward_hoisted(
+        self, sl: dict[str, Any], tc: dict[str, Any], n_img: int, n_ref: int, n_ref_pad: int, seq_l: int,
+    ):
+        has_ref = n_ref > 0
+        seq_real = n_img + seq_l + n_ref
+        seq_pad = sl["seq_pad"]
+        use_bh_img = sl["use_bh_img"]
+        use_sp_img = sl["use_sp_img"]
+        use_bh_ref = sl["use_bh_ref"]
+        use_sp_ref = sl["use_sp_ref"]
+        use_bh_jnt = sl["use_bh_jnt"]
+        use_sp_jnt = sl["use_sp_jnt"]
+        sp_slice_last = sl["sp_slice_last"]
+
+        x = ttnn.matmul(sl["dev_lat"], self.x_emb_img_w, compute_kernel_config=self.kc_hifi2_acc)
+        img_seg1 = sl["dev_img_seg1"] if use_bh_img else None
+        m_img = sl["dev_img_fb"] if not use_bh_img else None
+        img_lo, img_hi = tc["img_mid_range"]
+        pre_xc = None
+        for i, blk in enumerate(self.img_blocks):
+            bcfg = tc["mid"] if (img_lo <= i < img_hi) else tc["edge"]
+            nxt_dt = None
+            if use_bh_img and (i + 1 < len(self.img_blocks)):
+                nc = tc["mid"] if (img_lo <= (i + 1) < img_hi) else tc["edge"]
+                nxt_dt = ttnn.bfloat8_b if nc["x_c_bfp8"] else ttnn.bfloat16
+            x, pre_xc = self._run_block(
+                sl, blk, bcfg, x, n_img, n_img, 0, sl["rope_img_c"], sl["rope_img_s"],
+                img_seg1, m_img, False, pre_xc, nxt_dt,
+                sp_mode=use_sp_img, x_is_full=(i == 0), rs_slot=i,
+            )
+        x_owned = True
+        if use_sp_img:
+            x_full_4d = self._all_gather_sp(sl, x)
+            ttnn.deallocate(x)
+            x_view = ttnn.reshape(x_full_4d, (1, n_img, FLUX3_DIM))
+            if has_ref and n_ref_pad == n_img:
+                x = ttnn.clone(x_view)
+                x_owned = True
+            else:
+                x = x_view
+                x_owned = False
+
+        # [img, txt, ref, pad] joint token order (destroys 1-ref & 10-ref 4-cliff collapse!)
+        parts = [x, sl["dev_txt_step"]]
+        owned_parts = [x] if x_owned else []
+        if has_ref:
+            r = ttnn.clone(sl["dev_ref_emb"])
+            ref_seg1 = sl["dev_ref_seg1"] if use_bh_ref else None
+            m_ref = sl["dev_ref_fb"] if not use_bh_ref else None
+            r_lo, r_hi = tc["img_mid_range"]
+            r_pre = None
+            for i, blk in enumerate(self.ref_blocks):
+                bcfg = tc["mid"] if (r_lo <= i < r_hi) else tc["edge"]
                 nxt_dt = None
-                if use_bh_joint and not is_last:
-                    nc = tc["mid"] if (j_lo <= (i + 1) < j_hi) else tc["edge"]
+                if use_bh_ref and (i + 1 < len(self.ref_blocks)):
+                    nc = tc["mid"] if (r_lo <= (i + 1) < r_hi) else tc["edge"]
                     nxt_dt = ttnn.bfloat8_b if nc["x_c_bfp8"] else ttnn.bfloat16
-                seq, j_pre = self._run_block(
-                    sl, blk, bcfg, seq, seq_s, n_img, n_ref, sl["rope_jnt_c"], sl["rope_jnt_s"],
-                    seg3_tbl, tok_fb, is_last, j_pre, nxt_dt,
-                    sp_mode=use_sp_joint, x_is_full=(i == 0), rs_slot=i,
+                r, r_pre = self._run_block(
+                    sl, blk, bcfg, r, n_ref_pad, n_ref_pad, 0, sl["rope_ref_c"], sl["rope_ref_s"],
+                    ref_seg1, m_ref, False, r_pre, nxt_dt,
+                    sp_mode=use_sp_ref, x_is_full=(i == 0), rs_slot=i, s_logical=n_ref,
                 )
-            if seg3_tbl is not None:
-                for t_ in seg3_tbl:
-                    ttnn.deallocate(t_)
-            if tok_fb is not None:
-                for t_ in tok_fb:
-                    ttnn.deallocate(t_)
+            if use_sp_ref:
+                r_full_4d = self._all_gather_sp(sl, r)
+                ttnn.deallocate(r)
+                r = ttnn.reshape(r_full_4d, (1, n_ref_pad, FLUX3_DIM))
+            else:
+                owned_parts.append(r)
+            parts.append(r)
 
+        seq = ttnn.concat(parts, dim=1)
+        for pt in owned_parts:
+            ttnn.deallocate(pt)
+
+        seg3_tbl = sl["dev_jnt_seg3"] if use_bh_jnt else None
+        tok_fb = None
+        if not use_bh_jnt:
+            j_img, j_txt, j_ref = sl["dev_jnt_fb"]
+            r_img = ttnn.concat(list(j_img), dim=-1)
+            r_txt = ttnn.concat(list(j_txt), dim=-1)
+            r_ref = ttnn.concat(list(j_ref), dim=-1) if has_ref else ttnn.zeros_like(r_img)
+            mods3 = ttnn.concat([r_img, r_txt, r_ref], dim=1)
+            ttnn.deallocate(r_img)
+            ttnn.deallocate(r_txt)
+            ttnn.deallocate(r_ref)
+            mods_pad = ttnn.pad(mods3, [(0, 0), (0, ONEHOT_K - SEG3_ROWS), (0, 0)], value=0.0)
+            ttnn.deallocate(mods3)
+            tok = ttnn.matmul(sl["onehot"], mods_pad, compute_kernel_config=self.kc_hifi4)
+            ttnn.deallocate(mods_pad)
+            tok_fb = (
+                ttnn.slice(tok, [0, 0, 0], [1, seq_pad, FLUX3_DIM]),
+                ttnn.slice(tok, [0, 0, FLUX3_DIM], [1, seq_pad, 2 * FLUX3_DIM]),
+                ttnn.slice(tok, [0, 0, 2 * FLUX3_DIM], [1, seq_pad, SEG3_ROWS * FLUX3_DIM]),
+            )
+            ttnn.deallocate(tok)
+
+        j_lo, j_hi = tc["mid_range"]
+        j_pre = None
+        final_seg3_tbl = (
+            (sl["dev_final_seg3"][0], sl["dev_final_seg3"][1], seg3_tbl[2]) if use_bh_jnt else None
+        )
+        for i, blk in enumerate(self.joint_blocks):
+            is_last = (i + 1 == len(self.joint_blocks))
+            bcfg = tc["mid"] if (j_lo <= i < j_hi) else tc["edge"]
+            nxt_dt = None
+            if use_bh_jnt and not is_last:
+                nc = tc["mid"] if (j_lo <= (i + 1) < j_hi) else tc["edge"]
+                nxt_dt = ttnn.bfloat8_b if nc["x_c_bfp8"] else ttnn.bfloat16
+            seq, j_pre = self._run_block(
+                sl, blk, bcfg, seq, seq_pad, n_img, seq_l, sl["rope_jnt_c"], sl["rope_jnt_s"],
+                seg3_tbl, tok_fb, is_last, j_pre, nxt_dt,
+                sp_mode=use_sp_jnt, x_is_full=(i == 0), rs_slot=i,
+                s_logical=seq_real, sp_slice_last=sp_slice_last,
+                final_seg3_tbl=final_seg3_tbl if is_last else None,
+            )
+        if tok_fb is not None:
+            for t_ in tok_fb:
+                ttnn.deallocate(t_)
+
+        if j_pre is not None:
+            ttnn.deallocate(seq)
+            ad_out = j_pre
+        else:
             ln_out = ttnn.layer_norm(seq, epsilon=FLUX3_LN_EPS, compute_kernel_config=self.kc_ln)
             ttnn.deallocate(seq)
-            f_sc = (
-                ttnn.reshape(mi[MOD_FINAL_SCALE_IDX], (1, 1, 1, FLUX3_DIM))
-                if use_sp_joint
-                else mi[MOD_FINAL_SCALE_IDX]
-            )
-            f_sh = (
-                ttnn.reshape(mi[MOD_FINAL_SHIFT_IDX], (1, 1, 1, FLUX3_DIM))
-                if use_sp_joint
-                else mi[MOD_FINAL_SHIFT_IDX]
-            )
-            sc_out = ttnn.multiply(ln_out, f_sc)
+            sc_out = ttnn.multiply(ln_out, sl["dev_fsc"])
             ttnn.deallocate(ln_out)
-            ad_out = ttnn.add(sc_out, f_sh)
+            ad_out = ttnn.add(sc_out, sl["dev_fsh"])
             ttnn.deallocate(sc_out)
-            noise = ttnn.matmul(ad_out, self.proj_out_w, compute_kernel_config=self.kc_hifi2_acc)
-            ttnn.deallocate(ad_out)
-            if use_sp_joint:
-                n_full_4d = self._all_gather_sp(sl, noise)
-                ttnn.deallocate(noise)
-                n_full = ttnn.reshape(n_full_4d, (1, seq_s, FLUX3_IN_CHANNELS))
+        noise = ttnn.matmul(ad_out, self.proj_out_w, compute_kernel_config=self.kc_hifi2_acc)
+        ttnn.deallocate(ad_out)
+        noise_borrowed = False
+        if use_sp_jnt:
+            n_full_4d = self._all_gather_sp(sl, noise)
+            ttnn.deallocate(noise)
+            if sp_slice_last:
+                noise = ttnn.reshape(n_full_4d, (1, n_img, FLUX3_IN_CHANNELS))
+                noise_borrowed = True
+            else:
+                n_full = ttnn.reshape(n_full_4d, (1, seq_pad, FLUX3_IN_CHANNELS))
                 noise = ttnn.slice(n_full, [0, 0, 0], [1, n_img, FLUX3_IN_CHANNELS])
-            return noise
-        finally:
-            for t_ in mi:
-                if t_.is_allocated():
-                    ttnn.deallocate(t_)
-            for t_ in mz:
-                if t_.is_allocated():
-                    ttnn.deallocate(t_)
+        return noise, noise_borrowed
 
-    def _get_host_schedule(self, sig: list[float]):
-        key = tuple(sig)
-        cached = self._host_sig_cache.get(key)
-        if cached is not None:
-            return cached
-        n_steps = len(sig) - 1
-        mm = ttnn.ReplicateTensorToMesh(self.mesh)
-        def mk_sc(v: float):
-            return ttnn.from_torch(
-                torch.tensor([[v]], dtype=torch.float32), dtype=ttnn.float32,
-                layout=ttnn.TILE_LAYOUT, mesh_mapper=mm,
-            )
-        h_tfed = [mk_sc(fed_timestep(sig[k])) for k in range(n_steps)]
-        h_tgt = [mk_sc(fed_timestep(sig[k + 1])) for k in range(n_steps)]
-        h_dt = [mk_sc(sig[k + 1] - sig[k]) for k in range(n_steps)]
-        cached = (h_tfed, h_tgt, h_dt)
-        self._host_sig_cache[key] = cached
-        return cached
-
-    def _get_or_put_rope(self, rkey: tuple, ids_builder):
+    def _get_or_put_rope(self, rkey: tuple, ids_builder, valid_len: int | None = None):
         cached = self._rope_dev_cache.get(rkey)
         if cached is not None:
             self._rope_dev_cache.move_to_end(rkey)
             return cached
-        c, s = build_rope_f3(ids_builder(), half_split=True)
+        c, s = build_rope_f3(ids_builder(), half_split=True, valid_len=valid_len)
         dc = _put_rep(self.mesh, c.unsqueeze(0).unsqueeze(0), ttnn.float32)
         ds = _put_rep(self.mesh, s.unsqueeze(0).unsqueeze(0), ttnn.float32)
         self._rope_dev_cache[rkey] = (dc, ds)
@@ -1860,30 +2209,33 @@ class Flux3TransformerTP4:
                 ttnn.deallocate(os_)
         return dc, ds
 
-    def _step_slot_tier(self, sl: dict[str, Any], tkey: str, n_img: int, n_ref: int, seq_l: int) -> None:
+    def _step_slot_tier(
+        self, sl: dict[str, Any], tkey: str, n_img: int, n_ref: int, n_ref_pad: int, seq_l: int,
+    ) -> None:
         dev_lat = sl["dev_lat"]
+        dev_lat_f32 = sl["dev_lat_f32"]
         dev_dt = sl["dev_dt"]
-        noise = self._forward_hoisted(sl, self.tier_cfgs[tkey], n_img, n_ref, seq_l)
-        lat_f32 = ttnn.typecast(dev_lat, ttnn.float32)
+        noise, noise_borrowed = self._forward_hoisted(sl, self.tier_cfgs[tkey], n_img, n_ref, n_ref_pad, seq_l)
         dn = ttnn.multiply(noise, dev_dt)
-        ttnn.deallocate(noise)
-        s_f32 = ttnn.add(lat_f32, dn)
-        ttnn.deallocate(lat_f32)
+        if not noise_borrowed:
+            ttnn.deallocate(noise)
+        s_f32 = ttnn.add(dev_lat_f32, dn)
         ttnn.deallocate(dn)
+        ttnn.copy(s_f32, dev_lat_f32)
         upd = ttnn.typecast(s_f32, ttnn.bfloat16)
         ttnn.deallocate(s_f32)
         ttnn.copy(upd, dev_lat)
         ttnn.deallocate(upd)
 
     def _ensure_tier_traced(
-        self, sl: dict[str, Any], tkey: str, h_tok: int, w_tok: int, n_ref: int, seq_l: int
+        self, sl: dict[str, Any], tkey: str, h_tok: int, w_tok: int, n_ref: int, n_ref_pad: int, seq_l: int
     ) -> None:
         if tkey in sl["tids"]:
             return
         n_img = h_tok * w_tok
-        wkey = (h_tok, w_tok, n_ref, seq_l, tkey, self.use_sp)
+        wkey = (h_tok, w_tok, n_ref, n_ref_pad, seq_l, tkey, self.use_sp)
         if wkey not in self.warmed_shapes:
-            self._step_slot_tier(sl, tkey, n_img, n_ref, seq_l)
+            self._step_slot_tier(sl, tkey, n_img, n_ref, n_ref_pad, seq_l)
             ttnn.synchronize_device(self.mesh)
             self.warmed_shapes.add(wkey)
         if not self.use_trace or sl.get("trace_failed", False):
@@ -1891,7 +2243,7 @@ class Flux3TransformerTP4:
         try:
             tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
             try:
-                self._step_slot_tier(sl, tkey, n_img, n_ref, seq_l)
+                self._step_slot_tier(sl, tkey, n_img, n_ref, n_ref_pad, seq_l)
             finally:
                 ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
             ttnn.synchronize_device(self.mesh)
@@ -1908,67 +2260,161 @@ class Flux3TransformerTP4:
             sl["trace_failed"] = True
             print(f"[h3-flux3-tp4] trace capture unavailable ({exc}); running eager cleanly", flush=True)
 
-    def _build_slot(self, skey, h_tok, w_tok, n_ref, seq_l, ref_grids, new_prompt_emb, new_ref_emb, init_lat):
+    def _run_txt_prep_graph(self, sl: dict[str, Any], n_steps: int, seq_l: int) -> None:
+        p_emb = ttnn.matmul(sl["dev_pe"], self.ctx_emb_w, compute_kernel_config=self.kc_hifi2_acc)
+        ttnn.copy(p_emb, sl["dev_prompt_emb"])
+        ttnn.deallocate(p_emb)
+        if sl["has_ref"]:
+            r_emb = ttnn.matmul(sl["dev_ref_raw"], self.x_emb_ref_w, compute_kernel_config=self.kc_hifi2_acc)
+            ttnn.copy(r_emb, sl["dev_ref_emb"])
+            ttnn.deallocate(r_emb)
+        txt_out = self._run_txt_blocks_batched(sl, sl["dev_txt_mods"], n_steps, seq_l)
+        for k in range(n_steps):
+            tk = ttnn.slice(txt_out, [k, 0, 0], [k + 1, seq_l, FLUX3_DIM])
+            ttnn.copy(tk, sl["dev_txt_steps"][k])
+            ttnn.deallocate(tk)
+        ttnn.deallocate(txt_out)
+
+    def _ensure_txt_prep_traced(self, sl: dict[str, Any], seq_l: int) -> None:
+        if "txt_prep" in sl["tids"]:
+            return
+        wkey = ("txt_prep", seq_l, sl["has_ref"], sl["n_ref_pad"])
+        if wkey not in self.warmed_shapes:
+            self._run_txt_prep_graph(sl, ULTRA_V2_NUM_STEPS, seq_l)
+            ttnn.synchronize_device(self.mesh)
+            self.warmed_shapes.add(wkey)
+        if not self.use_trace or sl.get("trace_failed", False):
+            return
+        try:
+            tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+            try:
+                self._run_txt_prep_graph(sl, ULTRA_V2_NUM_STEPS, seq_l)
+            finally:
+                ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
+            ttnn.synchronize_device(self.mesh)
+            sl["tids"]["txt_prep"] = tid
+        except Exception as exc:
+            print(f"[h3-flux3-tp4] txt_prep trace unavailable ({exc}); running eager", flush=True)
+
+    def _build_slot(self, skey, h_tok, w_tok, n_ref, n_ref_pad, seq_l, seq_pad, ref_grids):
         n_img = h_tok * w_tok
         has_ref = n_ref > 0
-        seq_s = n_img + n_ref + seq_l
+        seq_real = n_img + seq_l + n_ref
         owned: list = []
         tids: dict[str, Any] = {}
         try:
             rg_tup = tuple(ref_grids)
             rk_img = ("img", h_tok, w_tok)
             rk_txt = ("txt", seq_l)
-            rk_ref = ("ref", rg_tup) if has_ref else None
-            rk_jnt = ("jnt", h_tok, w_tok, rg_tup, seq_l)
+            rk_ref = ("ref_pad_z", rg_tup, n_ref, n_ref_pad) if has_ref else None
+            rk_jnt = ("jnt_itr_pad_z", h_tok, w_tok, seq_l, rg_tup, seq_real, seq_pad)
+
+            def _make_ref_pad_ids():
+                r_ids = make_ref_ids(ref_grids)
+                pad_r = n_ref_pad - int(r_ids.shape[0])
+                if pad_r > 0:
+                    r_ids = torch.cat([r_ids, torch.zeros((pad_r, ROPE_NUM_AXES), dtype=torch.float32)], dim=0)
+                return r_ids
+
+            def _make_jnt_pad_ids():
+                parts = [make_img_ids(h_tok, w_tok), make_txt_ids(seq_l)]
+                if has_ref:
+                    parts.append(make_ref_ids(ref_grids))
+                j_ids = torch.cat(parts, dim=0)
+                pad_j = seq_pad - int(j_ids.shape[0])
+                if pad_j > 0:
+                    j_ids = torch.cat([j_ids, torch.zeros((pad_j, ROPE_NUM_AXES), dtype=torch.float32)], dim=0)
+                return j_ids
 
             ric, ris = self._get_or_put_rope(rk_img, lambda: make_img_ids(h_tok, w_tok))
             rtc, rts = self._get_or_put_rope(rk_txt, lambda: make_txt_ids(seq_l))
-            rrc, rrs = (
-                self._get_or_put_rope(rk_ref, lambda: make_ref_ids(ref_grids))
-                if has_ref
-                else (None, None)
-            )
-            rjc, rjs = self._get_or_put_rope(
-                rk_jnt,
-                lambda: (
-                    torch.cat([make_img_ids(h_tok, w_tok), make_ref_ids(ref_grids), make_txt_ids(seq_l)], dim=0)
-                    if has_ref
-                    else torch.cat([make_img_ids(h_tok, w_tok), make_txt_ids(seq_l)], dim=0)
-                ),
-            )
+            rrc, rrs = self._get_or_put_rope(rk_ref, _make_ref_pad_ids, valid_len=n_ref) if has_ref else (None, None)
+            rjc, rjs = self._get_or_put_rope(rk_jnt, _make_jnt_pad_ids, valid_len=seq_real)
             rope_keys = tuple(k for k in (rk_img, rk_txt, rk_ref, rk_jnt) if k is not None)
 
+            sp_mult = self.tp * TILE_SIZE
+            use_bh_img = (n_img >= BH_SEG_MIN_SEQ) and (n_img % TILE_SIZE == 0)
+            use_sp_img = self.use_sp and use_bh_img and (n_img % sp_mult == 0)
+            use_bh_ref = has_ref and (n_ref_pad >= BH_SEG_MIN_SEQ) and (n_ref_pad % TILE_SIZE == 0)
+            use_sp_ref = self.use_sp and use_bh_ref and (n_ref_pad % sp_mult == 0)
+            use_bh_jnt = (seq_pad >= BH_SEG_MIN_SEQ) and (n_img % TILE_SIZE == 0) and (seq_l % TILE_SIZE == 0)
+            use_sp_jnt = self.use_sp and use_bh_jnt and (seq_pad % sp_mult == 0)
+            sp_slice_last = (
+                use_sp_jnt
+                and (n_img < seq_pad)
+                and ((seq_pad - n_img) >= FLUX3_SP_SLICE_LAST_MIN_EXTRA)
+                and (n_img % sp_mult == 0)
+            )
+
             onehot = None
-            if (n_img % TILE_SIZE != 0) or (n_ref % TILE_SIZE != 0) or (seq_s < BH_SEG_MIN_SEQ):
-                oh = torch.zeros((1, seq_s, ONEHOT_K), dtype=torch.bfloat16)
+            if not use_bh_jnt:
+                oh = torch.zeros((1, seq_pad, ONEHOT_K), dtype=torch.bfloat16)
                 oh[0, :n_img, 0] = 1.0
+                oh[0, n_img : n_img + seq_l, 1] = 1.0
                 if has_ref:
-                    oh[0, n_img : n_img + n_ref, 1] = 1.0
-                oh[0, n_img + n_ref :, 2] = 1.0
+                    oh[0, n_img + seq_l : n_img + seq_l + n_ref_pad, 2] = 1.0
                 onehot = _put_rep(self.mesh, oh, ttnn.bfloat16)
                 owned.append(onehot)
 
-            dev_prompt_emb = ttnn.clone(new_prompt_emb)
-            dev_ref_emb = ttnn.clone(new_ref_emb) if has_ref else None
-            dev_lat = _put_rep(self.mesh, init_lat, ttnn.bfloat16)
-            dev_zero = _put_rep(self.mesh, torch.tensor([[0.0]], dtype=torch.float32), ttnn.float32)
-            dev_tfed = _put_rep(self.mesh, torch.tensor([[INIT_TFED_VAL]], dtype=torch.float32), ttnn.float32)
-            dev_tgt = _put_rep(self.mesh, torch.tensor([[INIT_TGT_VAL]], dtype=torch.float32), ttnn.float32)
-            dev_dt = _put_rep(self.mesh, torch.tensor([[INIT_DT_VAL]], dtype=torch.float32), ttnn.float32)
-            owned.extend([dev_prompt_emb, dev_ref_emb, dev_lat, dev_zero, dev_tfed, dev_tgt, dev_dt])
+            def _alloc_rep(shape, dt=ttnn.bfloat16):
+                t_ = _put_rep(self.mesh, torch.zeros(shape, dtype=torch.float32 if dt == ttnn.float32 else torch.bfloat16), dt)
+                owned.append(t_)
+                return t_
+
+            dev_pe = _alloc_rep((1, seq_l, FLUX3_CTX_DIM), ttnn.bfloat16)
+            dev_ref_raw = _alloc_rep((1, n_ref_pad, FLUX3_IN_CHANNELS), ttnn.bfloat16) if has_ref else None
+            dev_prompt_emb = _alloc_rep((1, seq_l, FLUX3_DIM), ttnn.bfloat16)
+            dev_ref_emb = _alloc_rep((1, n_ref_pad, FLUX3_DIM), ttnn.bfloat16) if has_ref else None
+            dev_lat = _alloc_rep((1, n_img, FLUX3_IN_CHANNELS), ttnn.bfloat16)
+            dev_lat_f32 = _alloc_rep((1, n_img, FLUX3_IN_CHANNELS), ttnn.float32)
+            dev_txt_step = _alloc_rep((1, seq_l, FLUX3_DIM), ttnn.bfloat16)
+            dev_txt_steps = [_alloc_rep((1, seq_l, FLUX3_DIM), ttnn.bfloat16) for _ in range(ULTRA_V2_NUM_STEPS)]
+            dev_txt_mods = tuple(
+                _alloc_rep((ULTRA_V2_NUM_STEPS, 1, FLUX3_DIM), ttnn.bfloat16) for _ in range(MOD_SEG_STRIDE)
+            )
+            dev_dt = _alloc_rep((1, 1), ttnn.float32)
+            f_shape = (1, 1, 1, FLUX3_DIM) if use_sp_jnt else (1, 1, FLUX3_DIM)
+            dev_fsc = _alloc_rep(f_shape, ttnn.bfloat16)
+            dev_fsh = _alloc_rep(f_shape, ttnn.bfloat16)
+            dev_final_seg3 = (
+                (_alloc_rep((1, SEG3_ROWS * TILE_SIZE, FLUX3_DIM)), _alloc_rep((1, SEG3_ROWS * TILE_SIZE, FLUX3_DIM)))
+                if use_bh_jnt
+                else None
+            )
+
+            dev_img_seg1 = tuple(_alloc_rep((1, TILE_SIZE, FLUX3_DIM)) for _ in range(MOD_SEG_STRIDE)) if use_bh_img else None
+            dev_img_fb = tuple(_alloc_rep((1, 1, FLUX3_DIM)) for _ in range(MOD_SEG_STRIDE)) if not use_bh_img else None
+            dev_ref_seg1 = (
+                tuple(_alloc_rep((1, TILE_SIZE, FLUX3_DIM)) for _ in range(MOD_SEG_STRIDE))
+                if (has_ref and use_bh_ref)
+                else None
+            )
+            dev_ref_fb = (
+                tuple(_alloc_rep((1, 1, FLUX3_DIM)) for _ in range(MOD_SEG_STRIDE))
+                if (has_ref and not use_bh_ref)
+                else None
+            )
+            dev_jnt_seg3 = (
+                tuple(_alloc_rep((1, SEG3_ROWS * TILE_SIZE, FLUX3_DIM)) for _ in range(MOD_SEG_STRIDE))
+                if use_bh_jnt
+                else None
+            )
+            dev_jnt_fb = (
+                tuple(tuple(_alloc_rep((1, 1, FLUX3_DIM)) for _ in range(MOD_SEG_STRIDE)) for _ in range(SEG3_ROWS))
+                if not use_bh_jnt
+                else None
+            )
 
             rs_bufs: dict[tuple, list[tuple]] = {}
             ag_bufs: dict[tuple, Any] = {}
             if self.use_sp:
-                sp_mult = self.tp * TILE_SIZE
                 sp_seqs: list[int] = []
-                if n_img >= BH_SEG_MIN_SEQ and (n_img % sp_mult == 0):
+                if use_sp_img:
                     sp_seqs.append(n_img)
-                if has_ref and n_ref >= BH_SEG_MIN_SEQ and (n_ref % sp_mult == 0) and n_ref not in sp_seqs:
-                    sp_seqs.append(n_ref)
-                use_sp_jnt = (seq_s >= BH_SEG_MIN_SEQ) and (n_img % TILE_SIZE == 0) and (n_ref % TILE_SIZE == 0) and (seq_s % sp_mult == 0)
-                if use_sp_jnt and seq_s not in sp_seqs:
-                    sp_seqs.append(seq_s)
+                if use_sp_ref and n_ref_pad not in sp_seqs:
+                    sp_seqs.append(n_ref_pad)
+                if use_sp_jnt and seq_pad not in sp_seqs:
+                    sp_seqs.append(seq_pad)
                 shard_2d = ttnn.ShardTensor2dMesh(
                     self.mesh, dims=(None, SP_SHARD_DIM_4D), mesh_shape=(1, self.tp)
                 )
@@ -2010,7 +2456,8 @@ class Flux3TransformerTP4:
                         ag_bufs[(in_sh, ag_dt)] = ag_b
                         owned.append(ag_b)
                 if use_sp_jnt:
-                    n_sh = (1, 1, seq_s, FLUX3_IN_CHANNELS)
+                    n_ag_s = n_img if sp_slice_last else seq_pad
+                    n_sh = (1, 1, n_ag_s, FLUX3_IN_CHANNELS)
                     ag_n = _put_rep(self.mesh, torch.zeros(n_sh, dtype=torch.bfloat16), ttnn.bfloat16)
                     ag_bufs[(n_sh, ttnn.bfloat16)] = ag_n
                     owned.append(ag_n)
@@ -2019,8 +2466,19 @@ class Flux3TransformerTP4:
             return {
                 "key": skey, "tids": tids, "owned": owned, "rope_keys": rope_keys,
                 "rs_bufs": rs_bufs, "ag_bufs": ag_bufs,
-                "dev_prompt_emb": dev_prompt_emb, "dev_ref_emb": dev_ref_emb, "dev_lat": dev_lat,
-                "dev_zero": dev_zero, "dev_tfed": dev_tfed, "dev_tgt": dev_tgt, "dev_dt": dev_dt,
+                "has_ref": has_ref, "n_ref_pad": n_ref_pad, "seq_pad": seq_pad,
+                "use_bh_img": use_bh_img, "use_sp_img": use_sp_img,
+                "use_bh_ref": use_bh_ref, "use_sp_ref": use_sp_ref,
+                "use_bh_jnt": use_bh_jnt, "use_sp_jnt": use_sp_jnt,
+                "sp_slice_last": sp_slice_last,
+                "dev_pe": dev_pe, "dev_ref_raw": dev_ref_raw,
+                "dev_prompt_emb": dev_prompt_emb, "dev_ref_emb": dev_ref_emb,
+                "dev_lat": dev_lat, "dev_lat_f32": dev_lat_f32,
+                "dev_txt_step": dev_txt_step, "dev_txt_steps": dev_txt_steps, "dev_txt_mods": dev_txt_mods,
+                "dev_dt": dev_dt, "dev_fsc": dev_fsc, "dev_fsh": dev_fsh, "dev_final_seg3": dev_final_seg3,
+                "dev_img_seg1": dev_img_seg1, "dev_img_fb": dev_img_fb,
+                "dev_ref_seg1": dev_ref_seg1, "dev_ref_fb": dev_ref_fb,
+                "dev_jnt_seg3": dev_jnt_seg3, "dev_jnt_fb": dev_jnt_fb,
                 "onehot": onehot,
                 "rope_img_c": ric, "rope_img_s": ris, "rope_txt_c": rtc, "rope_txt_s": rts,
                 "rope_ref_c": rrc, "rope_ref_s": rrs, "rope_jnt_c": rjc, "rope_jnt_s": rjs,
@@ -2048,9 +2506,9 @@ class Flux3TransformerTP4:
         n_img = h_tok * w_tok
         has_ref = ref_toks is not None and len(ref_grids) > 0
         n_ref = sum(rh * rw for rh, rw in ref_grids) if has_ref else 0
-        seq_s = n_img + n_ref + seq_l
-        if seq_s > FLUX3_S_MAX:
-            raise ValueError(f"FLUX 3 sequence S={seq_s} exceeds S_MAX={FLUX3_S_MAX}")
+        n_ref_pad, _seq_real, seq_pad = flux3_padded_layout(n_img, seq_l, n_ref)
+        if seq_pad > FLUX3_S_MAX:
+            raise ValueError(f"FLUX 3 padded sequence S_pad={seq_pad} exceeds S_MAX={FLUX3_S_MAX}")
 
         tier_family = "balanced" if kmode == "balanced" else "std"
         skey = (h_tok, w_tok, n_ref, seq_l, tier_family, tuple(ref_grids))
@@ -2058,40 +2516,53 @@ class Flux3TransformerTP4:
         trace_hit = self.active_slot is not None and self.active_slot["key"] == skey
         if not trace_hit:
             self.clear_trace_cache()
-
-        new_prompt_emb = ttnn.matmul(pe_dev, self.ctx_emb_w, compute_kernel_config=self.kc_hifi2_acc)
-        new_ref_emb = None
-        if has_ref:
-            dev_ref = _put_rep(self.mesh, ref_toks, ttnn.bfloat16)
-            try:
-                new_ref_emb = ttnn.matmul(dev_ref, self.x_emb_ref_w, compute_kernel_config=self.kc_hifi2_acc)
-            finally:
-                if dev_ref.is_allocated():
-                    ttnn.deallocate(dev_ref)
-
-        try:
-            if not trace_hit:
-                self.active_slot = self._build_slot(
-                    skey, h_tok, w_tok, n_ref, seq_l, ref_grids, new_prompt_emb, new_ref_emb, init_lat
-                )
-            else:
-                ttnn.copy(new_prompt_emb, self.active_slot["dev_prompt_emb"])
-                if has_ref:
-                    ttnn.copy(new_ref_emb, self.active_slot["dev_ref_emb"])
-        finally:
-            if new_prompt_emb.is_allocated():
-                ttnn.deallocate(new_prompt_emb)
-            if new_ref_emb is not None and new_ref_emb.is_allocated():
-                ttnn.deallocate(new_ref_emb)
+            self.active_slot = self._build_slot(
+                skey, h_tok, w_tok, n_ref, n_ref_pad, seq_l, seq_pad, ref_grids,
+            )
 
         sl = self.active_slot
         sig = flux3_sigmas(n_steps, n_img)
-        h_tfed, h_tgt, h_dt = self._get_host_schedule(sig)
+        sched = self._get_dev_schedule_tables(
+            sig, has_ref, sl["use_bh_img"], sl["use_bh_ref"], sl["use_bh_jnt"], sl["use_sp_jnt"],
+        )
+        steps_dev = sched["steps"]
         step_tiers = build_step_tier_map(kmode, n_steps)
         needed_tiers = tuple(dict.fromkeys(step_tiers))
-        had_all_tiers = trace_hit and all(tk in sl["tids"] for tk in needed_tiers)
-        unwarmed = [tk for tk in needed_tiers if (h_tok, w_tok, n_ref, seq_l, tk, self.use_sp) not in self.warmed_shapes]
-        if unwarmed:
+        use_txt_prep_trace = (n_steps == ULTRA_V2_NUM_STEPS)
+        had_all_tiers = (
+            trace_hit
+            and all(tk in sl["tids"] for tk in needed_tiers)
+            and ((not use_txt_prep_trace) or ("txt_prep" in sl["tids"]))
+        )
+        # Ensure batched txt_blocks aux buffers exist before ANY trace capture
+        self._get_txt_batch_aux(n_steps, seq_l, sl["rope_txt_c"], sl["rope_txt_s"])
+
+        # Copy inputs into persistent slot buffers (ZERO device allocations on trace_hit=True!)
+        ttnn.copy(pe_dev, sl["dev_pe"])
+        if has_ref:
+            ref_in = ref_toks
+            if n_ref_pad > n_ref:
+                pad_z = torch.zeros((1, n_ref_pad - n_ref, FLUX3_IN_CHANNELS), dtype=ref_toks.dtype)
+                ref_in = torch.cat([ref_toks, pad_z], dim=1).contiguous()
+            h_ref = ttnn.from_torch(
+                ref_in.to(torch.bfloat16).contiguous(),
+                dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
+            ttnn.copy_host_to_device_tensor(h_ref, sl["dev_ref_raw"])
+
+        if use_txt_prep_trace:
+            for src_m, dst_m in zip(sched["txt_mods"], sl["dev_txt_mods"]):
+                ttnn.copy(src_m, dst_m)
+
+        unwarmed = [
+            tk for tk in needed_tiers
+            if (h_tok, w_tok, n_ref, n_ref_pad, seq_l, tk, self.use_sp) not in self.warmed_shapes
+        ]
+        need_any_capture = unwarmed or any(tk not in sl["tids"] for tk in needed_tiers) or (
+            use_txt_prep_trace and ("txt_prep" not in sl["tids"])
+        )
+        if need_any_capture:
             if sl["tids"]:
                 for tid in sl["tids"].values():
                     try:
@@ -2100,36 +2571,63 @@ class Flux3TransformerTP4:
                         pass
                 sl["tids"].clear()
                 sl["traced"] = False
+            self._copy_step_mods(sl, steps_dev[0])
+            if use_txt_prep_trace:
+                wkey_tp = ("txt_prep", seq_l, sl["has_ref"], sl["n_ref_pad"])
+                if wkey_tp not in self.warmed_shapes:
+                    self._run_txt_prep_graph(sl, ULTRA_V2_NUM_STEPS, seq_l)
+                    ttnn.synchronize_device(self.mesh)
+                    self.warmed_shapes.add(wkey_tp)
             for tk in unwarmed:
-                self._step_slot_tier(sl, tk, n_img, n_ref, seq_l)
+                self._step_slot_tier(sl, tk, n_img, n_ref, n_ref_pad, seq_l)
                 ttnn.synchronize_device(self.mesh)
-                self.warmed_shapes.add((h_tok, w_tok, n_ref, seq_l, tk, self.use_sp))
-        for tk in needed_tiers:
-            self._ensure_tier_traced(sl, tk, h_tok, w_tok, n_ref, seq_l)
+                self.warmed_shapes.add((h_tok, w_tok, n_ref, n_ref_pad, seq_l, tk, self.use_sp))
+            if use_txt_prep_trace:
+                self._ensure_txt_prep_traced(sl, seq_l)
+            for tk in needed_tiers:
+                self._ensure_tier_traced(sl, tk, h_tok, w_tok, n_ref, n_ref_pad, seq_l)
 
+        h_init_f32 = ttnn.from_torch(
+            init_lat.to(torch.float32).contiguous(),
+            dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+        )
         h_init = ttnn.from_torch(
             init_lat.to(torch.bfloat16).contiguous(),
             dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
         )
+        ttnn.copy_host_to_device_tensor(h_init_f32, sl["dev_lat_f32"])
         ttnn.copy_host_to_device_tensor(h_init, sl["dev_lat"])
         setup_s = time.perf_counter() - t_setup0
 
         t_den0 = time.perf_counter()
-        dev_tfed, dev_tgt, dev_dt = sl["dev_tfed"], sl["dev_tgt"], sl["dev_dt"]
-        if sl["traced"] and all(tk in sl["tids"] for tk in needed_tiers):
-            tids = sl["tids"]
-            for k in range(n_steps):
-                ttnn.copy_host_to_device_tensor(h_tfed[k], dev_tfed)
-                ttnn.copy_host_to_device_tensor(h_tgt[k], dev_tgt)
-                ttnn.copy_host_to_device_tensor(h_dt[k], dev_dt)
-                ttnn.execute_trace(self.mesh, tids[step_tiers[k]], cq_id=0, blocking=False)
+        if use_txt_prep_trace and ("txt_prep" in sl["tids"]):
+            ttnn.execute_trace(self.mesh, sl["tids"]["txt_prep"], cq_id=0, blocking=False)
         else:
+            p_emb = ttnn.matmul(sl["dev_pe"], self.ctx_emb_w, compute_kernel_config=self.kc_hifi2_acc)
+            ttnn.copy(p_emb, sl["dev_prompt_emb"])
+            ttnn.deallocate(p_emb)
+            if has_ref:
+                r_emb = ttnn.matmul(sl["dev_ref_raw"], self.x_emb_ref_w, compute_kernel_config=self.kc_hifi2_acc)
+                ttnn.copy(r_emb, sl["dev_ref_emb"])
+                ttnn.deallocate(r_emb)
+            txt_out = self._run_txt_blocks_batched(sl, sched["txt_mods"], n_steps, seq_l)
             for k in range(n_steps):
-                ttnn.copy_host_to_device_tensor(h_tfed[k], dev_tfed)
-                ttnn.copy_host_to_device_tensor(h_tgt[k], dev_tgt)
-                ttnn.copy_host_to_device_tensor(h_dt[k], dev_dt)
-                self._step_slot_tier(sl, step_tiers[k], n_img, n_ref, seq_l)
+                tk = ttnn.slice(txt_out, [k, 0, 0], [k + 1, seq_l, FLUX3_DIM])
+                ttnn.copy(tk, sl["dev_txt_steps"][k])
+                ttnn.deallocate(tk)
+            ttnn.deallocate(txt_out)
+
+        use_traced = sl["traced"] and all(tk in sl["tids"] for tk in needed_tiers)
+        tids = sl["tids"]
+        for k in range(n_steps):
+            self._copy_step_mods(sl, steps_dev[k])
+            ttnn.copy(sl["dev_txt_steps"][k], sl["dev_txt_step"])
+            if use_traced:
+                ttnn.execute_trace(self.mesh, tids[step_tiers[k]], cq_id=0, blocking=False)
+            else:
+                self._step_slot_tier(sl, step_tiers[k], n_img, n_ref, n_ref_pad, seq_l)
         ttnn.synchronize_device(self.mesh)
         den_s = time.perf_counter() - t_den0
 
@@ -2191,17 +2689,26 @@ class Flux3PupTP4:
             mesh.arch(), math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False,
             fp32_dest_acc_en=True, packer_l1_acc=True,
         )
+        self.kc_lofi_dec = ttnn.init_device_compute_kernel_config(
+            mesh.arch(), math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=True,
+            fp32_dest_acc_en=False, packer_l1_acc=True,
+        )
         self.kc_sdpa = ttnn.init_device_compute_kernel_config(
             mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False,
             fp32_dest_acc_en=True,
         )
         self.kc_norm = ttnn.init_device_compute_kernel_config(
-            mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+            mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False,
             fp32_dest_acc_en=True,
         )
-        in_all_cols = 2 * self.nk_local * PUP_KD + 2 * self.nv_local * PUP_VD + 2 * TILE_SIZE
+        in_all_cols_raw = 2 * self.nk_local * PUP_KD + 2 * self.nv_local * PUP_VD + 2 * TILE_SIZE
+        self.in_all_pad_cols = align_up(in_all_cols_raw, DEFAULT_DRAM_BANKS * TILE_SIZE)
         qkv_cols = 2 * self.nh_local * PUP_HD + 2 * self.nkv_local * PUP_HD
-        self.cfg1d_in_all = _make_pup_1d_cfg(self.grid, PUP_DIM, in_all_cols, PUP_1D_IBW_ATTN)
+        self.lm_half_cols = align_up(
+            (self.vocab_local + PUP_LM_SPLIT_PARTS - 1) // PUP_LM_SPLIT_PARTS,
+            DEFAULT_DRAM_BANKS * TILE_SIZE,
+        )
+        self.cfg1d_in_all = _make_pup_1d_cfg(self.grid, PUP_DIM, self.in_all_pad_cols, PUP_1D_IBW_ATTN)
         self.cfg1d_out = _make_pup_1d_cfg(self.grid, self.nv_local * PUP_VD, PUP_DIM, PUP_1D_IBW_ATTN)
         self.cfg1d_qkv = _make_pup_1d_cfg(self.grid, PUP_DIM, qkv_cols, PUP_1D_IBW_ATTN)
         self.cfg1d_o = _make_pup_1d_cfg(self.grid, self.nh_local * PUP_HD, PUP_DIM, PUP_1D_IBW_ATTN)
@@ -2211,6 +2718,7 @@ class Flux3PupTP4:
 
         grid8 = _make_rect_grid(DEFAULT_DRAM_BANKS, int(self.grid.x))
         grid16 = _make_rect_grid(PUP_DRAM_SHARD_WORKERS, int(self.grid.x))
+        self.grid8 = grid8
         self.grid16 = grid16
         self.pc_rms_8c = ttnn.LayerNormShardedMultiCoreProgramConfig(
             compute_with_storage_grid_size=(PUP_SHARD8_GRID_X, PUP_SHARD8_GRID_Y),
@@ -2238,10 +2746,29 @@ class Flux3PupTP4:
             ttnn.BufferType.L1,
             ttnn.ShardSpec(grid8, (TILE_SIZE, PUP_DIM // DEFAULT_DRAM_BANKS), ttnn.ShardOrientation.ROW_MAJOR),
         )
+        self.in0_sh_1024 = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(
+                grid8, (TILE_SIZE, (self.nv_local * PUP_VD) // DEFAULT_DRAM_BANKS), ttnn.ShardOrientation.ROW_MAJOR
+            ),
+        )
         self.in0_sh_mlp = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.WIDTH_SHARDED,
             ttnn.BufferType.L1,
             ttnn.ShardSpec(grid8, (TILE_SIZE, self.mlp_local // DEFAULT_DRAM_BANKS), ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        self.out_sh_in_all = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(
+                grid8, (TILE_SIZE, self.in_all_pad_cols // DEFAULT_DRAM_BANKS), ttnn.ShardOrientation.ROW_MAJOR
+            ),
+        )
+        self.out_sh_qkv = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(grid8, (TILE_SIZE, qkv_cols // DEFAULT_DRAM_BANKS), ttnn.ShardOrientation.ROW_MAJOR),
         )
         self.out_sh_mlp_gu = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.WIDTH_SHARDED,
@@ -2250,11 +2777,49 @@ class Flux3PupTP4:
                 grid16, (TILE_SIZE, (2 * self.mlp_local) // PUP_DRAM_SHARD_WORKERS), ttnn.ShardOrientation.ROW_MAJOR
             ),
         )
+        self.out_sh_lm_half = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(
+                grid8, (TILE_SIZE, self.lm_half_cols // DEFAULT_DRAM_BANKS), ttnn.ShardOrientation.ROW_MAJOR
+            ),
+        )
         self.out_sh_4096 = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.WIDTH_SHARDED,
             ttnn.BufferType.L1,
             ttnn.ShardSpec(grid16, (TILE_SIZE, PUP_DIM // PUP_DRAM_SHARD_WORKERS), ttnn.ShardOrientation.ROW_MAJOR),
         )
+        self.kv_sh_mem = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(
+                ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
+                (TILE_SIZE, PUP_HD),
+                ttnn.ShardOrientation.ROW_MAJOR,
+            ),
+        )
+        self.dcfg_in_all = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
+            in0_block_w=PUP_DRAM_IN0_BLK_W_4K,
+            per_core_M=1,
+            per_core_N=self.in_all_pad_cols // (DEFAULT_DRAM_BANKS * TILE_SIZE),
+            fused_activation=None,
+            num_workers_per_dram_bank=PUP_DRAM_SHARD_WPB_1,
+        )
+        self.dcfg_out = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
+            in0_block_w=PUP_DRAM_IN0_BLK_W_1K,
+            per_core_M=1,
+            per_core_N=PUP_DIM // (DEFAULT_DRAM_BANKS * TILE_SIZE),
+            fused_activation=None,
+            num_workers_per_dram_bank=PUP_DRAM_SHARD_WPB_1,
+        )
+        self.dcfg_qkv = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
+            in0_block_w=PUP_DRAM_IN0_BLK_W_4K,
+            per_core_M=1,
+            per_core_N=qkv_cols // (DEFAULT_DRAM_BANKS * TILE_SIZE),
+            fused_activation=None,
+            num_workers_per_dram_bank=PUP_DRAM_SHARD_WPB_1,
+        )
+        self.dcfg_o = self.dcfg_out
         self.dcfg_gu = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
             in0_block_w=PUP_DRAM_IN0_BLK_W_4K,
             per_core_M=1,
@@ -2264,22 +2829,49 @@ class Flux3PupTP4:
         )
         dn_k_tiles_core = (self.mlp_local // DEFAULT_DRAM_BANKS) // TILE_SIZE
         self.dcfg_dn = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
-            in0_block_w=math.gcd(PUP_DRAM_IN0_BLK_W_MAX, dn_k_tiles_core),
+            in0_block_w=math.gcd(PUP_DRAM_IN0_BLK_W_3K, dn_k_tiles_core),
             per_core_M=1,
             per_core_N=PUP_DIM // (PUP_DRAM_SHARD_WORKERS * TILE_SIZE),
             fused_activation=None,
             num_workers_per_dram_bank=PUP_DRAM_SHARD_WPB,
+        )
+        self.dcfg_lm = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
+            in0_block_w=PUP_DRAM_IN0_BLK_W_LM,
+            per_core_M=1,
+            per_core_N=self.lm_half_cols // (DEFAULT_DRAM_BANKS * TILE_SIZE),
+            fused_activation=None,
+            num_workers_per_dram_bank=PUP_DRAM_SHARD_WPB_1,
         )
         self.mm_cfg_dec = ttnn.MinimalMatmulConfig(
             M_block_size=1, K_block_size=MM_BLOCK_LARGE, N_block_size=MM_BLOCK_LARGE,
             subblock_h=1, subblock_w=MM_SUBBLOCK_BF16[1],
             compute_with_storage_grid_size=self.grid,
         )
-        self.mm_cfg_pre = ttnn.MinimalMatmulConfig(
-            M_block_size=MM_BLOCK_LARGE, K_block_size=MM_BLOCK_LARGE, N_block_size=MM_BLOCK_LARGE,
-            subblock_h=MM_SUBBLOCK_FP32[0], subblock_w=MM_SUBBLOCK_FP32[1],
-            compute_with_storage_grid_size=self.grid,
+        self.mm_cfg_pre_by_mb = {
+            mb: ttnn.MinimalMatmulConfig(
+                M_block_size=mb,
+                K_block_size=MM_BLOCK_LARGE,
+                N_block_size=MM_BLOCK_LARGE,
+                subblock_h=1 if mb == 1 else MM_SUBBLOCK_FP32[0],
+                subblock_w=MM_SUBBLOCK_FP32[1],
+                compute_with_storage_grid_size=self.grid,
+            )
+            for mb in (1, 2, MM_BLOCK_SMALL, MM_BLOCK_LARGE)
+        }
+        self.mm_cfg_pre = self.mm_cfg_pre_by_mb[MM_BLOCK_LARGE]
+        self.gdn_chunk_eye = _put_rep(
+            mesh, torch.eye(TILE_SIZE, dtype=torch.float32).reshape(1, 1, TILE_SIZE, TILE_SIZE), ttnn.float32
         )
+        self.gdn_chunk_tril = _put_rep(
+            mesh,
+            torch.tril(torch.ones((TILE_SIZE, TILE_SIZE), dtype=torch.float32)).reshape(1, 1, TILE_SIZE, TILE_SIZE),
+            ttnn.float32,
+        )
+        self.gdn_chunk_ones = _put_rep(
+            mesh, torch.ones((1, 1, TILE_SIZE, TILE_SIZE), dtype=torch.float32), ttnn.float32
+        )
+        self.gdn_chunk_masks = _put_rep(mesh, _make_pup_gdn_quadrant_masks(), ttnn.float32)
+        self.vit_cache: OrderedDict[str, tuple[np.ndarray, int, int]] = OrderedDict()
 
         t0 = time.perf_counter()
         self.tok = Tokenizer.from_file(os.path.join(pup_dir, "tokenizer.json"))
@@ -2301,15 +2893,32 @@ class Flux3PupTP4:
                 mesh, fn_w.reshape(1, 1, PUP_NORM_SH_ROWS, TILE_SIZE), ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT
             )
             lm_h_full = st.get("lm_head.weight")
-            lm_parts = [
-                lm_h_full[c * self.vocab_local : (c + 1) * self.vocab_local].T.contiguous() for c in range(tp)
-            ]
+            dram_sh_lm = _make_dram_width_sharded_cfg(PUP_DIM, self.lm_half_cols)
+            lm_parts_host: list[list[torch.Tensor]] = [[] for _ in range(PUP_LM_SPLIT_PARTS)]
+            total_lm_cols = PUP_LM_SPLIT_PARTS * self.lm_half_cols
+            for c in range(tp):
+                chunk = lm_h_full[c * self.vocab_local : (c + 1) * self.vocab_local].T.contiguous()
+                if total_lm_cols > self.vocab_local:
+                    padded = torch.zeros((PUP_DIM, total_lm_cols), dtype=chunk.dtype)
+                    padded[:, : self.vocab_local] = chunk
+                    chunk = padded
+                for pi in range(PUP_LM_SPLIT_PARTS):
+                    c0 = pi * self.lm_half_cols
+                    lm_parts_host[pi].append(chunk[:, c0 : c0 + self.lm_half_cols].contiguous())
             del lm_h_full
-            self.lm_head = _put_sharded_2d(mesh, lm_parts, ttnn.bfloat8_b)
-            del lm_parts
+            self.lm_head = None
+            self.lm_head_parts = [
+                _put_sharded_2d(mesh, part_list, ttnn.bfloat8_b, memory_config=dram_sh_lm)
+                for part_list in lm_parts_host
+            ]
+            del lm_parts_host
 
             dram_sh_gu = _make_dram_width_sharded_cfg(PUP_DIM, 2 * self.mlp_local)
             dram_sh_dn = _make_dram_width_sharded_cfg(self.mlp_local, PUP_DIM)
+            dram_sh_in_all = _make_dram_width_sharded_cfg(PUP_DIM, self.in_all_pad_cols)
+            dram_sh_out = _make_dram_width_sharded_cfg(self.nv_local * PUP_VD, PUP_DIM)
+            dram_sh_qkv = _make_dram_width_sharded_cfg(PUP_DIM, qkv_cols)
+            dram_sh_o = _make_dram_width_sharded_cfg(self.nh_local * PUP_HD, PUP_DIM)
 
             self.layers: list[dict[str, Any]] = []
             for i in range(PUP_LAYERS):
@@ -2324,10 +2933,8 @@ class Flux3PupTP4:
                     st.get(p + "mlp.up_proj.weight"),
                     st.get(p + "mlp.down_proj.weight"),
                     tp=tp,
-                    interleaved=False,
+                    interleaved=True,
                 )
-                gu_mem = dram_sh_gu if is_bfp4 else ttnn.DRAM_MEMORY_CONFIG
-                dn_mem = dram_sh_dn if is_bfp4 else ttnn.DRAM_MEMORY_CONFIG
                 in_nw = 1.0 + st.get(p + "input_layernorm.weight").float()
                 po_nw = 1.0 + st.get(p + "post_attention_layernorm.weight").float()
                 ly: dict[str, Any] = {
@@ -2341,8 +2948,8 @@ class Flux3PupTP4:
                     "post_norm_sh": _put_rep(
                         mesh, po_nw.reshape(1, 1, PUP_NORM_SH_ROWS, TILE_SIZE), ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT
                     ),
-                    "mlp_gu": _put_sharded_2d(mesh, sh_m["w_gu"], mlp_dt, memory_config=gu_mem),
-                    "mlp_down": _put_sharded_2d(mesh, sh_m["w_down"], mlp_dt, memory_config=dn_mem),
+                    "mlp_gu": _put_sharded_2d(mesh, sh_m["w_gu"], mlp_dt, memory_config=dram_sh_gu),
+                    "mlp_down": _put_sharded_2d(mesh, sh_m["w_down"], mlp_dt, memory_config=dram_sh_dn),
                 }
                 del sh_m
                 if not is_attn:
@@ -2360,7 +2967,7 @@ class Flux3PupTP4:
 
                     kd_c = self.nk_local * PUP_KD
                     vd_c = self.nv_local * PUP_VD
-                    in_all_parts, out_parts, convw_parts, params_parts = [], [], [], []
+                    in_all_parts, out_parts, convw_parts, convw_pre_parts, params_parts = [], [], [], [], []
                     for c in range(tp):
                         wq_c = w_qkv[c * kd_c : (c + 1) * kd_c]
                         wk_c = w_qkv[PUP_K_BASE_OFF + c * kd_c : PUP_K_BASE_OFF + (c + 1) * kd_c]
@@ -2370,10 +2977,25 @@ class Flux3PupTP4:
                         wb_pad[: self.nv_local] = w_b[c * self.nv_local : (c + 1) * self.nv_local]
                         wa_pad = torch.zeros((TILE_SIZE, PUP_DIM), dtype=w_a.dtype)
                         wa_pad[: self.nv_local] = w_a[c * self.nv_local : (c + 1) * self.nv_local]
-                        in_all_parts.append(torch.cat((wq_c, wk_c, wv_c, wz_c, wb_pad, wa_pad), dim=0).T.contiguous())
+                        cat_in = torch.cat((wq_c, wk_c, wv_c, wz_c, wb_pad, wa_pad), dim=0).T.contiguous()
+                        if self.in_all_pad_cols > cat_in.shape[1]:
+                            pad_in = torch.zeros((PUP_DIM, self.in_all_pad_cols), dtype=cat_in.dtype)
+                            pad_in[:, : cat_in.shape[1]] = cat_in
+                            cat_in = pad_in
+                        in_all_parts.append(cat_in)
                         out_parts.append(w_out[:, c * vd_c : (c + 1) * vd_c].T.contiguous())
 
                         cw_c = torch.zeros((self.nv_local, PUP_CONV_K * PUP_GDN_QKV_CH), dtype=torch.float32)
+                        cw_pre_c = torch.zeros(
+                            (1, 1, PUP_CONV_K * TILE_SIZE, 2 * kd_c + vd_c), dtype=torch.float32
+                        )
+                        for tap in range(PUP_CONV_K):
+                            vec = torch.cat((
+                                conv_raw[c * kd_c : (c + 1) * kd_c, 0, tap],
+                                conv_raw[PUP_K_BASE_OFF + c * kd_c : PUP_K_BASE_OFF + (c + 1) * kd_c, 0, tap],
+                                conv_raw[PUP_V_BASE_OFF + c * vd_c : PUP_V_BASE_OFF + (c + 1) * vd_c, 0, tap],
+                            ))
+                            cw_pre_c[0, 0, tap * TILE_SIZE : (tap + 1) * TILE_SIZE, :] = vec[None, :]
                         gp_c = torch.zeros((self.nv_local, PUP_GDN_PARAMS_WIDTH), dtype=torch.float32)
                         for hl in range(self.nv_local):
                             vh = c * self.nv_local + hl
@@ -2391,12 +3013,17 @@ class Flux3PupTP4:
                             gp_c[hl, 1] = dt_b[vh]
                             gp_c[hl, 2:PUP_GDN_NORM_END] = nw
                         convw_parts.append(cw_c)
+                        convw_pre_parts.append(cw_pre_c)
                         params_parts.append(gp_c)
 
                     ly.update({
-                        "in_all": _put_sharded_2d(mesh, in_all_parts, ttnn.bfloat8_b),
-                        "out": _put_sharded_2d(mesh, out_parts, ttnn.bfloat8_b),
+                        "in_all": _put_sharded_2d(mesh, in_all_parts, ttnn.bfloat8_b, memory_config=dram_sh_in_all),
+                        "out": _put_sharded_2d(mesh, out_parts, ttnn.bfloat8_b, memory_config=dram_sh_out),
                         "conv_w": _put_sharded(mesh, convw_parts, ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT),
+                        "conv_w_pre": _put_sharded(mesh, convw_pre_parts, ttnn.float32),
+                        "norm_w_pre": _put_rep(
+                            mesh, nw.reshape(1, 1, 1, PUP_VD).expand(1, 1, TILE_SIZE, PUP_VD).contiguous(), ttnn.float32
+                        ),
                         "gdn_params": _put_sharded(mesh, params_parts, ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT),
                         "S": _put_rep(mesh, torch.zeros((1, self.nv_local, PUP_KD, PUP_VD), dtype=torch.float32), ttnn.float32),
                         "conv_hist": _put_rep(
@@ -2427,8 +3054,8 @@ class Flux3PupTP4:
                         qkv_parts.append(torch.cat((q_only, g_only, kc, vc), dim=0).T.contiguous())
                         o_parts.append(wo[:, c * self.nh_local : (c + 1) * self.nh_local, :].reshape(PUP_DIM, -1).T.contiguous())
                     ly.update({
-                        "qkv": _put_sharded_2d(mesh, qkv_parts, ttnn.bfloat8_b),
-                        "o": _put_sharded_2d(mesh, o_parts, ttnn.bfloat8_b),
+                        "qkv": _put_sharded_2d(mesh, qkv_parts, ttnn.bfloat8_b, memory_config=dram_sh_qkv),
+                        "o": _put_sharded_2d(mesh, o_parts, ttnn.bfloat8_b, memory_config=dram_sh_o),
                         "q_norm": _put_rep(mesh, (1.0 + st.get(q + "q_norm.weight").float()).reshape(1, 1, 1, PUP_HD), ttnn.bfloat16),
                         "k_norm": _put_rep(mesh, (1.0 + st.get(q + "k_norm.weight").float()).reshape(1, 1, 1, PUP_HD), ttnn.bfloat16),
                         "K_cache": _put_rep(mesh, torch.zeros((1, self.nkv_local, tcap, PUP_HD), dtype=torch.bfloat16), ttnn.bfloat16),
@@ -2510,12 +3137,8 @@ class Flux3PupTP4:
             st.close()
             gc.collect()
 
-        cos_rows = np.empty((tcap, PUP_ROPE_DIM), dtype=np.float32)
-        sin_rows = np.empty((tcap, PUP_ROPE_DIM), dtype=np.float32)
-        for p_idx in range(tcap):
-            c64, s64 = pup_rope_1tok((p_idx, p_idx, p_idx))
-            cos_rows[p_idx] = c64
-            sin_rows[p_idx] = s64
+        p_range = np.arange(tcap, dtype=np.int64)
+        cos_rows, sin_rows = pup_rope_batch(np.stack((p_range, p_range, p_range), axis=0))
         self.dec_cos_tbl = _put_rep(mesh, torch.from_numpy(cos_rows), ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
         self.dec_sin_tbl = _put_rep(mesh, torch.from_numpy(sin_rows), ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
         self.vocab_card_offs = _put_sharded(
@@ -2549,7 +3172,7 @@ class Flux3PupTP4:
                 self.mesh,
                 torch.zeros((1, 1, TILE_SIZE, self.nv_local * PUP_VD), dtype=torch.bfloat16),
                 ttnn.bfloat16,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
+                memory_config=self.in0_sh_1024,
             )
         if self.tp > 1 and (getattr(self, "ar_buf_8c", None) is None or not self.ar_buf_8c.is_allocated()):
             self.ar_buf_8c = _put_rep(
@@ -2606,10 +3229,16 @@ class Flux3PupTP4:
                 ttnn.deallocate(t)
         if hasattr(self, "out_id_slots"):
             self.out_id_slots = []
+        for t in getattr(self, "lm_head_parts", []):
+            if t is not None and t.is_allocated():
+                ttnn.deallocate(t)
+        if hasattr(self, "lm_head_parts"):
+            self.lm_head_parts = []
         for attr in (
             "emb_table_sh", "dec_cos_tbl", "dec_sin_tbl", "vocab_card_offs",
             "final_norm", "final_norm_sh", "lm_head", "vit_jrot", "in_h", "in_cos", "in_sin",
             "in_cur_pos", "in_mrope_pos", "gdn_out_buf", "ar_buf_8c",
+            "gdn_chunk_eye", "gdn_chunk_tril", "gdn_chunk_ones", "gdn_chunk_masks",
         ):
             t = getattr(self, attr, None)
             if t is not None and t.is_allocated():
@@ -2655,14 +3284,21 @@ class Flux3PupTP4:
         ttnn.deallocate(x_pass)
         return out
 
-    def encode_vit_image(self, im: Image.Image, max_area: int = REF_DEFAULT_AREA) -> tuple[np.ndarray, int, int]:
-        im = im.convert("RGB")
-        w, h = im.size
+    @staticmethod
+    def _vit_cache_key(im: Image.Image, max_area: int) -> str:
+        h = hashlib.blake2b(digest_size=PUP_VIT_HASH_BYTES)
+        h.update(f"{im.size[0]}x{im.size[1]}:{im.mode}:{int(max_area)}:".encode("ascii"))
+        h.update(im.tobytes())
+        return h.hexdigest()
+
+    def _prepare_vit_host_item(self, im: Image.Image, max_area: int):
+        im_rgb = im.convert("RGB")
+        w, h = im_rgb.size
         area = max(1, w * h)
         scale = math.sqrt(min(area, max_area) / float(area))
         rw = max(PUP_VIT_MIN_SIDE, int(round(w * scale / PUP_VIT_FACTOR)) * PUP_VIT_FACTOR)
         rh = max(PUP_VIT_MIN_SIDE, int(round(h * scale / PUP_VIT_FACTOR)) * PUP_VIT_FACTOR)
-        im_r = im.resize((rw, rh), Image.Resampling.BICUBIC)
+        im_r = im_rgb.resize((rw, rh), Image.Resampling.BICUBIC)
         arr = (np.asarray(im_r, dtype=np.float32) / PUP_RGB_SCALE - PUP_VIT_NORM_HALF) / PUP_VIT_NORM_HALF
         chw = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(1).repeat(1, 2, 1, 1)
         gh, gw = rh // PUP_VIT_PATCH, rw // PUP_VIT_PATCH
@@ -2681,13 +3317,17 @@ class Flux3PupTP4:
             .permute(*PUP_VIT_PE_PERM)
             .reshape(gh * gw, PUP_VIT_DIM)
         )
-
         n_tok = gh * gw
         n_pad = align_up(n_tok, TILE_SIZE)
         x_h = (toks + pe_ord).to(torch.bfloat16)
         if n_pad > n_tok:
             x_h = torch.cat((x_h, torch.zeros((n_pad - n_tok, PUP_VIT_DIM), dtype=torch.bfloat16)), dim=0)
+        return x_h, gh, gw, mh, mw, n_tok, n_pad
 
+    def _run_vit_group_device(self, items: list[tuple[torch.Tensor, int, int, int, int, int, int]]) -> list[tuple[np.ndarray, int, int]]:
+        """Run B>=1 same-grid PUP ViT images together: batches all Linear+AR ops (cuts ARs B-fold) with exact per-image SDPA."""
+        bsz = len(items)
+        _, gh, gw, mh, mw, n_tok, n_pad = items[0]
         inv18 = 1.0 / (PUP_VIT_ROPE_THETA ** (torch.arange(0, PUP_VIT_ROPE_HALF, 2, dtype=torch.float32) / float(PUP_VIT_ROPE_HALF)))
         r_idx = (torch.arange(mh)[:, None, None, None] * 2 + torch.arange(2)[None, None, :, None]).expand(mh, mw, 2, 2).reshape(-1)
         c_idx = (torch.arange(mw)[None, :, None, None] * 2 + torch.arange(2)[None, None, None, :]).expand(mh, mw, 2, 2).reshape(-1)
@@ -2699,7 +3339,8 @@ class Flux3PupTP4:
         cos_h[0, 0, :n_tok, :PUP_VIT_HEAD_DIM] = emb.cos().to(torch.bfloat16)
         sin_h[0, 0, :n_tok, :PUP_VIT_HEAD_DIM] = emb.sin().to(torch.bfloat16)
 
-        x = _put_rep(self.mesh, x_h.reshape(1, 1, n_pad, PUP_VIT_DIM), ttnn.bfloat16)
+        x_cat = torch.stack([it[0] for it in items], dim=0).reshape(bsz, 1, n_pad, PUP_VIT_DIM).contiguous()
+        x = _put_rep(self.mesh, x_cat, ttnn.bfloat16)
         cos_d = _put_rep(self.mesh, cos_h, ttnn.bfloat16)
         sin_d = _put_rep(self.mesh, sin_h, ttnn.bfloat16)
         vit_scale = PUP_VIT_HEAD_DIM ** -0.5
@@ -2740,7 +3381,8 @@ class Flux3PupTP4:
                 ttnn.deallocate(qr)
                 ttnn.deallocate(kr)
                 ttnn.deallocate(v)
-                proj_m = ttnn.matmul(ao, b["proj_w"], compute_kernel_config=self.kc_h2)
+                ao4 = ttnn.reshape(ao, (bsz, 1, n_pad, self.vit_nh_local * PUP_VIT_HEAD_DIM_PAD))
+                proj_m = ttnn.matmul(ao4, b["proj_w"], compute_kernel_config=self.kc_h2)
                 ttnn.deallocate(ao)
                 proj_ar = _all_reduce_tp(proj_m, self.tp, self.num_links)
                 proj = ttnn.add(proj_ar, b["proj_b"])
@@ -2771,11 +3413,11 @@ class Flux3PupTP4:
             mn_rm = ttnn.to_layout(mn, ttnn.ROW_MAJOR_LAYOUT)
             ttnn.deallocate(mn)
             if n_pad > n_tok:
-                mn_s = ttnn.slice(mn_rm, [0, 0, 0, 0], [1, 1, n_tok, PUP_VIT_DIM])
+                mn_s = ttnn.slice(mn_rm, [0, 0, 0, 0], [bsz, 1, n_tok, PUP_VIT_DIM])
                 ttnn.deallocate(mn_rm)
             else:
                 mn_s = mn_rm
-            m_flat = ttnn.reshape(mn_s, (1, 1, mh * mw, PUP_VIT_MERGE_CH))
+            m_flat = ttnn.reshape(mn_s, (bsz, 1, mh * mw, PUP_VIT_MERGE_CH))
             m_pad = align_up(mh * mw, TILE_SIZE)
             if m_pad > mh * mw:
                 m_p = ttnn.pad(m_flat, [(0, 0), (0, 0), (0, m_pad - mh * mw), (0, 0)], value=0.0)
@@ -2797,13 +3439,43 @@ class Flux3PupTP4:
             m2 = ttnn.add(m2_ar, self.vit_merger["fc2_b"])
             ttnn.deallocate(m2_ar)
             sh_m = ttnn.get_device_tensors(m2)[0] if self.tp > 1 else m2
-            vis_np = ttnn.to_torch(sh_m).reshape(-1, PUP_DIM)[: mh * mw].float().numpy()
+            vis_all = ttnn.to_torch(sh_m).reshape(bsz, m_pad, PUP_DIM)[:, : mh * mw, :].float().numpy()
             ttnn.deallocate(m2)
-            return vis_np, mh, mw
+            return [(vis_all[k].copy(), mh, mw) for k in range(bsz)]
         finally:
             for t_ in (x, cos_d, sin_d):
                 if t_ is not None and t_.is_allocated():
                     ttnn.deallocate(t_)
+
+    def encode_vit_images_batch(
+        self, images: list[Image.Image], max_area: int = REF_DEFAULT_AREA
+    ) -> list[tuple[np.ndarray, int, int]]:
+        """Encode 1..10 PUP ViT reference images with BLAKE2b host-RAM LRU + same-grid batching."""
+        if not images:
+            return []
+        results: list[tuple[np.ndarray, int, int] | None] = [None] * len(images)
+        groups: dict[tuple[int, int], list[tuple[int, str, tuple]]] = {}
+        for idx, im in enumerate(images):
+            key = self._vit_cache_key(im, max_area)
+            hit = self.vit_cache.get(key)
+            if hit is not None:
+                self.vit_cache.move_to_end(key)
+                results[idx] = hit
+                continue
+            prep = self._prepare_vit_host_item(im, max_area)
+            gkey = (prep[1], prep[2])
+            groups.setdefault(gkey, []).append((idx, key, prep))
+        for grp in groups.values():
+            outs = self._run_vit_group_device([g[2] for g in grp])
+            for (idx, key, _prep), res in zip(grp, outs):
+                self.vit_cache[key] = res
+                while len(self.vit_cache) > PUP_VIT_CACHE_MAX:
+                    self.vit_cache.popitem(last=False)
+                results[idx] = res
+        return [r for r in results if r is not None]
+
+    def encode_vit_image(self, im: Image.Image, max_area: int = REF_DEFAULT_AREA) -> tuple[np.ndarray, int, int]:
+        return self.encode_vit_images_batch([im], max_area=max_area)[0]
 
     @torch.inference_mode()
     def _gdn_prefill_cpu_exact(self, all_shards: list[torch.Tensor], ly: dict[str, Any], seq_t: int):
@@ -2870,58 +3542,60 @@ class Flux3PupTP4:
 
     def _run_prefill(self, x_pre: np.ndarray, pos3_pre: np.ndarray) -> None:
         seq_t = int(x_pre.shape[0])
-        tp_pad = align_up(seq_t, TILE_SIZE)
+        tp_pad = min(pick_pup_prefill_bucket(seq_t), self.tcap)
+        if tp_pad < seq_t:
+            tp_pad = align_up(seq_t, TILE_SIZE)
+        mm_cfg = self.mm_cfg_pre_by_mb[pick_pup_prefill_m_block(tp_pad)]
         xp = np.zeros((tp_pad, PUP_DIM), dtype=np.float32)
         xp[:seq_t] = x_pre
         h = _put_rep(self.mesh, torch.from_numpy(xp).reshape(1, 1, tp_pad, PUP_DIM), ttnn.bfloat16)
 
         cos_arr = np.zeros((tp_pad, PUP_ROPE_DIM), dtype=np.float32)
         sin_arr = np.zeros((tp_pad, PUP_ROPE_DIM), dtype=np.float32)
-        for t in range(seq_t):
-            c1, s1 = pup_rope_1tok((int(pos3_pre[0, t]), int(pos3_pre[1, t]), int(pos3_pre[2, t])))
-            cos_arr[t], sin_arr[t] = c1, s1
+        c_b, s_b = pup_rope_batch(pos3_pre[:, :seq_t])
+        cos_arr[:seq_t], sin_arr[:seq_t] = c_b, s_b
         cos_d = _put_rep(self.mesh, torch.from_numpy(cos_arr).reshape(1, 1, tp_pad, PUP_ROPE_DIM), ttnn.bfloat16)
         sin_d = _put_rep(self.mesh, torch.from_numpy(sin_arr).reshape(1, 1, tp_pad, PUP_ROPE_DIM), ttnn.bfloat16)
-        mask_h = _te_causal_pad_mask(seq_t, tp_pad)
-        mask_d = _put_rep(self.mesh, mask_h, ttnn.bfloat16)
 
         try:
             for i, ly in enumerate(self.layers):
                 n = ttnn.rms_norm(h, epsilon=PUP_EPS, weight=ly["in_norm"], compute_kernel_config=self.kc_norm)
                 if not ly["is_attn"]:
                     all_dev = ttnn.experimental.minimal_matmul(
-                        n, ly["in_all"], config=self.mm_cfg_pre, compute_kernel_config=self.kc_h2,
+                        n, ly["in_all"], config=mm_cfg, compute_kernel_config=self.kc_h2,
                     )
                     ttnn.deallocate(n)
-                    all_rm = ttnn.untilize(all_dev, use_multicore=True)
+                    q_a, k_a, v_a = self.f3k.pup_gdn_pre_conv_tp4(all_dev, ly["conv_w_pre"], seq_t)
+                    g_o, b_o = self.f3k.pup_gdn_pre_ba_hist_tp4(all_dev, ly["gdn_params"], ly["conv_hist"], seq_t)
+                    o_hm, s_fin = ttnn.transformer.chunk_gated_delta_rule(
+                        q_a, k_a, v_a, g_o, b_o,
+                        chunk_size=PUP_GDN_PRE_CHUNK_SIZE,
+                        wy_inverse=ttnn.ChunkGdnWyInverse.FORWARD_SUBSTITUTION,
+                        output_head_major=True,
+                        output_final_state=True,
+                        eye=self.gdn_chunk_eye,
+                        tril=self.gdn_chunk_tril,
+                        ones=self.gdn_chunk_ones,
+                        masks=self.gdn_chunk_masks,
+                    )
+                    ttnn.deallocate(q_a)
+                    ttnn.deallocate(k_a)
+                    ttnn.deallocate(v_a)
+                    ttnn.deallocate(g_o)
+                    ttnn.deallocate(b_o)
+                    ttnn.copy(s_fin, ly["S"])
+                    ttnn.deallocate(s_fin)
+                    o_dev = self.f3k.pup_gdn_pre_norm_gate_tp4(o_hm, all_dev, ly["norm_w_pre"])
+                    ttnn.deallocate(o_hm)
                     ttnn.deallocate(all_dev)
-                    dev_ts = ttnn.get_device_tensors(all_rm) if self.tp > 1 else [all_rm]
-                    shards_h = [ttnn.to_torch(dt) for dt in dev_ts]
-                    ttnn.deallocate(all_rm)
-
-                    o_gated, s_mat, hist_final = self._gdn_prefill_cpu_exact(shards_h, ly, seq_t)
-                    s_parts = [s_mat[c * self.nv_local : (c + 1) * self.nv_local].unsqueeze(0) for c in range(self.tp)]
-                    h_parts = [hist_final[c * self.nv_local : (c + 1) * self.nv_local] for c in range(self.tp)]
-                    s_host = _host_sharded(self.mesh, s_parts, ttnn.float32, layout=ttnn.TILE_LAYOUT)
-                    h_host = _host_sharded(self.mesh, h_parts, ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT)
-                    ttnn.copy_host_to_device_tensor(s_host, ly["S"])
-                    ttnn.copy_host_to_device_tensor(h_host, ly["conv_hist"])
-
-                    o_pad = torch.zeros((tp_pad, PUP_NV, PUP_VD), dtype=torch.bfloat16)
-                    o_pad[:seq_t] = o_gated.to(torch.bfloat16)
-                    o_parts = [
-                        o_pad[:, c * self.nv_local : (c + 1) * self.nv_local, :].reshape(1, 1, tp_pad, self.nv_local * PUP_VD)
-                        for c in range(self.tp)
-                    ]
-                    o_dev = _put_sharded(self.mesh, o_parts, ttnn.bfloat16)
                     dh_loc = ttnn.experimental.minimal_matmul(
-                        o_dev, ly["out"], config=self.mm_cfg_pre, compute_kernel_config=self.kc_h2,
+                        o_dev, ly["out"], config=mm_cfg, compute_kernel_config=self.kc_h2,
                     )
                     ttnn.deallocate(o_dev)
                     dh = _all_reduce_tp(dh_loc, self.tp, self.num_links)
                 else:
                     qkv = ttnn.experimental.minimal_matmul(
-                        n, ly["qkv"], config=self.mm_cfg_pre, compute_kernel_config=self.kc_h2,
+                        n, ly["qkv"], config=mm_cfg, compute_kernel_config=self.kc_h2,
                     )
                     ttnn.deallocate(n)
                     qc = self.nh_local * PUP_HD
@@ -2952,7 +3626,7 @@ class Flux3PupTP4:
                     ttnn.fill_cache(ly["V_cache"], v_b, 0)
 
                     ao = ttnn.transformer.scaled_dot_product_attention(
-                        q_rot, k_rot, v_b, attn_mask=mask_d, is_causal=False, scale=PUP_HD ** -0.5,
+                        q_rot, k_rot, v_b, attn_mask=None, is_causal=True, scale=PUP_HD ** -0.5,
                         compute_kernel_config=self.kc_sdpa, output_concat_heads=True,
                     )
                     ttnn.deallocate(q_rot)
@@ -2964,7 +3638,7 @@ class Flux3PupTP4:
                     ttnn.deallocate(ao)
                     ttnn.deallocate(sig_g)
                     dh_loc = ttnn.experimental.minimal_matmul(
-                        gated, ly["o"], config=self.mm_cfg_pre, compute_kernel_config=self.kc_h2,
+                        gated, ly["o"], config=mm_cfg, compute_kernel_config=self.kc_h2,
                     )
                     ttnn.deallocate(gated)
                     dh = _all_reduce_tp(dh_loc, self.tp, self.num_links)
@@ -2977,36 +3651,14 @@ class Flux3PupTP4:
                 if i + 1 < PUP_LAYERS:
                     n2 = ttnn.rms_norm(h, epsilon=PUP_EPS, weight=ly["post_norm"], compute_kernel_config=self.kc_norm)
                     kc_m = self.kc_lofi if ly["is_bfp4"] else self.kc_h2
-                    w_gu_i = (
-                        ttnn.to_memory_config(ly["mlp_gu"], ttnn.DRAM_MEMORY_CONFIG)
-                        if ly["is_bfp4"]
-                        else ly["mlp_gu"]
-                    )
-                    gu = ttnn.experimental.minimal_matmul(
-                        n2, w_gu_i, config=self.mm_cfg_pre, compute_kernel_config=kc_m,
+                    sw = ttnn.experimental.minimal_matmul(
+                        n2, ly["mlp_gu"], config=mm_cfg, compute_kernel_config=kc_m, fuse_swiglu=True,
                     )
                     ttnn.deallocate(n2)
-                    if ly["is_bfp4"]:
-                        ttnn.deallocate(w_gu_i)
-                    gate_p = ttnn.slice(gu, [0, 0, 0, 0], [1, 1, tp_pad, self.mlp_local])
-                    up_p = ttnn.slice(gu, [0, 0, 0, self.mlp_local], [1, 1, tp_pad, 2 * self.mlp_local])
-                    ttnn.deallocate(gu)
-                    sg_p = ttnn.silu(gate_p)
-                    ttnn.deallocate(gate_p)
-                    sw = ttnn.multiply(sg_p, up_p)
-                    ttnn.deallocate(sg_p)
-                    ttnn.deallocate(up_p)
-                    w_dn_i = (
-                        ttnn.to_memory_config(ly["mlp_down"], ttnn.DRAM_MEMORY_CONFIG)
-                        if ly["is_bfp4"]
-                        else ly["mlp_down"]
-                    )
                     mlp_loc = ttnn.experimental.minimal_matmul(
-                        sw, w_dn_i, config=self.mm_cfg_pre, compute_kernel_config=kc_m,
+                        sw, ly["mlp_down"], config=mm_cfg, compute_kernel_config=kc_m,
                     )
                     ttnn.deallocate(sw)
-                    if ly["is_bfp4"]:
-                        ttnn.deallocate(w_dn_i)
                     mlp = _all_reduce_tp(mlp_loc, self.tp, self.num_links)
                     h_nxt = ttnn.add(h, mlp)
                     ttnn.deallocate(h)
@@ -3014,32 +3666,25 @@ class Flux3PupTP4:
                     h = h_nxt
             ttnn.synchronize_device(self.mesh)
         finally:
-            for t_ in (h, cos_d, sin_d, mask_d):
+            for t_ in (h, cos_d, sin_d):
                 if t_ is not None and t_.is_allocated():
                     ttnn.deallocate(t_)
 
-    def _pup_local_argmax_tp(self, lg_loc):
-        """TP=4 local shard argmax over 62,080 logits + 4-scalar winner gather -> [1, 1] UINT32 ROW_MAJOR."""
-        lg_rm = ttnn.to_layout(lg_loc, ttnn.ROW_MAJOR_LAYOUT)
-        loc_idx = ttnn.argmax(lg_rm, dim=-1, keepdim=True)
-        ttnn.deallocate(lg_rm)
+    def _pup_local_argmax_tp(self, loc_val_rm, loc_idx_rm):
+        """Gather 4 per-card (max_val, global_idx) scalars across TP=4 and select global winner [1, 1] UINT32 RM."""
         if self.tp <= 1:
-            return ttnn.reshape(loc_idx, (1, 1))
-        loc_max = ttnn.max(lg_loc, dim=-1, keepdim=True)
-        loc_max_rm = ttnn.to_layout(loc_max, ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(loc_max)
+            u32 = ttnn.typecast(loc_idx_rm, ttnn.uint32)
+            ttnn.deallocate(loc_val_rm)
+            ttnn.deallocate(loc_idx_rm)
+            return ttnn.reshape(u32, (1, 1))
         vals_4 = ttnn.all_gather(
-            loc_max_rm, dim=-1, cluster_axis=1, num_links=self.num_links, topology=ttnn.Topology.Ring
+            loc_val_rm, dim=-1, cluster_axis=1, num_links=self.num_links, topology=ttnn.Topology.Ring
         )
-        ttnn.deallocate(loc_max_rm)
-        loc_idx_i32 = ttnn.typecast(loc_idx, ttnn.int32)
-        ttnn.deallocate(loc_idx)
-        g_idx = ttnn.add(loc_idx_i32, self.vocab_card_offs)
-        ttnn.deallocate(loc_idx_i32)
+        ttnn.deallocate(loc_val_rm)
         g_idx_4 = ttnn.all_gather(
-            g_idx, dim=-1, cluster_axis=1, num_links=self.num_links, topology=ttnn.Topology.Ring
+            loc_idx_rm, dim=-1, cluster_axis=1, num_links=self.num_links, topology=ttnn.Topology.Ring
         )
-        ttnn.deallocate(g_idx)
+        ttnn.deallocate(loc_idx_rm)
         win_c = ttnn.argmax(vals_4, dim=-1, keepdim=True)
         ttnn.deallocate(vals_4)
         g_idx_f32 = ttnn.typecast(g_idx_4, ttnn.float32)
@@ -3053,16 +3698,6 @@ class Flux3PupTP4:
 
     def _decode_step_graph(self, out_slot_buf=None):
         l1 = ttnn.L1_MEMORY_CONFIG
-        dram = ttnn.DRAM_MEMORY_CONFIG
-        kv_sh_mem = ttnn.MemoryConfig(
-            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-            ttnn.BufferType.L1,
-            ttnn.ShardSpec(
-                ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
-                (TILE_SIZE, PUP_HD),
-                ttnn.ShardOrientation.ROW_MAJOR,
-            ),
-        )
         sdpa_dec_pc = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=(self.grid.x, self.grid.y),
             q_chunk_size=PUP_SDPA_DEC_Q_CHUNK, k_chunk_size=PUP_SDPA_DEC_K_CHUNK,
@@ -3074,170 +3709,108 @@ class Flux3PupTP4:
         step_sin = ttnn.reshape(sin_e, (1, 1, 1, PUP_ROPE_DIM))
 
         h = ttnn.interleaved_to_sharded(self.in_h, self.in0_sh_4096)
+        n_sh = ttnn.rms_norm(
+            h, epsilon=PUP_EPS, weight=self.layers[0]["in_norm_sh"],
+            memory_config=self.in0_sh_4096, program_config=self.pc_rms_8c,
+            compute_kernel_config=self.kc_norm,
+        )
         for i, ly in enumerate(self.layers):
-            n_sh = ttnn.rms_norm(
-                h, epsilon=PUP_EPS, weight=ly["in_norm_sh"],
-                memory_config=self.in0_sh_4096, program_config=self.pc_rms_8c,
-                compute_kernel_config=self.kc_norm,
-            )
-            n = ttnn.sharded_to_interleaved(n_sh, l1)
-            ttnn.deallocate(n_sh)
             if not ly["is_attn"]:
                 all_p = ttnn.matmul(
-                    n, ly["in_all"], memory_config=l1, dtype=ttnn.bfloat16,
-                    program_config=self.cfg1d_in_all, compute_kernel_config=self.kc_h2,
+                    n_sh, ly["in_all"], memory_config=self.out_sh_in_all, dtype=ttnn.bfloat16,
+                    program_config=self.dcfg_in_all, compute_kernel_config=self.kc_lofi_dec,
                 )
-                ttnn.deallocate(n)
+                ttnn.deallocate(n_sh)
                 self.f3k.pup_gdn_step_tp4(
                     all_p, ly["conv_hist"], ly["conv_w"], ly["gdn_params"], ly["S"], self.gdn_out_buf,
                 )
                 ttnn.deallocate(all_p)
-                ao_loc = ttnn.matmul(
-                    self.gdn_out_buf, ly["out"], memory_config=l1, dtype=ttnn.bfloat16,
-                    program_config=self.cfg1d_out, compute_kernel_config=self.kc_h2,
+                ao_sh = ttnn.matmul(
+                    self.gdn_out_buf, ly["out"], memory_config=self.in0_sh_4096, dtype=ttnn.bfloat16,
+                    program_config=self.dcfg_out, compute_kernel_config=self.kc_lofi_dec,
                 )
-                ao_sh = ttnn.interleaved_to_sharded(ao_loc, self.in0_sh_4096)
-                ttnn.deallocate(ao_loc)
                 attn_out = self._all_reduce_sh8(ao_sh)
             else:
                 qkv = ttnn.matmul(
-                    n, ly["qkv"], memory_config=l1, dtype=ttnn.bfloat16,
-                    program_config=self.cfg1d_qkv, compute_kernel_config=self.kc_h2,
+                    n_sh, ly["qkv"], memory_config=self.out_sh_qkv, dtype=ttnn.bfloat16,
+                    program_config=self.dcfg_qkv, compute_kernel_config=self.kc_lofi_dec,
                 )
-                ttnn.deallocate(n)
-                qc = self.nh_local * PUP_HD
-                kvc = self.nkv_local * PUP_HD
-                q_s = ttnn.slice(qkv, [0, 0, 0, 0], [1, 1, 1, qc], memory_config=l1)
-                gate = ttnn.slice(qkv, [0, 0, 0, qc], [1, 1, 1, 2 * qc], memory_config=l1)
-                k_s = ttnn.slice(qkv, [0, 0, 0, 2 * qc], [1, 1, 1, 2 * qc + kvc], memory_config=l1)
-                v_s = ttnn.slice(qkv, [0, 0, 0, 2 * qc + kvc], [1, 1, 1, 2 * qc + 2 * kvc], memory_config=l1)
-                ttnn.deallocate(qkv)
-
-                q_raw = ttnn.reshape(q_s, (1, 1, self.nh_local, PUP_HD))
-                k_raw = ttnn.reshape(k_s, (1, 1, self.nkv_local, PUP_HD))
-                v_raw = ttnn.reshape(v_s, (1, 1, self.nkv_local, PUP_HD))
-                qn = ttnn.rms_norm(
-                    q_raw, epsilon=PUP_EPS, weight=ly["q_norm"], memory_config=l1, compute_kernel_config=self.kc_norm
+                ttnn.deallocate(n_sh)
+                q_dram, k_sh, v_sh = self.f3k.pup_attn_prep_l1(
+                    qkv, ly["q_norm"], ly["k_norm"], step_cos, step_sin, self.kv_sh_mem,
                 )
-                kn = ttnn.rms_norm(
-                    k_raw, epsilon=PUP_EPS, weight=ly["k_norm"], memory_config=l1, compute_kernel_config=self.kc_norm
-                )
-                ttnn.deallocate(q_s)
-                ttnn.deallocate(k_s)
-                q_rot = self._apply_partial_rope(qn, step_cos, step_sin, mem=l1)
-                k_rot = self._apply_partial_rope(kn, step_cos, step_sin, mem=l1)
-                ttnn.deallocate(qn)
-                ttnn.deallocate(kn)
-
-                k_sh = ttnn.interleaved_to_sharded(k_rot, kv_sh_mem)
-                v_sh = ttnn.interleaved_to_sharded(v_raw, kv_sh_mem)
-                ttnn.deallocate(k_rot)
-                ttnn.deallocate(v_s)
                 ttnn.experimental.paged_update_cache(ly["K_cache"], k_sh, update_idxs_tensor=self.in_cur_pos)
                 ttnn.experimental.paged_update_cache(ly["V_cache"], v_sh, update_idxs_tensor=self.in_cur_pos)
                 ttnn.deallocate(k_sh)
                 ttnn.deallocate(v_sh)
-
-                q_dram = ttnn.to_memory_config(q_rot, dram)
-                ttnn.deallocate(q_rot)
                 sdpa_o = ttnn.transformer.scaled_dot_product_attention_decode(
                     q_dram, ly["K_cache"], ly["V_cache"], is_causal=True,
                     cur_pos_tensor=self.in_cur_pos, scale=PUP_HD ** -0.5,
                     memory_config=l1, program_config=sdpa_dec_pc, compute_kernel_config=self.kc_sdpa,
                 )
                 ttnn.deallocate(q_dram)
-                out_flat = ttnn.reshape(sdpa_o, (1, 1, 1, qc))
-                sig_g = ttnn.sigmoid_accurate(gate, memory_config=l1)
-                ttnn.deallocate(gate)
-                gated = ttnn.multiply(out_flat, sig_g, memory_config=l1)
+                gated_sh = self.f3k.pup_attn_gate_sh8(sdpa_o, qkv, self.in0_sh_1024)
                 ttnn.deallocate(sdpa_o)
-                ttnn.deallocate(sig_g)
-                gated32 = ttnn.pad(gated, [(0, 0), (0, 0), (0, TILE_SIZE - 1), (0, 0)], value=0.0)
-                ttnn.deallocate(gated)
-                ao_loc = ttnn.matmul(
-                    gated32, ly["o"], memory_config=l1, dtype=ttnn.bfloat16,
-                    program_config=self.cfg1d_o, compute_kernel_config=self.kc_h2,
+                ttnn.deallocate(qkv)
+                ao_sh = ttnn.matmul(
+                    gated_sh, ly["o"], memory_config=self.in0_sh_4096, dtype=ttnn.bfloat16,
+                    program_config=self.dcfg_o, compute_kernel_config=self.kc_lofi_dec,
                 )
-                ttnn.deallocate(gated32)
-                ao_sh = ttnn.interleaved_to_sharded(ao_loc, self.in0_sh_4096)
-                ttnn.deallocate(ao_loc)
+                ttnn.deallocate(gated_sh)
                 attn_out = self._all_reduce_sh8(ao_sh)
 
-            h_a = ttnn.add(h, attn_out, memory_config=self.in0_sh_4096)
-            ttnn.deallocate(h)
+            ttnn.add_(h, attn_out)
             ttnn.deallocate(attn_out)
-            h = h_a
-
             n2_sh = ttnn.rms_norm(
                 h, epsilon=PUP_EPS, weight=ly["post_norm_sh"],
                 memory_config=self.in0_sh_4096, program_config=self.pc_rms_8c,
                 compute_kernel_config=self.kc_norm,
             )
-            if ly["is_bfp4"]:
-                gu_sh = ttnn.matmul(
-                    n2_sh, ly["mlp_gu"], memory_config=self.out_sh_mlp_gu, dtype=ttnn.bfloat16,
-                    program_config=self.dcfg_gu, compute_kernel_config=self.kc_lofi,
-                )
-                ttnn.deallocate(n2_sh)
-                gu = ttnn.sharded_to_interleaved(gu_sh, l1)
-                ttnn.deallocate(gu_sh)
-            else:
-                n2 = ttnn.sharded_to_interleaved(n2_sh, l1)
-                ttnn.deallocate(n2_sh)
-                gu = ttnn.matmul(
-                    n2, ly["mlp_gu"], memory_config=l1, dtype=ttnn.bfloat16,
-                    program_config=self.cfg1d_mlp_gu, compute_kernel_config=self.kc_h2,
-                )
-                ttnn.deallocate(n2)
 
-            act_m = self.f3k.pup_swiglu_l1(gu)
-            ttnn.deallocate(gu)
+            gu_sh16 = ttnn.matmul(
+                n2_sh, ly["mlp_gu"], memory_config=self.out_sh_mlp_gu, dtype=ttnn.bfloat16,
+                program_config=self.dcfg_gu, compute_kernel_config=self.kc_lofi_dec,
+            )
+            ttnn.deallocate(n2_sh)
+            act_sh = self.f3k.pup_swiglu_sh16_to_sh8(gu_sh16, self.in0_sh_mlp)
+            ttnn.deallocate(gu_sh16)
+            dn_sh16 = ttnn.matmul(
+                act_sh, ly["mlp_down"], memory_config=self.out_sh_4096, dtype=ttnn.bfloat16,
+                program_config=self.dcfg_dn, compute_kernel_config=self.kc_lofi_dec,
+            )
+            ttnn.deallocate(act_sh)
+            mlp_out = self._all_reduce_sh8(dn_sh16)
 
-            if ly["is_bfp4"]:
-                act_sh = ttnn.interleaved_to_sharded(act_m, self.in0_sh_mlp)
-                ttnn.deallocate(act_m)
-                dn_sh = ttnn.matmul(
-                    act_sh, ly["mlp_down"], memory_config=self.out_sh_4096, dtype=ttnn.bfloat16,
-                    program_config=self.dcfg_dn, compute_kernel_config=self.kc_lofi,
-                )
-                ttnn.deallocate(act_sh)
-                dn_sh8 = ttnn.reshard(dn_sh, self.in0_sh_4096)
-                ttnn.deallocate(dn_sh)
-                mlp_out = self._all_reduce_sh8(dn_sh8)
-            else:
-                mlp_loc = ttnn.matmul(
-                    act_m, ly["mlp_down"], memory_config=l1, dtype=ttnn.bfloat16,
-                    program_config=self.cfg1d_mlp_dn, compute_kernel_config=self.kc_h2,
-                )
-                ttnn.deallocate(act_m)
-                mlp_sh = ttnn.interleaved_to_sharded(mlp_loc, self.in0_sh_4096)
-                ttnn.deallocate(mlp_loc)
-                mlp_out = self._all_reduce_sh8(mlp_sh)
-
-            h_m = ttnn.add(h, mlp_out, memory_config=self.in0_sh_4096)
-            ttnn.deallocate(h)
+            ttnn.add_(h, mlp_out)
             ttnn.deallocate(mlp_out)
-            h = h_m
+            next_w_sh = self.layers[i + 1]["in_norm_sh"] if i + 1 < PUP_LAYERS else self.final_norm_sh
+            n_sh = ttnn.rms_norm(
+                h, epsilon=PUP_EPS, weight=next_w_sh,
+                memory_config=self.in0_sh_4096, program_config=self.pc_rms_8c,
+                compute_kernel_config=self.kc_norm,
+            )
 
         ttnn.deallocate(cos_e)
         ttnn.deallocate(sin_e)
-        h_fin_sh = ttnn.rms_norm(
-            h, epsilon=PUP_EPS, weight=self.final_norm_sh,
-            memory_config=self.in0_sh_4096, program_config=self.pc_rms_8c,
-            compute_kernel_config=self.kc_norm,
-        )
         ttnn.deallocate(h)
-        h_fin = ttnn.sharded_to_interleaved(h_fin_sh, l1)
-        ttnn.deallocate(h_fin_sh)
-        lg_loc32 = ttnn.matmul(
-            h_fin, self.lm_head, memory_config=dram, dtype=ttnn.bfloat16,
-            program_config=self.cfg1d_lm_head, compute_kernel_config=self.kc_h2,
-        )
-        ttnn.deallocate(h_fin)
-        lg_loc = ttnn.slice(lg_loc32, [0, 0, 0, 0], [1, 1, 1, self.vocab_local], memory_config=l1)
-        ttnn.deallocate(lg_loc32)
-        tok_id = self._pup_local_argmax_tp(lg_loc)
-        ttnn.deallocate(lg_loc)
+
+        loc_val, loc_idx = None, None
+        for pi, lm_part in enumerate(self.lm_head_parts):
+            lg_q = ttnn.matmul(
+                n_sh, lm_part, memory_config=self.out_sh_lm_half, dtype=ttnn.bfloat16,
+                program_config=self.dcfg_lm, compute_kernel_config=self.kc_lofi_dec,
+            )
+            nxt_val, nxt_idx = self.f3k.pup_argmax_max_l1(
+                lg_q, None, self.vocab_local,
+                col_base=pi * self.lm_half_cols, prev_val=loc_val, prev_idx=loc_idx,
+            )
+            ttnn.deallocate(lg_q)
+            if loc_val is not None:
+                ttnn.deallocate(loc_val)
+                ttnn.deallocate(loc_idx)
+            loc_val, loc_idx = nxt_val, nxt_idx
+        ttnn.deallocate(n_sh)
+        tok_id = self._pup_local_argmax_tp(loc_val, loc_idx)
 
         emb_loc = ttnn.embedding(tok_id, self.emb_table_sh, layout=ttnn.TILE_LAYOUT, memory_config=l1)
         emb4 = ttnn.reshape(emb_loc, (1, 1, 1, self.dim_local))
@@ -3271,11 +3844,11 @@ class Flux3PupTP4:
         has_refs = bool(ref_images)
         sys_txt = self.sys_prompts["i2i" if has_refs else "t2i"].strip()
         vis_embeds, vis_grids, user_parts = [], [], []
-        for im in (ref_images or []):
-            v_emb, mh, mw = self.encode_vit_image(im, max_area=ref_area)
-            vis_embeds.append(v_emb)
-            vis_grids.append((mh, mw))
-            user_parts.append(f"<|vision_start|>{PUP_IMG_PAD_TOKEN * (mh * mw)}<|vision_end|>")
+        if ref_images:
+            for v_emb, mh, mw in self.encode_vit_images_batch(list(ref_images), max_area=ref_area):
+                vis_embeds.append(v_emb)
+                vis_grids.append((mh, mw))
+                user_parts.append(f"<|vision_start|>{PUP_IMG_PAD_TOKEN * (mh * mw)}<|vision_end|>")
         user_parts.append(prompt.strip())
         full_text = (
             f"<|im_start|>system\n{sys_txt}<|im_end|>\n"
@@ -3340,59 +3913,108 @@ class Flux3PupTP4:
             ttnn.copy_host_to_device_tensor(hp, self.in_cur_pos)
             ttnn.copy_host_to_device_tensor(hm, self.in_mrope_pos)
             self._ensure_gdn_out_buf()
-            out_slot = self.out_id_slots[0]
 
-            for step in range(max_new):
-                ts0 = time.perf_counter()
-                if self.use_trace and self.decode_tid is None:
-                    if not self.decode_warmed:
-                        id_t = self._decode_step_graph(out_slot_buf=out_slot)
-                        ttnn.synchronize_device(self.mesh)
-                        self.decode_warmed = True
-                        try:
-                            tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
-                            try:
-                                self.decode_out_id = self._decode_step_graph(out_slot_buf=out_slot)
-                            finally:
-                                ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
-                            self.decode_tid = tid
-                        except Exception as exc:
-                            self.use_trace = False
-                            print(f"[h3-flux3-pup] trace capture unavailable ({exc}); running eager", flush=True)
-                    else:
-                        try:
-                            tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
-                            try:
-                                self.decode_out_id = self._decode_step_graph(out_slot_buf=out_slot)
-                            finally:
-                                ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
-                            self.decode_tid = tid
-                            ttnn.execute_trace(self.mesh, self.decode_tid, cq_id=0, blocking=False)
-                            id_t = self.decode_out_id
-                        except Exception as exc:
-                            self.use_trace = False
-                            id_t = self._decode_step_graph(out_slot_buf=out_slot)
-                            print(f"[h3-flux3-pup] trace capture unavailable ({exc}); running eager", flush=True)
-                elif self.decode_tid is not None:
-                    ttnn.execute_trace(self.mesh, self.decode_tid, cq_id=0, blocking=False)
-                    id_t = self.decode_out_id
-                else:
-                    id_t = self._decode_step_graph(out_slot_buf=out_slot)
+            def _read_slot(slot_t) -> int:
+                sh0 = ttnn.get_device_tensors(slot_t)[0] if self.tp > 1 else slot_t
+                return int(ttnn.to_torch(sh0).reshape(-1)[0].item())
 
-                sh0 = ttnn.get_device_tensors(id_t)[0] if self.tp > 1 else id_t
-                tok_val = int(ttnn.to_torch(sh0).reshape(-1)[0].item())
-                dt_ms = (time.perf_counter() - ts0) * MS_PER_SEC
-                if step > 0:
-                    step_ms.append(dt_ms)
-
+            start_step = 0
+            if self.use_trace and not self.decode_warmed and max_new > 0:
+                id_t = self._decode_step_graph(out_slot_buf=self.out_id_slots[0])
+                ttnn.synchronize_device(self.mesh)
+                self.decode_warmed = True
+                tok_val = _read_slot(id_t)
+                start_step = 1
                 if tok_val in PUP_EOS_IDS:
                     stopped = "eos"
-                    break
-                gen_ids.append(tok_val)
-                cur_pos += 1
-                if cur_pos >= self.tcap:
-                    stopped = "tcap"
-                    break
+                    start_step = max_new
+                else:
+                    gen_ids.append(tok_val)
+                    cur_pos += 1
+                    if cur_pos >= self.tcap:
+                        stopped = "tcap"
+                        start_step = max_new
+
+            if self.use_trace and not self.decode_tids and start_step + PUP_DEC_TRACE_PAIR_STEPS <= max_new:
+                tid = None
+                try:
+                    tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+                    try:
+                        for slot_buf in self.out_id_slots[:PUP_DEC_TRACE_PAIR_STEPS]:
+                            self._decode_step_graph(out_slot_buf=slot_buf)
+                    finally:
+                        ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
+                    self.decode_tids = [tid]
+                except Exception as exc:
+                    if tid is not None:
+                        try:
+                            ttnn.release_trace(self.mesh, tid)
+                        except Exception:
+                            pass
+                    self.use_trace = False
+                    print(f"[h3-flux3-pup] trace capture unavailable ({exc}); running eager", flush=True)
+
+            if self.use_trace and self.decode_tids and start_step < max_new:
+                tid_batch = self.decode_tids[0]
+                slots = self.out_id_slots[:PUP_DEC_TRACE_PAIR_STEPS]
+                step = start_step
+                while step < max_new and cur_pos + PUP_DEC_TRACE_PAIR_STEPS <= self.tcap:
+                    ts0 = time.perf_counter()
+                    ttnn.execute_trace(self.mesh, tid_batch, cq_id=0, blocking=False)
+                    batch_vals = [_read_slot(s) for s in slots]
+                    per_tok_ms = (time.perf_counter() - ts0) * MS_PER_SEC / PUP_DEC_TRACE_PAIR_STEPS
+                    if step > start_step:
+                        for bi in range(PUP_DEC_TRACE_PAIR_STEPS):
+                            if step + bi < max_new:
+                                step_ms.append(per_tok_ms)
+                    hit_stop = False
+                    for tv in batch_vals:
+                        if step >= max_new:
+                            break
+                        if tv in PUP_EOS_IDS:
+                            stopped = "eos"
+                            hit_stop = True
+                            break
+                        gen_ids.append(tv)
+                        cur_pos += 1
+                        step += 1
+                        if cur_pos >= self.tcap:
+                            stopped = "tcap"
+                            hit_stop = True
+                            break
+                    if hit_stop:
+                        break
+                if stopped == "max_new" and step < max_new and cur_pos < self.tcap:
+                    self.release_trace()
+                    while step < max_new and cur_pos < self.tcap:
+                        id_t = self._decode_step_graph(out_slot_buf=slots[0])
+                        tok_val = _read_slot(id_t)
+                        if tok_val in PUP_EOS_IDS:
+                            stopped = "eos"
+                            break
+                        gen_ids.append(tok_val)
+                        cur_pos += 1
+                        step += 1
+                        if cur_pos >= self.tcap:
+                            stopped = "tcap"
+                            break
+            else:
+                out_slot = self.out_id_slots[0]
+                for step in range(start_step, max_new):
+                    ts0 = time.perf_counter()
+                    id_t = self._decode_step_graph(out_slot_buf=out_slot)
+                    tok_val = _read_slot(id_t)
+                    dt_ms = (time.perf_counter() - ts0) * MS_PER_SEC
+                    if step > start_step:
+                        step_ms.append(dt_ms)
+                    if tok_val in PUP_EOS_IDS:
+                        stopped = "eos"
+                        break
+                    gen_ids.append(tok_val)
+                    cur_pos += 1
+                    if cur_pos >= self.tcap:
+                        stopped = "tcap"
+                        break
         else:
             def write_pos(p3: tuple[int, int, int], cp: int):
                 c64, s64 = pup_rope_1tok(p3)
@@ -3559,6 +4181,7 @@ class CoResidentFlux3Engine:
             raise
 
         self.ref_cache: OrderedDict[str, tuple[torch.Tensor, tuple[int, int]]] = OrderedDict()
+        self.ref_raw_cache: OrderedDict[str, tuple[torch.Tensor, tuple[int, int]]] = OrderedDict()
         self.started_at = time.monotonic()
         self.busy = False
         self.requests_ok = 0
@@ -3585,7 +4208,11 @@ class CoResidentFlux3Engine:
         if textenc is not None and getattr(textenc, "_trace_slot", None) is not None:
             if textenc.release_trace():
                 released = True
-        if self.pup is not None and self.pup.decode_tid is not None:
+        if self.pup is not None and (
+            self.pup.decode_tid is not None
+            or bool(getattr(self.pup, "decode_tids", None))
+            or (getattr(self.pup, "gdn_out_buf", None) is not None and self.pup.gdn_out_buf.is_allocated())
+        ):
             self.pup.release_trace()
             released = True
         return released
@@ -3632,10 +4259,19 @@ class CoResidentFlux3Engine:
         n_refs = len(ref_images)
         tok_parts: list[torch.Tensor | None] = [None] * n_refs
         grids: list[tuple[int, int] | None] = [None] * n_refs
-        misses_by_shape: dict[tuple[int, int], list[tuple[int, str, torch.Tensor]]] = {}
+        misses_by_shape: dict[tuple[int, int], list[tuple[int, str, str, torch.Tensor]]] = {}
+        raw_cache = getattr(self, "ref_raw_cache", None)
 
         for idx, im in enumerate(ref_images):
-            im = im.convert("RGB")
+            if im.mode != "RGB":
+                im = im.convert("RGB")
+            raw_key = _ref_raw_cache_key(im, ref_area)
+            if raw_cache is not None:
+                raw_hit = raw_cache.get(raw_key)
+                if raw_hit is not None:
+                    raw_cache.move_to_end(raw_key)
+                    tok_parts[idx], grids[idx] = raw_hit
+                    continue
             fw, fh = fit_ref(*im.size, ref_area)
             s = max(fw / im.size[0], fh / im.size[1])
             rs = im.resize((max(fw, round(im.size[0] * s)), max(fh, round(im.size[1] * s))), Image.Resampling.LANCZOS)
@@ -3646,10 +4282,14 @@ class CoResidentFlux3Engine:
             if cached is not None:
                 self.ref_cache.move_to_end(key)
                 tok_parts[idx], grids[idx] = cached
+                if raw_cache is not None:
+                    raw_cache[raw_key] = cached
+                    while len(raw_cache) > REF_CACHE_MAX:
+                        raw_cache.popitem(last=False)
             else:
                 arr = np.asarray(im_fit, dtype=np.float32) / REF_RGB_HALF - 1.0
                 img_t = torch.from_numpy(arr).unsqueeze(0).to(torch.bfloat16)
-                misses_by_shape.setdefault((fh, fw), []).append((idx, key, img_t))
+                misses_by_shape.setdefault((fh, fw), []).append((idx, key, raw_key, img_t))
 
         pool = getattr(self, "_vae_d2h_pool", None)
         for (fh, fw), items in misses_by_shape.items():
@@ -3660,24 +4300,28 @@ class CoResidentFlux3Engine:
                 if self.tp > 1 and (len(items) - pos) > 1:
                     chunk = items[pos : pos + self.tp]
                     pos += len(chunk)
-                    batch_list = [it[2] for it in chunk]
+                    batch_list = [img_item for _idx, _key, _raw_key, img_item in chunk]
                     while len(batch_list) < self.tp:
-                        batch_list.append(chunk[-1][2])
+                        batch_list.append(batch_list[-1])
                     batch_t = torch.cat(batch_list, dim=0).contiguous()
                     dev_toks = self.vae_enc.encode_image_to_tokens(batch_t, shard_batch=True)
                     ttnn.synchronize_device(self.mesh)
                     shards = ttnn.get_device_tensors(dev_toks)[: len(chunk)]
                     hosts = list(pool.map(ttnn.to_torch, shards)) if pool is not None else [ttnn.to_torch(s) for s in shards]
                     ttnn.deallocate(dev_toks)
-                    for (idx, key, _), h_t in zip(chunk, hosts):
+                    for (idx, key, raw_key, _), h_t in zip(chunk, hosts):
                         toks_t = h_t.reshape(1, rh * rw, FLUX3_IN_CHANNELS).to(torch.bfloat16).clone()
                         tok_parts[idx] = toks_t
                         grids[idx] = grid
                         self.ref_cache[key] = (toks_t, grid)
                         while len(self.ref_cache) > REF_CACHE_MAX:
                             self.ref_cache.popitem(last=False)
+                        if raw_cache is not None:
+                            raw_cache[raw_key] = (toks_t, grid)
+                            while len(raw_cache) > REF_CACHE_MAX:
+                                raw_cache.popitem(last=False)
                 else:
-                    idx, key, img_t = items[pos]
+                    idx, key, raw_key, img_t = items[pos]
                     pos += 1
                     dev_toks = self.vae_enc.encode_image_to_tokens(img_t)
                     ttnn.synchronize_device(self.mesh)
@@ -3689,6 +4333,10 @@ class CoResidentFlux3Engine:
                     self.ref_cache[key] = (toks_t, grid)
                     while len(self.ref_cache) > REF_CACHE_MAX:
                         self.ref_cache.popitem(last=False)
+                    if raw_cache is not None:
+                        raw_cache[raw_key] = (toks_t, grid)
+                        while len(raw_cache) > REF_CACHE_MAX:
+                            raw_cache.popitem(last=False)
         return torch.cat(tok_parts, dim=1), grids, time.perf_counter() - t0
 
     def upsample_prompt(
@@ -3711,13 +4359,14 @@ class CoResidentFlux3Engine:
             caption, meta = self.pup.upsample_prompt(
                 prompt, ref_images=ref_images, max_new_tokens=max_new_tokens, ref_area=ref_area
             )
-            self.pup.release_trace()
             self.last_dram = _dram_view(self.mesh)
             meta["dram_free_mib"] = self.last_dram.get("free_mib")
             return caption, meta
-        finally:
+        except BaseException:
             if self.pup is not None:
                 self.pup.release_trace()
+            raise
+        finally:
             self.busy = False
 
     def generate(
@@ -3785,7 +4434,6 @@ class CoResidentFlux3Engine:
             pe_dev, seq_l, _real_len = self.textenc.encode_to_device(
                 active_prompt, allow_trace_capture=shape_matches
             )
-            ttnn.synchronize_device(self.mesh)
             te_s = time.perf_counter() - t_te
             pe_borrowed = pe_dev is self.textenc._trace_bufs.get("out_buf")
 
@@ -4024,11 +4672,11 @@ def start_flux3_http_background(
                         pup_max_new_tokens=int(req.get("pup_max_new_tokens", PUP_DEFAULT_MAX_NEW)),
                     )
                 if safe_out:
-                    img.save(safe_out)
+                    img.save(safe_out, compress_level=FLUX3_PNG_COMPRESS_LEVEL)
                 resp: dict[str, Any] = {"ok": True, "metrics": metrics}
                 if req.get("return_png", True):
                     buf = io.BytesIO()
-                    img.save(buf, format="PNG")
+                    img.save(buf, format="PNG", compress_level=FLUX3_PNG_COMPRESS_LEVEL)
                     resp["png_b64"] = base64.b64encode(buf.getvalue()).decode("ascii")
                 self._send_json(HTTP_OK, resp)
             except (ValueError, KeyError, TypeError, FileNotFoundError, UnidentifiedImageError) as exc:

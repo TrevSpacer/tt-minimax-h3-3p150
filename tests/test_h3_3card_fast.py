@@ -1201,12 +1201,21 @@ def test_ref_conditioning_parallel_batch_and_lru_cache() -> None:
                 try:
                     hdr, req_raw = _recv_h6_nodes_style(conn)
                     assert hdr["op"] == "vae_encode_batch"
-                    tiles_in = [req_raw[f"t{i}"] for i in range(int(hdr["n"]))]
+                    if "t_packed" in req_raw:
+                        tp = req_raw["t_packed"]
+                        tiles_in = [tp[i : i + 1] for i in range(int(tp.shape[0]))]
+                        packed = True
+                    else:
+                        tiles_in = [req_raw[f"t{i}"] for i in range(int(hdr["n"]))]
+                        packed = False
                     t_fr = int(tiles_in[0].shape[2])
                     rpc_batches.append((len(tiles_in), t_fr))
                     time.sleep(0.09)
                     moms = [toy_m._mock_moments(t) for t in tiles_in]
-                    _send_h6_nodes_style_raw(conn, {"ok": True, "n": len(moms)}, {f"m{i}": m for i, m in enumerate(moms)})
+                    if packed:
+                        _send_h6_nodes_style_raw(conn, {"ok": True, "n": len(moms)}, {"m_packed": torch.cat(moms, dim=0).contiguous()})
+                    else:
+                        _send_h6_nodes_style_raw(conn, {"ok": True, "n": len(moms)}, {f"m{i}": m for i, m in enumerate(moms)})
                 finally:
                     conn.close()
             srv_sock.close()
@@ -3900,8 +3909,9 @@ def test_floor3_wave0_l1_small_zero_qwen_fast_paths_and_gqa_rt_st():
     assert "get_common_arg_val<uint32_t>(3)" in bhk._QWEN_GQA_WRITER_CPP
     assert 'key = ("qwen_gqa_v2", nh_q, nh_kv, out_bit)' in (eng_dir / "h3_bh_kernels.py").read_text(encoding="utf-8")
 
-    # 3. Qwen3-VL Wave 0 fast-path invariants
-    assert "QWEN_LM_SEQ_BUCKETS = (128, 256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288)" in qwen_src
+    # 3. Qwen3-VL Wave 0+4 fast-path invariants
+    assert "QWEN_LM_SEQ_BUCKETS = (" in qwen_src
+    assert "1280" in qwen_src and "12288" in qwen_src
     assert "def bucket_lm_seq_len(" in qwen_src
     assert "kc_vit_split_hi" in qwen_src and "kc_vit_split_lo" in qwen_src
     assert "VIT_ATTN_Q_CHUNK" in qwen_src
@@ -3990,6 +4000,494 @@ def test_floor3_wave4_qwen3vl_prefix_kv_vit_kernels_and_lm_fast_path():
     assert "kc_mlp_hifi2" in qwen_src
     assert "mm_cfg_small_m" in qwen_src
     assert "Topology.Ring" in qwen_src
+
+
+def test_floor4_wave0_dense_early_target_vid_audio_par3_and_papercuts():
+    """Floor 4 Wave 0 red-first: target_vid_tokens dense_early gate, Audio BigVGAN PAR-3RES during concurrent AV,
+    verbose=False default, reusable r_full pack, Block-0/rest AdaLN overlap, and t_packed VAE encode RPC."""
+    import importlib
+    import inspect
+    import socket
+    import tempfile
+    import threading
+    import types
+    from pathlib import Path
+
+    # 1. Target-video-token dense_early gate + verbose=False + oncard_pack(out=...) + blk0 AdaLN helper
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.CoreCoord = lambda x, y: (x, y)
+    fake_ttnn.MathFidelity = types.SimpleNamespace(LoFi=0, HiFi2=1, HiFi4=2)
+    fake_ttnn.DataType = types.SimpleNamespace(BFLOAT16=0, BFLOAT8_B=1, FLOAT32=2)
+    fake_ttnn.bfloat16, fake_ttnn.bfloat8_b, fake_ttnn.float32 = 0, 1, 2
+    fake_mochi = types.ModuleType("models.tt_dit.utils.mochi")
+    fake_mochi.get_rot_transformation_mat = lambda: None
+    fake_tensor = types.ModuleType("models.tt_dit.utils.tensor")
+    fake_tensor.prepare_for_fused_swiglu = lambda *a, **kw: None
+    fake_adaln = types.ModuleType("models.tt_dit.models.transformers.minimax_h3.adaln_tilerow")
+    fake_adaln.tilerow_remap = lambda *a, **kw: None
+    fake_attn = types.ModuleType("models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3")
+    fake_attn.prepare_rope_tables = lambda *a, **kw: None
+    fake_attn.rope_channel_permutation = lambda *a, **kw: None
+    fake_models = types.ModuleType("models")
+    fake_tt_dit = types.ModuleType("models.tt_dit")
+    fake_utils = types.ModuleType("models.tt_dit.utils")
+    fake_dit_models = types.ModuleType("models.tt_dit.models")
+    fake_dit_tf = types.ModuleType("models.tt_dit.models.transformers")
+    fake_dit_h3 = types.ModuleType("models.tt_dit.models.transformers.minimax_h3")
+    fake_models.tt_dit = fake_tt_dit
+    fake_tt_dit.utils = fake_utils
+    fake_tt_dit.models = fake_dit_models
+    fake_dit_models.transformers = fake_dit_tf
+    fake_dit_tf.minimax_h3 = fake_dit_h3
+    fake_dit_h3.adaln_tilerow = fake_adaln
+    fake_dit_h3.attention_minimax_h3 = fake_attn
+    fake_utils.mochi = fake_mochi
+    fake_utils.tensor = fake_tensor
+    fake_h3k = types.ModuleType("h3_bh_kernels")
+    for name, val in (
+        ("H3BlackholeKernels", object),
+        ("SPARSE_ADAPTIVE_DELTA_LOGIT", 2.0),
+        ("SPARSE_HDIM_SQRT", 128.0 ** 0.5),
+        ("adaptive_k_min_for_plan", lambda *a, **kw: 32),
+        ("build_multiref_route_plan", lambda *a, **kw: {}),
+    ):
+        setattr(fake_h3k, name, val)
+    injected = {
+        "ttnn": fake_ttnn, "models": fake_models, "models.tt_dit": fake_tt_dit,
+        "models.tt_dit.utils": fake_utils, "models.tt_dit.utils.mochi": fake_mochi,
+        "models.tt_dit.utils.tensor": fake_tensor, "models.tt_dit.models": fake_dit_models,
+        "models.tt_dit.models.transformers": fake_dit_tf,
+        "models.tt_dit.models.transformers.minimax_h3": fake_dit_h3,
+        "models.tt_dit.models.transformers.minimax_h3.adaln_tilerow": fake_adaln,
+        "models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3": fake_attn,
+        "h3_bh_kernels": fake_h3k,
+    }
+    saved = {k: sys.modules.get(k) for k in injected}
+    sys.modules.update(injected)
+    try:
+        import h6_stack_fast as h6s
+        importlib.reload(h6s)
+        # B2 ref2va 141f (S=72,960, target_vid=36,960) and B1 ref2va 141f (S=62,188, target_vid=36,960) MUST NOT dense_early
+        assert h6s.should_use_dense_early("bfp8_sparse", 72960, 1.0, target_vid_tokens=36960) is False
+        assert h6s.should_use_dense_early("bfp8_sparse", 62188, 0.95, target_vid_tokens=36960) is False
+        # 243f (target_vid=62,208 >= 50,000) MUST dense_early on high sigma
+        assert h6s.should_use_dense_early("bfp8_sparse", 64358, 0.95, target_vid_tokens=62208) is True
+        assert h6s.should_use_dense_early("bfp8_sparse", 64358, 0.70, target_vid_tokens=62208) is False
+        # Default verbose=False eliminates mid-eval synchronize_device
+        sig = inspect.signature(h6s.H3FastStack.__init__)
+        assert sig.parameters["verbose"].default is False
+        # Reusable r_full zero-alloc packing matches oncard_pack bit-for-bit
+        kinds = [(0, 4, "text"), (4, 6, "audio"), (6, 10, "video")]
+        v = torch.randn(4, 16)
+        a = torch.randn(2, 8)
+        ref_r = h6s.oncard_pack(kinds, v, a)
+        r_full = torch.ones(1, 1, 16, ref_r.shape[1], dtype=torch.float32) * 99.0
+        h6s.oncard_pack_into(kinds, v, a, r_full, s_pad=16)
+        assert torch.equal(r_full[0, 0, :4], torch.zeros(4, ref_r.shape[1]))
+        assert torch.equal(r_full[0, 0, 4:10], ref_r)
+        assert torch.equal(r_full[0, 0, 10:16], torch.zeros(6, ref_r.shape[1]))
+        assert hasattr(h6s.H3FastStack, "_stage_step_mods_rm_blk0")
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
+    # 2. Audio BigVGAN PAR-3RES runs during _CONCURRENT_AV_STATE.active = True (dead-code bug fixed)
+    class _ToyBigVGAN(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.num_upsamples = 1
+            self.num_kernels = 3
+            self.conv_pre = torch.nn.Identity()
+            self.ups = torch.nn.ModuleList([torch.nn.ModuleList([torch.nn.Identity()])])
+            self.resblocks = torch.nn.ModuleList([torch.nn.Identity() for _ in range(3)])
+            self.activation_post = torch.nn.Identity()
+            self.conv_post = torch.nn.Identity()
+            self.orig_called = 0
+
+        def forward(self, x):
+            self.orig_called += 1
+            return x
+
+    fake_aud_mod = types.SimpleNamespace(BigVGAN=_ToyBigVGAN)
+    assert nodes_3c._patch_audio_vae_module_classes(fake_aud_mod) is True
+    bv = _ToyBigVGAN().eval()
+    nodes_3c._CONCURRENT_AV_STATE.active = True
+    try:
+        with torch.inference_mode():
+            out = bv(torch.zeros(1, 2, 8))
+        assert out.shape == (1, 2, 8)
+        assert bv.orig_called == 0, "BigVGAN bailed out to orig_bv_fwd during concurrent AV!"
+    finally:
+        nodes_3c._CONCURRENT_AV_STATE.active = False
+
+    # 3. _call_vae_encode_chunks sends t_packed and unpacks m_packed
+    with tempfile.TemporaryDirectory() as td:
+        sp = os.path.join(td, "h6.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sp)
+        srv.listen(2)
+        seen_keys = []
+
+        def _serve():
+            conn, _ = srv.accept()
+            try:
+                hdr, req_raw = _recv_h6_nodes_style(conn)
+                seen_keys.extend(sorted(req_raw.keys()))
+                tp = req_raw["t_packed"]
+                _send_h6_nodes_style_raw(conn, {"ok": True, "n": tp.shape[0]}, {"m_packed": tp * 2.0})
+            finally:
+                conn.close()
+                srv.close()
+
+        th = threading.Thread(target=_serve)
+        th.start()
+        tiles = [torch.ones(1, 3, 1, 8, 8, dtype=torch.bfloat16) * (i + 1) for i in range(3)]
+        got = nodes_3c._call_vae_encode_chunks(sp, tiles, max_batch_tiles=4)
+        th.join(5.0)
+        assert seen_keys == ["t_packed"]
+        assert len(got) == 3 and all(torch.equal(g, t * 2.0) for g, t in zip(got, tiles))
+
+
+def test_floor4_wave3_sparse_sdpa_row_mcast_schedule() -> None:
+    """Floor 4 Wave 3.1: verify Zero-Copy W=5 intersection-mcast sparse_sdpa_hifi2 schedule
+    partitions every (b, head, q_chunk) exactly once with balanced load across all cores."""
+    import importlib
+    import types
+
+    fake_ttnn = types.ModuleType("ttnn")
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import h3_bh_kernels as bhk  # noqa: E402
+        importlib.reload(bhk)
+
+        assert bhk.SPARSE_MCAST_SUB_W == 5
+        assert "h3_sparse_sdpa_mcast_reader.cpp" in bhk._KERNEL_SOURCES
+        assert "h3_sparse_sdpa_mcast_writer.cpp" in bhk._KERNEL_SOURCES
+        # Verify odd valid_skt_eff (e.g. anime S=39450) is detected so mm_lofi stays safely gated on Blackhole
+        g_odd = bhk.sparse_sdpa_geometry(39450, 39552, 44, group_max=2)
+        g_ev = bhk.sparse_sdpa_geometry(39488, 39552, 44, group_max=2)
+        assert (g_odd["valid_skt_eff"] % bhk.DOUBLE_BUF) == 1
+        assert (g_ev["valid_skt_eff"] % bhk.DOUBLE_BUF) == 0
+
+        for b_sz, nqh, q_chunks, nx, ny in [(1, 14, 155, 11, 10), (1, 14, 285, 11, 10), (1, 7, 25, 11, 10)]:
+            core_tasks, max_t = bhk.plan_sparse_sdpa_zcmcast_groups(b_sz, nqh, q_chunks, nx, ny)
+            seen = set()
+            for (cx, cy), ts in core_tasks.items():
+                assert 0 <= cx < nx and 0 <= cy < ny
+                assert len(ts) <= max_t
+                for packed in ts:
+                    g_id = packed & bhk.SPARSE_MCAST_TASK_MASK
+                    assert g_id not in seen, f"duplicate task {g_id}"
+                    seen.add(g_id)
+            assert len(seen) == b_sz * nqh * q_chunks
+            assert max_t <= (b_sz * nqh * q_chunks + nx * ny - 1) // (nx * ny) + 2
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+def test_floor4_wave3_acmrms_rm_mcast_dest_reuse() -> None:
+    """Floor 4 Wave 3.2 red-first: verify 1-pass DEST_TO_SRCA PIN_T=168 + NOC-mcast RM mod kernels."""
+    import importlib
+    import types
+
+    fake_ttnn = types.ModuleType("ttnn")
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import h3_bh_kernels as bhk  # noqa: E402
+        importlib.reload(bhk)
+
+        assert bhk.FUSED_PIN_DB_TILES_DEST_REUSE >= 160
+        assert "h3_acmrms_rm_mcast_reader.cpp" in bhk._KERNEL_SOURCES
+        assert "mul_reuse_dest_tiles" in bhk._FUSED_ACMRMS_RM_COMPUTE_CPP
+        assert "add_reuse_dest_tiles" in bhk._FUSED_ACMRMS_RM_COMPUTE_CPP
+        assert "noc_async_write_multicast" in bhk._FUSED_ACMRMS_RM_MCAST_READER_CPP
+        assert "mul_reuse_dest_tiles" in bhk._FUSED_ACMRMS_PIN_COMPUTE_CPP
+        assert "add_reuse_dest_tiles" in bhk._FUSED_ACMRMS_PIN_COMPUTE_CPP
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+def test_floor4_wave4_qwen3vl_vit_and_lm_invariants() -> None:
+    """Floor 4 Wave 4 red-first: verify exact FP32 ViT zero-JRot perm, NaN-free kernels, and 50L LM config."""
+    import importlib
+    import types
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.bfloat16 = "bf16"
+    fake_ttnn.bfloat8_b = "bfp8_b"
+    fake_ttnn.float32 = "f32"
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import h3_bh_kernels as bhk  # noqa: E402
+        import h3_qwen3vl_card2 as q2  # noqa: E402
+        importlib.reload(bhk)
+        importlib.reload(q2)
+
+        # 1. 50L LM Floor 4 constants
+        assert q2.PREFIX_KV_MAX_LEN == 16384
+        assert q2.PREFIX_SUF_BUCKETS[0] == 32
+        assert 1280 in q2.QWEN_LM_SEQ_BUCKETS
+
+        # 2. Exact FP32 ViT zero-JRot 3-tile halfsplit channel permutation (VIT_HEAD_DIM=72 -> 96)
+        grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
+        n_pad = 32
+        cos_ref, sin_ref = q2.vit_rot_pos_cos_sin_padded(grid, n_pad)
+        jrot = q2.make_rotate_half_matrix(q2.VIT_HEAD_DIM_PAD, q2.VIT_HEAD_DIM)
+        torch.manual_seed(9)
+        q_raw = torch.randn(1, 4, n_pad, q2.VIT_HEAD_DIM)
+        k_raw = torch.randn(1, 4, n_pad, q2.VIT_HEAD_DIM)
+        q_pad = torch.zeros(1, 4, n_pad, q2.VIT_HEAD_DIM_PAD)
+        k_pad = torch.zeros(1, 4, n_pad, q2.VIT_HEAD_DIM_PAD)
+        q_pad[..., : q2.VIT_HEAD_DIM] = q_raw
+        k_pad[..., : q2.VIT_HEAD_DIM] = k_raw
+        qr_ref = q_pad * cos_ref + (q_pad @ jrot) * sin_ref
+        kr_ref = k_pad * cos_ref + (k_pad @ jrot) * sin_ref
+        dot_ref = torch.matmul(qr_ref, kr_ref.transpose(-2, -1))
+
+        cos_hs, sin_hs = q2.vit_rot_pos_cos_sin_halfsplit(grid, n_pad)
+        q_hs = q2.vit_pack_halfsplit_96(q_raw)
+        k_hs = q2.vit_pack_halfsplit_96(k_raw)
+
+        def _apply_hs(x):
+            t0, t1, t2 = x[..., 0:32], x[..., 32:64], x[..., 64:96]
+            t2_rot = torch.cat((t2[..., 16:32], t2[..., 0:16]), dim=-1)
+            x_rot = torch.cat((t1, t0, t2_rot), dim=-1)
+            return x * cos_hs + x_rot * sin_hs
+
+        dot_hs = torch.matmul(_apply_hs(q_hs), _apply_hs(k_hs).transpose(-2, -1))
+        assert (dot_ref - dot_hs).abs().max().item() < 1e-5
+
+        # 3. NaN-free exact FP32 ViT kernels present in _KERNEL_SOURCES (ZERO reduce_tile!)
+        for kname in (
+            "h3_vit_ln_v2_reader.cpp",
+            "h3_vit_ln_v2_compute.cpp",
+            "h3_vit_ln_v2_writer.cpp",
+            "h3_vit_qkv_rope_reader.cpp",
+            "h3_vit_qkv_rope_compute.cpp",
+            "h3_vit_qkv_rope_writer.cpp",
+            "h3_vit_flash_attn_reader.cpp",
+            "h3_vit_flash_attn_compute.cpp",
+            "h3_vit_flash_attn_writer.cpp",
+        ):
+            assert kname in bhk._KERNEL_SOURCES, f"missing {kname}"
+            assert "reduce_tile" not in bhk._KERNEL_SOURCES[kname], f"FORBIDDEN reduce_tile in {kname}!"
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+def test_floor4_wave4_qwen3vl_neg_1d_and_hifi4_invariants() -> None:
+    """Floor 4 Wave 4.2 red-first: verify HiFi4 Attn restore, qwen_swiglu_tilepairs, Neg 1D mcast & sharded RMS."""
+    import importlib
+    import types
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.bfloat16 = "bf16"
+    fake_ttnn.bfloat8_b = "bfp8_b"
+    fake_ttnn.float32 = "f32"
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import h3_bh_kernels as bhk  # noqa: E402
+        import h3_qwen3vl_card2 as q2  # noqa: E402
+        importlib.reload(bhk)
+        importlib.reload(q2)
+
+        # 1. qwen_swiglu_tilepairs kernel registered and has silu_tile + mul_binary_tile
+        for kname in (
+            "h3_qwen_swiglu_reader.cpp",
+            "h3_qwen_swiglu_compute.cpp",
+            "h3_qwen_swiglu_writer.cpp",
+        ):
+            assert kname in bhk._KERNEL_SOURCES, f"missing {kname}"
+        assert "silu_tile" in bhk._KERNEL_SOURCES["h3_qwen_swiglu_compute.cpp"]
+        assert hasattr(bhk.H3BlackholeKernels, "qwen_swiglu_tilepairs")
+
+        # 2. LM BF16 Attn restored to HiFi4 (never HiFi3 -> prevents L43 vision sink flip!)
+        with open(q2.__file__, encoding="utf-8") as fh:
+            src = fh.read()
+        assert "kc_attn_hifi3" not in src, "BF16 Attn HiFi3 regressed L43 vision sink; must stay HiFi4!"
+
+        # 3. Neg M<=64 fast constants + Pos add_rmsnorm threshold
+        assert q2.PREFIX_SDPA_Q_CHUNK == 32
+        assert q2.PREFIX_SDPA_K_CHUNK == 128
+        assert q2.QWEN_LM_FUSED_ARMS_MIN_SEQ == 512
+        assert q2.QWEN_LM_NEG_RMS_GRID == (8, 2)
+        assert "ds_in" in src and "dealloc_ds" in src
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+def test_floor4_saudit_qwen3vl_media_cache_and_neg_trace_error_cleanup() -> None:
+    """Floor 4 /saudit red-first repros for VULN-1 (premature video media_key + lock) and VULN-2 (cold Neg trace leak & ViT trace release)."""
+    import collections
+    import importlib
+    import threading
+    import types
+
+    deallocated: list[int] = []
+    released_tids: list[int] = []
+    next_tid = [10]
+
+    class _FakeTensor:
+        def __init__(self, shape=(1, 1, 32, 5120)):
+            self.shape = shape
+            self.allocated = True
+
+    class _FakeTtnn(types.ModuleType):
+        bfloat16 = "bf16"
+        bfloat8_b = "bfp8_b"
+        float32 = "f32"
+
+        class SDPAProgramConfig:
+            def __init__(self, **kw):
+                self.kw = kw
+
+        @staticmethod
+        def clone(t):
+            return _FakeTensor(t.shape)
+
+        @staticmethod
+        def deallocate(t):
+            if getattr(t, "allocated", False):
+                t.allocated = False
+                deallocated.append(id(t))
+
+        @staticmethod
+        def begin_trace_capture(_dev, cq_id=0):
+            tid = next_tid[0]
+            next_tid[0] += 1
+            return tid
+
+        @staticmethod
+        def end_trace_capture(_dev, _tid, cq_id=0):
+            return None
+
+        @staticmethod
+        def release_trace(_dev, tid):
+            released_tids.append(tid)
+
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = _FakeTtnn("ttnn")
+    try:
+        import h3_qwen3vl_card2 as q2  # noqa: E402
+        importlib.reload(q2)
+
+        # ---- VULN-1: prepare_sequence_host must NOT register video media_key before finish_sequence_device ----
+        enc = object.__new__(q2.OnCardMiniMaxQwen3VL)
+        enc.tokenizer = lambda text, add_special_tokens=False: {"input_ids": [1, 2]}
+        enc.embed_tokens = torch.zeros((200000, q2.LM_DIM), dtype=torch.bfloat16)
+        enc._vit_host_cache = collections.OrderedDict()
+        enc._vit_media_cache = collections.OrderedDict()
+        enc._vit_media_lock = threading.Lock()
+        enc._neg_trace_cache = {"tid": 99, "key": ("k",)}
+        enc._vit_trace_cache = None
+        enc.device = object()
+
+        vid = torch.zeros((2, 32, 32, 3), dtype=torch.uint8)
+        plan = enc.prepare_sequence_host("hello", ref_items=[{"type": "video", "data": vid, "media_key": b"vid_k1"}])
+        assert b"vid_k1" not in enc._vit_media_cache, (
+            "VULN-1: video media_key inserted into _vit_media_cache before finish_sequence_device populated _vit_host_cache!"
+        )
+        with pytest.raises(KeyError, match="vit_cache_miss"):
+            enc.prepare_sequence_host("hello", ref_items=[{"type": "video", "media_key": b"vid_k1"}])
+
+        # ---- VULN-2b: finish_sequence_device must release active _neg_trace_cache BEFORE ViT device allocs ----
+        events: list[str] = []
+
+        def _fake_release_traces(*, drop_large_kv: bool = True):
+            events.append(f"release:{drop_large_kv}")
+            enc._neg_trace_cache = None
+
+        def _fake_vit_batch(items):
+            events.append("vit_batch")
+            out = []
+            for _flat, _grid, ckey in items:
+                merged = torch.zeros((1, q2.LM_DIM), dtype=torch.bfloat16)
+                ds = [torch.zeros((1, q2.LM_DIM), dtype=torch.bfloat16) for _ in q2.VIT_DEEPSTACK_LAYERS]
+                enc._vit_host_cache[ckey] = (merged, ds)
+                out.append((merged, ds))
+            return out
+
+        enc.release_traces = _fake_release_traces
+        enc.encode_vision_blocks_batch = _fake_vit_batch
+        enc.finish_sequence_device(plan)
+        assert events == ["release:False", "vit_batch"], f"VULN-2b: expected release before ViT batch, got {events}"
+        assert b"vid_k1" in enc._vit_media_cache, "video media_key must be registered after finish_sequence_device succeeds"
+
+        # ---- VULN-2a: cold _neg_trace_cache exception must deallocate h_in/cos_in/sin_in/mask_in/ds_in & release tid ----
+        allocated: list[_FakeTensor] = []
+
+        def _fake_put(t, _dt):
+            ft = _FakeTensor(tuple(t.shape))
+            allocated.append(ft)
+            return ft
+
+        enc2 = object.__new__(q2.OnCardMiniMaxQwen3VL)
+        enc2.device = object()
+        enc2.tp = 1
+        enc2.grid = types.SimpleNamespace(x=10, y=10)
+        enc2.use_fused_gqa_qkv_nrs = False
+        enc2.bh_kernels = None
+        enc2.enable_neg_trace = True
+        enc2.lm_layers = [object()]
+        enc2._neg_trace_cache = None
+        enc2._vit_trace_cache = None
+        enc2._put = _fake_put
+        enc2._run_lm_layers = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("injected capture failure"))
+        seq_len = q2.PREFIX_KV_MIN_MATCH + q2.TILE_SIZE
+        prefix_len = q2.PREFIX_KV_MIN_MATCH
+        kv_buf = _FakeTensor((1, 2, seq_len + q2.TILE_SIZE, 128))
+        embeds = torch.zeros((seq_len, q2.LM_DIM), dtype=torch.bfloat16)
+        ds_full = [torch.zeros((seq_len, q2.LM_DIM), dtype=torch.bfloat16) for _ in q2.VIT_DEEPSTACK_LAYERS]
+        ds_full[0][-1, 0] = 1.0  # non-zero DeepStack in suffix forces ds_in allocation path
+        n_blk = prefix_len // q2.TILE_SIZE
+        blk_h, _full_h = enc2._prefix_block_hashes(embeds, [], None, ds_full, n_blk)
+        enc2._prefix_kv_cache = {
+            "seq_len": seq_len,
+            "full_hash": b"other",
+            "block_hashes": blk_h,
+            "cond_host": torch.zeros((1, seq_len, q2.LM_DIM), dtype=torch.bfloat16),
+            "k_list": [kv_buf],
+            "v_list": [kv_buf],
+        }
+        with pytest.raises(RuntimeError, match="injected capture failure"):
+            enc2.encode(
+                "neg",
+                _precomputed_seq=(embeds, [], torch.ones(seq_len, dtype=torch.long), ds_full, 0.0),
+            )
+        assert len(allocated) == 4 + len(q2.VIT_DEEPSTACK_LAYERS), f"expected 7 cold trace allocs, got {len(allocated)}"
+        leaked = [t for t in allocated if t.allocated]
+        assert not leaked, f"VULN-2a: {len(leaked)}/{len(allocated)} cold _neg_trace_cache device tensors leaked on error!"
+        with open(q2.__file__, encoding="utf-8") as fh:
+            q2_src = fh.read()
+        assert "_vit_media_lock" in q2_src, "VULN-1: missing threading.Lock guarding _vit_media_cache"
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+
+
 
 
 

@@ -204,6 +204,7 @@ TXT_SP_CACHE_MAX = 2
 TXT_HASH_DIGEST_BYTES = 16
 D2H_POOL_MIN_TP = 2
 SPARSE_DENSE_EARLY_MIN_S = 56000
+SPARSE_DENSE_EARLY_MIN_TARGET_VID = 50000
 SPARSE_DENSE_EARLY_SIGMA = 0.80
 SPARSE_DEFAULT_ROUTE_REUSE_STRIDE = 1
 SPARSE_HD_SEQ_THRESH = 24000
@@ -245,6 +246,37 @@ def _check_oncard_rows(kinds: list[tuple[int, int, str]], v: torch.Tensor, a: to
         raise ValueError(f"oncard: layout consumes {nv} video / {na} audio rows, got {v.shape[0]} / {a.shape[0]}")
     if txt is not None and txt.shape[0] != kinds[0][1]:
         raise ValueError(f"oncard: layout has {kinds[0][1]} text rows, got {txt.shape[0]}")
+
+
+def oncard_pack_into(
+    kinds: list[tuple[int, int, str]],
+    v: torch.Tensor,
+    a: torch.Tensor,
+    r_full: torch.Tensor,
+    s_pad: int,
+) -> torch.Tensor:
+    """Pack video+audio patch_proj inputs directly into a reusable [1, 1, S_pad, K] fp32 buffer (zero extra allocs)."""
+    _check_oncard_rows(kinds, v, a)
+    t_rows, s_tot = kinds[0][1], kinds[-1][1]
+    dv, da = int(v.shape[1]), int(a.shape[1])
+    k_pad = _align_up(dv + da + ONCARD_BIAS_COLS, TILE)
+    if r_full.shape != (1, 1, s_pad, k_pad) or r_full.dtype != torch.float32:
+        r_full = torch.zeros(1, 1, s_pad, k_pad, dtype=torch.float32)
+    else:
+        r_full.zero_()
+    mat = r_full[0, 0]
+    voff = aoff = 0
+    for s_idx, e_idx, kind in kinds[1:]:
+        n = e_idx - s_idx
+        if _kclass(kind) == "v":
+            mat[s_idx:e_idx, :dv] = v[voff : voff + n]
+            mat[s_idx:e_idx, dv + da] = 1.0
+            voff += n
+        else:
+            mat[s_idx:e_idx, dv : dv + da] = a[aoff : aoff + n]
+            mat[s_idx:e_idx, dv + da + 1] = 1.0
+            aoff += n
+    return r_full
 
 
 def oncard_pack(kinds: list[tuple[int, int, str]], v: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
@@ -356,19 +388,25 @@ def should_use_dense_early(
     sigma_v: float | None,
     dense_sigma: float = SPARSE_DENSE_EARLY_SIGMA,
     dense_min_s: int = SPARSE_DENSE_EARLY_MIN_S,
+    *,
+    target_vid_tokens: int | None = None,
+    dense_min_target_vid: int = SPARSE_DENSE_EARLY_MIN_TARGET_VID,
 ) -> bool:
-    """Use 100% Dense HiFi2 SDPA on early high-sigma structure steps for long sequences (S >= 56k).
+    """Use 100% Dense HiFi2 SDPA on early high-sigma structure steps for long target videos (243f: target_vid >= 50k).
 
-    Locks global 3D geometry, limbs, ropes, and multi-object layout during high-noise formation
-    (sigma_v >= dense_sigma) using already-resident weights (0 extra DRAM), then switches to
-    Sparse HiFi2 SDPA for lower-sigma texture/grain refinement.
+    Gates on target video tokens when layout is known (so 141f ref2va B1/B2 with long reference prefixes stay 100%
+    sparse), falling back to total s_logical >= dense_min_s when segment layout is absent.
     """
     if profile not in ("bfp8_sparse", "bfp8_sparse_hi"):
         return False
     if sigma_v is None or float(dense_sigma) > 1.0:
         return False
-    if int(s_logical) < int(dense_min_s):
-        return False
+    if int(dense_min_s) > 0:
+        if target_vid_tokens is not None:
+            if int(target_vid_tokens) < int(dense_min_target_vid):
+                return False
+        elif int(s_logical) < int(dense_min_s):
+            return False
     return float(sigma_v) >= float(dense_sigma)
 
 
@@ -417,7 +455,7 @@ class H3FastStack:
         oncard: str = "both",
         lora=None,
         mesh: ttnn.MeshDevice | None = None,
-        verbose: bool = True,
+        verbose: bool = False,
     ) -> None:
         if profile not in PROFILES:
             raise ValueError(f"profile must be one of {PROFILES}, got {profile!r}")
@@ -1403,6 +1441,50 @@ class H3FastStack:
                 all_buf[base + MOD_GM_MLP * npad : base + MOD_GM_MLP * npad + n_avail] = chunks[MOD_GM_MLP][:n_avail].to(torch.bfloat16)
         return all_buf
 
+    def _stage_step_mods_rm_blk0(self, t_emb: torch.Tensor) -> tuple[ttnn.Tensor, bool]:
+        """Fast-path: return cached full 50-blk mod_dev (cached=True) OR stage only Block 0 [6*eff, HID] (~0.3ms)
+        so Blocks 1..49 FP32 AdaLN GEMM overlaps behind Block 0 silicon execution."""
+        nb, eff = self.nblocks, int(self.eff_rows)
+        fold = self.use_tilerow
+        t_f = t_emb.detach().cpu().float().contiguous()
+        cache = getattr(self, "_mod_rm_dev_cache", None)
+        ckey = (nb, eff, int(self.n_rows), bool(fold), t_f.shape, t_f.numpy().tobytes())
+        if cache is not None and ckey in cache:
+            mod_dev = cache.pop(ckey)
+            cache[ckey] = mod_dev
+            return mod_dev, True
+        n_t = int(t_f.shape[0])
+        n_avail = min(self.n_rows, n_t * MODALITY_NUM)
+        blk0_buf = getattr(self, "_mod_rm_blk0_buf", None)
+        if blk0_buf is None or blk0_buf.shape != (MOD_CHUNKS * eff, HID):
+            blk0_buf = torch.zeros(MOD_CHUNKS * eff, HID, dtype=torch.bfloat16)
+            self._mod_rm_blk0_buf = blk0_buf
+        else:
+            blk0_buf.zero_()
+        ad_w, ad_b = self.adaln[0]
+        chunks = F.linear(t_f, ad_w, ad_b).reshape(n_t * MODALITY_NUM, MOD_CHUNKS * HID).chunk(MOD_CHUNKS, dim=-1)
+        buf_v = blk0_buf.view(MOD_CHUNKS, eff, HID)
+        buf_v[MOD_SH_MSA, :n_avail] = chunks[MOD_SH_MSA][:n_avail].to(torch.bfloat16)
+        sc1 = 1.0 + chunks[MOD_SC_MSA][:n_avail]
+        if fold:
+            sc1 = sc1 * self.norm1_host[0].unsqueeze(0)
+        buf_v[MOD_SC_MSA, :n_avail] = sc1.to(torch.bfloat16)
+        buf_v[MOD_GA_MSA, :n_avail] = chunks[MOD_GA_MSA][:n_avail].to(torch.bfloat16)
+        buf_v[MOD_SH_MLP, :n_avail] = chunks[MOD_SH_MLP][:n_avail].to(torch.bfloat16)
+        sc2 = 1.0 + chunks[MOD_SC_MLP][:n_avail]
+        if fold:
+            sc2 = sc2 * self.norm2_host[0].unsqueeze(0)
+        buf_v[MOD_SC_MLP, :n_avail] = sc2.to(torch.bfloat16)
+        buf_v[MOD_GM_MLP, :n_avail] = chunks[MOD_GM_MLP][:n_avail].to(torch.bfloat16)
+        mod_blk0 = ttnn.from_torch(
+            blk0_buf.reshape(1, 1, MOD_CHUNKS * eff, HID),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+        )
+        return mod_blk0, False
+
     def _stage_step_mods_rm(self, t_emb: torch.Tensor) -> ttnn.Tensor:
         """Compact ROW_MAJOR AdaLN staging [1, 1, nb*6*eff_rows, HID] (4.6x smaller PCIe H2D, 0.0 diff)."""
         nb, eff = self.nblocks, int(self.eff_rows)
@@ -1753,7 +1835,11 @@ class H3FastStack:
         return tbl
 
     def _run_blocks_bh_fast(
-        self, x_sp: ttnn.Tensor, mod_dev: ttnn.Tensor, sigma_v: float | None = None
+        self,
+        x_sp: ttnn.Tensor,
+        mod_dev: ttnn.Tensor | None,
+        sigma_v: float | None = None,
+        t_emb: torch.Tensor | None = None,
     ) -> ttnn.Tensor:
         """Execute all blocks via Blackhole C++ L1 SRAM fused kernels + BFP8 8-link RS + LoFi SRAM matmuls."""
         assert self.bh_kernels is not None and self.rle_pair is not None
@@ -1768,8 +1854,14 @@ class H3FastStack:
         n_k_chunks = int(plan["n_k"]) if plan is not None else ((S_tile + SPARSE_BLK_TOKS - 1) // SPARSE_BLK_TOKS)
         k_early = int(plan["k_early"]) if plan is not None else SPARSE_SDPA_DEFAULT_K
         k_mid = int(plan["k_mid"]) if plan is not None else SPARSE_SDPA_MID_K
+        target_vid_tokens: int | None = None
+        if self.oc_kinds and self.oc_kinds[-1][1] == S and self.oc_kinds[-1][2] == "video":
+            target_vid_tokens = int(self.oc_kinds[-1][1] - self.oc_kinds[-1][0])
+        elif plan is not None and int(plan.get("v_c1", 0)) > int(plan.get("v_c0", 0)):
+            target_vid_tokens = (int(plan["v_c1"]) - int(plan["v_c0"])) * SPARSE_BLK_TOKS
         dense_early = should_use_dense_early(
-            self.profile, S, sigma_v, self.sparse_dense_sigma, self.sparse_dense_min_s
+            self.profile, S, sigma_v, self.sparse_dense_sigma, self.sparse_dense_min_s,
+            target_vid_tokens=target_vid_tokens,
         )
         self.last_step_dense_early = dense_early
         use_sparse_profile = (
@@ -1808,6 +1900,19 @@ class H3FastStack:
             else:
                 reuse_routes = True
             self._route_step_idx += 1
+
+        owned_mod_dev = False
+        mod_blk0: ttnn.Tensor | None = None
+        defer_full_mods = False
+        if mod_dev is None:
+            assert t_emb is not None
+            mod_blk0, is_cached = self._stage_step_mods_rm_blk0(t_emb)
+            if is_cached:
+                mod_dev = mod_blk0
+                mod_blk0 = None
+            else:
+                mod_dev = mod_blk0
+                defer_full_mods = True
 
         use_rm_mod = (
             getattr(self, "mix_rows_tt", None) is not None
@@ -1932,20 +2037,25 @@ class H3FastStack:
                         else adaptive_delta_logit_for_plan(plan, self.adaptive_delta_logit)
                     )
                     ak_delta = (eff_delta * SPARSE_HDIM_SQRT) if use_adapt_blk else None
+                    eff_gmax, k_grp_ov, even_ku = bh._sparse_mcast_group_cfg(blk_k, use_adapt_blk, g_max)
+                    use_sparse_mm_lofi = use_lofi_mm and (os.environ.get("H6_SPARSE_MM_LOFI", "1").strip() != "0")
                     if reuse_routes and i in self._route_cache:
                         at_in = bh.sparse_sdpa_hifi2(
                             q, k, v, self._route_cache[i], s_logical=S, k_active=blk_k,
-                            adaptive_k=use_adapt_blk, sq_blk_tiles=sq_bt, group_max=g_max,
+                            adaptive_k=use_adapt_blk, sq_blk_tiles=sq_bt, group_max=eff_gmax,
+                            even_k_used=even_ku, mm_lofi=use_sparse_mm_lofi,
                         )
                     elif refresh_routes:
                         idx_tt = bh.route_sparse_indices(
                             q, k, plan, k_active=blk_k, ck_lofi=self.ck_lofi,
                             adaptive_k_min=ak_min, adaptive_delta_raw=ak_delta,
+                            k_group_override=k_grp_ov,
                         )
                         self._route_cache[i] = idx_tt
                         at_in = bh.sparse_sdpa_hifi2(
                             q, k, v, idx_tt, s_logical=S, k_active=blk_k,
-                            adaptive_k=use_adapt_blk, sq_blk_tiles=sq_bt, group_max=g_max,
+                            adaptive_k=use_adapt_blk, sq_blk_tiles=sq_bt, group_max=eff_gmax,
+                            even_k_used=even_ku, mm_lofi=use_sparse_mm_lofi,
                         )
                     else:
                         at_in = bh.route_and_sparse_sdpa(
@@ -1958,6 +2068,7 @@ class H3FastStack:
                             plan=plan,
                             adaptive_k_min=ak_min,
                             adaptive_delta_raw=ak_delta,
+                            mm_lofi=use_sparse_mm_lofi,
                         )
                     ttnn.deallocate(q)
                     ttnn.deallocate(k)
@@ -2004,6 +2115,16 @@ class H3FastStack:
                 ttnn.deallocate(at_in)
                 at_rs = self._reduce_scatter_sp(at_p, slot=0)
                 ttnn.deallocate(at_p)
+
+                # While Block 0 attn+SDPA+OUT+RS runs async on silicon, compute & upload Blocks 0..49 AdaLN on CPU!
+                if defer_full_mods and i == 0:
+                    full_mod = self._stage_step_mods_rm(t_emb)
+                    if mod_blk0 is not None:
+                        ttnn.deallocate(mod_blk0)
+                        mod_blk0 = None
+                    mod_dev = full_mod
+                    owned_mod_dev = True
+                    defer_full_mods = False
 
                 # 5. Fused Blackhole C++ L1 SRAM addcmul + pre-FFN RMSNorm (with NOC multicast!)
                 if use_rm_mod:
@@ -2075,13 +2196,22 @@ class H3FastStack:
         finally:
             if h is not None:
                 ttnn.deallocate(h)
+            if mod_blk0 is not None:
+                ttnn.deallocate(mod_blk0)
+            if owned_mod_dev:
+                self._release_mod_dev(mod_dev)
         return x_sp
 
     def _run_all_blocks(
-        self, x_sp: ttnn.Tensor, mod_dev: ttnn.Tensor, sigma_v: float | None = None
+        self,
+        x_sp: ttnn.Tensor,
+        mod_dev: ttnn.Tensor | None,
+        sigma_v: float | None = None,
+        t_emb: torch.Tensor | None = None,
     ) -> ttnn.Tensor:
         if self._can_use_bh_fast():
-            return self._run_blocks_bh_fast(x_sp, mod_dev, sigma_v=sigma_v)
+            return self._run_blocks_bh_fast(x_sp, mod_dev, sigma_v=sigma_v, t_emb=t_emb)
+        assert mod_dev is not None
         self.last_step_dense_early = False
         for i in range(self.nblocks):
             z = self._block(x_sp, i, mod_dev)
@@ -2201,11 +2331,12 @@ class H3FastStack:
         if io_mode == "both":
             t_rows = self.oc_kinds[0][1]
             _check_oncard_rows(self.oc_kinds, d["v"], d["a"], d["txt"])
-            r_mat = oncard_pack(self.oc_kinds, d["v"], d["a"])
-            k_pad = int(r_mat.shape[1])
-            # Zero rows [0..t_rows) and [S..S_pad) -> exact 0.0 after bias-folded linear @ wcat!
-            r_full = torch.zeros(1, 1, S_pad, k_pad, dtype=torch.float32)
-            r_full[0, 0, t_rows:S] = r_mat
+            k_pad = _align_up(int(d["v"].shape[1]) + int(d["a"].shape[1]) + ONCARD_BIAS_COLS, TILE)
+            r_buf = getattr(self, "_r_full_buf", None)
+            if r_buf is None or r_buf.shape != (1, 1, S_pad, k_pad):
+                r_buf = torch.zeros(1, 1, S_pad, k_pad, dtype=torch.float32)
+                self._r_full_buf = r_buf
+            r_full = oncard_pack_into(self.oc_kinds, d["v"], d["a"], r_buf, S_pad)
             r_dev = ttnn.from_torch(
                 r_full,
                 dtype=ttnn.float32,
@@ -2279,11 +2410,11 @@ class H3FastStack:
             )
 
         use_rm_stage = self._can_use_bh_fast() and getattr(self, "mix_rows_tt", None) is not None
-        mod_dev = self._stage_step_mods_rm(t_emb) if use_rm_stage else self._stage_step_mods(t_emb)
+        mod_dev = None if use_rm_stage else self._stage_step_mods(t_emb)
         t_stage = time.perf_counter() - t0
         try:
             t1 = time.perf_counter()
-            x_sp = self._run_all_blocks(x_sp, mod_dev, sigma_v=sigma_v)
+            x_sp = self._run_all_blocks(x_sp, mod_dev, sigma_v=sigma_v, t_emb=t_emb if use_rm_stage else None)
             if self.verbose:
                 ttnn.synchronize_device(self.mesh)
             t_blks = time.perf_counter() - t1
@@ -2298,7 +2429,8 @@ class H3FastStack:
                 )
         finally:
             ttnn.deallocate(x_sp)
-            self._release_mod_dev(mod_dev)
+            if mod_dev is not None:
+                self._release_mod_dev(mod_dev)
         return {"v": v_out, "a": a_out}
 
     def run(
@@ -2318,11 +2450,11 @@ class H3FastStack:
             mesh_mapper=self._row_shard_mapper(),
         )
         use_rm_stage = self._can_use_bh_fast() and getattr(self, "mix_rows_tt", None) is not None
-        mod_dev = self._stage_step_mods_rm(t_emb) if use_rm_stage else self._stage_step_mods(t_emb)
+        mod_dev = None if use_rm_stage else self._stage_step_mods(t_emb)
         t_stage = time.perf_counter() - t0
         try:
             t1 = time.perf_counter()
-            x_sp = self._run_all_blocks(x_sp, mod_dev, sigma_v=sigma_v)
+            x_sp = self._run_all_blocks(x_sp, mod_dev, sigma_v=sigma_v, t_emb=t_emb if use_rm_stage else None)
             if self.verbose:
                 ttnn.synchronize_device(self.mesh)
             t_blks = time.perf_counter() - t1
@@ -2343,7 +2475,8 @@ class H3FastStack:
                 )
         finally:
             ttnn.deallocate(x_sp)
-            self._release_mod_dev(mod_dev)
+            if mod_dev is not None:
+                self._release_mod_dev(mod_dev)
         return out
 
     def dram_free_mib(self) -> float:

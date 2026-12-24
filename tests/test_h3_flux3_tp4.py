@@ -430,6 +430,7 @@ def test_flux3_pup_step0_deallocates_eager_id_after_trace_capture():
     class _FakeTtnn:
         bfloat16 = "bf16"
         int32 = "i32"
+        uint32 = "u32"
         TILE_LAYOUT = "TILE"
         ROW_MAJOR_LAYOUT = "RM"
         @staticmethod
@@ -685,6 +686,255 @@ def test_floor3_pup_tcap_fits_10ref_maxload():
     assert f3.PUP_TCAP_DEFAULT >= max_10ref_prompt_tokens + f3.PUP_MAX_NEW + f3.PUP_TCAP_MARGIN
     assert f3.PUP_TCAP_DEFAULT % f3.PUP_SDPA_DEC_K_CHUNK == 0
     assert f3.PUP_TCAP_DEFAULT % f3.TILE_SIZE == 0
+
+
+def test_floor4_wave0_flux3_png_fast_raw_ref_hash_and_no_te_sync(monkeypatch):
+    """Floor 4 Wave 0 red-first: PNG compress_level=1, raw-byte pre-LANCZOS ref cache hit, no premature TE sync."""
+    import collections
+    from pathlib import Path
+    from PIL import Image
+    import h3_flux3_tp4 as f3
+
+    src = ((Path(__file__).resolve().parent.parent / "tt_minimax_h3") / "h3_flux3_tp4.py").read_text(encoding="utf-8")
+    assert hasattr(f3, "FLUX3_PNG_COMPRESS_LEVEL") and f3.FLUX3_PNG_COMPRESS_LEVEL == 1
+    assert "compress_level=FLUX3_PNG_COMPRESS_LEVEL" in src
+
+    # Premature TE synchronize_device removed between textenc.encode_to_device and make_init_latents
+    gen_idx = src.index("pe_dev, seq_l, _real_len = self.textenc.encode_to_device(")
+    lat_idx = src.index("init_lat = make_init_latents(", gen_idx)
+    assert "synchronize_device" not in src[gen_idx:lat_idx]
+
+    # Raw-byte pre-LANCZOS cache hit skips Image.resize completely
+    eng = object.__new__(f3.CoResidentFlux3Engine)
+    eng.tp = 1
+    eng.mesh = None
+    eng.ref_cache = collections.OrderedDict()
+    eng.ref_raw_cache = collections.OrderedDict()
+    im = Image.new("RGB", (64, 64), color=(12, 34, 56))
+    raw_key = f3._ref_raw_cache_key(im, f3.REF_DEFAULT_AREA)
+    fake_tok = torch.zeros(1, 4, f3.FLUX3_IN_CHANNELS, dtype=torch.bfloat16)
+    eng.ref_raw_cache[raw_key] = (fake_tok, (2, 2))
+
+    def _boom(*a, **kw):
+        raise AssertionError("LANCZOS resize must NOT run on raw ref cache hit!")
+
+    monkeypatch.setattr(Image.Image, "resize", _boom)
+    toks, grids, _dt = eng._encode_refs([im], ref_area=f3.REF_DEFAULT_AREA)
+    assert toks.shape == fake_tok.shape and grids == [(2, 2)]
+
+
+def test_floor4_wave1_pup_prefill_oncard_gdn_dram_sharded_and_lag2():
+    """Floor 4 Wave 1 red-first: vectorized mRoPE, tight prefill buckets, adaptive mm_cfg_pre,
+    on-card chunk_gated_delta_rule prefill, all-81 DRAM_WIDTH_SHARDED decode + fused L1 kernels + LAG=2."""
+    from pathlib import Path
+    import numpy as np
+    import h3_flux3_tp4 as f3
+
+    # 1. Vectorized pup_rope_batch matches pup_rope_1tok bit-exact across 3D image+text positions
+    pos3 = np.array([
+        [0, 1, 2, 3, 3, 3, 3, 10, 11],
+        [0, 1, 2, 3, 3, 4, 4, 10, 11],
+        [0, 1, 2, 3, 4, 3, 4, 10, 11],
+    ], dtype=np.int64)
+    cos_b, sin_b = f3.pup_rope_batch(pos3)
+    assert cos_b.shape == (pos3.shape[1], f3.PUP_ROPE_DIM)
+    for t in range(pos3.shape[1]):
+        c1, s1 = f3.pup_rope_1tok((int(pos3[0, t]), int(pos3[1, t]), int(pos3[2, t])))
+        assert np.allclose(cos_b[t], c1, atol=1e-6)
+        assert np.allclose(sin_b[t], s1, atol=1e-6)
+
+    # 2. Tight prefill buckets + adaptive M_block
+    assert f3.pick_pup_prefill_bucket(200) == 256
+    assert f3.pick_pup_prefill_bucket(500) == 512
+    assert f3.pick_pup_prefill_bucket(738) == 768
+    assert f3.pick_pup_prefill_bucket(841) == 1024
+    assert f3.pick_pup_prefill_bucket(3236) == 3328
+    assert f3.pick_pup_prefill_m_block(256) == 1
+    assert f3.pick_pup_prefill_m_block(512) == 2
+    assert f3.pick_pup_prefill_m_block(1024) == 4
+    assert f3.pick_pup_prefill_m_block(3328) == 8
+
+    # 3. Source invariants for Wave 1 kernels & TP4 engine
+    tools_dir = (Path(__file__).resolve().parent.parent / "tt_minimax_h3")
+    f3k_src = (tools_dir / "h3_flux3_kernels.py").read_text(encoding="utf-8")
+    tp4_src = (tools_dir / "h3_flux3_tp4.py").read_text(encoding="utf-8")
+    for fn in (
+        "def pup_gdn_pre_conv_tp4(",
+        "def pup_gdn_pre_ba_hist_tp4(",
+        "def pup_gdn_pre_norm_gate_tp4(",
+        "def pup_swiglu_sh16_to_sh8(",
+        "def pup_add_rmsnorm_sh8(",
+        "def pup_attn_prep_l1(",
+        "def pup_attn_gate_sh8(",
+        "def pup_argmax_max_l1(",
+    ):
+        assert fn in f3k_src, f"missing Wave 1 kernel {fn}"
+    assert "chunk_gated_delta_rule" in tp4_src
+    assert "FORWARD_SUBSTITUTION" in tp4_src
+    assert "PUP_IN_ALL_PAD_COLS" in tp4_src
+    assert "lm_head_parts" in tp4_src
+    assert "vit_cache" in tp4_src
+    assert "encode_vit_images_batch" in tp4_src
+
+
+def test_floor4_wave2_flux3_i2i_pad_cpu_temb_sdpa_mm_and_vae():
+    """Floor 4 Wave 2 red-first: [img, txt, ref, pad] 256-aligned I2I padding, FP32 CPU hoisted temb,
+    joint[27] SP n_img slicing, optimal 11x10 matmul & SDPA blockings, and sharded-Q VAE mid-attention."""
+    from pathlib import Path
+    import h3_flux3_tp4 as f3
+
+    # 1. Pure [img, txt, ref, pad] alignment helper (destroys 1-ref & 10-ref 4-cliff collapse!)
+    assert f3.flux3_padded_layout(8960, 256, 0) == (0, 9216, 9216)
+    assert f3.flux3_padded_layout(8960, 256, 989) == (1024, 10205, 10240)
+    assert f3.flux3_padded_layout(8960, 256, 9984) == (9984, 19200, 19200)
+    assert f3.flux3_padded_layout(8960, 256, 10000) == (10240, 19216, 19456)
+
+    # 2. Pure FP32 CPU temb math helper matches reference sinusoidal + MLP + bias
+    rng = torch.Generator().manual_seed(7)
+    d = 16
+    w1 = torch.randn((2 * f3.TIME_SIN_HALF_DIM, d), generator=rng)
+    w2 = torch.randn((d, d), generator=rng)
+    g1 = torch.randn((2 * f3.TIME_SIN_HALF_DIM, d), generator=rng)
+    g2 = torch.randn((d, d), generator=rng)
+    wm_i = torch.randn((d, f3.MOD_IMG_COUNT * d), generator=rng)
+    bm_i = torch.randn((f3.MOD_IMG_COUNT * d,), generator=rng)
+    wm_z = torch.randn((d, f3.MOD_ZERO_COUNT * d), generator=rng)
+    bm_z = torch.randn((f3.MOD_ZERO_COUNT * d,), generator=rng)
+    mi_cpu, mz_cpu = f3.compute_flux3_temb_cpu(
+        1000.0, 900.0, w1, w2, g1, g2, wm_i, bm_i, wm_z, bm_z, dim=d,
+    )
+    assert len(mi_cpu) == f3.MOD_IMG_COUNT and len(mz_cpu) == f3.MOD_ZERO_COUNT
+    assert mi_cpu[0].shape == (d,) and mz_cpu[0].shape == (d,)
+    assert torch.isfinite(torch.stack(mi_cpu)).all() and torch.isfinite(torch.stack(mz_cpu)).all()
+
+    # 3. Optimal 11x10 matmul & SDPA constants + source invariants
+    assert 640 in f3.SDPA_K_CHUNKS_BFP8
+    assert f3.MM_BLOCK_K_MLP == 16
+    assert f3.MM_BLOCK_K_OUT == 12
+    assert f3.MM_BLOCK_M_OUT == 16
+    tools_dir = (Path(__file__).resolve().parent.parent / "tt_minimax_h3")
+    tp4_src = (tools_dir / "h3_flux3_tp4.py").read_text(encoding="utf-8")
+    f3k_src = (tools_dir / "h3_flux3_kernels.py").read_text(encoding="utf-8")
+    bh_src = (tools_dir / "h3_bh_kernels.py").read_text(encoding="utf-8")
+    assert "def dense_sdpa_masked(" in bh_src
+    assert "_patch_vae_mid_attn_sharded_q" in f3k_src
+    assert "compute_flux3_temb_cpu" in tp4_src
+    assert "last and not sp_mode" not in tp4_src
+
+
+def test_floor4_wave2_flux3_sdpa_chunks_rope_zero_tail_and_final_fusion():
+    """Floor 4 Wave 2 pass 2 red-first: 128-aligned LoFi SDPA chunks (320x640 for 10240, 256x896 for 8960),
+    zero-tail padded RoPE, traced txt_prep with 0 loop allocs, fused joint[27]+FinalLayer, and HGRP=6."""
+    from pathlib import Path
+    import h3_flux3_tp4 as f3
+
+    # 1. Blackhole LoFi SDPA silicon safety law: every k_chunk must be divisible by 128 (subblock_w=4)
+    assert all((c % 128) == 0 for c in f3.SDPA_K_CHUNKS_BFP8)
+    assert 896 in f3.SDPA_K_CHUNKS_BFP8
+
+    dummy = object.__new__(f3.Flux3TransformerTP4)
+    assert dummy._pick_sdpa_chunks(8960, True) == (256, 896)
+    assert dummy._pick_sdpa_chunks(9216, True) == (256, 1024)
+    assert dummy._pick_sdpa_chunks(10240, True) == (320, 640)
+    assert dummy._pick_sdpa_chunks(19200, True) == (384, 640)
+    assert f3.FLUX3_QKV_HGRP == 6
+
+    # 2. Zero-tail padded RoPE zeroes cos & sin for rows >= valid_len
+    ids = torch.zeros((16, f3.ROPE_NUM_AXES), dtype=torch.float32)
+    ids[:, 3] = torch.arange(16, dtype=torch.float32)
+    c, s = f3.build_rope_f3(ids, half_split=True, valid_len=11)
+    assert torch.all(c[11:] == 0.0) and torch.all(s[11:] == 0.0)
+    assert float(c[:11].abs().max().item()) > 0.5
+
+    # 3. Traced txt_prep + pre-allocated dev_txt_steps + fused FinalLayer + persistent dev_lat_f32
+    src = ((Path(__file__).resolve().parent.parent / "tt_minimax_h3") / "h3_flux3_tp4.py").read_text(encoding="utf-8")
+    assert "dev_txt_steps" in src
+    assert "dev_lat_f32" in src
+    assert '"txt_prep"' in src
+    assert "dev_final_seg3" in src
+    assert f3.TIER_SPECS["ultra_exact"]["edge_mm"] == ("HiFi2", False)
+    assert f3.TIER_SPECS["fast"]["mid_range"] == (0, f3.FLUX3_N_JOINT)
+
+
+def test_floor4_saudit_pup_trace_capture_error_releases_tid():
+    """Floor 4 /saudit red-first repro for VULN-3: PUP begin_trace_capture error must release tid cleanly."""
+    import types
+    import h3_flux3_tp4 as f3
+
+    released: list[int] = []
+    ended: list[int] = []
+
+    class _FakeTtnn:
+        bfloat16 = "bf16"
+        int32 = "i32"
+        uint32 = "u32"
+        TILE_LAYOUT = "TILE"
+        ROW_MAJOR_LAYOUT = "RM"
+        ReplicateTensorToMesh = staticmethod(lambda _m: None)
+        from_torch = staticmethod(lambda *a, **kw: object())
+        copy_host_to_device_tensor = staticmethod(lambda *a, **kw: None)
+        synchronize_device = staticmethod(lambda _m: None)
+        get_device_tensors = staticmethod(lambda t: [t])
+        to_torch = staticmethod(lambda _t: torch.tensor([11], dtype=torch.int32))
+        begin_trace_capture = staticmethod(lambda _m, cq_id=0: 42)
+        end_trace_capture = staticmethod(lambda _m, tid, cq_id=0: ended.append(tid))
+        release_trace = staticmethod(lambda _m, tid: released.append(tid))
+        deallocate = staticmethod(lambda _t: None)
+
+    class _FakeTok:
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True):
+            return "chat"
+
+        def encode(self, _txt, add_special_tokens=False):
+            return types.SimpleNamespace(ids=[1, 2, 3])
+
+        def decode(self, ids, skip_special_tokens=True):
+            return "ok"
+
+    pup = object.__new__(f3.Flux3PupTP4)
+    pup.mesh = object()
+    pup.tp = 1
+    pup.tcap = 64
+    pup.use_trace = True
+    pup.decode_warmed = True
+    pup.decode_tids = []
+    pup.decode_tid = None
+    pup.out_id_slots = [object(), object()]
+    pup.emb_table_sh = object()
+    pup.in_h = object()
+    pup.in_tok_id = object()
+    pup.in_cur_pos = object()
+    pup.in_mrope_pos = object()
+    pup.tok = _FakeTok()
+    pup.sys_prompts = {"t2i": "sys"}
+    pup.embed_table = torch.zeros((32, f3.PUP_DIM), dtype=torch.bfloat16)
+    pup._ensure_gdn_out_buf = lambda: None
+    pup._run_prefill = lambda x, p: None
+    calls = [0]
+
+    def _boom_once(out_slot_buf=None):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise RuntimeError("injected trace capture failure")
+        return out_slot_buf
+
+    pup._decode_step_graph = _boom_once
+
+    orig = f3.ttnn
+    f3.ttnn = _FakeTtnn
+    try:
+        pup.upsample_prompt("hello", max_new_tokens=4)
+    finally:
+        f3.ttnn = orig
+
+    assert 42 in ended, "end_trace_capture must run on failure"
+    assert 42 in released, f"VULN-3: leaked PUP trace tid=42 on capture exception! released={released}"
+    assert pup.use_trace is False
+
+
+
+
+
 
 
 

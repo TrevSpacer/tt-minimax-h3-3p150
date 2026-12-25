@@ -15,6 +15,7 @@ Replaces h7_vae.H3VAEDecoder (~41 s/clip, TP=2, num_links=1) with a ZERO-CCL Dat
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import concurrent.futures
 import hashlib
 import json
@@ -36,7 +37,11 @@ from models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3 import pr
 from models.tt_dit.models.vae.minimax_h3.rope_minimax_h3 import head_lane_permutation
 from models.tt_dit.utils.mochi import get_rot_transformation_mat
 from models.tt_dit.utils.tensor import prepare_for_fused_swiglu
+import h3_bh_kernels as _bhk
 from h3_bh_kernels import H3BlackholeKernels
+
+halfsplit_head_perm = getattr(_bhk, "halfsplit_head_perm", None)
+to_halfsplit_rope = getattr(_bhk, "to_halfsplit_rope", None)
 
 VAE_DIM = 2048
 VAE_HEADS = 32
@@ -45,6 +50,11 @@ VAE_FF = 8192
 VAE_BLOCKS = 36
 VAE_ROT_RATIO = 0.75
 VAE_ROT_HALF = 24
+VAE_IMG_ROT_RATIO = 0.5
+VAE_IMG_OUT_DIM = 768
+VAE_PQC_2D_NDIM = 4
+VAE_LOFI_SDPA_ALIGN = 64
+VAE_IMG_MAX_BATCH_PER_CARD = 40
 VAE_EPS = 1e-5
 TILE = 32
 QKV_CHUNKS = 3
@@ -56,6 +66,55 @@ VAE_LOFI_BLK_END = 34
 VAE_MAX_BATCH_PER_CARD = 18
 VAE_BATCH_MAX_S = 2112
 VAE_ROPE_SIG_DIGEST_BYTES = 16
+VAE_HS_HGRP_VIDEO = 8
+VAE_HS_HGRP_IMAGE = 8
+
+# Canonical MiniMax H3 24-ch latent stats (shared across Video VAE and Image VAE)
+H3_LATENTS_MEAN = (
+    0.858090341091156, -0.9606591463088989, 1.0661640167236328, -0.5090325474739075,
+    -0.2727581858634949, -1.3675414323806763, -0.2553254961967468, -0.26907554268836975,
+    -0.5376840829849243, -0.0464097298681736, 0.6657370328903198, 0.19690127670764923,
+    -0.5460608005523682, -0.4035342037677765, -0.23683024942874908, 0.25928452610969543,
+    -0.30133944749832153, 0.211341992020607, -1.1206848621368408, 0.3581933379173279,
+    -0.04225143790245056, 0.2604829967021942, 0.22864092886447906, 0.7056031823158264,
+)
+H3_LATENTS_STD = (
+    1.2223774194717407, 1.2767263650894165, 1.6831774711608887, 1.7549455165863037,
+    1.5636216402053833, 2.194143533706665, 0.9653137922286987, 1.0569885969161987,
+    0.841948926448822, 0.7729952931404114, 1.8955937623977661, 0.946841835975647,
+    0.7996809482574463, 0.44988900423049927, 0.7197399735450745, 0.6936293244361877,
+    2.961095094680786, 2.7694199085235596, 3.0496184825897217, 2.1088054180145264,
+    3.276226282119751, 3.1627357006073, 2.2816812992095947, 2.6127843856811523,
+)
+
+
+def detect_vae_decoder_spec(header: dict) -> dict:
+    """Auto-detect Video (36L, dim=2048, 32h, 3D RoPE 0.75) vs Image (24L, dim=1024, 16h, 2D RoPE 0.5) VAE spec."""
+    dim = int(header["decoder.x_embedder.weight"]["shape"][0])
+    out_dim = int(header["decoder.proj_out.weight"]["shape"][0])
+    ff = int(header["decoder.transformer_blocks.0.ff.w1.weight"]["shape"][0]) // 2
+    max_blk = -1
+    for k in header:
+        if k.startswith("decoder.transformer_blocks."):
+            parts = k.split(".")
+            if len(parts) > 2 and parts[2].isdigit():
+                max_blk = max(max_blk, int(parts[2]))
+    blocks = max_blk + 1
+    pqc_shape = header.get("post_quant_conv.weight", {}).get("shape", ())
+    is_image_2d = (len(pqc_shape) == VAE_PQC_2D_NDIM) or (out_dim == VAE_IMG_OUT_DIM)
+    rot_ratio = VAE_IMG_ROT_RATIO if is_image_2d else VAE_ROT_RATIO
+    heads = dim // VAE_HDIM
+    rot_half = int(VAE_HDIM * rot_ratio) // 2
+    return {
+        "dim": dim,
+        "heads": heads,
+        "ff": ff,
+        "blocks": blocks,
+        "rot_ratio": rot_ratio,
+        "rot_half": rot_half,
+        "out_dim": out_dim,
+        "is_image_2d": is_image_2d,
+    }
 
 
 def _vae_rope_sig(rope_table: torch.Tensor, s_len: int) -> tuple[int, bytes]:
@@ -72,12 +131,13 @@ VAE_Z_EMBED_K = TILE
 def build_vae_z_embed_weight(
     z_fold_w: torch.Tensor, z_fold_b: torch.Tensor, suf_tokens_bf16: torch.Tensor
 ) -> torch.Tensor:
-    """Pack [z_fold_w.T (24), z_fold_b (1), suf_tokens (5), zeros (2)] into one [1, 1, 32, 2048] FP32 tile weight."""
-    w_ext = torch.zeros(VAE_Z_EMBED_K, VAE_DIM, dtype=torch.float32)
+    """Pack [z_fold_w.T (24), z_fold_b (1), suf_tokens (5), zeros (2)] into one [1, 1, 32, dim] FP32 tile weight."""
+    dim = int(z_fold_w.shape[0])
+    w_ext = torch.zeros(VAE_Z_EMBED_K, dim, dtype=torch.float32)
     w_ext[:VAE_Z_CHANNELS] = z_fold_w.float().t()
     w_ext[VAE_Z_CHANNELS] = z_fold_b.float()
     w_ext[VAE_Z_CHANNELS + 1 : VAE_Z_CHANNELS + 1 + VAE_NUM_SUFFIX_TOKENS] = suf_tokens_bf16.float()
-    return w_ext.reshape(1, 1, VAE_Z_EMBED_K, VAE_DIM).contiguous()
+    return w_ext.reshape(1, 1, VAE_Z_EMBED_K, dim).contiguous()
 
 # Swept Blackhole 0.81.1 VAE tuning constants
 VAE_MM_M_BLK = 4
@@ -87,13 +147,14 @@ VAE_MM_SB_H = 2
 VAE_MM_SB_W = 4
 VAE_MM_M_BLK_LARGE = 8
 VAE_MM_M_BLK_QKV_LARGE = 16
-VAE_MM_M_BLK_FF1_LARGE = 12
-VAE_MM_N_BLK_FF1_LARGE = 16
+VAE_MM_M_BLK_FF1_LARGE = 8
+VAE_MM_N_BLK_FF1_LARGE = 8
 VAE_LARGE_S_THRESH = 4096
 VAE_SDPA_CHUNK_SMALL = 192
 VAE_SDPA_Q_TILE_MULT = 160
 VAE_SDPA_Q_LARGE = 128
 VAE_SDPA_K_LARGE = 512
+VAE_D2H_HOST_BUF_CACHE_MAX = 2
 
 _DTYPE_MAP = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32}
 
@@ -131,13 +192,42 @@ class H3FastVAEDecoder:
         ckpt: str,
         *,
         tp: int = 2,
-        blocks: int = VAE_BLOCKS,
+        blocks: int | None = None,
         mesh: ttnn.MeshDevice | None = None,
         l1_small_size: int = L1_SMALL_BYTES,
         verbose: bool = True,
     ) -> None:
         self.ckpt = ckpt
-        self.nblocks = blocks
+        self.st = _STReader(ckpt)
+        spec = detect_vae_decoder_spec(self.st.h)
+        self.dim = int(spec["dim"])
+        self.heads = int(spec["heads"])
+        self.ff = int(spec["ff"])
+        self.nblocks = int(spec["blocks"]) if blocks is None else int(blocks)
+        self.rot_ratio = float(spec["rot_ratio"])
+        self.rot_half = int(spec["rot_half"])
+        self.is_image_2d = bool(spec["is_image_2d"])
+        self.hi_prec = bool(self.is_image_2d and os.environ.get("H7_IMG_VAE_HI_PREC", "0").strip() == "1")
+        self.lofi_blk_start = self.nblocks if self.hi_prec else VAE_LOFI_BLK_START
+        self.lofi_blk_end = -1 if self.hi_prec else max(self.lofi_blk_start, self.nblocks - 2)
+        self.max_batch_per_card = VAE_IMG_MAX_BATCH_PER_CARD if self.is_image_2d else VAE_MAX_BATCH_PER_CARD
+        self.use_halfsplit_rope = bool(
+            os.environ.get("H7_VAE_HALFSPLIT_ROPE", "0").strip() == "1"
+            and halfsplit_head_perm is not None
+            and to_halfsplit_rope is not None
+        )
+        self.use_lofi_sdpa = os.environ.get("H7_VAE_LOFI_SDPA", "0").strip() == "1"
+        self.hs_hgrp = VAE_HS_HGRP_IMAGE if self.is_image_2d else VAE_HS_HGRP_VIDEO
+        self.latents_mean = (
+            self.st.get("latents_mean").float().clone()
+            if "latents_mean" in self.st.h
+            else torch.tensor(H3_LATENTS_MEAN, dtype=torch.float32)
+        )
+        self.latents_std = (
+            self.st.get("latents_std").float().clone()
+            if "latents_std" in self.st.h
+            else torch.tensor(H3_LATENTS_STD, dtype=torch.float32)
+        )
         self.verbose = verbose
         self._own_mesh = mesh is None
         if mesh is None:
@@ -202,9 +292,10 @@ class H3FastVAEDecoder:
             subblock_w=VAE_MM_SB_W,
             compute_with_storage_grid_size=self.grid,
         )
-        self.bh_kernels = H3BlackholeKernels(self.mesh, dim=VAE_DIM, eps=VAE_EPS)
+        self.bh_kernels = H3BlackholeKernels(self.mesh, dim=self.dim, eps=VAE_EPS)
         self.tmat_tt = self._rep(get_rot_transformation_mat())
-        self.ones_gate = self._rep(torch.ones(1, 1, 1, VAE_DIM))
+        self.ones_gate = self._rep(torch.ones(1, 1, 1, self.dim))
+        self.ones_qk32 = self._rep(torch.ones(1, 1, TILE, VAE_HDIM))
 
         self._ctx_sig = None
         self.S = 0
@@ -232,10 +323,10 @@ class H3FastVAEDecoder:
         self._d2h_pool: concurrent.futures.ThreadPoolExecutor | None = (
             concurrent.futures.ThreadPoolExecutor(max_workers=self.tp) if self.tp >= 2 else None
         )
+        self._d2h_host_bufs: OrderedDict[tuple[int, int, int], ttnn.Tensor] = OrderedDict()
         self.z_ext_w_f32: ttnn.Tensor | None = None
 
         self.W: list[dict[str, ttnn.Tensor]] = []
-        self.st = _STReader(ckpt)
         self._load()
 
     def _rep(self, t: torch.Tensor, dt: ttnn.DataType = ttnn.bfloat16) -> ttnn.Tensor:
@@ -255,26 +346,29 @@ class H3FastVAEDecoder:
     def _load(self) -> None:
         t0 = time.perf_counter()
         g = lambda k: self.st.get(k).float()
-        vae_perm = head_lane_permutation(VAE_HDIM, VAE_ROT_RATIO)
+        dim, heads, ff = self.dim, self.heads, self.ff
+        vae_perm = head_lane_permutation(VAE_HDIM, self.rot_ratio)
+        if self.use_halfsplit_rope:
+            vae_perm = vae_perm[halfsplit_head_perm(VAE_HDIM)]
 
-        self.no_w = self._rep(g("decoder.norm_out.weight").reshape(1, 1, 1, VAE_DIM))
-        self.no_b = self._rep(g("decoder.norm_out.bias").reshape(1, 1, 1, VAE_DIM))
+        self.no_w = self._rep(g("decoder.norm_out.weight").reshape(1, 1, 1, dim))
+        self.no_b = self._rep(g("decoder.norm_out.bias").reshape(1, 1, 1, dim))
         po_w = g("decoder.proj_out.weight").t().contiguous()
         po_b = g("decoder.proj_out.bias").reshape(1, 1, 1, -1)
         self.out_dim = int(po_b.shape[-1])
         self.po_w = self._rep(po_w)
         self.po_b = self._rep(po_b)
 
-        # Fold 1x1x1 post_quant_conv into decoder.x_embedder in FP64 (exact!) so clients send 86x smaller raw z_tiles!
-        pqc_w = self.st.get("post_quant_conv.weight").double().reshape(24, 24)
-        pqc_b = self.st.get("post_quant_conv.bias").double().reshape(24)
+        # Fold 1x1(x1) post_quant_conv into decoder.x_embedder in FP64 (exact!) so clients send tiny raw z_tiles!
+        pqc_w = self.st.get("post_quant_conv.weight").double().reshape(VAE_Z_CHANNELS, VAE_Z_CHANNELS)
+        pqc_b = self.st.get("post_quant_conv.bias").double().reshape(VAE_Z_CHANNELS)
         xe_w = self.st.get("decoder.x_embedder.weight").double()
         xe_b = self.st.get("decoder.x_embedder.bias").double()
         self.z_fold_w = (xe_w @ pqc_w).float().contiguous()
         self.z_fold_b = (xe_w @ pqc_b + xe_b).float().contiguous()
-        reg_t = self.st.get("decoder.register_tokens").float().reshape(VAE_NUM_REG_TOKENS, VAE_DIM)
+        reg_t = self.st.get("decoder.register_tokens").float().reshape(VAE_NUM_REG_TOKENS, dim)
         self.suf_tokens_bf16 = torch.cat(
-            [reg_t, torch.zeros(1, VAE_DIM, dtype=torch.float32)], dim=0
+            [reg_t, torch.zeros(1, dim, dtype=torch.float32)], dim=0
         ).to(torch.bfloat16).contiguous()
         self.z_ext_w_f32 = self._rep(
             build_vae_z_embed_weight(self.z_fold_w, self.z_fold_b, self.suf_tokens_bf16), ttnn.float32
@@ -282,49 +376,50 @@ class H3FastVAEDecoder:
 
         for i in range(self.nblocks):
             p = f"decoder.transformer_blocks.{i}."
-            # Head-interleaved [q0 k0 v0 | q1 k1 v1 ...] -> [Q_perm | K_perm | V]
-            wqkv = g(p + "attn.to_qkv.weight").view(VAE_HEADS, QKV_CHUNKS, VAE_HDIM, VAE_DIM)
-            bqkv = g(p + "attn.to_qkv.bias").view(VAE_HEADS, QKV_CHUNKS, VAE_HDIM)
-            wq = wqkv[:, 0].index_select(1, vae_perm).reshape(VAE_DIM, VAE_DIM)
-            wk = wqkv[:, 1].index_select(1, vae_perm).reshape(VAE_DIM, VAE_DIM)
-            wv = wqkv[:, 2].reshape(VAE_DIM, VAE_DIM)
-            bq = bqkv[:, 0].index_select(1, vae_perm).reshape(VAE_DIM)
-            bk = bqkv[:, 1].index_select(1, vae_perm).reshape(VAE_DIM)
-            bv = bqkv[:, 2].reshape(VAE_DIM)
+            wqkv = g(p + "attn.to_qkv.weight").view(heads, QKV_CHUNKS, VAE_HDIM, dim)
+            bqkv = g(p + "attn.to_qkv.bias").view(heads, QKV_CHUNKS, VAE_HDIM)
+            wq = wqkv[:, 0].index_select(1, vae_perm).reshape(dim, dim)
+            wk = wqkv[:, 1].index_select(1, vae_perm).reshape(dim, dim)
+            wv = wqkv[:, 2].reshape(dim, dim)
+            bq = bqkv[:, 0].index_select(1, vae_perm).reshape(dim)
+            bk = bqkv[:, 1].index_select(1, vae_perm).reshape(dim)
+            bv = bqkv[:, 2].reshape(dim)
             qkv_w = torch.cat([wq, wk, wv], dim=0).t().contiguous()
-            qkv_b = torch.cat([bq, bk, bv], dim=0).reshape(1, 1, 1, QKV_CHUNKS * VAE_DIM)
+            qkv_b = torch.cat([bq, bk, bv], dim=0).reshape(1, 1, 1, QKV_CHUNKS * dim)
 
             # Fold learned LayerScale (scale1, scale2) into to_out & ff2 weights+biases (exact!)
             s1 = g(p + "scale1")
             wo = (g(p + "attn.to_out.weight") * s1.unsqueeze(1)).t().contiguous()
-            bo = (g(p + "attn.to_out.bias") * s1).reshape(1, 1, 1, VAE_DIM)
+            bo = (g(p + "attn.to_out.bias") * s1).reshape(1, 1, 1, dim)
 
             w1_swi = prepare_for_fused_swiglu(g(p + "ff.w1.weight").t().contiguous(), ndev=1, gate_is_first=True)
             b1_swi = prepare_for_fused_swiglu(
-                g(p + "ff.w1.bias").reshape(1, 2 * VAE_FF), ndev=1, gate_is_first=True
-            ).reshape(1, 1, 1, 2 * VAE_FF)
+                g(p + "ff.w1.bias").reshape(1, 2 * ff), ndev=1, gate_is_first=True
+            ).reshape(1, 1, 1, 2 * ff)
 
             s2 = g(p + "scale2")
             w2 = (g(p + "ff.w2.weight") * s2.unsqueeze(1)).t().contiguous()
-            b2 = (g(p + "ff.w2.bias") * s2).reshape(1, 1, 1, VAE_DIM)
+            b2 = (g(p + "ff.w2.bias") * s2).reshape(1, 1, 1, dim)
 
+            w_dt = ttnn.bfloat16 if getattr(self, "hi_prec", False) else ttnn.bfloat8_b
             self.W.append(
                 {
-                    "n1": self._rep(g(p + "norm1.weight").reshape(1, 1, 1, VAE_DIM)),
-                    "n2": self._rep(g(p + "norm2.weight").reshape(1, 1, 1, VAE_DIM)),
-                    "qkv_w": self._rep(qkv_w, ttnn.bfloat8_b),
+                    "n1": self._rep(g(p + "norm1.weight").reshape(1, 1, 1, dim)),
+                    "n2": self._rep(g(p + "norm2.weight").reshape(1, 1, 1, dim)),
+                    "qkv_w": self._rep(qkv_w, w_dt),
                     "qkv_b": self._rep(qkv_b),
-                    "out_w": self._rep(wo, ttnn.bfloat8_b),
+                    "out_w": self._rep(wo, w_dt),
                     "out_b": self._rep(bo),
-                    "ff1_w": self._rep(w1_swi, ttnn.bfloat8_b),
+                    "ff1_w": self._rep(w1_swi, w_dt),
                     "ff1_b": self._rep(b1_swi),
-                    "ff2_w": self._rep(w2, ttnn.bfloat8_b),
+                    "ff2_w": self._rep(w2, w_dt),
                     "ff2_b": self._rep(b2),
                 }
             )
             if self.verbose and (i + 1) % PROGRESS_LOG_STEP == 0:
+                kind_tag = "Image2D" if self.is_image_2d else "Video3D"
                 print(
-                    f"  [h3-vae-fast] DP={self.tp} resident: {i + 1}/{self.nblocks} blocks "
+                    f"  [h3-vae-fast] DP={self.tp} {kind_tag} resident: {i + 1}/{self.nblocks} blocks "
                     f"({time.perf_counter() - t0:.1f}s)",
                     flush=True,
                 )
@@ -369,9 +464,10 @@ class H3FastVAEDecoder:
         self._ctx_sig = sig
         self.S = S
         self.S_pad = _align_up(S, TILE)
+        rot_h = int(c_raw.shape[-1])
         if self.S_pad > S:
-            c_pad = torch.cat([c_raw, torch.ones(self.S_pad - S, VAE_ROT_HALF, dtype=c_raw.dtype)], dim=0)
-            s_pad = torch.cat([s_raw, torch.zeros(self.S_pad - S, VAE_ROT_HALF, dtype=s_raw.dtype)], dim=0)
+            c_pad = torch.cat([c_raw, torch.ones(self.S_pad - S, rot_h, dtype=c_raw.dtype)], dim=0)
+            s_pad = torch.cat([s_raw, torch.zeros(self.S_pad - S, rot_h, dtype=s_raw.dtype)], dim=0)
         else:
             c_pad, s_pad = c_raw, s_raw
         cos_v, sin_v = prepare_rope_tables(
@@ -379,6 +475,8 @@ class H3FastVAEDecoder:
             torch.cat([s_pad, s_pad], dim=-1),
             VAE_HDIM,
         )
+        if getattr(self, "use_halfsplit_rope", False):
+            cos_v, sin_v = to_halfsplit_rope(cos_v, sin_v)
         self.cos_tt = self._rep(cos_v.reshape(1, 1, self.S_pad, VAE_HDIM), ttnn.float32)
         self.sin_tt = self._rep(sin_v.reshape(1, 1, self.S_pad, VAE_HDIM), ttnn.float32)
 
@@ -444,44 +542,69 @@ class H3FastVAEDecoder:
             cos_use, sin_use, cu_use = self._get_batch_ctx(b_card)
         else:
             cos_use, sin_use, cu_use = self.cos_tt, self.sin_tt, None
-        log_s = ttnn.Shape([1, VAE_HEADS, S, VAE_HDIM])
-        pad_s = ttnn.Shape([1, VAE_HEADS, S_pad, VAE_HDIM])
-        full_s = ttnn.Shape([1, 1, S_pad, VAE_DIM])
+        dim, heads = getattr(self, "dim", VAE_DIM), getattr(self, "heads", VAE_HEADS)
+        log_s = ttnn.Shape([1, heads, S, VAE_HDIM])
+        pad_s = ttnn.Shape([1, heads, S_pad, VAE_HDIM])
+        full_s = ttnn.Shape([1, 1, S_pad, dim])
 
         h = ttnn.experimental.dit_fused_distributed_rmsnorm(
             x, None, self.mesh, [], topology=ttnn.Topology.Linear, epsilon=VAE_EPS,
             weight=self.W[0]["n1"], dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
         )
+        lofi_s = getattr(self, "lofi_blk_start", VAE_LOFI_BLK_START)
+        lofi_e = getattr(self, "lofi_blk_end", VAE_LOFI_BLK_END)
+        use_hs = getattr(self, "use_halfsplit_rope", False)
+        use_lofi_sdpa = getattr(self, "use_lofi_sdpa", False) and ((b_card * S_pad) % VAE_LOFI_SDPA_ALIGN == 0)
         try:
             for idx, b in enumerate(self.W):
-                ck_mm = self.ck_lofi if (VAE_LOFI_BLK_START <= idx <= VAE_LOFI_BLK_END) else self.ck_hifi2
+                in_mid = lofi_s <= idx <= lofi_e
+                ck_mm = self.ck_lofi if in_mid else self.ck_hifi2
+                ck_sdpa = self.ck_lofi if (use_lofi_sdpa and in_mid) else self.ck_hifi2
                 q_1, k_1, v_1 = ttnn.experimental.minimal_matmul_split(
                     h, b["qkv_w"], bias_tensor=b["qkv_b"], chunks=QKV_CHUNKS, dim=-1,
                     config=mm_qkv, dtype=ttnn.bfloat16, compute_kernel_config=ck_mm,
                 )
                 ttnn.deallocate(h)
                 h = None
-                q = ttnn.experimental.dit_fused_distributed_rmsnorm(
-                    q_1, None, self.mesh, [], topology=ttnn.Topology.Linear, epsilon=VAE_EPS,
-                    num_heads_per_device=VAE_HEADS, per_head_norm=True,
-                    transformation_mat=self.tmat_tt, rope_cos=cos_use, rope_sin=sin_use,
-                    dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
-                )
-                k = ttnn.experimental.dit_fused_distributed_rmsnorm(
-                    k_1, None, self.mesh, [], topology=ttnn.Topology.Linear, epsilon=VAE_EPS,
-                    num_heads_per_device=VAE_HEADS, per_head_norm=True,
-                    transformation_mat=self.tmat_tt, rope_cos=cos_use, rope_sin=sin_use,
-                    dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
-                )
-                ttnn.deallocate(q_1)
-                ttnn.deallocate(k_1)
-                v = self.bh_kernels.v_split_bfp8(v_1, VAE_HEADS)
-                ttnn.deallocate(v_1)
+                if use_hs:
+                    q, k, v = self.bh_kernels.qkv_nrs_halfsplit_bfp8(
+                        q_1, k_1, v_1, self.ones_qk32, self.ones_qk32, cos_use, sin_use,
+                        heads, hgrp=getattr(self, "hs_hgrp", VAE_HS_HGRP_VIDEO),
+                    )
+                    ttnn.deallocate(q_1)
+                    ttnn.deallocate(k_1)
+                    ttnn.deallocate(v_1)
+                else:
+                    q = ttnn.experimental.dit_fused_distributed_rmsnorm(
+                        q_1, None, self.mesh, [], topology=ttnn.Topology.Linear, epsilon=VAE_EPS,
+                        num_heads_per_device=heads, per_head_norm=True,
+                        transformation_mat=self.tmat_tt, rope_cos=cos_use, rope_sin=sin_use,
+                        dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+                    )
+                    k = ttnn.experimental.dit_fused_distributed_rmsnorm(
+                        k_1, None, self.mesh, [], topology=ttnn.Topology.Linear, epsilon=VAE_EPS,
+                        num_heads_per_device=heads, per_head_norm=True,
+                        transformation_mat=self.tmat_tt, rope_cos=cos_use, rope_sin=sin_use,
+                        dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+                    )
+                    ttnn.deallocate(q_1)
+                    ttnn.deallocate(k_1)
+                    if hasattr(ttnn.experimental, "nlp_create_qkv_heads"):
+                        v_h, _, _ = ttnn.experimental.nlp_create_qkv_heads(
+                            v_1, num_heads=heads, num_kv_heads=0, transpose_k_heads=False,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        )
+                        ttnn.deallocate(v_1)
+                        v = ttnn.typecast(v_h, ttnn.bfloat8_b)
+                        ttnn.deallocate(v_h)
+                    else:
+                        v = self.bh_kernels.v_split_bfp8(v_1, heads)
+                        ttnn.deallocate(v_1)
 
                 if b_card > 1:
                     at = ttnn.transformer.scaled_dot_product_attention(
                         q, k, v, is_causal=False, cu_window_seqlens=cu_use, program_config=pc_sdpa,
-                        compute_kernel_config=self.ck_hifi2, output_concat_heads=True,
+                        compute_kernel_config=ck_sdpa, output_concat_heads=True,
                     )
                     at_f = at
                 else:
@@ -493,7 +616,7 @@ class H3FastVAEDecoder:
                         qv, kv, vv = q, k, v
                     at = ttnn.transformer.scaled_dot_product_attention(
                         qv, kv, vv, is_causal=False, program_config=pc_sdpa,
-                        compute_kernel_config=self.ck_hifi2, output_concat_heads=True,
+                        compute_kernel_config=ck_sdpa, output_concat_heads=True,
                     )
                     at_f = ttnn.reshape(at, full_s, full_s) if S < S_pad else at
                 ttnn.deallocate(q)
@@ -586,6 +709,8 @@ class H3FastVAEDecoder:
         tkey = (self._ctx_sig, b_card, n_patch)
         rec = self._traces.get(tkey)
         if rec is None:
+            if self._traces:
+                self.release_traces()
             if tkey not in self._warmed_trace_keys:
                 z_tt = ttnn.from_torch(
                     z_4d,
@@ -599,8 +724,6 @@ class H3FastVAEDecoder:
                 ttnn.synchronize_device(self.mesh)
                 self._warmed_trace_keys.add(tkey)
                 return out_warm, True, True
-            if self._traces:
-                self.release_traces()
             in_z = ttnn.from_torch(
                 z_4d,
                 dtype=ttnn.float32,
@@ -629,9 +752,10 @@ class H3FastVAEDecoder:
 
     def run(self, x_embedded: torch.Tensor, rope_table: torch.Tensor) -> torch.Tensor:
         """Drop-in single-tile decode compatible with h7_vae.H3VAEDecoder.run."""
+        dim = getattr(self, "dim", VAE_DIM)
         S = int(x_embedded.shape[0])
         self._set_context(rope_table, S)
-        x_pad = torch.zeros(1, 1, self.S_pad, VAE_DIM, dtype=torch.bfloat16)
+        x_pad = torch.zeros(1, 1, self.S_pad, dim, dtype=torch.bfloat16)
         x_pad[0, 0, :S] = x_embedded.to(torch.bfloat16)
         x_tt = self._rep(x_pad)
         out_tt = self._run_mesh_tensor(x_tt)
@@ -645,6 +769,7 @@ class H3FastVAEDecoder:
         rope_table: torch.Tensor,
     ) -> list[list[torch.Tensor]]:
         """DP=N multi-tile batched decode across len(xs_per_card) <= self.tp cards (zero-padded unused tail shards)."""
+        dim = getattr(self, "dim", VAE_DIM)
         n_active = len(xs_per_card)
         if n_active < 1 or n_active > self.tp:
             raise ValueError(f"run_group_dp expects 1..{self.tp} card groups, got {n_active}")
@@ -653,7 +778,7 @@ class H3FastVAEDecoder:
             raise ValueError("run_group_dp requires matching non-empty batch size per active card")
         S = int(xs_per_card[0][0].shape[0])
         self._set_context(rope_table, S)
-        x_all = torch.zeros(self.tp, 1, b_card * self.S_pad, VAE_DIM, dtype=torch.bfloat16)
+        x_all = torch.zeros(self.tp, 1, b_card * self.S_pad, dim, dtype=torch.bfloat16)
         for c in range(n_active):
             for bi in range(b_card):
                 if int(xs_per_card[c][bi].shape[0]) != S:
@@ -703,13 +828,14 @@ class H3FastVAEDecoder:
         for idx, (xe, rp) in enumerate(tiles):
             key = _vae_rope_sig(rp, int(xe.shape[0]))
             groups.setdefault(key, []).append(idx)
+        max_bc = getattr(self, "max_batch_per_card", VAE_MAX_BATCH_PER_CARD)
         for idxs in groups.values():
             s_len = int(tiles[idxs[0]][0].shape[0])
             can_multi = self.tp >= 2 and s_len <= VAE_BATCH_MAX_S
             pos = 0
             while pos + self.tp <= len(idxs) and self.tp >= 2:
                 rem_waves = (len(idxs) - pos) // self.tp
-                b_card = min(VAE_MAX_BATCH_PER_CARD, rem_waves) if can_multi else 1
+                b_card = min(max_bc, rem_waves) if can_multi else 1
                 card_idxs = [idxs[pos + c * b_card : pos + (c + 1) * b_card] for c in range(self.tp)]
                 card_outs = self.run_group_dp(
                     [[tiles[k][0] for k in ci] for ci in card_idxs],
@@ -770,6 +896,28 @@ class H3FastVAEDecoder:
         ttnn.deallocate(xf)
         return xb
 
+    def _get_d2h_host_buf(self, b_card: int) -> ttnn.Tensor:
+        """Return a persistent pre-faulted ROW_MAJOR host mesh tensor for fast copy_device_to_host_tensor."""
+        bufs = getattr(self, "_d2h_host_bufs", None)
+        if bufs is None:
+            bufs = OrderedDict()
+            self._d2h_host_bufs = bufs
+        key = (int(b_card), int(self.S_pad), int(self.out_dim))
+        hb = bufs.get(key)
+        if hb is not None:
+            bufs.move_to_end(key)
+            return hb
+        while len(bufs) >= VAE_D2H_HOST_BUF_CACHE_MAX:
+            bufs.popitem(last=False)
+        hb = ttnn.from_torch(
+            torch.empty((self.tp, 1, int(b_card) * int(self.S_pad), int(self.out_dim)), dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+        )
+        bufs[key] = hb
+        return hb
+
     def _read_mesh_shards(
         self,
         out_tt: ttnn.Tensor,
@@ -782,22 +930,60 @@ class H3FastVAEDecoder:
         already_rm: bool = False,
         own_out: bool = True,
     ) -> list[torch.Tensor] | None:
-        """On-device multicore untilize (~0.5ms) + parallel multi-card PCIe D2H directly into out_packed."""
+        """On-device multicore untilize (~0.5ms) + pre-faulted copy_device_to_host_tensor D2H directly into out_packed."""
         src_tt = out_tt
         dealloc_src = own_out
+        is_rm = bool(already_rm)
         if (not already_rm) and hasattr(ttnn, "untilize"):
             src_tt = ttnn.untilize(out_tt, use_multicore=True)
             if own_out:
                 ttnn.deallocate(out_tt)
             dealloc_src = True
+            is_rm = True
         try:
+            use_fast_d2h = (
+                is_rm
+                and n_active >= 2
+                and os.environ.get("H7_VAE_FAST_D2H", "1").strip() != "0"
+                and hasattr(ttnn, "copy_device_to_host_tensor")
+                and hasattr(ttnn, "from_torch")
+                and hasattr(ttnn, "ShardTensorToMesh")
+                and hasattr(ttnn, "ROW_MAJOR_LAYOUT")
+            )
+            if use_fast_d2h:
+                host_buf = self._get_d2h_host_buf(b_card)
+                ttnn.copy_device_to_host_tensor(src_tt, host_buf, blocking=True)
+                hdevs = ttnn.get_device_tensors(host_buf)[:n_active]
+
+                def _fetch_host(args: tuple[int, ttnn.Tensor]) -> torch.Tensor | None:
+                    c_idx, h_t = args
+                    t_raw = h_t.to_torch() if hasattr(h_t, "to_torch") else ttnn.to_torch(h_t)
+                    oc = t_raw.reshape(b_card, self.S_pad, self.out_dim)[:, :n_patch, :]
+                    if out_packed is not None:
+                        dst0 = pos + c_idx * b_card
+                        dst1 = min(int(out_packed.shape[0]), dst0 + b_card)
+                        if dst1 > dst0:
+                            out_packed[dst0:dst1].copy_(oc[: dst1 - dst0])
+                        return None
+                    return oc.clone()
+
+                pool = getattr(self, "_d2h_pool", None)
+                if pool is None:
+                    pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.tp)
+                    self._d2h_pool = pool
+                res = list(pool.map(_fetch_host, list(enumerate(hdevs))))
+                return None if out_packed is not None else res
+
             devs = ttnn.get_device_tensors(src_tt)[:n_active]
 
             def _fetch(args: tuple[int, ttnn.Tensor]) -> torch.Tensor | None:
                 c_idx, d_t = args
                 oc = ttnn.to_torch(d_t).reshape(b_card, self.S_pad, self.out_dim)[:, :n_patch, :]
                 if out_packed is not None:
-                    out_packed[pos + c_idx * b_card : pos + (c_idx + 1) * b_card].copy_(oc)
+                    dst0 = pos + c_idx * b_card
+                    dst1 = min(int(out_packed.shape[0]), dst0 + b_card)
+                    if dst1 > dst0:
+                        out_packed[dst0:dst1].copy_(oc[: dst1 - dst0])
                     return None
                 return oc
 
@@ -837,21 +1023,49 @@ class H3FastVAEDecoder:
         use_dev_emb = (getattr(self, "z_ext_w_f32", None) is not None) and (n_ch == VAE_Z_CHANNELS)
         h_all = None if use_dev_emb else F.linear(z_packed.float(), self.z_fold_w, self.z_fold_b).to(torch.bfloat16)
 
+        dim = getattr(self, "dim", VAE_DIM)
+        max_bc = getattr(self, "max_batch_per_card", VAE_MAX_BATCH_PER_CARD)
+        # Uniform-wave padding for multi-card dev-embed decode: avoids rem=1 trace churn & 0 allocator.cpp:142!
+        if can_multi and use_dev_emb and n_tiles > 1:
+            per_card_tot = (n_tiles + self.tp - 1) // self.tp
+            n_waves = max(1, (per_card_tot + max_bc - 1) // max_bc)
+            b_wave = (per_card_tot + n_waves - 1) // n_waves
+            pad_tot = n_waves * self.tp * b_wave
+            z_work = (
+                torch.cat([z_packed, z_packed[-1:].expand(pad_tot - n_tiles, -1, -1)], dim=0).contiguous()
+                if pad_tot > n_tiles
+                else z_packed
+            )
+            pos = 0
+            for _ in range(n_waves):
+                out_tt, own_out, already_rm = self._run_z_wave_traced(
+                    z_work[pos : pos + self.tp * b_wave], b_wave, n_patch, self.tp
+                )
+                self._read_mesh_shards(
+                    out_tt, self.tp, b_wave, n_patch, out_packed=out_packed, pos=pos,
+                    already_rm=already_rm, own_out=own_out,
+                )
+                pos += self.tp * b_wave
+            return out_packed
+
         pos = 0
         while pos + self.tp <= n_tiles and self.tp >= 2:
             rem_waves = (n_tiles - pos) // self.tp
-            b_card = min(VAE_MAX_BATCH_PER_CARD, rem_waves) if can_multi else 1
+            b_card = min(max_bc, rem_waves) if can_multi else 1
             if use_dev_emb:
                 out_tt, own_out, already_rm = self._run_z_wave_traced(
                     z_packed[pos : pos + self.tp * b_card], b_card, n_patch, self.tp
                 )
             else:
-                x_all = torch.zeros(self.tp, b_card, self.S_pad, VAE_DIM, dtype=torch.bfloat16)
+                if dim == VAE_DIM:
+                    x_all = torch.zeros(self.tp, b_card, self.S_pad, VAE_DIM, dtype=torch.bfloat16)
+                else:
+                    x_all = torch.zeros(self.tp, b_card, self.S_pad, dim, dtype=torch.bfloat16)
                 for c in range(self.tp):
                     x_all[c, :, :n_patch, :] = h_all[pos + c * b_card : pos + (c + 1) * b_card]
                     x_all[c, :, n_patch:S, :] = self.suf_tokens_bf16
                 x_tt = ttnn.from_torch(
-                    x_all.reshape(self.tp, 1, b_card * self.S_pad, VAE_DIM),
+                    x_all.reshape(self.tp, 1, b_card * self.S_pad, dim),
                     dtype=ttnn.bfloat16,
                     layout=ttnn.TILE_LAYOUT,
                     device=self.mesh,
@@ -869,7 +1083,7 @@ class H3FastVAEDecoder:
             if use_dev_emb:
                 out_tt, own_out, already_rm = self._run_z_wave_traced(z_packed[pos : pos + rem], 1, n_patch, rem)
             else:
-                x_tail = torch.zeros(self.tp, 1, self.S_pad, VAE_DIM, dtype=torch.bfloat16)
+                x_tail = torch.zeros(self.tp, 1, self.S_pad, dim, dtype=torch.bfloat16)
                 for c in range(rem):
                     x_tail[c, 0, :n_patch, :] = h_all[pos + c]
                     x_tail[c, 0, n_patch:S, :] = self.suf_tokens_bf16
@@ -886,6 +1100,7 @@ class H3FastVAEDecoder:
                 already_rm=already_rm, own_out=own_out,
             )
         elif rem == 1:
+            self.release_traces()
             if use_dev_emb:
                 z1 = torch.zeros(1, 1, self.S_pad, VAE_Z_EMBED_K, dtype=torch.float32)
                 z1[0, 0, :n_patch, :VAE_Z_CHANNELS] = z_packed[pos].float()
@@ -898,7 +1113,7 @@ class H3FastVAEDecoder:
                 x_tt = ttnn.typecast(xf, ttnn.bfloat16)
                 ttnn.deallocate(xf)
             else:
-                x_pad = torch.zeros(1, 1, self.S_pad, VAE_DIM, dtype=torch.bfloat16)
+                x_pad = torch.zeros(1, 1, self.S_pad, dim, dtype=torch.bfloat16)
                 x_pad[0, 0, :n_patch] = h_all[pos]
                 x_pad[0, 0, n_patch:S] = self.suf_tokens_bf16
                 x_tt = self._rep(x_pad)
@@ -922,8 +1137,10 @@ class H3FastVAEDecoder:
         if getattr(self, "_d2h_pool", None) is not None:
             self._d2h_pool.shutdown(wait=True)
             self._d2h_pool = None
+        if getattr(self, "_d2h_host_bufs", None) is not None:
+            self._d2h_host_bufs.clear()
         self._z_tmpl_cache.clear()
-        for attr in ("cos_tt", "sin_tt", "tmat_tt", "ones_gate", "no_w", "no_b", "po_w", "po_b", "z_ext_w_f32"):
+        for attr in ("cos_tt", "sin_tt", "tmat_tt", "ones_gate", "ones_qk32", "no_w", "no_b", "po_w", "po_b", "z_ext_w_f32"):
             t = getattr(self, attr, None)
             if t is not None:
                 ttnn.deallocate(t)

@@ -122,6 +122,7 @@ VIT_QK_PARTS = 2
 QWEN_LM_SEQ_BUCKETS = (
     128, 256, 512, 768, 1024, 1280, 1536, 2048, 3072, 4096,
     5120, 6144, 7168, 8192, 9216, 10240, 11264, 12288, 14336, 16384,
+    18432, 20480, 22528, 24576,
 )
 QWEN_LM_SMALL_M_THRESH = 1536
 QWEN_LM_SMALL_M_BLK = 4
@@ -213,6 +214,7 @@ HTTP_INTERNAL_ERROR = 500
 MAX_HTTP_BODY_BYTES = 512 * 1024 * 1024
 VIT_HOST_CACHE_MAX = 64
 VIT_CACHE_HASH_BYTES = 16
+DEFAULT_PICTURE_LABEL = "<Picture %d>: "
 
 _SAFETENSOR_DTYPES = {
     "BF16": torch.bfloat16,
@@ -2765,6 +2767,7 @@ class OnCardMiniMaxQwen3VL:
         prompt: str,
         images: list[Any] | None = None,
         ref_items: list[dict[str, Any]] | None = None,
+        picture_label: str = DEFAULT_PICTURE_LABEL,
     ) -> list[tuple[str, Any]]:
         """Run all pure-CPU tokenization, embed lookup, vision patchification, and BLAKE2b outside dev_lock."""
         plan: list[tuple[str, Any]] = []
@@ -2861,7 +2864,7 @@ class OnCardMiniMaxQwen3VL:
                     raise ValueError(f"Unknown ref_item type: {kind!r}")
         elif images:
             for i, img in enumerate(images):
-                add_text(f"<Picture {i + 1}>: ")
+                add_text(picture_label % (i + 1))
                 if isinstance(img, dict) and img.get("data") is None and img.get("media_key") is not None:
                     entry = _lookup_media_cache(img["media_key"])
                     ckey_c, grid_c = entry[0]
@@ -3125,9 +3128,12 @@ class OnCardMiniMaxQwen3VL:
         prompt: str,
         images: list[torch.Tensor] | None = None,
         ref_items: list[dict[str, Any]] | None = None,
+        picture_label: str = DEFAULT_PICTURE_LABEL,
     ) -> tuple[torch.Tensor, list[dict[str, Any]], torch.Tensor, list[torch.Tensor] | None]:
         """Build spliced BF16 input embeds [L, 5120], embeds_info, minimax_token_tags [L], and 3x deepstack [L, 5120]."""
-        return self.finish_sequence_device(self.prepare_sequence_host(prompt, images=images, ref_items=ref_items))
+        return self.finish_sequence_device(
+            self.prepare_sequence_host(prompt, images=images, ref_items=ref_items, picture_label=picture_label)
+        )
 
     # ---- 50-layer LM forward on card 2 / TP=4 ----
     def encode(
@@ -3136,6 +3142,7 @@ class OnCardMiniMaxQwen3VL:
         images: list[torch.Tensor] | None = None,
         ref_items: list[dict[str, Any]] | None = None,
         *,
+        picture_label: str = DEFAULT_PICTURE_LABEL,
         _precomputed_seq: tuple[torch.Tensor, list[dict[str, Any]], torch.Tensor, list[torch.Tensor] | None, float] | None = None,
         _host_plan: list[tuple[str, Any]] | None = None,
         _have_cond_hash: str = "",
@@ -3153,7 +3160,7 @@ class OnCardMiniMaxQwen3VL:
             t_vit = time.perf_counter() - t0
         else:
             t0 = time.perf_counter()
-            plan = self.prepare_sequence_host(prompt, images=images, ref_items=ref_items)
+            plan = self.prepare_sequence_host(prompt, images=images, ref_items=ref_items, picture_label=picture_label)
             chunks, seq_len, embeds_info, token_tags, ds_spans = self._finish_sequence_sparse(plan)
             t_vit = time.perf_counter() - t0
 
@@ -3631,7 +3638,7 @@ def _build_qwen_http_server(
                         "vit_cache_entries": len(getattr(enc, "_vit_host_cache", ())),
                         "vit_cache_hits": getattr(enc, "_vit_cache_hits", 0),
                         "busy": device_lock.locked(),
-                        "modes": ["t2va", "fl2va", "ref2va"],
+                        "modes": ["t2va", "fl2va", "ref2va", "image"],
                     },
                 )
                 return
@@ -3660,6 +3667,7 @@ def _build_qwen_http_server(
                 prompt = str(req.get("prompt", ""))
                 images = req.get("images")
                 ref_items = req.get("ref_items")
+                picture_label = str(req.get("picture_label") or DEFAULT_PICTURE_LABEL)
 
                 if images and isinstance(images[0], (str, dict)) and (
                     isinstance(images[0], str) or "path" in images[0]
@@ -3682,10 +3690,14 @@ def _build_qwen_http_server(
                     if enc.vit_device == "cpu":
                         with vit_cpu_lock:
                             tv0 = time.perf_counter()
-                            e_h, e_info, t_tags, ds_f = enc.build_sequence(prompt, images=images, ref_items=ref_items)
+                            e_h, e_info, t_tags, ds_f = enc.build_sequence(
+                                prompt, images=images, ref_items=ref_items, picture_label=picture_label
+                            )
                             precomp = (e_h, e_info, t_tags, ds_f, time.perf_counter() - tv0)
                     else:
-                        host_plan = enc.prepare_sequence_host(prompt, images=images, ref_items=ref_items)
+                        host_plan = enc.prepare_sequence_host(
+                            prompt, images=images, ref_items=ref_items, picture_label=picture_label
+                        )
                 except KeyError as kexc:
                     if kexc.args and kexc.args[0] == "vit_cache_miss":
                         self._send_json(HTTP_CONFLICT, {"ok": False, "error": "vit_cache_miss"})

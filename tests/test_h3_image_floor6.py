@@ -1,0 +1,612 @@
+# Copyright 2026 TrevSpacer
+# SPDX-License-Identifier: Apache-2.0
+"""Red-first card-free unit & contract tests for Floor 6: MiniMax-H3-Image (16-ref, 4-16 MP) + Dual DRAM Mode."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+import types
+from pathlib import Path
+
+import pytest
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+TOOLS_DIR = REPO_ROOT / "tt_minimax_h3"
+COMFYUI_DIR = REPO_ROOT / "comfyui"
+for _p in (TOOLS_DIR, COMFYUI_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+
+def _load_comfy_nodes():
+    spec = importlib.util.spec_from_file_location(
+        "tt_minimax_h3_comfy_nodes_f6", COMFYUI_DIR / "tt_minimax_h3" / "nodes.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+PDD_SIGMAS_REF = [
+    1.0,
+    0.9675236940383911,
+    0.8875485062599182,
+    0.75,
+    0.5327739119529724,
+    0.23200887441635132,
+    0.0,
+]
+
+
+def _make_fake_ttnn() -> types.ModuleType:
+    ft = types.ModuleType("ttnn")
+    ft.__path__ = []
+    ft.__file__ = "/fake/ttnn/__init__.py"
+    ft.bfloat16 = "bf16"
+    ft.bfloat8_b = "bfp8"
+    ft.float32 = "f32"
+    ft.int32 = "i32"
+    ft.uint32 = "u32"
+    ft.TILE_LAYOUT = "TILE"
+    ft.ROW_MAJOR_LAYOUT = "RM"
+    ft.DRAM_MEMORY_CONFIG = "DRAM"
+    ft.Topology = types.SimpleNamespace(Linear="L", Ring="R")
+    ft.FabricConfig = types.SimpleNamespace(FABRIC_1D="1D", FABRIC_1D_RING="1DR", DISABLED="OFF")
+    ft.MathFidelity = types.SimpleNamespace(LoFi="LoFi", HiFi2="HiFi2", HiFi4="HiFi4")
+    ft.device = types.SimpleNamespace(Arch=types.SimpleNamespace(BLACKHOLE="BH"))
+    ft.MeshDevice = object
+    ft.Tensor = object
+    ft.SDPAProgramConfig = lambda **kw: kw
+    ft.MinimalMatmulConfig = lambda **kw: kw
+    ft.DataType = object
+    ft.CBDescriptor = object
+    ft.CoreCoord = lambda x, y: (x, y)
+    return ft
+
+
+def _load_mod_with_stubs(mod_name: str, file_path: Path, extra_stubs: dict | None = None):
+    ft = _make_fake_ttnn()
+    stubs: dict[str, object] = {
+        "ttnn": ft,
+        "models": types.ModuleType("models"),
+        "models.tt_dit": types.ModuleType("models.tt_dit"),
+        "models.tt_dit.models": types.ModuleType("models.tt_dit.models"),
+        "models.tt_dit.models.transformers": types.ModuleType("models.tt_dit.models.transformers"),
+        "models.tt_dit.models.transformers.minimax_h3": types.ModuleType("models.tt_dit.models.transformers.minimax_h3"),
+        "models.tt_dit.models.transformers.minimax_h3.adaln_tilerow": types.SimpleNamespace(
+            tilerow_remap=lambda *a, **k: (None, None)
+        ),
+        "models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3": types.SimpleNamespace(
+            prepare_rope_tables=lambda c, s, d: (c, s),
+            rope_channel_permutation=lambda d, r: torch.arange(d, dtype=torch.long),
+        ),
+        "models.tt_dit.models.vae": types.ModuleType("models.tt_dit.models.vae"),
+        "models.tt_dit.models.vae.minimax_h3": types.ModuleType("models.tt_dit.models.vae.minimax_h3"),
+        "models.tt_dit.models.vae.minimax_h3.rope_minimax_h3": types.SimpleNamespace(
+            head_lane_permutation=lambda d, r: torch.arange(d, dtype=torch.long),
+        ),
+        "models.tt_dit.utils": types.ModuleType("models.tt_dit.utils"),
+        "models.tt_dit.utils.mochi": types.SimpleNamespace(get_rot_transformation_mat=lambda: torch.eye(32)),
+        "models.tt_dit.utils.tensor": types.SimpleNamespace(prepare_for_fused_swiglu=lambda w, **k: w),
+    }
+    if extra_stubs:
+        stubs.update(extra_stubs)
+    saved = {k: sys.modules.get(k) for k in stubs}
+    try:
+        sys.modules.update(stubs)
+        spec = importlib.util.spec_from_file_location(mod_name, str(file_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_h6_stack_image_mode_oncard_kinds_pack_and_pdd_heads():
+    """Red-first: H3FastStack supports audio_enabled=False layouts (up to 16 ref_img) and exact 6-head PDD math."""
+    bhk = _load_mod_with_stubs("_bhk_f6", TOOLS_DIR / "h3_bh_kernels.py")
+    h6 = _load_mod_with_stubs("_h6_f6", TOOLS_DIR / "h6_stack_fast.py", {"h3_bh_kernels": bhk})
+
+    # 1. oncard_kinds accepts image-only layout [text | 16 ref_img | video]
+    kinds_16 = [(0, 512, "text")]
+    cur = 512
+    for _ in range(16):
+        kinds_16.append((cur, cur + 1024, "ref_img"))
+        cur += 1024
+    kinds_16.append((cur, cur + 4096, "video"))
+    s_tot = cur + 4096
+
+    parsed = h6.oncard_kinds(kinds_16, s_expect=s_tot, audio_enabled=False)
+    assert len(parsed) == 18
+    assert parsed[-1][2] == "video"
+
+    # Rejects audio segments when audio_enabled=False
+    with pytest.raises(ValueError):
+        h6.oncard_kinds([(0, 64, "text"), (64, 96, "audio"), (96, 160, "video")], s_expect=160, audio_enabled=False)
+
+    # 2. oncard_pack_into supports a=None (video/image rows only, bias at col dv)
+    nv = s_tot - 512
+    v_rows = torch.arange(nv * 96, dtype=torch.float32).reshape(nv, 96) * 1e-4
+    s_pad = ((s_tot + 127) // 128) * 128
+    r_buf = torch.zeros(1, 1, s_pad, 128, dtype=torch.float32)
+    packed = h6.oncard_pack_into(kinds_16, v_rows, None, r_buf, s_pad, audio_enabled=False)
+    assert packed.shape == (1, 1, s_pad, 128)
+    assert torch.allclose(packed[0, 0, :512], torch.zeros(512, 128))
+    assert torch.allclose(packed[0, 0, 512:s_tot, :96], v_rows)
+    assert torch.all(packed[0, 0, 512:s_tot, 96] == 1.0)
+    assert torch.all(packed[0, 0, s_tot:, :] == 0.0)
+
+    # 3. Exact PDD 6-head combination matches ComfyUI _pdd_head across all 6 single steps AND multi-step span
+    assert hasattr(h6, "resolve_pdd_head_interval")
+    assert hasattr(h6, "combine_pdd_head")
+    torch.manual_seed(7)
+    w_all = torch.randn(6 * 96, 64, dtype=torch.float32)
+    b_all = torch.randn(6 * 96, dtype=torch.float32)
+    rows = w_all.reshape(6, 96, 64)
+    brows = b_all.reshape(6, 96)
+    h_in = torch.randn(16, 64, dtype=torch.float32)
+
+    for step_idx in range(6):
+        start, stop = h6.resolve_pdd_head_interval(PDD_SIGMAS_REF[step_idx], PDD_SIGMAS_REF, PDD_SIGMAS_REF)
+        assert (start, stop) == (step_idx, step_idx + 1)
+        w_eff, b_eff = h6.combine_pdd_head(rows, brows, PDD_SIGMAS_REF, start, stop)
+        expected_w = rows[0] if step_idx == 0 else (rows[0] + rows[step_idx])
+        expected_b = brows[0] if step_idx == 0 else (brows[0] + brows[step_idx])
+        assert torch.allclose(w_eff, expected_w, atol=1e-6)
+        assert torch.allclose(b_eff, expected_b, atol=1e-6)
+
+    # Multi-interval span: e.g. sigma=1.0 -> sigma_next=0.75 spans intervals [0, 1, 2] -> start=0, stop=3
+    custom_sigmas = [1.0, 0.75, 0.0]
+    start, stop = h6.resolve_pdd_head_interval(1.0, custom_sigmas, PDD_SIGMAS_REF)
+    assert (start, stop) == (0, 3)
+    w_eff, b_eff = h6.combine_pdd_head(rows, brows, PDD_SIGMAS_REF, start, stop)
+    dt = [PDD_SIGMAS_REF[k] - PDD_SIGMAS_REF[k + 1] for k in range(0, 3)]
+    wt = torch.tensor(dt, dtype=torch.float32) / sum(dt)
+    ref_w = rows[0] + wt[1] * rows[1] + wt[2] * rows[2]
+    ref_b = brows[0] + wt[1] * brows[1] + wt[2] * brows[2]
+    assert torch.allclose(h_in @ w_eff.t() + b_eff, h_in @ ref_w.t() + ref_b, atol=1e-5)
+
+
+def test_multiref_route_plan_16_image_refs_zero_drops():
+    """Red-first: 16-ref 4K Image edit fits all 16 <Picture 1..16> in <=24 segments with zero dropped refs."""
+    bhk = _load_mod_with_stubs("_bhk_16r", TOOLS_DIR / "h3_bh_kernels.py")
+    kinds = [(0, 16896, "text")]
+    meta = [{"start": 0, "end": 16896, "role": "text"}]
+    cur = 16896
+    for i in range(16):
+        # Mix 1024x1024 (1024 tok) and 2048x2048 (4096 tok) refs!
+        sz = 4096 if i == 0 else 1024
+        kinds.append((cur, cur + sz, "ref_img"))
+        meta.append({"start": cur, "end": cur + sz, "role": "ref_image", "latent_t": 1})
+        cur += sz
+    kinds.append((cur, cur + 16384, "video"))
+    meta.append({"start": cur, "end": cur + 16384, "role": "video"})
+    s_tot = cur + 16384
+    s_pad = ((s_tot + 127) // 128) * 128
+
+    plan = bhk.build_multiref_route_plan(s_tot, s_pad, kinds=kinds, ref_meta=meta, tp4_fast=True)
+    assert plan["n_img_segs"] == 16
+    assert plan["n_vid_segs"] == 0
+    assert len(plan["segs"]) == 17  # 1 text + 16 ref_images <= 24
+    # Simulate one target query row and verify EVERY SINGLE ONE of the 16 refs gets >=1 attended chunk!
+    torch.manual_seed(0)
+    scores = torch.randn(plan["n_k"], dtype=torch.bfloat16)
+    picked = set(bhk.simulate_multiref_route_row(scores, plan["q_num_chunks"] - 1, plan, plan["k_early"]))
+    img_segs = [(c0, c1) for c0, c1, st, _ in plan["segs"] if st == bhk.SEG_REF_IMG]
+    assert len(img_segs) == 16
+    for idx, (c0, c1) in enumerate(img_segs):
+        hit = any(c0 <= p < c1 for p in picked)
+        assert hit, f"Reference image {idx + 1} (chunks [{c0}..{c1})) was dropped by sparse router!"
+
+
+def test_h7_vae_fast_2d_image_vae_spec_and_z_embed():
+    """Red-first: H3FastVAEDecoder supports both Video (36L, dim=2048, 32h, rot=0.75) and Image (24L, dim=1024, 16h, rot=0.5)."""
+    bhk = _load_mod_with_stubs("_bhk_vae", TOOLS_DIR / "h3_bh_kernels.py")
+    h7 = _load_mod_with_stubs("_h7_f6", TOOLS_DIR / "h7_vae_fast.py", {"h3_bh_kernels": bhk})
+
+    assert hasattr(h7, "detect_vae_decoder_spec")
+    img_hdr = {
+        "decoder.x_embedder.weight": {"shape": [1024, 24], "dtype": "F16", "data_offsets": [0, 0]},
+        "decoder.proj_out.weight": {"shape": [768, 1024], "dtype": "F16", "data_offsets": [0, 0]},
+        "decoder.transformer_blocks.0.ff.w1.weight": {"shape": [8192, 1024], "dtype": "F16", "data_offsets": [0, 0]},
+        "decoder.transformer_blocks.23.ff.w1.weight": {"shape": [8192, 1024], "dtype": "F16", "data_offsets": [0, 0]},
+        "post_quant_conv.weight": {"shape": [24, 24, 1, 1], "dtype": "F16", "data_offsets": [0, 0]},
+    }
+    spec_img = h7.detect_vae_decoder_spec(img_hdr)
+    assert spec_img["dim"] == 1024
+    assert spec_img["heads"] == 16
+    assert spec_img["ff"] == 4096
+    assert spec_img["blocks"] == 24
+    assert spec_img["rot_ratio"] == pytest.approx(0.5)
+    assert spec_img["rot_half"] == 16
+    assert spec_img["out_dim"] == 768
+    assert spec_img["is_image_2d"] is True
+
+    vid_hdr = {
+        "decoder.x_embedder.weight": {"shape": [2048, 24], "dtype": "F16", "data_offsets": [0, 0]},
+        "decoder.proj_out.weight": {"shape": [3072, 2048], "dtype": "F16", "data_offsets": [0, 0]},
+        "decoder.transformer_blocks.0.ff.w1.weight": {"shape": [16384, 2048], "dtype": "F16", "data_offsets": [0, 0]},
+        "decoder.transformer_blocks.35.ff.w1.weight": {"shape": [16384, 2048], "dtype": "F16", "data_offsets": [0, 0]},
+        "post_quant_conv.weight": {"shape": [24, 24, 1, 1, 1], "dtype": "F16", "data_offsets": [0, 0]},
+    }
+    spec_vid = h7.detect_vae_decoder_spec(vid_hdr)
+    assert spec_vid["dim"] == 2048
+    assert spec_vid["heads"] == 32
+    assert spec_vid["blocks"] == 36
+    assert spec_vid["rot_ratio"] == pytest.approx(0.75)
+    assert spec_vid["rot_half"] == 24
+    assert spec_vid["is_image_2d"] is False
+
+    # build_vae_z_embed_weight works for dim=1024 as well as dim=2048
+    w = h7.build_vae_z_embed_weight(
+        torch.randn(1024, 24), torch.randn(1024), torch.randn(5, 1024, dtype=torch.bfloat16)
+    )
+    assert w.shape == (1, 1, 32, 1024)
+
+
+def test_qwen3vl_picture_label_and_16ref_24k_buckets():
+    """Red-first: Qwen3-VL supports Image picture_label='Picture %d: ', 24k LM buckets, and VIT cache >=64."""
+    qmod = _load_mod_with_stubs(
+        "_qwen_f6",
+        TOOLS_DIR / "h3_qwen3vl_card2.py",
+        {"transformers": types.SimpleNamespace(Qwen2Tokenizer=object)},
+    )
+    assert qmod.VIT_HOST_CACHE_MAX >= 64
+    assert qmod.bucket_lm_seq_len(20480) >= 20480
+    assert qmod.bucket_lm_seq_len(18000) <= 20480
+
+    # Mock minimal instance to test prepare_sequence_host picture_label
+    seen_texts: list[str] = []
+
+    class _DummyQwen:
+        embed_tokens = torch.zeros(160000, 16, dtype=torch.bfloat16)
+        _vit_media_lock = None
+        _vit_media_cache = None
+
+        def _text_ids(self, s: str) -> list[int]:
+            seen_texts.append(s)
+            return [1]
+
+        @staticmethod
+        def _vit_block_cache_key(flat, grid):
+            return b"k" * 16
+
+    dummy = _DummyQwen()
+    imgs = [torch.zeros(1, 64, 64, 3, dtype=torch.float32) for _ in range(3)]
+    qmod.OnCardMiniMaxQwen3VL.prepare_sequence_host(
+        dummy, "edit prompt", images=imgs, picture_label="Picture %d: "
+    )
+    assert seen_texts[:3] == ["Picture 1: ", "Picture 2: ", "Picture 3: "]
+    assert seen_texts[3] == "edit prompt"
+
+
+def test_h3_image_engine_resize_pdd_sampler_and_http_validation():
+    """Red-first: h3_image_engine matches ComfyUI resize/PDD math and enforces 16-ref & size bounds."""
+    eng_path = TOOLS_DIR / "h3_image_engine.py"
+    assert eng_path.exists(), "h3_image_engine.py must exist"
+    imod = _load_mod_with_stubs("_h3_img_f6", eng_path)
+
+    # 1. Exact _size_short_edge matching ComfyUI nodes_minimax_h3.py
+    assert imod.size_short_edge(1024, 1024, 1024, 1024) == (1024, 1024)
+    assert imod.size_short_edge(2048, 2048, 1024, 1024) == (1024, 1024)
+    assert imod.size_short_edge(2048, 2048, 1024, 2048) == (2048, 2048)
+    assert imod.size_short_edge(4096, 4096, 1024, 2048) == (2048, 2048)
+    w_r, h_r = imod.size_short_edge(1280, 704, 1024, 1024)
+    assert w_r % 32 == 0 and h_r % 32 == 0 and h_r == 1024
+
+    # 2. Size parser + 16 MP ceiling + min_generation_area upscaling
+    gw, gh, tw, th = imod.resolve_generation_size("4096x4096")
+    assert (gw, gh, tw, th) == (4096, 4096, 4096, 4096)
+    gw2, gh2, tw2, th2 = imod.resolve_generation_size("5472x3072")
+    assert (gw2, gh2, tw2, th2) == (5472, 3072, 5472, 3072)
+    # Small size upscaled to min_generation_area (default 2048*2048) when not overridden
+    gw3, gh3, tw3, th3 = imod.resolve_generation_size("1024x1024")
+    assert (gw3, gh3, tw3, th3) == (2048, 2048, 1024, 1024)
+    gw4, gh4, tw4, th4 = imod.resolve_generation_size("1024x1024", min_generation_area=1024)
+    assert (gw4, gh4, tw4, th4) == (1024, 1024, 1024, 1024)
+
+    with pytest.raises(ValueError):
+        imod.resolve_generation_size("0x1024")
+    with pytest.raises(ValueError):
+        imod.resolve_generation_size("8192x8192")  # exceeds max area
+
+    # 3. 16-ref limit validation
+    imod.validate_ref_count(16)
+    with pytest.raises(ValueError):
+        imod.validate_ref_count(17)
+
+    # 4. CONST Euler flow update matching ComfyUI ModelSamplingDiscreteFlow + CONST
+    x = torch.ones(1, 24, 1, 4, 4)
+    model_out = torch.full_like(x, 0.5)
+    # denoised = x - sigma * model_out; d = (x - denoised) / sigma = model_out; x_next = x + (sigma_next - sigma) * d
+    x_next = imod.pdd_euler_step(x, model_out, sigma=1.0, sigma_next=0.75)
+    assert torch.allclose(x_next, torch.full_like(x, 1.0 - 0.25 * 0.5))
+
+
+def test_sparse_sdpa_mcast_balanced_slots_and_padded_rt_args():
+    """Red-first: mcast groups interleave heads across slots (no gcd=4 prefix pileup) + uniform padded rt_args."""
+    bhk = _load_mod_with_stubs("_bhk_bal", TOOLS_DIR / "h3_bh_kernels.py")
+    # ref2va B2 geometry: 14 heads/card, 260 q_chunks (52 mc groups/head), nx=11, ny=10 -> 20 mcast slots
+    core_tasks, max_t = bhk.plan_sparse_sdpa_zcmcast_groups(1, 14, 260, 11, 10, bhk.SPARSE_MCAST_SUB_W)
+    seen = []
+    for ts in core_tasks.values():
+        seen.extend(t & ~bhk.SPARSE_MCAST_FLAG_BIT for t in ts)
+    assert sorted(seen) == list(range(14 * 260))
+
+    # Count how many heavy q0=0 prefix tasks land on each sub_w-core mcast slot (110/110 cores covered)
+    sw = bhk.SPARSE_MCAST_SUB_W
+    assert sw == 2
+    n_sub = 11 // sw
+    slot_leaders = [(s * sw, cy) for cy in range(10) for s in range(n_sub)] + [
+        (n_sub * sw, vs * sw) for vs in range(10 // sw)
+    ]
+    q0_zero_counts = []
+    for coord in slot_leaders:
+        ts = core_tasks[coord]
+        n_zero = sum(1 for t in ts if ((t & ~bhk.SPARSE_MCAST_FLAG_BIT) % 260) == 0)
+        q0_zero_counts.append(n_zero)
+    assert sum(q0_zero_counts) == 14
+    assert max(q0_zero_counts) == 1, f"Heavy q0=0 prefix chunks piled up on slots: {q0_zero_counts}"
+    # Verify 100% of 110 cores (including column 10 vertical 1xsub_w groups) carry mcast-flagged tasks
+    assert all((t & bhk.SPARSE_MCAST_FLAG_BIT) != 0 for t in core_tasks[(10, 0)])
+    assert all((t & bhk.SPARSE_MCAST_FLAG_BIT) != 0 for t in core_tasks[(10, sw)])
+
+    # Verify uniform padded rt_args helper exists and prevents ProgramCache runtime_args overflow across S
+    assert hasattr(bhk, "sparse_mcast_pad_tasks")
+    assert bhk.sparse_mcast_pad_tasks(19) == bhk.sparse_mcast_pad_tasks(25)
+    assert bhk.sparse_mcast_pad_tasks(25) >= 25
+    src = (TOOLS_DIR / "h3_bh_kernels.py").read_text()
+    assert "sparse_mcast_pad_tasks(" in src
+    assert "pad_tasks," in src
+
+
+def test_image_engine_releases_vae_traces_before_dit():
+    """Red-first: MiniMaxH3ImageEngine releases active VAE/Qwen traces before DiT allocates (0 allocator.cpp:142)."""
+    src = (TOOLS_DIR / "h3_image_engine.py").read_text()
+    assert "release_traces" in src
+    imod = _load_mod_with_stubs("_h3_img_tr", TOOLS_DIR / "h3_image_engine.py")
+    events: list[str] = []
+
+    class _DummyVae:
+        latents_mean = torch.zeros(24)
+        latents_std = torch.ones(24)
+
+        def release_traces(self):
+            events.append("vae_release")
+
+    class _DummyQwen:
+        def release_traces(self):
+            events.append("qwen_release")
+
+    class _DummyDit:
+        pdd_sigmas = [1.0, 0.0]
+        adaln_t_table = torch.zeros(1025, 8)
+        rope_inv_freq = torch.ones(16)
+
+    eng = imod.MiniMaxH3ImageEngine(_DummyDit(), _DummyVae(), None, _DummyQwen())
+    assert hasattr(eng, "release_all_traces")
+    eng.release_all_traces()
+    assert "vae_release" in events and "qwen_release" in events
+
+
+def test_token_refiner_uses_lora_w_getter():
+    """Verify _load_token_refiner folds TurboLoRA deltas via _w_getter instead of bypassing LoRA."""
+    src = (TOOLS_DIR / "h6_stack_fast.py").read_text()
+    idx = src.index("def _load_token_refiner(")
+    end = src.index("def _load_blocks(", idx)
+    body = src[idx:end]
+    assert "g = self._w_getter(pref)" in body
+    assert 'g("attn.qkv_proj.weight")' in body
+    assert 'g("mlp.fc2.weight")' in body
+
+
+def test_comfy_image_generate_node_16ref_and_templates(monkeypatch):
+    """Red-first: TTMiniMaxH3ImageGenerate supports T2I + 1..16-ref edits up to 16MP + 4 new templates."""
+    import base64
+    import io
+    import json
+    import numpy as np
+    from PIL import Image
+    h3_pack = _load_comfy_nodes()
+
+    assert "TTMiniMaxH3ImageGenerate" in h3_pack.NODE_CLASS_MAPPINGS
+    assert "TTMiniMaxH3ImageGenerate" in h3_pack.REMOTE_NODE_KEYS
+
+    calls: list[tuple[str, dict, int]] = []
+    out_buf = io.BytesIO()
+    Image.new("RGB", (32, 32), (128, 64, 32)).save(out_buf, format="PNG")
+    fake_b64 = base64.b64encode(out_buf.getvalue()).decode("ascii")
+
+    def fake_img_post(endpoint: str, payload: dict, timeout_s: int) -> dict:
+        calls.append((endpoint, payload, timeout_s))
+        return {"data": [{"b64_json": fake_b64}], "timing": {"total_s": 2.1, "n_refs": len(payload.get("images", []))}}
+
+    monkeypatch.setattr(h3_pack, "_IMAGE_POST_FN", fake_img_post)
+    node = h3_pack.TTMiniMaxH3ImageGenerate()
+
+    # T2I 16 MP routes to /v1/images/generations
+    img_t, met_s = node.generate(
+        prompt="A cinematic 16MP still",
+        size_preset=h3_pack.IMAGE_SIZE_LABELS[1],
+        seed=7919,
+        steps=6,
+    )
+    assert calls[-1][0].endswith("/v1/images/generations")
+    assert calls[-1][1]["size"] == "4096x4096"
+    assert tuple(img_t.shape) == (1, 32, 32, 3)
+    assert json.loads(met_s)["total_s"] == 2.1
+
+    # 16-ref edit (16 separate ref_image_1..16 slots) routes to /v1/images/edits with 16 images
+    ref_kw = {f"ref_image_{k}": np.zeros((1, 16, 16, 3), dtype=np.float32) for k in range(1, 17)}
+    img_e, met_e = node.generate(
+        prompt="Combine Picture 1 through Picture 16",
+        size_preset=h3_pack.IMAGE_SIZE_LABELS[0],
+        seed=42,
+        steps=6,
+        **ref_kw,
+    )
+    assert calls[-1][0].endswith("/v1/images/edits")
+    assert len(calls[-1][1]["images"]) == 16
+    assert json.loads(met_e)["n_refs"] == 16
+
+    # Overflow (>16 refs via batch + slots) raises ValueError cleanly
+    with pytest.raises(ValueError, match="16"):
+        node.generate(
+            prompt="Too many",
+            size_preset=h3_pack.IMAGE_SIZE_LABELS[0],
+            seed=1,
+            steps=6,
+            ref_images_batch=np.zeros((17, 16, 16, 3), dtype=np.float32),
+        )
+
+    # All 4 new Floor 6 workflow templates exist and are valid ComfyUI graphs
+    wf_dir = COMFYUI_DIR / "tt_minimax_h3" / "example_workflows"
+    for name in (
+        "05-H3-Image-4K-16MP-T2I.json",
+        "06-H3-Image-1Ref-4K-Edit.json",
+        "07-H3-Image-16Ref-MultiRef-Edit.json",
+        "08-MASTER-H3-Image-to-H3-Video.json",
+    ):
+        p = wf_dir / name
+        assert p.is_file(), f"Missing template {name}"
+        g = json.loads(p.read_text(encoding="utf-8"))
+        types = {n["type"] for n in g["nodes"]}
+        assert "TTMiniMaxH3ImageGenerate" in types
+        if name.startswith("08-"):
+            assert "TTMiniMaxH3StackLoader" in types and "SaveVideo" in types
+        else:
+            assert "SaveImage" in types
+
+
+def test_stream_mp4_fingerprint_layout_invariant_and_cache():
+    """Red-first: streaming 17f H.264 pipe fingerprint matches BCTHW dec <-> NHWC SaveVideo bit-exactly."""
+    nmod = _load_mod_with_stubs("_h3_3c_stream", COMFYUI_DIR / "h3_3card_nodes.py")
+    assert hasattr(nmod, "_video_frames_fingerprint")
+    torch.manual_seed(7)
+    dec_bcthw = torch.rand(1, 3, 21, 64, 96, dtype=torch.float32)
+    imgs_nhwc = dec_bcthw[0].permute(1, 2, 3, 0).contiguous()
+    fp1 = nmod._video_frames_fingerprint(dec_bcthw, layout="bcthw")
+    fp2 = nmod._video_frames_fingerprint(imgs_nhwc, layout="nhwc")
+    assert fp1 == fp2 and len(fp1) == nmod.STREAM_MP4_DIGEST_BYTES
+
+    # Modifying even a single pixel in the last frame invalidates the cache key cleanly
+    imgs_mod = imgs_nhwc.clone()
+    imgs_mod[-1, -1, 0, 0] += 0.01
+    assert nmod._video_frames_fingerprint(imgs_mod, layout="nhwc") != fp1
+
+
+def test_floor6_phase3_bookend_d2h_dual_import_and_aac_cache():
+    """Verify auto K=112 bookend resolver, fast VAE D2H host-buf path, dual-import _SHARED_RT, and AAC cache."""
+    # 1. Outer bookend K stays 0 (100% dense bookends) by default; explicit H6_SPARSE_BOOKEND_K opt-in wins
+    h6 = _load_mod_with_stubs("_h6_bk_f6", TOOLS_DIR / "h6_stack_fast.py")
+    assert h6._resolve_sparse_bookend_k(None, 39421, True) == 0
+    assert h6._resolve_sparse_bookend_k(None, 66397, False) == 0
+    assert h6._resolve_sparse_bookend_k(None, 66397, True) == 0
+    assert h6._resolve_sparse_bookend_k(0, 66397, True) == 0
+    assert h6._resolve_sparse_bookend_k(112, 66397, True) == 112
+
+    # 2. Fast pre-faulted copy_device_to_host_tensor D2H in H3FastVAEDecoder._read_mesh_shards
+    vmod = _load_mod_with_stubs("_h7_d2h_f6", TOOLS_DIR / "h7_vae_fast.py")
+    assert vmod.VAE_SDPA_K_LARGE == 512
+
+    class _FakeHostShard:
+        def __init__(self, t: torch.Tensor) -> None:
+            self._t = t
+
+        def to_torch(self) -> torch.Tensor:
+            return self._t
+
+    class _FakeMeshBuf:
+        def __init__(self, t: torch.Tensor) -> None:
+            self.shards = [_FakeHostShard(t[i]) for i in range(int(t.shape[0]))]
+
+    vmod.ttnn.ROW_MAJOR_LAYOUT = "RM"
+    vmod.ttnn.ShardTensorToMesh = lambda mesh, dim=0: (mesh, dim)
+    vmod.ttnn.from_torch = lambda t, **kw: _FakeMeshBuf(t)
+    vmod.ttnn.get_device_tensors = lambda buf: buf.shards
+    vmod.ttnn.deallocate = lambda *_a, **_kw: None
+
+    def _fake_copy_d2h(src, dst, blocking=True):
+        assert blocking is True
+        for i, sh in enumerate(dst.shards):
+            sh._t.copy_(src.shards[i]._t)
+
+    vmod.ttnn.copy_device_to_host_tensor = _fake_copy_d2h
+
+    dec = object.__new__(vmod.H3FastVAEDecoder)
+    dec.tp = 4
+    dec.mesh = "fake_mesh"
+    dec.S_pad = 4
+    dec.out_dim = 6
+    dec._d2h_pool = None
+    dec._d2h_host_bufs = vmod.OrderedDict()
+
+    src_data = torch.arange(4 * 1 * 8 * 6, dtype=torch.bfloat16).reshape(4, 1, 8, 6)
+    src_buf = _FakeMeshBuf(src_data)
+    out_packed = torch.zeros(8, 3, 6, dtype=torch.bfloat16)
+    dec._read_mesh_shards(src_buf, 4, 2, 3, out_packed=out_packed, pos=0, already_rm=True, own_out=False)
+    expected = src_data.reshape(8, 4, 6)[:, :3, :]
+    assert torch.equal(out_packed, expected)
+    # Returned list when out_packed is None must be cloned (immune to subsequent host_buf overwrite)
+    outs = dec._read_mesh_shards(src_buf, 4, 2, 3, out_packed=None, pos=0, already_rm=True, own_out=False)
+    for sh in next(iter(dec._d2h_host_bufs.values())).shards:
+        sh._t.zero_()
+    assert torch.equal(torch.cat(outs, dim=0), expected)
+    if dec._d2h_pool is not None:
+        dec._d2h_pool.shutdown(wait=True)
+
+    # 3. Dual-import _SHARED_RT + audio fingerprint invariance
+    n1 = _load_mod_with_stubs("_h3_3c_dup1", COMFYUI_DIR / "h3_3card_nodes.py")
+    n2 = _load_mod_with_stubs("_h3_3c_dup2", COMFYUI_DIR / "h3_3card_nodes.py")
+    assert n1._PREENCODED_VIDEO_CACHE is n2._PREENCODED_VIDEO_CACHE
+    assert n1._PREENCODED_AUDIO_CACHE is n2._PREENCODED_AUDIO_CACHE
+    assert n1._CONCURRENT_AV_STATE is n2._CONCURRENT_AV_STATE
+    assert len(n1.FAST_MEDIA_FALLBACK_DIRS) >= 1
+    wf = torch.randn(2, 20000, dtype=torch.float32)
+    afp1 = n1._audio_waveform_fingerprint(wf, 44100, "stereo")
+    afp2 = n2._audio_waveform_fingerprint(wf.clone(), 44100, "stereo")
+    assert afp1 == afp2 and len(afp1) == n1.STREAM_MP4_DIGEST_BYTES
+    wf_mod = wf.clone()
+    wf_mod[0, -1] += 0.25
+    assert n1._audio_waveform_fingerprint(wf_mod, 44100, "stereo") != afp1
+
+
+def test_saudit_floor6_image_http_and_url_hardening():
+    """/saudit red-first adversarial repros: step bounds, MIME header injection, pixel bomb cap, URL scheme."""
+    import io
+    from PIL import Image
+    h3_pack = _load_comfy_nodes()
+
+    imod = _load_mod_with_stubs("_h3_img_saudit", TOOLS_DIR / "h3_image_engine.py")
+
+    # VULN-1: Out-of-range steps (DoS steps=100000 or <=0) must be rejected with ValueError
+    assert hasattr(imod, "validate_pdd_steps")
+    imod.validate_pdd_steps(6)
+    with pytest.raises(ValueError):
+        imod.validate_pdd_steps(0)
+    with pytest.raises(ValueError):
+        imod.validate_pdd_steps(-3)
+    with pytest.raises(ValueError):
+        imod.validate_pdd_steps(100000)
+
+    # VULN-2a: CRLF injection in Content-Type header must be rejected before BytesParser
+    with pytest.raises(ValueError):
+        imod._parse_multipart_form("multipart/form-data; boundary=abc\r\nX-Injected: 1", b"--abc--\r\n")
+
+    # VULN-2b: Oversized decoded image (decompression bomb > MAX_REF_INPUT_PIXELS) must fail BEFORE im.load()
+    assert hasattr(imod, "MAX_REF_INPUT_PIXELS")
+    buf = io.BytesIO()
+    Image.new("RGB", (6000, 6000), (0, 0, 0)).save(buf, format="PNG")  # 36 MP > 32 MP cap
+    with pytest.raises(ValueError, match="pixels"):
+        imod._decode_image_bytes(buf.getvalue())
+
+    # VULN-2c: Non-HTTP(S) URL scheme in TTMiniMaxH3ImageGenerate server_url must be rejected (no file:// SSRF)
+    with pytest.raises(ValueError, match="http"):
+        h3_pack._default_image_post("file:///etc/passwd", {"prompt": "hi"}, 5)

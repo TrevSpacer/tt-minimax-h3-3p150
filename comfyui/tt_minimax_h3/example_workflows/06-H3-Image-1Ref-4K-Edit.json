@@ -1,0 +1,183 @@
+{
+  "id": "00000000-0000-4000-8000-000000000006",
+  "revision": 0,
+  "last_node_id": 4,
+  "last_link_id": 2,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        760,
+        170
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "MarkdownNote",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "## MiniMax-H3-Image 4x P150 \u2014 1-Reference 16 MP (4096x4096) Edit\n\n- Reference `Picture 1` directly in the prompt (without angle brackets).\n- Preserves face identity, typography, and micro-detail at native 16 MP (`4096x4096`).\n- Host-RAM BLAKE2b ViT + VAE latent LRU makes prompt/seed iterations skip reference re-encoding!"
+      ],
+      "title": "06 \u00b7 MiniMax-H3-Image 1-Ref 4K Edit Guide"
+    },
+    {
+      "id": 2,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        250
+      ],
+      "size": [
+        300,
+        240
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            1
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Reference Image (Picture 1)"
+    },
+    {
+      "id": 3,
+      "type": "TTMiniMaxH3ImageGenerate",
+      "pos": [
+        380,
+        250
+      ],
+      "size": [
+        480,
+        440
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "ref_image_1",
+          "type": "IMAGE",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            2
+          ]
+        },
+        {
+          "name": "metrics_json",
+          "type": "STRING",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3ImageGenerate"
+      },
+      "widgets_values": [
+        "Transform Picture 1 into a dramatic 35mm cinema still in a rain-slicked neon night street, preserving exact facial features and expression, crisp rim lighting, shallow depth of field.",
+        "4096x4096 \u00b7 16 MP Ultra Square (1:1 \u00b7 ~7s)",
+        7919,
+        "fixed",
+        6,
+        2048,
+        2048,
+        "4 MP (2048x2048) [Default]",
+        "http://127.0.0.1:8199",
+        300
+      ],
+      "title": "MiniMax-H3-Image (4x P150 \u00b7 16-Ref \u00b7 4-16 MP)"
+    },
+    {
+      "id": 4,
+      "type": "SaveImage",
+      "pos": [
+        920,
+        250
+      ],
+      "size": [
+        380,
+        380
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 2
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "h3_image_1ref_4k_edit"
+      ],
+      "title": "Save Image"
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      3,
+      0,
+      "IMAGE"
+    ],
+    [
+      2,
+      3,
+      0,
+      4,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}

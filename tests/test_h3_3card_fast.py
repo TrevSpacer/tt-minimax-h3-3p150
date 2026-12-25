@@ -3035,7 +3035,11 @@ def test_bh_qkv_nrs_kernel_contract_and_pin_gate():
     assert "_QKV_NRS_READER_CPP" in src_text and "_QKV_NRS_COMPUTE_CPP" in src_text and "_QKV_NRS_WRITER_CPP" in src_text
     assert "h3_qkv_nrs_compute.cpp" in src_text
     assert "def qkv_nrs_bfp8(" in src_text
-    assert "st >= 2 * self.ncores" in src_text or "st >= DOUBLE_BUF * self.ncores" in src_text
+    assert (
+        "st >= self.ncores" in src_text
+        or "st >= 2 * self.ncores" in src_text
+        or "st >= DOUBLE_BUF * self.ncores" in src_text
+    )
     assert "def add_rmsnorm_bfp8(" in src_text
     ar_start = src_text.index("def add_rmsnorm_bfp8(")
     ar_sig = src_text[ar_start : src_text.index("):", ar_start) + 2]
@@ -4163,7 +4167,7 @@ def test_floor4_wave3_sparse_sdpa_row_mcast_schedule() -> None:
         import h3_bh_kernels as bhk  # noqa: E402
         importlib.reload(bhk)
 
-        assert bhk.SPARSE_MCAST_SUB_W == 5
+        assert bhk.SPARSE_MCAST_SUB_W == 2
         assert "h3_sparse_sdpa_mcast_reader.cpp" in bhk._KERNEL_SOURCES
         assert "h3_sparse_sdpa_mcast_writer.cpp" in bhk._KERNEL_SOURCES
         # Verify odd valid_skt_eff (e.g. anime S=39450) is detected so mm_lofi stays safely gated on Blackhole
@@ -4192,7 +4196,7 @@ def test_floor4_wave3_sparse_sdpa_row_mcast_schedule() -> None:
 
 
 def test_floor4_wave3_acmrms_rm_mcast_dest_reuse() -> None:
-    """Floor 4 Wave 3.2 red-first: verify 1-pass DEST_TO_SRCA PIN_T=168 + NOC-mcast RM mod kernels."""
+    """Floor 4/6: verify 1-pass DEST_TO_SRCA 100% L1 PIN_T=168 + NOC-mcast pinned ACMRMS kernels."""
     import importlib
     import types
 
@@ -4203,13 +4207,11 @@ def test_floor4_wave3_acmrms_rm_mcast_dest_reuse() -> None:
         import h3_bh_kernels as bhk  # noqa: E402
         importlib.reload(bhk)
 
-        assert bhk.FUSED_PIN_DB_TILES_DEST_REUSE >= 160
-        assert "h3_acmrms_rm_mcast_reader.cpp" in bhk._KERNEL_SOURCES
-        assert "mul_reuse_dest_tiles" in bhk._FUSED_ACMRMS_RM_COMPUTE_CPP
-        assert "add_reuse_dest_tiles" in bhk._FUSED_ACMRMS_RM_COMPUTE_CPP
-        assert "noc_async_write_multicast" in bhk._FUSED_ACMRMS_RM_MCAST_READER_CPP
+        assert bhk.FUSED_PIN_DB_TILES_DEST_REUSE == 168
+        assert "h3_acmrms_pin_mcast_reader.cpp" in bhk._KERNEL_SOURCES
         assert "mul_reuse_dest_tiles" in bhk._FUSED_ACMRMS_PIN_COMPUTE_CPP
         assert "add_reuse_dest_tiles" in bhk._FUSED_ACMRMS_PIN_COMPUTE_CPP
+        assert "h3_acmrms_rm_reader.cpp" not in bhk._KERNEL_SOURCES
     finally:
         if saved is None:
             sys.modules.pop("ttnn", None)
@@ -4669,7 +4671,7 @@ def test_floor5_wave3_h3_dit_halfsplit_route3_jit_final_and_txtkey() -> None:
         assert 'key = ("v", w_t, hd_t)' in vs_body
         acm_body = bhk_src.split("def addcmul_tilerow(")[1].split("def addcmul_rmsnorm_tilerow(")[0]
         assert 'key = ("acm_1p_v2", pad_runs, w_t, p_bit, batch)' in acm_body
-        acmrms_body = bhk_src.split("def addcmul_rmsnorm_tilerow(")[1].split("def addcmul_rmsnorm_tilerow_rm(")[0]
+        acmrms_body = bhk_src.split("def addcmul_rmsnorm_tilerow(")[1].split("def addcmul_tilerow_rm(")[0]
         assert 'key = ("acmrms", pad_runs, w_t, p_bit, o_bit, pin_t, use_mcast)' in acmrms_body
         ssdpa_body = bhk_src.split("def sparse_sdpa_hifi2(")[1].split("def dense_sdpa_masked(")[0]
         assert "tensor_st," not in ssdpa_body.split("key = (")[1].split(")")[0]

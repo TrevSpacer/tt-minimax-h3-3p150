@@ -19,6 +19,7 @@ Three JIT-compiled RISC-V Tensix device kernels (zero ttnn wheel rebuild, MeshPr
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import os
 import struct
@@ -27,6 +28,8 @@ import ttnn
 
 # --- Hardware & Tile Constants (Rule 2a) ---
 TILE_SIZE = 32
+KD_CACHE_MAX = 32
+MCAST_RLE_CACHE_MAX = 16
 BF16_TILE_BYTES = 2048
 BFP8_TILE_BYTES = 1088
 FP32_TILE_BYTES = 4096
@@ -114,10 +117,13 @@ SPARSE_CB_IDX_ALL = 9
 SPARSE_CB_PLAN = 10
 SPARSE_CB_SCR = 13
 SPARSE_CB_OUT = 16
-SPARSE_MCAST_SUB_W = 5
+SPARSE_MCAST_SUB_W = 2
+SPARSE_MCAST_IDX_ALL_MIN_PAGES = 6
 SPARSE_MCAST_GROUP_ADAPT = 2
+SPARSE_MCAST_GROUP_ADAPT_G4 = 4
 SPARSE_MCAST_GROUP_FIXED = 4
 SPARSE_MCAST_MAX_TASKS = 180
+SPARSE_MCAST_PAD_STEP = 32
 SPARSE_MCAST_MIN_ROW_W = 10
 SPARSE_MCAST_PLAN_BYTES = 4096
 SPARSE_MCAST_SCR_BYTES = 4096
@@ -280,13 +286,13 @@ FUSED_CB_MIX = 19
 FUSED_BATCH = 4
 FUSED_IO_PAGES = 8
 FUSED_PIN_DB_TILES = 124
-FUSED_PIN_DB_TILES_DEST_REUSE = 160
+FUSED_PIN_DB_TILES_DEST_REUSE = 168
 FUSED_PIN_MAX_WT = 168
 TOPK_CB_SC_W = 2
 TOPK_CB_OUT_W = 3
 FUSED_RM_MIX_BYTES = 4096
-FUSED_RM_MIX_ROW_BYTES = 128
-FUSED_RM_MIX_PIN168_MAX_BYTES = 3072
+FUSED_FP32_AUX_CBS = 5
+FUSED_RM_SLOTS = 3
 MOD_EXP_CB_RM = 0
 MOD_EXP_CB_MIX = 1
 MOD_EXP_CB_TILE = 2
@@ -1947,34 +1953,52 @@ void kernel_main() {
                     const uint32_t kc = plan_ptr[1 + m];
                     seen_bm[kc >> 3] |= static_cast<uint8_t>(1u << (kc & 7u));
                 }
-                for (uint32_t s = 0; s < nm_sup; ++s) {
+                if (nm_sup > 0) {
                     uint16_t kcs[4];
-                    for (uint32_t gr = 0; gr < group; ++gr) kcs[gr] = static_cast<uint16_t>(plan_ptr[1 + s * group + gr]);
+                    for (uint32_t gr = 0; gr < group; ++gr) kcs[gr] = static_cast<uint16_t>(plan_ptr[1 + gr]);
                     cb_k.reserve_back(k_super_tiles);
-                    const uint32_t k_l1 = cb_k.get_write_ptr();
+                    uint32_t k_l1 = cb_k.get_write_ptr();
                     read_k_super_async(k_l1, kcs);
-                    noc.async_read_barrier();
-                    k_rdy_tgt += num_rx;
-                    noc_semaphore_wait_min(sem_k_rdy_ptr, k_rdy_tgt);
-                    noc_async_write_multicast(k_l1, mcast_addr(k_l1), k_bytes, num_rx, false);
-                    noc_async_write_barrier();
-                    *sem_val_ptr = ++seq_done;
-                    noc_semaphore_set_multicast(sem_val_l1, mcast_addr(sem_done_addr), num_rx, false);
-                    noc_async_write_barrier();
-                    cb_k.push_back(k_super_tiles);
+                    for (uint32_t s = 0; s < nm_sup; ++s) {
+                        noc.async_read_barrier();
+                        k_rdy_tgt += num_rx;
+                        noc_semaphore_wait_min(sem_k_rdy_ptr, k_rdy_tgt);
+                        noc_async_write_multicast(k_l1, mcast_addr(k_l1), k_bytes, num_rx, false);
 
-                    cb_v.reserve_back(v_super_tiles);
-                    const uint32_t v_l1 = cb_v.get_write_ptr();
-                    read_v_super_async(v_l1, kcs);
-                    noc.async_read_barrier();
-                    v_rdy_tgt += num_rx;
-                    noc_semaphore_wait_min(sem_v_rdy_ptr, v_rdy_tgt);
-                    noc_async_write_multicast(v_l1, mcast_addr(v_l1), v_bytes, num_rx, false);
-                    noc_async_write_barrier();
-                    *sem_val_ptr = ++seq_done;
-                    noc_semaphore_set_multicast(sem_val_l1, mcast_addr(sem_done_addr), num_rx, false);
-                    noc_async_write_barrier();
-                    cb_v.push_back(v_super_tiles);
+                        // Overlap DRAM read of V_s with NoC multicast of K_s
+                        cb_v.reserve_back(v_super_tiles);
+                        const uint32_t v_l1 = cb_v.get_write_ptr();
+                        read_v_super_async(v_l1, kcs);
+
+                        noc_async_write_barrier();
+                        const uint32_t sv_k_l1 = sem_val_l1 + ((seq_done & 3u) << 4);
+                        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sv_k_l1) = ++seq_done;
+                        noc_semaphore_set_multicast(sv_k_l1, mcast_addr(sem_done_addr), num_rx, false);
+                        noc_async_writes_flushed();
+                        cb_k.push_back(k_super_tiles);
+
+                        noc.async_read_barrier();
+                        v_rdy_tgt += num_rx;
+                        noc_semaphore_wait_min(sem_v_rdy_ptr, v_rdy_tgt);
+                        noc_async_write_multicast(v_l1, mcast_addr(v_l1), v_bytes, num_rx, false);
+
+                        // Overlap DRAM read of K_{s+1} with NoC multicast of V_s and Compute P @ V_s
+                        if (s + 1 < nm_sup) {
+                            for (uint32_t gr = 0; gr < group; ++gr) {
+                                kcs[gr] = static_cast<uint16_t>(plan_ptr[1 + (s + 1) * group + gr]);
+                            }
+                            cb_k.reserve_back(k_super_tiles);
+                            k_l1 = cb_k.get_write_ptr();
+                            read_k_super_async(k_l1, kcs);
+                        }
+
+                        noc_async_write_barrier();
+                        const uint32_t sv_v_l1 = sem_val_l1 + ((seq_done & 3u) << 4);
+                        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sv_v_l1) = ++seq_done;
+                        noc_semaphore_set_multicast(sv_v_l1, mcast_addr(sem_done_addr), num_rx, false);
+                        noc_async_writes_flushed();
+                        cb_v.push_back(v_super_tiles);
+                    }
                 }
             } else {
                 noc_async_write(idx_l1, get_noc_addr(mc_x0, mc_y0, idx_all_l1 + sub_cx * idx_page), idx_stick_bytes);
@@ -2019,13 +2043,12 @@ void kernel_main() {
             for (uint32_t s = 0; s < u_sup; ++s) {
                 cb_v.reserve_back(v_super_tiles);
                 read_v_super_async(cb_v.get_write_ptr(), &uniq_list[s * group]);
-                if (s + 1 < u_sup) {
-                    cb_k.reserve_back(k_super_tiles);
-                    read_k_super_async(cb_k.get_write_ptr(), &uniq_list[(s + 1) * group]);
-                }
                 noc.async_read_barrier();
                 cb_v.push_back(v_super_tiles);
                 if (s + 1 < u_sup) {
+                    cb_k.reserve_back(k_super_tiles);
+                    read_k_super_async(cb_k.get_write_ptr(), &uniq_list[(s + 1) * group]);
+                    noc.async_read_barrier();
                     cb_k.push_back(k_super_tiles);
                 }
             }
@@ -2035,7 +2058,6 @@ void kernel_main() {
     noc_async_atomic_barrier();
 }
 """
-
 _DENSE_SDPA_MASKED_READER_CPP = r"""
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -2226,11 +2248,11 @@ void kernel_main() {
     constexpr uint32_t cb_out = get_compile_time_arg_val(12);
     constexpr auto out_args = TensorAccessorArgs<13>();
 
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t core_id = get_arg_val<uint32_t>(1);
-    const uint32_t global_q_count = get_arg_val<uint32_t>(2);
+    const uint32_t core_id = get_arg_val<uint32_t>(0);
+    const uint32_t global_q_count = get_arg_val<uint32_t>(1);
     const uint32_t valid_Sqt = get_common_arg_val<uint32_t>(0);
     const uint32_t q_num_chunks = get_common_arg_val<uint32_t>(1);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(2);
 
     constexpr uint32_t tile_bytes = get_tile_size(cb_out);
     const auto out_writer = TensorAccessor(out_args, out_addr);
@@ -2277,16 +2299,14 @@ void kernel_main() {
 """
 
 _SPARSE_SDPA_MCAST_WRITER_CPP = _SPARSE_SDPA_WRITER_CPP.replace(
-    """    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t core_id = get_arg_val<uint32_t>(1);
-    const uint32_t global_q_count = get_arg_val<uint32_t>(2);""",
-    """    const uint32_t out_addr = get_arg_val<uint32_t>(0);
+    """    const uint32_t core_id = get_arg_val<uint32_t>(0);
     const uint32_t global_q_count = get_arg_val<uint32_t>(1);""",
+    """    const uint32_t global_q_count = get_arg_val<uint32_t>(0);""",
 ).replace(
     """    for (uint32_t qi = 0; qi < global_q_count; ++qi) {
         const uint32_t g = core_id + qi * num_cores;""",
     """    for (uint32_t qi = 0; qi < global_q_count; ++qi) {
-        const uint32_t g = get_arg_val<uint32_t>(2 + qi) & 0x7FFFFFFFu;""",
+        const uint32_t g = get_arg_val<uint32_t>(1 + qi) & 0x7FFFFFFFu;""",
 )
 
 _POOL256_READER_CPP = r"""
@@ -3826,6 +3846,23 @@ void kernel_main() {
     cb_wait_front(cb_eps, 1);
     cb_wait_front(cb_w, W_t);
 
+    // Pre-expand row-0 weights -> full 32-row BF16 tiles in cb_tmp ONCE via FPU unary_bcast (eliminates Phase 3 bounce!)
+    reconfig_data_format_srca(cb_w);
+    pack_reconfig_data_format(cb_tmp);
+    unary_bcast_init<BroadcastType::ROW>(cb_w);
+    cb_reserve_back(cb_tmp, W_t);
+    for (uint32_t c = 0; c < W_t; c += BATCH) {
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < BATCH; ++i) unary_bcast<BroadcastType::ROW>(cb_w, c + i, i);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < BATCH; ++i) pack_tile(i, cb_tmp);
+        tile_regs_release();
+    }
+    unary_bcast_uninit<BroadcastType::ROW>(cb_w);
+    cb_push_back(cb_tmp, W_t);
+    cb_wait_front(cb_tmp, W_t);
+
     for (uint32_t ri = 0; ri < r_count; ++ri) {
         // Phase 1: x_new = x + p -> L1 cb_xnew AND DRAM cb_out_x
         cb_reserve_back(cb_xnew, W_t);
@@ -3909,37 +3946,29 @@ void kernel_main() {
         cb_push_back(nxt_sum_cb, 1);
         cb_wait_front(nxt_sum_cb, 1);
 
-        // Phase 3: out_h = (x_new * rstd) * bcast_rows(w) -> pack directly to BFP8!
+        // Phase 3: 1-pass DEST_TO_SRCA out_h = (x_new * rstd) * w_full -> pack directly to BFP8 (zero cb_tmp bounce!)
+        pack_reconfig_data_format(cb_out_h);
         for (uint32_t c = 0; c < W_t; c += BATCH) {
-            reconfig_data_format(cb_xnew, nxt_sum_cb);
-            pack_reconfig_data_format(cb_tmp);
-            mul_bcast_cols_init(cb_xnew, nxt_sum_cb);
-            cb_reserve_back(cb_tmp, BATCH);
-            tile_regs_acquire();
-            for (uint32_t i = 0; i < BATCH; ++i) mul_tiles_bcast_cols(cb_xnew, nxt_sum_cb, c + i, 0, i);
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t i = 0; i < BATCH; ++i) pack_tile(i, cb_tmp);
-            tile_regs_release();
-            cb_push_back(cb_tmp, BATCH);
-            cb_wait_front(cb_tmp, BATCH);
-
-            reconfig_data_format(cb_tmp, cb_w);
-            pack_reconfig_data_format(cb_out_h);
-            mul_bcast_rows_init(cb_tmp, cb_w);
             cb_reserve_back(cb_out_h, BATCH);
             tile_regs_acquire();
-            for (uint32_t i = 0; i < BATCH; ++i) mul_tiles_bcast_rows(cb_tmp, cb_w, i, c + i, i);
+            reconfig_data_format(cb_xnew, nxt_sum_cb);
+            mul_bcast_cols_init(cb_xnew, nxt_sum_cb);
+            for (uint32_t i = 0; i < BATCH; ++i) mul_tiles_bcast_cols(cb_xnew, nxt_sum_cb, c + i, 0, i);
+            reconfig_data_format(cb_tmp, cb_tmp);
+            mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_tmp);
+            for (uint32_t i = 0; i < BATCH; ++i) {
+                mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_tmp, c + i, i);
+            }
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t i = 0; i < BATCH; ++i) pack_tile(i, cb_out_h);
             tile_regs_release();
-            cb_pop_front(cb_tmp, BATCH);
             cb_push_back(cb_out_h, BATCH);
         }
         cb_pop_front(cb_xnew, W_t);
         cb_pop_front(nxt_sum_cb, 1);
     }
+    cb_pop_front(cb_tmp, W_t);
     cb_pop_front(cb_w, W_t);
     cb_pop_front(cb_sc, 1);
     cb_pop_front(cb_eps, 1);
@@ -5417,550 +5446,6 @@ void kernel_main() {
         cb_pop_front(cb_out, n);
         done += n;
     }
-}
-"""
-
-_FUSED_ACMRMS_RM_READER_CPP = r"""
-#include <stdint.h>
-#include "api/dataflow/dataflow_api.h"
-
-template <bool FILL_ALL_ROWS, typename ModAcc>
-FORCE_INLINE void load_rm_slot_to_cb(
-    uint32_t cb_dst, uint32_t cb_rm, uint32_t W_t, uint32_t seg, uint32_t eff_rows,
-    uint32_t slot_base, const volatile tt_l1_ptr uint32_t* mix_base,
-    const ModAcc& mod_acc, uint32_t rm_bytes) {
-    cb_reserve_back(cb_dst, W_t);
-    uint32_t* dst_base = reinterpret_cast<uint32_t*>(get_write_ptr(cb_dst));
-    uint32_t rm_l1 = get_write_ptr(cb_rm);
-    const uint32_t* rm_u32 = reinterpret_cast<const uint32_t*>(rm_l1);
-    if (seg < eff_rows) {
-        noc_async_read_page(slot_base + seg, mod_acc, rm_l1);
-        noc_async_read_barrier();
-        if constexpr (FILL_ALL_ROWS) {
-            const uint64_t* rm_u64 = reinterpret_cast<const uint64_t*>(rm_l1);
-            uint64_t* dst_u64 = reinterpret_cast<uint64_t*>(dst_base);
-            for (uint32_t c = 0; c < W_t; ++c) {
-                const uint64_t* s0 = rm_u64 + c * 8;
-                const uint64_t* s1 = s0 + 4;
-                const uint64_t a0 = s0[0], a1 = s0[1], a2 = s0[2], a3 = s0[3];
-                const uint64_t b0 = s1[0], b1 = s1[1], b2 = s1[2], b3 = s1[3];
-                uint64_t* f0 = dst_u64 + c * 256;
-                uint64_t* f1 = f0 + 64;
-                uint64_t* f2 = f0 + 128;
-                uint64_t* f3 = f0 + 192;
-                for (uint32_t r = 0; r < 16; ++r) {
-                    const uint32_t o = r * 4;
-                    f0[o] = a0; f0[o + 1] = a1; f0[o + 2] = a2; f0[o + 3] = a3;
-                    f1[o] = b0; f1[o + 1] = b1; f1[o + 2] = b2; f1[o + 3] = b3;
-                    f2[o] = a0; f2[o + 1] = a1; f2[o + 2] = a2; f2[o + 3] = a3;
-                    f3[o] = b0; f3[o + 1] = b1; f3[o + 2] = b2; f3[o + 3] = b3;
-                }
-            }
-        } else {
-            for (uint32_t c = 0; c < W_t; ++c) {
-                const uint32_t* s = rm_u32 + c * 16;
-                uint32_t* d = dst_base + c * 512;
-                for (uint32_t k = 0; k < 8; ++k) d[k] = s[k];
-                for (uint32_t k = 0; k < 8; ++k) d[128 + k] = s[8 + k];
-            }
-        }
-    } else {
-        const uint32_t m = seg - eff_rows;
-        const volatile tt_l1_ptr uint32_t* mrow = mix_base + m * 32;
-        uint32_t cached_r = 0xFFFFFFFFu;
-        for (uint32_t row = 0; row < 32; ++row) {
-            const uint32_t rid = mrow[row];
-            if (rid != cached_r) {
-                noc_async_read_page(slot_base + rid, mod_acc, rm_l1);
-                noc_async_read_barrier();
-                cached_r = rid;
-            }
-            const uint32_t f_off = ((row >= 16) ? 256u : 0u) + (row & 15u) * 8u;
-            for (uint32_t c = 0; c < W_t; ++c) {
-                const uint32_t* s = rm_u32 + c * 16;
-                uint32_t* d = dst_base + c * 512 + f_off;
-                for (uint32_t k = 0; k < 8; ++k) d[k] = s[k];
-                for (uint32_t k = 0; k < 8; ++k) d[128 + k] = s[8 + k];
-            }
-        }
-    }
-    cb_push_back(cb_dst, W_t);
-}
-
-void kernel_main() {
-    constexpr uint32_t cb_g = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_w = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_b = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_x = get_compile_time_arg_val(3);
-    constexpr uint32_t cb_p = get_compile_time_arg_val(4);
-    constexpr uint32_t cb_sc = get_compile_time_arg_val(5);
-    constexpr uint32_t cb_eps = get_compile_time_arg_val(6);
-    constexpr uint32_t cb_rm = get_compile_time_arg_val(7);
-    constexpr uint32_t cb_mix = get_compile_time_arg_val(8);
-    constexpr uint32_t W_t = get_compile_time_arg_val(9);
-    constexpr uint32_t BATCH = get_compile_time_arg_val(10);
-    constexpr uint32_t SKIP_ACM = get_compile_time_arg_val(11);
-    constexpr uint32_t PIN_B = get_compile_time_arg_val(12);
-    constexpr auto x_args = TensorAccessorArgs<13>();
-    constexpr auto p_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
-    constexpr auto mod_args = TensorAccessorArgs<p_args.next_compile_time_args_offset()>();
-    constexpr auto mix_args = TensorAccessorArgs<mod_args.next_compile_time_args_offset()>();
-    constexpr auto sc_args = TensorAccessorArgs<mix_args.next_compile_time_args_offset()>();
-    constexpr auto eps_args = TensorAccessorArgs<sc_args.next_compile_time_args_offset()>();
-
-    const uint32_t r_start = get_arg_val<uint32_t>(0);
-    const uint32_t r_end = get_arg_val<uint32_t>(1);
-    const uint32_t n_runs = get_arg_val<uint32_t>(2);
-    if (r_start >= r_end || n_runs == 0) return;
-
-    const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t p_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t mod_addr = get_common_arg_val<uint32_t>(2);
-    const uint32_t mix_addr = get_common_arg_val<uint32_t>(3);
-    const uint32_t sc_addr = get_common_arg_val<uint32_t>(4);
-    const uint32_t eps_addr = get_common_arg_val<uint32_t>(5);
-    const uint32_t g_base = get_common_arg_val<uint32_t>(6);
-    const uint32_t w_base = get_common_arg_val<uint32_t>(7);
-    const uint32_t b_base = get_common_arg_val<uint32_t>(8);
-    const uint32_t eff_rows = get_common_arg_val<uint32_t>(9);
-    const uint32_t n_mixed = get_common_arg_val<uint32_t>(10);
-
-    const uint32_t tb_x = get_tile_size(cb_x);
-    const uint32_t tb_p = get_tile_size(cb_p);
-    const uint32_t rm_bytes = W_t * 32 * 2;
-    const uint32_t tb_sc = get_tile_size(cb_sc);
-    const uint32_t tb_eps = get_tile_size(cb_eps);
-
-    const auto x_acc = TensorAccessor(x_args, x_addr, tb_x);
-    const auto p_acc = TensorAccessor(p_args, p_addr, tb_p);
-    const auto mod_acc = TensorAccessor(mod_args, mod_addr, rm_bytes);
-    const auto mix_acc = TensorAccessor(mix_args, mix_addr, 128);
-    const auto sc_acc = TensorAccessor(sc_args, sc_addr, tb_sc);
-    const auto eps_acc = TensorAccessor(eps_args, eps_addr, tb_eps);
-
-    cb_reserve_back(cb_sc, 1);
-    cb_reserve_back(cb_eps, 1);
-    cb_reserve_back(cb_rm, 1);
-    cb_reserve_back(cb_mix, 1);
-    noc_async_read_tile(0, sc_acc, get_write_ptr(cb_sc));
-    noc_async_read_tile(0, eps_acc, get_write_ptr(cb_eps));
-    const uint32_t mix_l1 = get_write_ptr(cb_mix);
-    for (uint32_t m = 0; m < n_mixed; ++m) {
-        noc_async_read_page(m, mix_acc, mix_l1 + m * 128);
-    }
-    noc_async_read_barrier();
-    cb_push_back(cb_sc, 1);
-    cb_push_back(cb_eps, 1);
-    const volatile tt_l1_ptr uint32_t* mix_ptr = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(mix_l1);
-
-    uint32_t r_cur = r_start;
-    for (uint32_t run = 0; run < n_runs; ++run) {
-        const uint32_t seg = get_arg_val<uint32_t>(3 + 2 * run);
-        const uint32_t run_end = get_arg_val<uint32_t>(4 + 2 * run);
-
-        if constexpr (SKIP_ACM == 0) {
-            load_rm_slot_to_cb<false>(cb_g, cb_rm, W_t, seg, eff_rows, g_base, mix_ptr, mod_acc, rm_bytes);
-        }
-        load_rm_slot_to_cb<true>(cb_w, cb_rm, W_t, seg, eff_rows, w_base, mix_ptr, mod_acc, rm_bytes);
-        load_rm_slot_to_cb<true>(cb_b, cb_rm, PIN_B, seg, eff_rows, b_base, mix_ptr, mod_acc, rm_bytes);
-
-        const uint32_t rm_l1_b = get_write_ptr(cb_rm);
-        const uint32_t* rm_b_u32 = reinterpret_cast<const uint32_t*>(rm_l1_b);
-
-        for (uint32_t r = r_cur; r < run_end; ++r) {
-            uint32_t row_base = r * W_t;
-            for (uint32_t c = 0; c < W_t; c += BATCH) {
-                cb_reserve_back(cb_x, BATCH);
-                uint32_t lx = get_write_ptr(cb_x);
-                if constexpr (SKIP_ACM == 0) {
-                    cb_reserve_back(cb_p, BATCH);
-                    uint32_t lp = get_write_ptr(cb_p);
-                    for (uint32_t i = 0; i < BATCH; ++i) {
-                        uint32_t tidx = row_base + c + i;
-                        noc_async_read_tile(tidx, x_acc, lx);
-                        noc_async_read_tile(tidx, p_acc, lp);
-                        lx += tb_x;
-                        lp += tb_p;
-                    }
-                    noc_async_read_barrier();
-                    cb_push_back(cb_x, BATCH);
-                    cb_push_back(cb_p, BATCH);
-                } else {
-                    for (uint32_t i = 0; i < BATCH; ++i) {
-                        noc_async_read_tile(row_base + c + i, x_acc, lx);
-                        lx += tb_x;
-                    }
-                    noc_async_read_barrier();
-                    cb_push_back(cb_x, BATCH);
-                }
-            }
-            if constexpr (PIN_B < W_t) {
-                if (seg < eff_rows) {
-                    // Pure segment: cb_rm STILL holds the full 5376-wide b row in L1 -> ZERO DRAM reads!
-                    for (uint32_t c = PIN_B; c < W_t; c += BATCH) {
-                        cb_reserve_back(cb_x, BATCH);
-                        uint32_t* dst_b = reinterpret_cast<uint32_t*>(get_write_ptr(cb_x));
-                        for (uint32_t i = 0; i < BATCH; ++i) {
-                            const uint32_t* s = rm_b_u32 + (c + i) * 16;
-                            uint32_t* d = dst_b + i * 512;
-                            for (uint32_t k = 0; k < 8; ++k) d[k] = s[k];
-                            for (uint32_t k = 0; k < 8; ++k) d[128 + k] = s[8 + k];
-                        }
-                        cb_push_back(cb_x, BATCH);
-                    }
-                } else {
-                    const uint32_t m = seg - eff_rows;
-                    const volatile tt_l1_ptr uint32_t* mrow = mix_ptr + m * 32;
-                    for (uint32_t c = PIN_B; c < W_t; c += BATCH) {
-                        cb_reserve_back(cb_x, BATCH);
-                        uint32_t* dst_b = reinterpret_cast<uint32_t*>(get_write_ptr(cb_x));
-                        uint32_t cached_r = 0xFFFFFFFFu;
-                        for (uint32_t row = 0; row < 32; ++row) {
-                            const uint32_t rid = mrow[row];
-                            if (rid != cached_r) {
-                                noc_async_read_page(b_base + rid, mod_acc, rm_l1_b);
-                                noc_async_read_barrier();
-                                cached_r = rid;
-                            }
-                            const uint32_t f_off = ((row >= 16) ? 256u : 0u) + (row & 15u) * 8u;
-                            for (uint32_t i = 0; i < BATCH; ++i) {
-                                const uint32_t* s = rm_b_u32 + (c + i) * 16;
-                                uint32_t* d = dst_b + i * 512 + f_off;
-                                for (uint32_t k = 0; k < 8; ++k) d[k] = s[k];
-                                for (uint32_t k = 0; k < 8; ++k) d[128 + k] = s[8 + k];
-                            }
-                        }
-                        cb_push_back(cb_x, BATCH);
-                    }
-                }
-            }
-        }
-        r_cur = run_end;
-    }
-}
-"""
-
-_FUSED_ACMRMS_RM_MCAST_READER_CPP = _FUSED_ACMRMS_RM_READER_CPP.replace(
-    """    const uint32_t n_mixed = get_common_arg_val<uint32_t>(10);""",
-    """    const uint32_t n_mixed = get_common_arg_val<uint32_t>(10);
-    const uint32_t mc_x0 = get_common_arg_val<uint32_t>(11);
-    const uint32_t mc_y0 = get_common_arg_val<uint32_t>(12);
-    const uint32_t mc_x1 = get_common_arg_val<uint32_t>(13);
-    const uint32_t mc_y1 = get_common_arg_val<uint32_t>(14);
-    const uint32_t mc_num_rx = get_common_arg_val<uint32_t>(15);
-    const uint32_t mc_role = get_arg_val<uint32_t>(3 + 2 * n_runs);
-    const uint32_t sem_ready_addr = get_semaphore(0);
-    const uint32_t sem_done_addr = get_semaphore(1);
-    volatile tt_l1_ptr uint32_t* sem_ready_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_ready_addr);
-    volatile tt_l1_ptr uint32_t* sem_done_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_done_addr);""",
-).replace(
-    """        if constexpr (SKIP_ACM == 0) {
-            load_rm_slot_to_cb<false>(cb_g, cb_rm, W_t, seg, eff_rows, g_base, mix_ptr, mod_acc, rm_bytes);
-        }
-        load_rm_slot_to_cb<true>(cb_w, cb_rm, W_t, seg, eff_rows, w_base, mix_ptr, mod_acc, rm_bytes);
-        load_rm_slot_to_cb<true>(cb_b, cb_rm, PIN_B, seg, eff_rows, b_base, mix_ptr, mod_acc, rm_bytes);""",
-    """        if (mc_role == 2 && run == 0) {
-            if constexpr (SKIP_ACM == 0) cb_reserve_back(cb_g, W_t);
-            cb_reserve_back(cb_w, W_t);
-            cb_reserve_back(cb_b, PIN_B);
-            noc_semaphore_inc(get_noc_addr(mc_x0, mc_y0, sem_ready_addr), 1);
-            noc_semaphore_wait(sem_done_ptr, 1);
-            noc_semaphore_set(sem_done_ptr, 0);
-            if constexpr (SKIP_ACM == 0) cb_push_back(cb_g, W_t);
-            cb_push_back(cb_w, W_t);
-            cb_push_back(cb_b, PIN_B);
-        } else if (mc_role == 1 && run == 0 && mc_num_rx > 0) {
-            uint32_t lg0 = 0;
-            if constexpr (SKIP_ACM == 0) {
-                load_rm_slot_to_cb<false>(cb_g, cb_rm, W_t, seg, eff_rows, g_base, mix_ptr, mod_acc, rm_bytes);
-                lg0 = get_read_ptr(cb_g);
-            }
-            load_rm_slot_to_cb<true>(cb_w, cb_rm, W_t, seg, eff_rows, w_base, mix_ptr, mod_acc, rm_bytes);
-            const uint32_t lw0 = get_read_ptr(cb_w);
-            load_rm_slot_to_cb<true>(cb_b, cb_rm, PIN_B, seg, eff_rows, b_base, mix_ptr, mod_acc, rm_bytes);
-            const uint32_t lb0 = get_read_ptr(cb_b);
-            noc_semaphore_wait(sem_ready_ptr, mc_num_rx);
-            noc_semaphore_set(sem_ready_ptr, 1);
-            auto mcast_addr = [&](uint32_t l1_addr) -> uint64_t {
-                return (noc_index == 0)
-                    ? get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, l1_addr)
-                    : get_noc_multicast_addr(mc_x1, mc_y1, mc_x0, mc_y0, l1_addr);
-            };
-            constexpr uint32_t tb_mod = 2048u;
-            if constexpr (SKIP_ACM == 0) {
-                noc_async_write_multicast(lg0, mcast_addr(lg0), W_t * tb_mod, mc_num_rx, false);
-            }
-            noc_async_write_multicast(lw0, mcast_addr(lw0), W_t * tb_mod, mc_num_rx, false);
-            noc_async_write_multicast(lb0, mcast_addr(lb0), PIN_B * tb_mod, mc_num_rx, false);
-            noc_async_write_barrier();
-            noc_semaphore_set_multicast(sem_ready_addr, mcast_addr(sem_done_addr), mc_num_rx, false);
-            noc_async_write_barrier();
-            noc_semaphore_set(sem_ready_ptr, 0);
-        } else {
-            if constexpr (SKIP_ACM == 0) {
-                load_rm_slot_to_cb<false>(cb_g, cb_rm, W_t, seg, eff_rows, g_base, mix_ptr, mod_acc, rm_bytes);
-            }
-            load_rm_slot_to_cb<true>(cb_w, cb_rm, W_t, seg, eff_rows, w_base, mix_ptr, mod_acc, rm_bytes);
-            load_rm_slot_to_cb<true>(cb_b, cb_rm, PIN_B, seg, eff_rows, b_base, mix_ptr, mod_acc, rm_bytes);
-        }""",
-)
-
-_FUSED_ACMRMS_RM_COMPUTE_CPP = r"""
-#include <cstdint>
-#include "api/compute/common.h"
-#include "api/compute/compute_kernel_hw_startup.h"
-#include "api/compute/reconfig_data_format.h"
-#include "api/compute/reduce.h"
-#include "api/compute/bcast.h"
-#include "api/compute/tile_move_copy.h"
-#include "api/compute/eltwise_binary.h"
-#include "api/compute/eltwise_unary/rsqrt.h"
-
-void kernel_main() {
-    constexpr uint32_t cb_g = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_w = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_b = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_x = get_compile_time_arg_val(3);
-    constexpr uint32_t cb_p = get_compile_time_arg_val(4);
-    constexpr uint32_t cb_sc = get_compile_time_arg_val(5);
-    constexpr uint32_t cb_eps = get_compile_time_arg_val(6);
-    constexpr uint32_t cb_rstd = get_compile_time_arg_val(7);
-    constexpr uint32_t cb_acc = get_compile_time_arg_val(8);
-    constexpr uint32_t cb_acc2 = get_compile_time_arg_val(9);
-    constexpr uint32_t cb_tmp = get_compile_time_arg_val(10);
-    constexpr uint32_t cb_norm = get_compile_time_arg_val(11);
-    constexpr uint32_t cb_xnew = get_compile_time_arg_val(12);
-    constexpr uint32_t cb_out_x = get_compile_time_arg_val(13);
-    constexpr uint32_t cb_out_h = get_compile_time_arg_val(14);
-    constexpr uint32_t W_t = get_compile_time_arg_val(15);
-    constexpr uint32_t BATCH = get_compile_time_arg_val(16);
-    constexpr uint32_t SKIP_ACM = get_compile_time_arg_val(17);
-    constexpr uint32_t PIN_B = get_compile_time_arg_val(18);
-
-    const uint32_t r_start = get_arg_val<uint32_t>(0);
-    const uint32_t r_end = get_arg_val<uint32_t>(1);
-    const uint32_t n_runs = get_arg_val<uint32_t>(2);
-    if (r_start >= r_end || n_runs == 0) return;
-    const uint32_t eff_rows = get_common_arg_val<uint32_t>(0);
-
-    compute_kernel_hw_startup(SKIP_ACM ? cb_x : cb_p, SKIP_ACM ? cb_w : cb_g, cb_xnew);
-    cb_wait_front(cb_sc, 1);
-    cb_wait_front(cb_eps, 1);
-
-    constexpr uint32_t DST = 4;
-    uint32_t r_cur = r_start;
-    for (uint32_t run = 0; run < n_runs; ++run) {
-        const uint32_t seg = get_arg_val<uint32_t>(3 + 2 * run);
-        const uint32_t run_end = get_arg_val<uint32_t>(4 + 2 * run);
-        const bool is_pure = (seg < eff_rows);
-        if constexpr (SKIP_ACM == 0) cb_wait_front(cb_g, W_t);
-        cb_wait_front(cb_w, W_t);
-        cb_wait_front(cb_b, PIN_B);
-
-        for (uint32_t r = r_cur; r < run_end; ++r) {
-            cb_reserve_back(cb_xnew, W_t);
-            if constexpr (SKIP_ACM == 0) {
-                for (uint32_t c = 0; c < W_t; c += BATCH) {
-                    cb_wait_front(cb_p, BATCH);
-                    cb_wait_front(cb_x, BATCH);
-                    cb_reserve_back(cb_out_x, BATCH);
-                    pack_reconfig_data_format(cb_out_x);
-                    for (uint32_t b = 0; b < BATCH; b += DST) {
-                        tile_regs_acquire();
-                        reconfig_data_format(cb_p, cb_g);
-                        if (is_pure) {
-                            mul_bcast_rows_init(cb_p, cb_g);
-                            for (uint32_t i = 0; i < DST; ++i) mul_tiles_bcast_rows(cb_p, cb_g, b + i, c + b + i, i);
-                        } else {
-                            mul_init(cb_p, cb_g);
-                            for (uint32_t i = 0; i < DST; ++i) mul_tiles(cb_p, cb_g, b + i, c + b + i, i);
-                        }
-                        reconfig_data_format(cb_x, cb_x);
-                        add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_x);
-                        for (uint32_t i = 0; i < DST; ++i) {
-                            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_x, b + i, i);
-                        }
-                        tile_regs_commit();
-                        tile_regs_wait();
-                        for (uint32_t i = 0; i < DST; ++i) {
-                            pack_tile(i, cb_xnew);
-                            pack_tile(i, cb_out_x);
-                        }
-                        tile_regs_release();
-                    }
-                    cb_pop_front(cb_p, BATCH);
-                    cb_pop_front(cb_x, BATCH);
-                    cb_push_back(cb_out_x, BATCH);
-                }
-            } else {
-                reconfig_data_format_srca(cb_x);
-                pack_reconfig_data_format(cb_xnew);
-                copy_tile_init(cb_x);
-                for (uint32_t c = 0; c < W_t; c += BATCH) {
-                    cb_wait_front(cb_x, BATCH);
-                    for (uint32_t b = 0; b < BATCH; b += DST) {
-                        tile_regs_acquire();
-                        for (uint32_t i = 0; i < DST; ++i) copy_tile(cb_x, b + i, i);
-                        tile_regs_commit();
-                        tile_regs_wait();
-                        for (uint32_t i = 0; i < DST; ++i) pack_tile(i, cb_xnew);
-                        tile_regs_release();
-                    }
-                    cb_pop_front(cb_x, BATCH);
-                }
-            }
-            cb_push_back(cb_xnew, W_t);
-            cb_wait_front(cb_xnew, W_t);
-
-            // Phase 2: Full-FP32 RMSNorm variance via single-tile L1 packer accumulation!
-            reconfig_data_format(cb_xnew, cb_xnew);
-            pack_reconfig_data_format(cb_acc);
-            mul_init(cb_xnew, cb_xnew);
-            cb_reserve_back(cb_acc, 1);
-            PACK((llk_pack_reconfig_l1_acc(0)));
-            for (uint32_t c = 0; c < W_t; c += DST) {
-                tile_regs_acquire();
-                for (uint32_t i = 0; i < DST; ++i) mul_tiles(cb_xnew, cb_xnew, c + i, c + i, i);
-                tile_regs_commit();
-                tile_regs_wait();
-                if (c == 0) {
-                    pack_tile<true>(0, cb_acc, 0);
-                    PACK((llk_pack_reconfig_l1_acc(1)));
-                    for (uint32_t i = 1; i < DST; ++i) pack_tile<true>(i, cb_acc, 0);
-                } else {
-                    for (uint32_t i = 0; i < DST; ++i) pack_tile<true>(i, cb_acc, 0);
-                }
-                tile_regs_release();
-            }
-            PACK((llk_pack_reconfig_l1_acc(0)));
-            cb_push_back(cb_acc, 1);
-            cb_wait_front(cb_acc, 1);
-
-            reconfig_data_format(cb_sc, cb_acc);
-            pack_reconfig_data_format(cb_acc2);
-            reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_acc, cb_sc, cb_acc2);
-            cb_reserve_back(cb_acc2, 1);
-            tile_regs_acquire();
-            reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_acc, cb_sc, 0, 0, 0);
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile(0, cb_acc2);
-            tile_regs_release();
-            reduce_uninit();
-            cb_pop_front(cb_acc, 1);
-            cb_push_back(cb_acc2, 1);
-            cb_wait_front(cb_acc2, 1);
-
-            reconfig_data_format(cb_acc2, cb_eps);
-            pack_reconfig_data_format(cb_rstd);
-            add_init(cb_acc2, cb_eps);
-            cb_reserve_back(cb_rstd, 1);
-            tile_regs_acquire();
-            add_tiles(cb_acc2, cb_eps, 0, 0, 0);
-            rsqrt_tile_init();
-            rsqrt_tile(0);
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile(0, cb_rstd);
-            tile_regs_release();
-            cb_pop_front(cb_acc2, 1);
-            cb_push_back(cb_rstd, 1);
-            cb_wait_front(cb_rstd, 1);
-
-            // Phase 3: 1-pass DEST_TO_SRCA out_h = (x_new * rstd) * dw[seg] + db[seg] (100% L1-pinned, zero cb_tmp/cb_norm!)
-            for (uint32_t c = 0; c < W_t; c += BATCH) {
-                const bool b_pinned = (c < PIN_B);
-                const uint32_t cb_b_src = b_pinned ? cb_b : cb_x;
-                if (!b_pinned) cb_wait_front(cb_x, BATCH);
-                cb_reserve_back(cb_out_h, BATCH);
-                pack_reconfig_data_format(cb_out_h);
-                for (uint32_t b = 0; b < BATCH; b += DST) {
-                    tile_regs_acquire();
-                    reconfig_data_format(cb_xnew, cb_rstd);
-                    mul_bcast_cols_init(cb_xnew, cb_rstd);
-                    for (uint32_t i = 0; i < DST; ++i) mul_tiles_bcast_cols(cb_xnew, cb_rstd, c + b + i, 0, i);
-                    reconfig_data_format(cb_w, cb_w);
-                    mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_w);
-                    for (uint32_t i = 0; i < DST; ++i) {
-                        mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_w, c + b + i, i);
-                    }
-                    reconfig_data_format(cb_b_src, cb_b_src);
-                    add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_b_src);
-                    for (uint32_t i = 0; i < DST; ++i) {
-                        add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
-                            cb_b_src, b_pinned ? (c + b + i) : (b + i), i);
-                    }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    for (uint32_t i = 0; i < DST; ++i) pack_tile(i, cb_out_h);
-                    tile_regs_release();
-                }
-                if (!b_pinned) cb_pop_front(cb_x, BATCH);
-                cb_push_back(cb_out_h, BATCH);
-            }
-            cb_pop_front(cb_xnew, W_t);
-            cb_pop_front(cb_rstd, 1);
-        }
-        if constexpr (SKIP_ACM == 0) cb_pop_front(cb_g, W_t);
-        cb_pop_front(cb_w, W_t);
-        cb_pop_front(cb_b, PIN_B);
-        r_cur = run_end;
-    }
-    cb_pop_front(cb_sc, 1);
-    cb_pop_front(cb_eps, 1);
-}
-"""
-
-_FUSED_ACMRMS_RM_WRITER_CPP = r"""
-#include <stdint.h>
-#include "api/dataflow/dataflow_api.h"
-
-void kernel_main() {
-    constexpr uint32_t cb_out_x = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_out_h = get_compile_time_arg_val(1);
-    constexpr uint32_t W_t = get_compile_time_arg_val(2);
-    constexpr uint32_t BATCH = get_compile_time_arg_val(3);
-    constexpr uint32_t SKIP_ACM = get_compile_time_arg_val(4);
-    constexpr auto ox_args = TensorAccessorArgs<5>();
-    constexpr auto oh_args = TensorAccessorArgs<ox_args.next_compile_time_args_offset()>();
-
-    const uint32_t r_start = get_arg_val<uint32_t>(0);
-    const uint32_t r_end = get_arg_val<uint32_t>(1);
-    if (r_start >= r_end) return;
-
-    const uint32_t ox_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t oh_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t tb_ox = get_tile_size(cb_out_x);
-    const uint32_t tb_oh = get_tile_size(cb_out_h);
-    const auto ox_acc = TensorAccessor(ox_args, ox_addr, tb_ox);
-    const auto oh_acc = TensorAccessor(oh_args, oh_addr, tb_oh);
-
-    for (uint32_t r = r_start; r < r_end; ++r) {
-        uint32_t row_base = r * W_t;
-        if constexpr (SKIP_ACM == 0) {
-            for (uint32_t c = 0; c < W_t; c += BATCH) {
-                cb_wait_front(cb_out_x, BATCH);
-                uint32_t lout = get_read_ptr(cb_out_x);
-                for (uint32_t i = 0; i < BATCH; ++i) {
-                    noc_async_write_tile(row_base + c + i, ox_acc, lout);
-                    lout += tb_ox;
-                }
-                noc_async_writes_flushed();
-                cb_pop_front(cb_out_x, BATCH);
-            }
-        }
-        for (uint32_t c = 0; c < W_t; c += BATCH) {
-            cb_wait_front(cb_out_h, BATCH);
-            uint32_t lout = get_read_ptr(cb_out_h);
-            for (uint32_t i = 0; i < BATCH; ++i) {
-                noc_async_write_tile(row_base + c + i, oh_acc, lout);
-                lout += tb_oh;
-            }
-            noc_async_writes_flushed();
-            cb_pop_front(cb_out_h, BATCH);
-        }
-    }
-    noc_async_write_barrier();
 }
 """
 
@@ -8386,10 +7871,6 @@ _KERNEL_SOURCES = {
     "h3_acmrms_reader.cpp": _FUSED_ACMRMS_READER_CPP,
     "h3_acmrms_compute.cpp": _FUSED_ACMRMS_COMPUTE_CPP,
     "h3_acmrms_writer.cpp": _FUSED_ACMRMS_WRITER_CPP,
-    "h3_acmrms_rm_reader.cpp": _FUSED_ACMRMS_RM_READER_CPP,
-    "h3_acmrms_rm_mcast_reader.cpp": _FUSED_ACMRMS_RM_MCAST_READER_CPP,
-    "h3_acmrms_rm_compute.cpp": _FUSED_ACMRMS_RM_COMPUTE_CPP,
-    "h3_acmrms_rm_writer.cpp": _FUSED_ACMRMS_RM_WRITER_CPP,
     "h3_acmrms_pin_reader.cpp": _FUSED_ACMRMS_PIN_READER_CPP,
     "h3_acmrms_pin_mcast_reader.cpp": _FUSED_ACMRMS_PIN_MCAST_READER_CPP,
     "h3_acmrms_pin_compute.cpp": _FUSED_ACMRMS_PIN_COMPUTE_CPP,
@@ -8518,6 +7999,15 @@ def sparse_sdpa_geometry(
     }
 
 
+SPARSE_IMAGE_MIN_K_EARLY = 96
+SPARSE_IMAGE_MIN_K_MID = 80
+SPARSE_IMAGE_FRAC_EARLY = 0.50
+SPARSE_IMAGE_FRAC_MID = 0.42
+SPARSE_IMAGE_TEXT_HEAD_FORCE = 8
+SPARSE_IMAGE_TEXT_TAIL_FORCE = 4
+SPARSE_IMAGE_REF_QUOTA = 2
+
+
 def build_multiref_route_plan(
     s_logical: int,
     s_tensor: int,
@@ -8530,6 +8020,7 @@ def build_multiref_route_plan(
     sq_blk_tiles: int | None = None,
     group_max: int | None = None,
     tp4_fast: bool = False,
+    image_mode: bool = False,
 ) -> dict:
     """Build hierarchical multi-ref sparse routing descriptor for t2va / fl2va / full max-load ref2va.
 
@@ -8645,7 +8136,17 @@ def build_multiref_route_plan(
             if st_s == SEG_REF_IMG:
                 segs[si] = (c0_s, c1_s, st_s, max(img_quota, REF_IMG_HERO_QUOTA))
                 break
-    if k_override is None and n_img_segs >= REF_IMG_MANY_THRESH:
+    if k_override is None and image_mode and n_img_segs > 0:
+        img_quota = min(REF_IMG_MED_QUOTA, SPARSE_IMAGE_REF_QUOTA) if total_img_chunks > REF_IMG_FORCE_ALL_MAX_CHUNKS else 0
+        for si, (c0_s, c1_s, st_s, _aux_s) in enumerate(segs):
+            if st_s == SEG_TEXT:
+                segs[si] = (c0_s, c1_s, st_s, SPARSE_IMAGE_TEXT_HEAD_FORCE)
+                break
+        k_early = min(max_k, max(SPARSE_IMAGE_MIN_K_EARLY, int(round(n_k * SPARSE_IMAGE_FRAC_EARLY))))
+        k_mid = min(max_k, max(SPARSE_IMAGE_MIN_K_MID, int(round(n_k * SPARSE_IMAGE_FRAC_MID))))
+        k_early = min(k_early, SPARSE_MAX_CHUNKS - 1)
+        k_mid = min(k_mid, k_early)
+    elif k_override is None and n_img_segs >= REF_IMG_MANY_THRESH:
         k_early = max(k_early, SPARSE_K_HI_MAX if is_hi else SPARSE_K_EARLY_MAX)
         k_mid = max(k_mid, SPARSE_K_HI_MAX if is_hi else SPARSE_K_MID_MAX)
     elif k_override is None and tp4_fast and not is_hi and (n_vid_segs > 0 or img_quota > 0):
@@ -8654,6 +8155,7 @@ def build_multiref_route_plan(
 
     vid_win = REF_VID_WINDOW_SINGLE if n_vid_segs <= 1 else REF_VID_WINDOW_MULTI
     f_lo, f_hi = SPARSE_FRAME_STRIDE_HD_K if s_logical >= SPARSE_HD_SEQ_THRESH_K else SPARSE_FRAME_STRIDE_SD_K
+    text_tail_force = SPARSE_IMAGE_TEXT_TAIL_FORCE if (image_mode and n_img_segs > 0) else TEXT_TAIL_FORCE_DEFAULT
 
     return {
         "s_logical": s_logical,
@@ -8673,7 +8175,7 @@ def build_multiref_route_plan(
         "n_vid_segs": n_vid_segs,
         "img_quota": img_quota,
         "vid_win": vid_win,
-        "text_tail_force": TEXT_TAIL_FORCE_DEFAULT,
+        "text_tail_force": text_tail_force,
         "f_lo": f_lo,
         "f_hi": f_hi,
     }
@@ -8965,44 +8467,71 @@ def plan_rle_row_mcast(
     return best
 
 
+def sparse_mcast_pad_tasks(max_tasks: int) -> int:
+    """Bucket per-core sparse mcast task count so tt-metal ProgramCache never overflows runtime_args across S."""
+    if max_tasks <= 0:
+        return SPARSE_MCAST_PAD_STEP
+    return min(
+        SPARSE_MCAST_MAX_TASKS,
+        ((int(max_tasks) + SPARSE_MCAST_PAD_STEP - 1) // SPARSE_MCAST_PAD_STEP) * SPARSE_MCAST_PAD_STEP,
+    )
+
+
 def plan_sparse_sdpa_zcmcast_groups(
     b_sz: int, nqh: int, q_num_chunks: int, nx: int, ny: int, sub_w: int = SPARSE_MCAST_SUB_W
 ) -> tuple[dict[tuple[int, int], list[int]], int]:
-    """Partition every (b, h, q_chunk) into sub_w-wide horizontal intersection-mcast groups + balanced tail unicast.
+    """Partition every (b, h, q_chunk) into sub_w-wide intersection-mcast groups (100% grid coverage on 11x10).
 
-    Each core receives a list of packed uint32 task IDs (SPARSE_MCAST_FLAG_BIT set for multicast groups).
+    Uses horizontal sub_w x 1 groups across cols [0..mc_cols) PLUS vertical 1 x sub_w groups on any
+    extra columns when (ny % sub_w) == 0 (on Blackhole 11x10: 20 horiz + 2 vert = 22 5-core mcast slots,
+    zero unicast straggler cores!). Iterates q0 outer and (b, h) inner so heavy prefix/ref q0 chunks
+    interleave across all mcast slots (100% bit-exact).
     Returns (core_tasks_dict, max_tasks_per_core).
     """
     n_sub = nx // sub_w
     mc_cols = n_sub * sub_w
     extra_cols = nx - mc_cols
+    use_vert_extra = extra_cols > 0 and (ny % sub_w) == 0
     mc_groups: list[list[int]] = []
     uni_tasks: list[int] = []
-    for bh in range(b_sz * nqh):
-        base = bh * q_num_chunks
-        q0 = 0
-        while q0 + sub_w <= q_num_chunks:
+    n_bh = b_sz * nqh
+    q0 = 0
+    while q0 + sub_w <= q_num_chunks:
+        for bh in range(n_bh):
+            base = bh * q_num_chunks
             mc_groups.append([base + q0 + c for c in range(sub_w)])
-            q0 += sub_w
-        while q0 < q_num_chunks:
-            uni_tasks.append(base + q0)
-            q0 += 1
+        q0 += sub_w
+    while q0 < q_num_chunks:
+        for bh in range(n_bh):
+            uni_tasks.append(bh * q_num_chunks + q0)
+        q0 += 1
 
     total = b_sz * nqh * q_num_chunks
-    if extra_cols > 0:
+    if extra_cols > 0 and not use_vert_extra:
         target_uni = int(round(total * extra_cols / nx))
         while len(uni_tasks) + sub_w <= target_uni and mc_groups:
             uni_tasks.extend(mc_groups.pop())
 
     core_tasks: dict[tuple[int, int], list[int]] = {(cx, cy): [] for cy in range(ny) for cx in range(nx)}
-    total_slots = ny * n_sub
+    slot_cores: list[list[tuple[int, int]]] = []
+    for cy in range(ny):
+        for s in range(n_sub):
+            x0 = s * sub_w
+            slot_cores.append([(x0 + c, cy) for c in range(sub_w)])
+    if use_vert_extra:
+        n_vsub = ny // sub_w
+        for ex in range(extra_cols):
+            cx = mc_cols + ex
+            for vs in range(n_vsub):
+                y0 = vs * sub_w
+                slot_cores.append([(cx, y0 + c) for c in range(sub_w)])
+
+    total_slots = len(slot_cores)
     for gi, grp in enumerate(mc_groups):
-        slot = gi % total_slots
-        cy = slot // n_sub
-        x0 = (slot % n_sub) * sub_w
+        cores = slot_cores[gi % total_slots]
         for c in range(sub_w):
-            core_tasks[(x0 + c, cy)].append(grp[c] | SPARSE_MCAST_FLAG_BIT)
-    if extra_cols > 0:
+            core_tasks[cores[c]].append(grp[c] | SPARSE_MCAST_FLAG_BIT)
+    if extra_cols > 0 and not use_vert_extra:
         extra_cores = [(mc_cols + ex, cy) for cy in range(ny) for ex in range(extra_cols)]
         for ui, g_id in enumerate(uni_tasks):
             core_tasks[extra_cores[ui % len(extra_cores)]].append(g_id)
@@ -9058,7 +8587,39 @@ class H3BlackholeKernels:
         self._sc_head_devs: dict[int, ttnn.Tensor] = {}
         self._rt_tiles: dict[int, list] = {}
         self._meta_cache: dict[tuple, tuple] = {}
-        self._mcast_rle_cache: dict[int, tuple[list, list] | None] = {}
+        self._kd_cache: OrderedDict[tuple, tuple] = OrderedDict()
+        self._mcast_rle_cache: OrderedDict[int, tuple[list, tuple[list, list] | None]] = OrderedDict()
+        self._dev_ranges: list | None = None
+
+    def _get_dev_ranges(self) -> list:
+        rngs = getattr(self, "_dev_ranges", None)
+        if rngs is None or len(rngs) != self.mesh_cols:
+            rngs = [
+                ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, d), ttnn.MeshCoordinate(0, d))
+                for d in range(self.mesh_cols)
+            ]
+            self._dev_ranges = rngs
+        return rngs
+
+    def _kd_get(self, key: tuple):
+        cache = getattr(self, "_kd_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._kd_cache = cache
+        val = cache.get(key)
+        if val is not None:
+            cache.move_to_end(key)
+        return val
+
+    def _kd_put(self, key: tuple, val) -> None:
+        cache = getattr(self, "_kd_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._kd_cache = cache
+        cache[key] = val
+        cache.move_to_end(key)
+        while len(cache) > KD_CACHE_MAX:
+            cache.popitem(last=False)
 
     def _tile_rt(self, total_tiles: int) -> list:
         rt = self._rt_tiles.get(total_tiles)
@@ -9126,9 +8687,15 @@ class H3BlackholeKernels:
         )
 
     def _get_mcast_rle(self, per_dev_rle: list) -> tuple[list, list] | None:
+        cache = getattr(self, "_mcast_rle_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._mcast_rle_cache = cache
         key = id(per_dev_rle)
-        if key in self._mcast_rle_cache:
-            return self._mcast_rle_cache[key]
+        hit = cache.get(key)
+        if hit is not None and hit[0] is per_dev_rle:
+            cache.move_to_end(key)
+            return hit[1]
         if not hasattr(self.mesh, "worker_core_from_logical_core"):
             return None
         per_dev_mc_rle: list = []
@@ -9168,15 +8735,20 @@ class H3BlackholeKernels:
                 per_dev_mc_args.append([0, 0, 0, 0, 0])
                 for coord, args in d_rt:
                     mc_rt.append((coord, list(args) + [0]))
-            max_len = max(len(a) for _, a in mc_rt)
-            for _c, a in mc_rt:
+            per_dev_mc_rle.append(mc_rt)
+        min_mc_len = RLE_HDR_ARGS + DOUBLE_BUF * RLE_MIN_PAD_RUNS + 1
+        max_len = max(min_mc_len, max(len(a) for d_mc in per_dev_mc_rle for _c, a in d_mc))
+        if ((max_len - RLE_HDR_ARGS - 1) % DOUBLE_BUF) != 0:
+            max_len += 1
+        for d_mc in per_dev_mc_rle:
+            for _c, a in d_mc:
                 if len(a) < max_len:
                     a.extend([0] * (max_len - len(a)))
-            per_dev_mc_rle.append(mc_rt)
         res = (per_dev_mc_rle, per_dev_mc_args) if any_mcast else None
-        if len(self._mcast_rle_cache) > 16:
-            self._mcast_rle_cache.clear()
-        self._mcast_rle_cache[key] = res
+        cache[key] = (per_dev_rle, res)
+        cache.move_to_end(key)
+        while len(cache) > MCAST_RLE_CACHE_MAX:
+            cache.popitem(last=False)
         return res
 
     def _cb(self, idx: int, fmt, page: int, pages: int) -> ttnn.CBDescriptor:
@@ -9381,7 +8953,7 @@ class H3BlackholeKernels:
                 and o_bit == 1
                 and w_t <= FUSED_PIN_MAX_WT
                 and (w_t % FUSED_BATCH) == 0
-                and st >= DOUBLE_BUF * self.ncores
+                and st >= self.ncores
             )
             else 0
         )
@@ -9445,7 +9017,7 @@ class H3BlackholeKernels:
                 self._cb(FUSED_CB_ACC, ttnn.float32, FP32_TILE_BYTES, 1),
                 self._cb(FUSED_CB_ACC2, ttnn.float32, FP32_TILE_BYTES, 1),
                 self._cb(FUSED_CB_XNEW, ttnn.bfloat16, BF16_TILE_BYTES, w_t),
-                self._cb(FUSED_CB_OUT_X, ttnn.bfloat16, BF16_TILE_BYTES, io_pages),
+                self._cb(FUSED_CB_OUT_X, ttnn.bfloat16, BF16_TILE_BYTES, FUSED_BATCH if pin_t >= w_t else io_pages),
                 self._cb(FUSED_CB_OUT_H, out_dtype, out_tb, io_pages),
             ]
             if pin_t == 0:
@@ -9468,24 +9040,79 @@ class H3BlackholeKernels:
         g_addrs, w_addrs, b_addrs = _dev_addrs(dg_tbl), _dev_addrs(dw_tbl), _dev_addrs(db_tbl)
         sc_addrs, eps_addrs = _dev_addrs(self.sc_dev), _dev_addrs(self.eps_dev)
         ox_addrs, oh_addrs = _dev_addrs(out_x), _dev_addrs(out_h)
-        sems = (
-            [
-                ttnn.SemaphoreDescriptor(
-                    id=ACMRMS_MCAST_SEM_READY,
-                    core_type=ttnn.CoreType.WORKER,
-                    core_ranges=self.core_grid,
-                    initial_value=0,
-                ),
-                ttnn.SemaphoreDescriptor(
-                    id=ACMRMS_MCAST_SEM_DONE,
-                    core_type=ttnn.CoreType.WORKER,
-                    core_ranges=self.core_grid,
-                    initial_value=0,
-                ),
-            ]
-            if use_mcast
-            else []
-        )
+        kd_key = ("acmrms_kd", key, id(per_dev_rle), id(per_dev_w))
+        rle_devs = tuple(per_dev_rle)
+        rle_head = tuple(tuple(d_rt[0][1]) if d_rt else () for d_rt in rle_use)
+        kd_entry = self._kd_get(kd_key)
+        kd_hit = None
+        if kd_entry is not None:
+            stored_devs, stored_w, stored_head, kd_val = kd_entry
+            if (
+                len(stored_devs) == len(rle_devs)
+                and all(a is b for a, b in zip(stored_devs, rle_devs))
+                and stored_w is per_dev_w
+                and stored_head == rle_head
+            ):
+                kd_hit = kd_val
+        if kd_hit is not None:
+            rks, wks, cks, sems = kd_hit
+        else:
+            sems = (
+                [
+                    ttnn.SemaphoreDescriptor(
+                        id=ACMRMS_MCAST_SEM_READY,
+                        core_type=ttnn.CoreType.WORKER,
+                        core_ranges=self.core_grid,
+                        initial_value=0,
+                    ),
+                    ttnn.SemaphoreDescriptor(
+                        id=ACMRMS_MCAST_SEM_DONE,
+                        core_type=ttnn.CoreType.WORKER,
+                        core_ranges=self.core_grid,
+                        initial_value=0,
+                    ),
+                ]
+                if use_mcast
+                else []
+            )
+            rks, wks, cks = [], [], []
+            for d in range(self.mesh_cols):
+                rks.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=r_src,
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=r_ct,
+                        runtime_args=rle_use[d],
+                        common_runtime_args=[],
+                        config=ttnn.ReaderConfigDescriptor(),
+                    )
+                )
+                wks.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=self.paths["h3_acmrms_writer.cpp"],
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=w_ct,
+                        runtime_args=per_dev_w[d],
+                        common_runtime_args=[],
+                        config=ttnn.WriterConfigDescriptor(),
+                    )
+                )
+                cks.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=c_src,
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=c_ct,
+                        runtime_args=rle_use[d],
+                        common_runtime_args=[],
+                        config=comp_cfg,
+                    )
+                )
+            self._kd_put(kd_key, (rle_devs, per_dev_w, rle_head, (rks, wks, cks, sems)))
+
+        rngs = self._get_dev_ranges()
         mpd = ttnn.MeshProgramDescriptor()
         for d in range(self.mesh_cols):
             c_args = [
@@ -9494,217 +9121,17 @@ class H3BlackholeKernels:
             ]
             if use_mcast:
                 c_args.extend(mc_info[1][d])
-            reader = ttnn.KernelDescriptor(
-                kernel_source=r_src,
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=r_ct,
-                runtime_args=rle_use[d],
-                common_runtime_args=c_args,
-                config=ttnn.ReaderConfigDescriptor(),
-            )
-            writer = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_acmrms_writer.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=w_ct,
-                runtime_args=per_dev_w[d],
-                common_runtime_args=[ox_addrs[d], oh_addrs[d]],
-                config=ttnn.WriterConfigDescriptor(),
-            )
-            comp = ttnn.KernelDescriptor(
-                kernel_source=c_src,
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=c_ct,
-                runtime_args=rle_use[d],
-                common_runtime_args=[],
-                config=comp_cfg,
-            )
-            prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=sems, cbs=cbs)
+            rks[d].common_runtime_args = c_args
+            wks[d].common_runtime_args = [ox_addrs[d], oh_addrs[d]]
+            prog = ttnn.ProgramDescriptor(kernels=[rks[d], wks[d], cks[d]], semaphores=sems, cbs=cbs)
             prog.custom_program_hash = prog_hash
-            coord = ttnn.MeshCoordinate(0, d)
-            mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+            mpd[rngs[d]] = prog
 
         out_h_ret = ttnn.generic_op(
             [x_sp, p_sp, dg_tbl, dw_tbl, db_tbl, self.sc_dev, self.eps_dev, out_x, out_h],
             mpd,
         )
         return out_x, out_h_ret
-
-    def addcmul_rmsnorm_tilerow_rm(
-        self,
-        x_sp: ttnn.Tensor,
-        p_sp: ttnn.Tensor | None,
-        mod_rm_dev: ttnn.Tensor,
-        mix_rows_tt: ttnn.Tensor,
-        rle_pair: tuple[list, list],
-        out_dtype,
-        *,
-        g_base: int,
-        w_base: int,
-        b_base: int,
-        eff_rows: int,
-        n_mixed: int,
-        skip_addcmul: bool = False,
-    ) -> tuple[ttnn.Tensor | None, ttnn.Tensor]:
-        """Direct ROW_MAJOR mod_dev fused addcmul + Full-FP32 RMSNorm + AdaLN (100% L1 db, zero _expand_mod_row!)."""
-        per_dev_rle, per_dev_w = rle_pair
-        seq_len = int(x_sp.shape[-2])
-        dim = int(x_sp.shape[-1])
-        st = (seq_len + TILE_SIZE - 1) // TILE_SIZE
-        w_t = dim // TILE_SIZE
-        skip_bit = 1 if skip_addcmul else 0
-        p_ref = x_sp if (skip_addcmul or p_sp is None) else p_sp
-        p_dt = p_ref.dtype
-        p_tb = _tile_bytes(p_dt)
-        out_tb = _tile_bytes(out_dtype)
-        rm_bytes = dim * BF16_BYTES
-
-        out_x = None if skip_addcmul else self._empty_like_or_new(x_sp, ttnn.bfloat16)
-        out_x_ref = x_sp if skip_addcmul else out_x
-        out_h = self._empty_like_or_new(p_ref if p_ref.dtype == out_dtype else x_sp, out_dtype)
-        p_bit = 1 if p_dt == ttnn.bfloat8_b else 0
-        o_bit = 1 if out_dtype == ttnn.bfloat8_b else 0
-        mc_info = (
-            self._get_mcast_rle(per_dev_rle)
-            if os.environ.get("H3_ACMRMS_MCAST", "1").strip() != "0"
-            else None
-        )
-        use_mcast = 1 if mc_info is not None else 0
-        rle_use = mc_info[0] if use_mcast else per_dev_rle
-        pad_runs = (len(rle_use[0][0][1]) - RLE_HDR_ARGS) // DOUBLE_BUF
-        mix_cb_bytes = max(
-            CB_PAGE_ALIGN,
-            ((max(1, int(n_mixed)) * FUSED_RM_MIX_ROW_BYTES + CB_PAGE_ALIGN - 1) // CB_PAGE_ALIGN) * CB_PAGE_ALIGN,
-        )
-        max_pin_rm = (
-            FUSED_PIN_DB_TILES_DEST_REUSE
-            if mix_cb_bytes <= FUSED_RM_MIX_PIN168_MAX_BYTES
-            else (FUSED_PIN_DB_TILES_DEST_REUSE - FUSED_BATCH)
-        )
-        pin_b = w_t if (skip_addcmul or w_t <= max_pin_rm) else ((max_pin_rm // FUSED_BATCH) * FUSED_BATCH)
-        key = ("acmrms_rm_v3", pad_runs, st, w_t, p_bit, o_bit, skip_bit, pin_b, use_mcast, mix_cb_bytes)
-        cached = self._meta_cache.get(key)
-        if cached is None:
-            r_ct = (
-                [
-                    FUSED_CB_G, FUSED_CB_W, FUSED_CB_B, FUSED_CB_X, FUSED_CB_P, FUSED_CB_SC, FUSED_CB_EPS,
-                    FUSED_CB_RM, FUSED_CB_MIX, w_t, FUSED_BATCH, skip_bit, pin_b,
-                ]
-                + ttnn.TensorAccessorArgs(x_sp).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(p_ref).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(mod_rm_dev).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(mix_rows_tt).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(self.sc_dev).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(self.eps_dev).get_compile_time_args()
-            )
-            w_ct = (
-                [FUSED_CB_OUT_X, FUSED_CB_OUT_H, w_t, FUSED_BATCH, skip_bit]
-                + ttnn.TensorAccessorArgs(out_x_ref).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(out_h).get_compile_time_args()
-            )
-            c_ct = [
-                FUSED_CB_G, FUSED_CB_W, FUSED_CB_B, FUSED_CB_X, FUSED_CB_P, FUSED_CB_SC, FUSED_CB_EPS,
-                FUSED_CB_RSTD, FUSED_CB_ACC, FUSED_CB_ACC2, FUSED_CB_TMP, FUSED_CB_NORM, FUSED_CB_XNEW,
-                FUSED_CB_OUT_X, FUSED_CB_OUT_H, w_t, FUSED_BATCH, skip_bit, pin_b,
-            ]
-            cbs = [
-                self._cb(FUSED_CB_G, ttnn.bfloat16, BF16_TILE_BYTES, 1 if skip_addcmul else w_t),
-                self._cb(FUSED_CB_W, ttnn.bfloat16, BF16_TILE_BYTES, w_t),
-                self._cb(FUSED_CB_B, ttnn.bfloat16, BF16_TILE_BYTES, pin_b),
-                self._cb(FUSED_CB_X, ttnn.bfloat16, BF16_TILE_BYTES, FUSED_IO_PAGES),
-                self._cb(FUSED_CB_P, p_dt, p_tb, 1 if skip_addcmul else FUSED_IO_PAGES),
-                self._cb(FUSED_CB_SC, ttnn.float32, FP32_TILE_BYTES, 1),
-                self._cb(FUSED_CB_EPS, ttnn.float32, FP32_TILE_BYTES, 1),
-                self._cb(FUSED_CB_RSTD, ttnn.float32, FP32_TILE_BYTES, 1),
-                self._cb(FUSED_CB_ACC, ttnn.float32, FP32_TILE_BYTES, 1),
-                self._cb(FUSED_CB_ACC2, ttnn.float32, FP32_TILE_BYTES, 1),
-                self._cb(FUSED_CB_XNEW, ttnn.bfloat16, BF16_TILE_BYTES, w_t),
-                self._cb(FUSED_CB_OUT_X, ttnn.bfloat16, BF16_TILE_BYTES, 1 if skip_addcmul else FUSED_IO_PAGES),
-                self._cb(FUSED_CB_OUT_H, out_dtype, out_tb, FUSED_IO_PAGES),
-                self._cb(FUSED_CB_RM, ttnn.bfloat16, rm_bytes, 1),
-                self._cb(FUSED_CB_MIX, ttnn.uint32, mix_cb_bytes, 1),
-            ]
-            prog_hash = _stable_prog_hash(key)
-            comp_cfg = ttnn.ComputeConfigDescriptor(
-                math_fidelity=ttnn.MathFidelity.HiFi4,
-                math_approx_mode=False,
-                fp32_dest_acc_en=True,
-                dst_full_sync_en=False,
-            )
-            cached = (r_ct, w_ct, c_ct, cbs, prog_hash, comp_cfg)
-            self._meta_cache[key] = cached
-        r_ct, w_ct, c_ct, cbs, prog_hash, comp_cfg = cached
-
-        x_addrs, p_addrs = _dev_addrs(x_sp), _dev_addrs(p_ref)
-        m_addrs, mix_addrs = _dev_addrs(mod_rm_dev), _dev_addrs(mix_rows_tt)
-        sc_addrs, eps_addrs = _dev_addrs(self.sc_dev), _dev_addrs(self.eps_dev)
-        ox_addrs, oh_addrs = _dev_addrs(out_x_ref), _dev_addrs(out_h)
-        r_src = self.paths["h3_acmrms_rm_mcast_reader.cpp" if use_mcast else "h3_acmrms_rm_reader.cpp"]
-        sems = (
-            [
-                ttnn.SemaphoreDescriptor(
-                    id=ACMRMS_MCAST_SEM_READY,
-                    core_type=ttnn.CoreType.WORKER,
-                    core_ranges=self.core_grid,
-                    initial_value=0,
-                ),
-                ttnn.SemaphoreDescriptor(
-                    id=ACMRMS_MCAST_SEM_DONE,
-                    core_type=ttnn.CoreType.WORKER,
-                    core_ranges=self.core_grid,
-                    initial_value=0,
-                ),
-            ]
-            if use_mcast
-            else []
-        )
-        mpd = ttnn.MeshProgramDescriptor()
-        for d in range(self.mesh_cols):
-            c_args = [
-                x_addrs[d], p_addrs[d], m_addrs[d], mix_addrs[d], sc_addrs[d], eps_addrs[d],
-                int(g_base), int(w_base), int(b_base), int(eff_rows), int(n_mixed),
-            ]
-            if use_mcast:
-                c_args.extend(mc_info[1][d])
-            reader = ttnn.KernelDescriptor(
-                kernel_source=r_src,
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=r_ct,
-                runtime_args=rle_use[d],
-                common_runtime_args=c_args,
-                config=ttnn.ReaderConfigDescriptor(),
-            )
-            writer = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_acmrms_rm_writer.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=w_ct,
-                runtime_args=per_dev_w[d],
-                common_runtime_args=[ox_addrs[d], oh_addrs[d]],
-                config=ttnn.WriterConfigDescriptor(),
-            )
-            comp = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_acmrms_rm_compute.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=c_ct,
-                runtime_args=rle_use[d],
-                common_runtime_args=[int(eff_rows)],
-                config=comp_cfg,
-            )
-            prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=sems, cbs=cbs)
-            prog.custom_program_hash = prog_hash
-            coord = ttnn.MeshCoordinate(0, d)
-            mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
-
-        io_tensors = [x_sp, p_ref, mod_rm_dev, mix_rows_tt, self.sc_dev, self.eps_dev, out_h]
-        if not skip_addcmul:
-            io_tensors.insert(-1, out_x)
-        ttnn.generic_op(io_tensors, mpd)
-        return out_x, out_h
 
     def addcmul_tilerow_rm(
         self,
@@ -9748,7 +9175,7 @@ class H3BlackholeKernels:
                 self._cb(ACM_CB_G, ttnn.bfloat16, BF16_TILE_BYTES, w_t),
                 self._cb(ACM_CB_TMP, ttnn.bfloat16, BF16_TILE_BYTES, ACM_STREAM_PAGES),
                 self._cb(ACM_CB_OUT, ttnn.bfloat16, BF16_TILE_BYTES, ACM_STREAM_PAGES),
-                self._cb(FUSED_CB_RM, ttnn.bfloat16, rm_bytes, 1),
+                self._cb(FUSED_CB_RM, ttnn.bfloat16, rm_bytes, FUSED_RM_SLOTS),
                 self._cb(FUSED_CB_MIX, ttnn.uint32, FUSED_RM_MIX_BYTES, 1),
             ]
             prog_hash = _stable_prog_hash(key)
@@ -9869,34 +9296,48 @@ class H3BlackholeKernels:
         b2 = int(slot_bases[2]) if n_slots >= MOD_EXP_MAX_SLOTS else b0
         m_a, mix_a = _dev_addrs(mod_rm_dev), _dev_addrs(mix_rows_tt)
         o0_a, o1_a, o2_a = _dev_addrs(o0), _dev_addrs(o1), _dev_addrs(o2)
+        kd_key = ("mod_exp_kd", key)
+        kd_pair = self._kd_get(kd_key)
+        if kd_pair is None:
+            rks, wks = [], []
+            for _d in range(self.mesh_cols):
+                rks.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=self.paths["h3_mod_expand_rows.cpp"],
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=r_ct,
+                        runtime_args=rt,
+                        common_runtime_args=[],
+                        config=ttnn.ReaderConfigDescriptor(),
+                    )
+                )
+                wks.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=self.paths["h3_mod_expand_rows.cpp"],
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=w_ct,
+                        runtime_args=rt,
+                        common_runtime_args=[],
+                        config=ttnn.WriterConfigDescriptor(),
+                    )
+                )
+            kd_pair = (rks, wks)
+            self._kd_put(kd_key, kd_pair)
+        rks, wks = kd_pair
+        rngs = self._get_dev_ranges()
         mpd = ttnn.MeshProgramDescriptor()
         for d in range(self.mesh_cols):
             c_args = [
                 m_a[d], mix_a[d], o0_a[d], o1_a[d], o2_a[d],
                 b0, b1, b2, int(eff_rows), int(n_mixed), int(n_tilerows),
             ]
-            reader = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_mod_expand_rows.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=r_ct,
-                runtime_args=rt,
-                common_runtime_args=c_args,
-                config=ttnn.ReaderConfigDescriptor(),
-            )
-            writer = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_mod_expand_rows.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=w_ct,
-                runtime_args=rt,
-                common_runtime_args=c_args,
-                config=ttnn.WriterConfigDescriptor(),
-            )
-            prog = ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=cbs)
+            rks[d].common_runtime_args = c_args
+            wks[d].common_runtime_args = c_args
+            prog = ttnn.ProgramDescriptor(kernels=[rks[d], wks[d]], semaphores=[], cbs=cbs)
             prog.custom_program_hash = prog_hash
-            coord = ttnn.MeshCoordinate(0, d)
-            mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+            mpd[rngs[d]] = prog
         ttnn.generic_op([mod_rm_dev, mix_rows_tt, *outs], mpd)
         return tuple(outs)
 
@@ -10289,41 +9730,56 @@ class H3BlackholeKernels:
             cached = (r_ct, c_ct, w_ct, cbs, c_cfg, prog_hash)
             self._meta_cache[key] = cached
         r_ct, c_ct, w_ct, cbs, c_cfg, prog_hash = cached
-        comp = ttnn.KernelDescriptor(
-            kernel_source=self.paths["h3_pool_qk256_tiled_compute.cpp"],
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=self.core_grid,
-            compile_time_args=c_ct,
-            runtime_args=rt,
-            common_runtime_args=[n_blk, n_k_t, total_per_t],
-            config=c_cfg,
-        )
+        kd_key = ("pool_qk_kd", key, total_per_t)
+        kd_tup = self._kd_get(kd_key)
+        if kd_tup is None:
+            comp = ttnn.KernelDescriptor(
+                kernel_source=self.paths["h3_pool_qk256_tiled_compute.cpp"],
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=self.core_grid,
+                compile_time_args=c_ct,
+                runtime_args=rt,
+                common_runtime_args=[],
+                config=c_cfg,
+            )
+            rks, wks = [], []
+            for _d in range(self.mesh_cols):
+                rks.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=self.paths["h3_pool_qk256_tiled_reader.cpp"],
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=r_ct,
+                        runtime_args=rt,
+                        common_runtime_args=[],
+                        config=ttnn.ReaderConfigDescriptor(),
+                    )
+                )
+                wks.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=self.paths["h3_pool_qk256_tiled_writer.cpp"],
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=w_ct,
+                        runtime_args=rt,
+                        common_runtime_args=[],
+                        config=ttnn.WriterConfigDescriptor(),
+                    )
+                )
+            kd_tup = (rks, wks, comp)
+            self._kd_put(kd_key, kd_tup)
+        rks, wks, comp = kd_tup
+        comp.common_runtime_args = [n_blk, n_k_t, total_per_t]
         qa, ka, sca = _dev_addrs(q_4d), _dev_addrs(k_4d), _dev_addrs(self.sc_pool256_dev)
         oqa, oka = _dev_addrs(out_q), _dev_addrs(out_k)
+        rngs = self._get_dev_ranges()
         mpd = ttnn.MeshProgramDescriptor()
         for d in range(self.mesh_cols):
-            reader = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_pool_qk256_tiled_reader.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=r_ct,
-                runtime_args=rt,
-                common_runtime_args=[qa[d], ka[d], sca[d], tensor_st, valid_st, n_blk, n_k_t, total_per_t],
-                config=ttnn.ReaderConfigDescriptor(),
-            )
-            writer = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_pool_qk256_tiled_writer.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=w_ct,
-                runtime_args=rt,
-                common_runtime_args=[oqa[d], oka[d], n_blk, n_k_t, total_per_t],
-                config=ttnn.WriterConfigDescriptor(),
-            )
-            prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=[], cbs=cbs)
+            rks[d].common_runtime_args = [qa[d], ka[d], sca[d], tensor_st, valid_st, n_blk, n_k_t, total_per_t]
+            wks[d].common_runtime_args = [oqa[d], oka[d], n_blk, n_k_t, total_per_t]
+            prog = ttnn.ProgramDescriptor(kernels=[rks[d], wks[d], comp], semaphores=[], cbs=cbs)
             prog.custom_program_hash = prog_hash
-            coord = ttnn.MeshCoordinate(0, d)
-            mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+            mpd[rngs[d]] = prog
         out_k_ret = ttnn.generic_op([q_4d, k_4d, self.sc_pool256_dev, out_q, out_k], mpd)
         return out_q, out_k_ret
 
@@ -10429,30 +9885,45 @@ class H3BlackholeKernels:
                 seg_payload.extend([0] * pad_slots)
 
             s_a, o_a = _dev_addrs(scores_rm), _dev_addrs(out)
+            kd_key = ("topk_tiled_kd", key, q_num_chunks)
+            kd_pair = self._kd_get(kd_key)
+            if kd_pair is None:
+                rks, wks = [], []
+                for _d in range(self.mesh_cols):
+                    rks.append(
+                        ttnn.KernelDescriptor(
+                            kernel_source=self.paths["h3_topk_multiref_tiled_router.cpp"],
+                            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                            core_ranges=self.core_grid,
+                            compile_time_args=r_ct,
+                            runtime_args=rt_r,
+                            common_runtime_args=[],
+                            config=ttnn.ReaderConfigDescriptor(),
+                        )
+                    )
+                    wks.append(
+                        ttnn.KernelDescriptor(
+                            kernel_source=self.paths["h3_topk_multiref_tiled_router.cpp"],
+                            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                            core_ranges=self.core_grid,
+                            compile_time_args=w_ct,
+                            runtime_args=rt_w,
+                            common_runtime_args=[],
+                            config=ttnn.WriterConfigDescriptor(),
+                        )
+                    )
+                kd_pair = (rks, wks)
+                self._kd_put(kd_key, kd_pair)
+            rks, wks = kd_pair
+            rngs = self._get_dev_ranges()
             mpd = ttnn.MeshProgramDescriptor()
             for d in range(self.mesh_cols):
-                reader = ttnn.KernelDescriptor(
-                    kernel_source=self.paths["h3_topk_multiref_tiled_router.cpp"],
-                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                    core_ranges=self.core_grid,
-                    compile_time_args=r_ct,
-                    runtime_args=rt_r,
-                    common_runtime_args=[s_a[d], o_a[d]] + seg_payload,
-                    config=ttnn.ReaderConfigDescriptor(),
-                )
-                writer = ttnn.KernelDescriptor(
-                    kernel_source=self.paths["h3_topk_multiref_tiled_router.cpp"],
-                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                    core_ranges=self.core_grid,
-                    compile_time_args=w_ct,
-                    runtime_args=rt_w,
-                    common_runtime_args=[s_a[d], o_a[d]] + seg_payload,
-                    config=ttnn.WriterConfigDescriptor(),
-                )
-                prog = ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=cbs)
+                c_args = [s_a[d], o_a[d]] + seg_payload
+                rks[d].common_runtime_args = c_args
+                wks[d].common_runtime_args = c_args
+                prog = ttnn.ProgramDescriptor(kernels=[rks[d], wks[d]], semaphores=[], cbs=cbs)
                 prog.custom_program_hash = prog_hash
-                coord = ttnn.MeshCoordinate(0, d)
-                mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+                mpd[rngs[d]] = prog
             return ttnn.generic_op([scores_rm, out], mpd)
 
         key = ("topk_mr_v5_dual", nh, q_num_chunks, q_per_group, n_k, n_k_pad, k_active, f_lo, f_hi, use_adapt, k_group)
@@ -10510,30 +9981,45 @@ class H3BlackholeKernels:
             seg_payload.extend([0] * pad_slots)
 
         s_a, o_a = _dev_addrs(scores_rm), _dev_addrs(out)
+        kd_key = ("topk_kd", key)
+        kd_pair = self._kd_get(kd_key)
+        if kd_pair is None:
+            rks, wks = [], []
+            for _d in range(self.mesh_cols):
+                rks.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=self.paths["h3_topk_multiref_router.cpp"],
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=r_ct,
+                        runtime_args=rt_r,
+                        common_runtime_args=[],
+                        config=ttnn.ReaderConfigDescriptor(),
+                    )
+                )
+                wks.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=self.paths["h3_topk_multiref_router.cpp"],
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=w_ct,
+                        runtime_args=rt_w,
+                        common_runtime_args=[],
+                        config=ttnn.WriterConfigDescriptor(),
+                    )
+                )
+            kd_pair = (rks, wks)
+            self._kd_put(kd_key, kd_pair)
+        rks, wks = kd_pair
+        rngs = self._get_dev_ranges()
         mpd = ttnn.MeshProgramDescriptor()
         for d in range(self.mesh_cols):
-            reader = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_topk_multiref_router.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=r_ct,
-                runtime_args=rt_r,
-                common_runtime_args=[s_a[d], o_a[d]] + seg_payload,
-                config=ttnn.ReaderConfigDescriptor(),
-            )
-            writer = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_topk_multiref_router.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=w_ct,
-                runtime_args=rt_w,
-                common_runtime_args=[s_a[d], o_a[d]] + seg_payload,
-                config=ttnn.WriterConfigDescriptor(),
-            )
-            prog = ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=cbs)
+            c_args = [s_a[d], o_a[d]] + seg_payload
+            rks[d].common_runtime_args = c_args
+            wks[d].common_runtime_args = c_args
+            prog = ttnn.ProgramDescriptor(kernels=[rks[d], wks[d]], semaphores=[], cbs=cbs)
             prog.custom_program_hash = prog_hash
-            coord = ttnn.MeshCoordinate(0, d)
-            mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+            mpd[rngs[d]] = prog
         return ttnn.generic_op([scores_rm, out], mpd)
 
     def sparse_sdpa_hifi2(
@@ -10556,12 +10042,18 @@ class H3BlackholeKernels:
         dh_t = dim // TILE_SIZE
         use_adapt = 1 if (adaptive_k or int(idx_tbl.shape[-1]) == k_active + 1) else 0
         mcast_env = os.environ.get("H3_SPARSE_SDPA_MCAST", "1").strip() != "0"
+        mc_sub_w_env = os.environ.get("H3_SPARSE_MCAST_SUB_W", "").strip()
+        mc_sub_w = int(mc_sub_w_env) if mc_sub_w_env else SPARSE_MCAST_SUB_W
+        adapt_g4 = os.environ.get("H3_SPARSE_ADAPT_GROUP4", "1").strip() != "0"
         eff_gmax = group_max
         if eff_gmax is None and mcast_env:
             if use_adapt == 0 and (k_active % SPARSE_MCAST_GROUP_FIXED) == 0:
                 eff_gmax = SPARSE_MCAST_GROUP_FIXED
-            elif use_adapt == 1 and even_k_used and (k_active % (DOUBLE_BUF * SPARSE_MCAST_GROUP_ADAPT)) == 0:
-                eff_gmax = SPARSE_MCAST_GROUP_ADAPT
+            elif use_adapt == 1 and even_k_used:
+                if adapt_g4 and (k_active % (DOUBLE_BUF * SPARSE_MCAST_GROUP_ADAPT_G4)) == 0:
+                    eff_gmax = SPARSE_MCAST_GROUP_ADAPT_G4
+                elif (k_active % (DOUBLE_BUF * SPARSE_MCAST_GROUP_ADAPT)) == 0:
+                    eff_gmax = SPARSE_MCAST_GROUP_ADAPT
         g = sparse_sdpa_geometry(s_logical, s_tensor, k_active, sq_blk_tiles=sq_blk_tiles, group_max=eff_gmax)
         tensor_st = g["tensor_st"]
         valid_st_logical = g["valid_st_logical"]
@@ -10589,19 +10081,21 @@ class H3BlackholeKernels:
         can_mcast = (
             mcast_env
             and adapt_mcast_ok
-            and self.nx >= SPARSE_MCAST_MIN_ROW_W
-            and q_num_chunks >= SPARSE_MCAST_SUB_W
+            and self.nx >= max(SPARSE_MCAST_MIN_ROW_W, mc_sub_w)
+            and q_num_chunks >= mc_sub_w
             and n_k_total <= SPARSE_MAX_CHUNKS
             and hasattr(self.mesh, "worker_core_from_logical_core")
         )
         mc_sched = None
+        max_tasks = 0
         if can_mcast:
             core_tasks, max_tasks = plan_sparse_sdpa_zcmcast_groups(
-                b_sz, nqh, q_num_chunks, self.nx, self.ny, SPARSE_MCAST_SUB_W
+                b_sz, nqh, q_num_chunks, self.nx, self.ny, mc_sub_w
             )
             if max_tasks <= SPARSE_MCAST_MAX_TASKS:
                 mc_sched = core_tasks
         use_mcast_row = 1 if mc_sched is not None else 0
+        pad_tasks = sparse_mcast_pad_tasks(max_tasks) if use_mcast_row else 0
         use_legacy_writer = (not use_mcast_row) and (not use_adapt)
 
         out = ttnn.empty(
@@ -10615,13 +10109,22 @@ class H3BlackholeKernels:
         if rt_cache is None:
             rt_cache = {}
             self._sparse_rt_cache = rt_cache
-        rt_key = (b_sz, nqh, q_num_chunks, use_mcast_row, use_adapt)
+        rt_key = (b_sz, nqh, q_num_chunks, use_mcast_row, mc_sub_w if use_mcast_row else 0, use_adapt, pad_tasks)
         rt_cached = rt_cache.get(rt_key)
         if rt_cached is None:
             if use_mcast_row:
-                sub_w = SPARSE_MCAST_SUB_W
+                sub_w = mc_sub_w
                 n_sub = self.nx // sub_w
                 mc_cols = n_sub * sub_w
+                use_vert_extra = (self.nx > mc_cols) and ((self.ny % sub_w) == 0)
+                vert_phys: dict[tuple[int, int], tuple] = {}
+                if use_vert_extra:
+                    for cx_v in range(mc_cols, self.nx):
+                        for vs in range(self.ny // sub_w):
+                            vert_phys[(cx_v, vs)] = (
+                                self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(cx_v, vs * sub_w)),
+                                self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(cx_v, (vs + 1) * sub_w - 1)),
+                            )
                 rt_reader = []
                 rt_comp = []
                 rt_w_meta = []
@@ -10636,16 +10139,22 @@ class H3BlackholeKernels:
                     for cx in range(self.nx):
                         coord = ttnn.CoreCoord(cx, cy)
                         ts = mc_sched[(cx, cy)]
+                        ts_pad = ts + [0] * (pad_tasks - len(ts))
                         if cx < mc_cols:
                             s_idx = cx // sub_w
                             scx = cx - s_idx * sub_w
                             c0, c1 = sub_phys[s_idx]
                             sw, x0, y0, x1, y1 = sub_w, int(c0.x), int(c0.y), int(c1.x), int(c1.y)
+                        elif use_vert_extra:
+                            vs = cy // sub_w
+                            scx = cy - vs * sub_w
+                            c0, c1 = vert_phys[(cx, vs)]
+                            sw, x0, y0, x1, y1 = sub_w, int(c0.x), int(c0.y), int(c1.x), int(c1.y)
                         else:
                             scx, sw, x0, y0, x1, y1 = 0, 1, 0, 0, 0, 0
-                        rt_reader.append((coord, [scx, sw, len(ts), x0, y0, x1, y1] + ts))
+                        rt_reader.append((coord, [scx, sw, len(ts), x0, y0, x1, y1] + ts_pad))
                         rt_comp.append((coord, [1, 0, 0, 0, 0, len(ts)]))
-                        rt_w_meta.append((coord, [len(ts)] + ts))
+                        rt_w_meta.append((coord, [len(ts)] + ts_pad))
             else:
                 rt_reader = self._strided_rt(b_sz * nqh * q_num_chunks) if use_adapt else self._tile_rt(b_sz * nqh * q_num_chunks)
                 rt_comp = [(coord, [1, 0, 0, 0, 0 if use_adapt else start, cnt]) for coord, (start, cnt) in rt_reader]
@@ -10655,7 +10164,7 @@ class H3BlackholeKernels:
         rt_reader, rt_comp, rt_w_meta = rt_cached
 
         key = (
-            "sparse_sdpa_g5",
+            "sparse_sdpa_g7",
             sq_chunk_t,
             nqh,
             dh_t,
@@ -10667,6 +10176,8 @@ class H3BlackholeKernels:
             SPARSE_QK_SB_W,
             use_adapt,
             use_mcast_row,
+            mc_sub_w if use_mcast_row else 0,
+            pad_tasks,
             mm_lofi_bit,
             (tensor_st, q_num_chunks) if use_legacy_writer else None,
         )
@@ -10758,7 +10269,7 @@ class H3BlackholeKernels:
                 cbs.append(self._cb(SPARSE_CB_KRANGE, ttnn.uint32, CB_PAGE_ALIGN, DOUBLE_BUF))
             if use_mcast_row:
                 cbs.extend([
-                    self._cb(SPARSE_CB_IDX_ALL, ttnn.uint32, idx_page, SPARSE_MCAST_SUB_W + 1),
+                    self._cb(SPARSE_CB_IDX_ALL, ttnn.uint32, idx_page, max(SPARSE_MCAST_IDX_ALL_MIN_PAGES, mc_sub_w + 1)),
                     self._cb(SPARSE_CB_PLAN, ttnn.uint32, SPARSE_MCAST_PLAN_BYTES, 1),
                     self._cb(SPARSE_CB_SCR, ttnn.uint32, SPARSE_MCAST_SCR_BYTES, 1),
                 ])
@@ -10775,58 +10286,85 @@ class H3BlackholeKernels:
             cached = (r_ct, c_ct, w_ct, cbs, comp_defs, comp_cfg, prog_hash)
             self._meta_cache[key] = cached
         r_ct, c_ct, w_ct, cbs, comp_defs, comp_cfg, prog_hash = cached
-        comp = ttnn.KernelDescriptor(
-            kernel_source=SDPA_COMPUTE_PATH,
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=self.core_grid,
-            compile_time_args=c_ct,
-            runtime_args=rt_comp,
-            common_runtime_args=[],
-            defines=comp_defs,
-            config=comp_cfg,
-        )
-        q_a, k_a, v_a, i_a, o_a = _dev_addrs(q), _dev_addrs(k), _dev_addrs(v), _dev_addrs(idx_tbl), _dev_addrs(out)
-        mpd = ttnn.MeshProgramDescriptor()
         r_src = self.paths["h3_sparse_sdpa_mcast_reader.cpp"] if use_mcast_row else self.paths["h3_sparse_sdpa_reader.cpp"]
         if use_mcast_row:
             w_src = self.paths["h3_sparse_sdpa_mcast_writer.cpp"]
-            sems = [
-                ttnn.SemaphoreDescriptor(id=sid, core_ranges=self.core_grid, initial_value=0)
-                for sid in range(SPARSE_MCAST_SEM_COUNT)
-            ]
         else:
             w_src = self.paths["h3_sparse_sdpa_writer.cpp"] if use_adapt else SDPA_WRITER_PATH
-            sems = []
-        w_common = [] if use_legacy_writer else [tensor_st, q_num_chunks]
+        kd_key = ("sp_sdpa_kd", key, id(rt_reader), id(rt_comp))
+        kd_hit = self._kd_get(kd_key)
+        if kd_hit is not None and kd_hit[0] is rt_reader and kd_hit[1] is rt_comp:
+            rks, wks, comp, sems = kd_hit[2]
+        else:
+            comp = ttnn.KernelDescriptor(
+                kernel_source=SDPA_COMPUTE_PATH,
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=self.core_grid,
+                compile_time_args=c_ct,
+                runtime_args=rt_comp,
+                common_runtime_args=[],
+                defines=comp_defs,
+                config=comp_cfg,
+            )
+            sems = (
+                [
+                    ttnn.SemaphoreDescriptor(id=sid, core_ranges=self.core_grid, initial_value=0)
+                    for sid in range(SPARSE_MCAST_SEM_COUNT)
+                ]
+                if use_mcast_row
+                else []
+            )
+            rks = [
+                ttnn.KernelDescriptor(
+                    kernel_source=r_src,
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=self.core_grid,
+                    compile_time_args=r_ct,
+                    runtime_args=rt_reader,
+                    common_runtime_args=[],
+                    config=ttnn.ReaderConfigDescriptor(),
+                )
+                for _d in range(self.mesh_cols)
+            ]
+            wks = (
+                None
+                if use_legacy_writer
+                else [
+                    ttnn.KernelDescriptor(
+                        kernel_source=w_src,
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=w_ct,
+                        runtime_args=rt_w_meta,
+                        common_runtime_args=[],
+                        config=ttnn.WriterConfigDescriptor(),
+                    )
+                    for _d in range(self.mesh_cols)
+                ]
+            )
+            self._kd_put(kd_key, (rt_reader, rt_comp, (rks, wks, comp, sems)))
+        q_a, k_a, v_a, i_a, o_a = _dev_addrs(q), _dev_addrs(k), _dev_addrs(v), _dev_addrs(idx_tbl), _dev_addrs(out)
+        rngs = self._get_dev_ranges()
+        mpd = ttnn.MeshProgramDescriptor()
         for d in range(self.mesh_cols):
-            if use_mcast_row:
-                rt_w = [(coord, [o_a[d]] + m_args) for coord, m_args in rt_w_meta]
-            elif use_adapt:
-                rt_w = [(coord, [o_a[d], cid, cnt]) for coord, (cid, cnt) in rt_w_meta]
+            rks[d].common_runtime_args = [q_a[d], k_a[d], v_a[d], i_a[d], tensor_st, valid_st_logical, q_num_chunks]
+            if wks is not None:
+                wks[d].common_runtime_args = [tensor_st, q_num_chunks, o_a[d]]
+                writer = wks[d]
             else:
                 rt_w = [(coord, [o_a[d], 1, 0, 0, 0, 0, 0, start, cnt, 0, 0]) for coord, (start, cnt) in rt_w_meta]
-            reader = ttnn.KernelDescriptor(
-                kernel_source=r_src,
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=r_ct,
-                runtime_args=rt_reader,
-                common_runtime_args=[q_a[d], k_a[d], v_a[d], i_a[d], tensor_st, valid_st_logical, q_num_chunks],
-                config=ttnn.ReaderConfigDescriptor(),
-            )
-            writer = ttnn.KernelDescriptor(
-                kernel_source=w_src,
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=w_ct,
-                runtime_args=rt_w,
-                common_runtime_args=w_common,
-                config=ttnn.WriterConfigDescriptor(),
-            )
-            prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=sems, cbs=cbs)
+                writer = ttnn.KernelDescriptor(
+                    kernel_source=w_src,
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=self.core_grid,
+                    compile_time_args=w_ct,
+                    runtime_args=rt_w,
+                    common_runtime_args=[],
+                    config=ttnn.WriterConfigDescriptor(),
+                )
+            prog = ttnn.ProgramDescriptor(kernels=[rks[d], writer, comp], semaphores=sems, cbs=cbs)
             prog.custom_program_hash = prog_hash
-            coord = ttnn.MeshCoordinate(0, d)
-            mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+            mpd[rngs[d]] = prog
         return ttnn.generic_op([q, k, v, idx_tbl, out], mpd)
 
     def dense_sdpa_masked(
@@ -10993,11 +10531,15 @@ class H3BlackholeKernels:
     def _sparse_mcast_group_cfg(self, k_active: int, use_adapt: bool, g_max: int | None) -> tuple[int | None, int | None, bool]:
         if os.environ.get("H3_SPARSE_SDPA_MCAST", "1").strip() == "0":
             return g_max, None, False
+        adapt_g4 = os.environ.get("H3_SPARSE_ADAPT_GROUP4", "1").strip() != "0"
         if g_max is None or g_max == 1:
             if (not use_adapt) and (k_active % SPARSE_MCAST_GROUP_FIXED) == 0:
                 return SPARSE_MCAST_GROUP_FIXED, None, False
-            if use_adapt and (k_active % (DOUBLE_BUF * SPARSE_MCAST_GROUP_ADAPT)) == 0:
-                return SPARSE_MCAST_GROUP_ADAPT, DOUBLE_BUF * SPARSE_MCAST_GROUP_ADAPT, True
+            if use_adapt:
+                if adapt_g4 and (k_active % (DOUBLE_BUF * SPARSE_MCAST_GROUP_ADAPT_G4)) == 0:
+                    return SPARSE_MCAST_GROUP_ADAPT_G4, DOUBLE_BUF * SPARSE_MCAST_GROUP_ADAPT_G4, True
+                if (k_active % (DOUBLE_BUF * SPARSE_MCAST_GROUP_ADAPT)) == 0:
+                    return SPARSE_MCAST_GROUP_ADAPT, DOUBLE_BUF * SPARSE_MCAST_GROUP_ADAPT, True
         return g_max, None, False
 
     def route_sparse_indices(
@@ -11100,7 +10642,7 @@ class H3BlackholeKernels:
         out_bit = 1 if out_dtype == ttnn.bfloat8_b else 0
         out_x = self._empty_like_or_new(x_4d, ttnn.bfloat16)
         out_h = self._empty_like_or_new(x_4d, out_dtype)
-        key = ("add_rms", w_t, out_bit)
+        key = ("add_rms_v2", w_t, out_bit)
         rt = self._tile_rt(st)
         cached = self._meta_cache.get(key)
         if cached is None:
@@ -11131,7 +10673,7 @@ class H3BlackholeKernels:
                 self._cb(AR_CB_RSTD, ttnn.float32, FP32_TILE_BYTES, 1),
                 self._cb(AR_CB_ACC, ttnn.float32, FP32_TILE_BYTES, 1),
                 self._cb(AR_CB_ACC2, ttnn.float32, FP32_TILE_BYTES, 1),
-                self._cb(AR_CB_TMP, ttnn.float32, FP32_TILE_BYTES, AR_BATCH),
+                self._cb(AR_CB_TMP, ttnn.bfloat16, BF16_TILE_BYTES, w_t),
                 self._cb(AR_CB_XNEW, ttnn.bfloat16, BF16_TILE_BYTES, w_t),
                 self._cb(AR_CB_OUT_X, ttnn.bfloat16, BF16_TILE_BYTES, AR_IO_PAGES),
                 self._cb(AR_CB_OUT_H, out_dtype, out_tb, AR_IO_PAGES),
@@ -11146,42 +10688,56 @@ class H3BlackholeKernels:
             cached = (r_ct, w_ct, c_ct, cbs, c_cfg, prog_hash)
             self._meta_cache[key] = cached
         r_ct, w_ct, c_ct, cbs, c_cfg, prog_hash = cached
-        comp = ttnn.KernelDescriptor(
-            kernel_source=self.paths["h3_add_rms_compute.cpp"],
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=self.core_grid,
-            compile_time_args=c_ct,
-            runtime_args=rt,
-            common_runtime_args=[],
-            config=c_cfg,
-        )
+        kd_key = ("add_rms_kd", key, st)
+        kd_tup = self._kd_get(kd_key)
+        if kd_tup is None:
+            comp = ttnn.KernelDescriptor(
+                kernel_source=self.paths["h3_add_rms_compute.cpp"],
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=self.core_grid,
+                compile_time_args=c_ct,
+                runtime_args=rt,
+                common_runtime_args=[],
+                config=c_cfg,
+            )
+            rks, wks = [], []
+            for _d in range(self.mesh_cols):
+                rks.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=self.paths["h3_add_rms_reader.cpp"],
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=r_ct,
+                        runtime_args=rt,
+                        common_runtime_args=[],
+                        config=ttnn.ReaderConfigDescriptor(),
+                    )
+                )
+                wks.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=self.paths["h3_add_rms_writer.cpp"],
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=w_ct,
+                        runtime_args=rt,
+                        common_runtime_args=[],
+                        config=ttnn.WriterConfigDescriptor(),
+                    )
+                )
+            kd_tup = (rks, wks, comp)
+            self._kd_put(kd_key, kd_tup)
+        rks, wks, comp = kd_tup
         xa, pa, wa = _dev_addrs(x_4d), _dev_addrs(p_4d), _dev_addrs(w_4d)
         sca, epsa = _dev_addrs(sc_d), _dev_addrs(self.eps_dev)
         oxa, oha = _dev_addrs(out_x), _dev_addrs(out_h)
+        rngs = self._get_dev_ranges()
         mpd = ttnn.MeshProgramDescriptor()
         for d in range(self.mesh_cols):
-            reader = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_add_rms_reader.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=r_ct,
-                runtime_args=rt,
-                common_runtime_args=[xa[d], pa[d], wa[d], sca[d], epsa[d]],
-                config=ttnn.ReaderConfigDescriptor(),
-            )
-            writer = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_add_rms_writer.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=w_ct,
-                runtime_args=rt,
-                common_runtime_args=[oxa[d], oha[d]],
-                config=ttnn.WriterConfigDescriptor(),
-            )
-            prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=[], cbs=cbs)
+            rks[d].common_runtime_args = [xa[d], pa[d], wa[d], sca[d], epsa[d]]
+            wks[d].common_runtime_args = [oxa[d], oha[d]]
+            prog = ttnn.ProgramDescriptor(kernels=[rks[d], wks[d], comp], semaphores=[], cbs=cbs)
             prog.custom_program_hash = prog_hash
-            coord = ttnn.MeshCoordinate(0, d)
-            mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+            mpd[rngs[d]] = prog
         out_h_ret = ttnn.generic_op([x_4d, p_4d, w_4d, sc_d, self.eps_dev, out_x, out_h], mpd)
         return out_x, out_h_ret
 
@@ -11498,20 +11054,50 @@ class H3BlackholeKernels:
             cached = (r_ct, c_ct, w_ct, cbs, math_fidelity, prog_hash)
             self._meta_cache[key] = cached
         r_ct, c_ct, w_ct, cbs, cached_mf, prog_hash = cached
-        comp = ttnn.KernelDescriptor(
-            kernel_source=self.paths["h3_qkv_nrs_hs_compute.cpp"],
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=self.core_grid,
-            compile_time_args=c_ct,
-            runtime_args=rt,
-            common_runtime_args=[],
-            config=ttnn.ComputeConfigDescriptor(
-                math_fidelity=cached_mf,
-                math_approx_mode=False,
-                fp32_dest_acc_en=True,
-                dst_full_sync_en=False,
-            ),
-        )
+        kd_key = ("qkv_hs_kd", key, st)
+        kd_tup = self._kd_get(kd_key)
+        if kd_tup is None:
+            comp = ttnn.KernelDescriptor(
+                kernel_source=self.paths["h3_qkv_nrs_hs_compute.cpp"],
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=self.core_grid,
+                compile_time_args=c_ct,
+                runtime_args=rt,
+                common_runtime_args=[],
+                config=ttnn.ComputeConfigDescriptor(
+                    math_fidelity=cached_mf,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=True,
+                    dst_full_sync_en=False,
+                ),
+            )
+            rks, wks = [], []
+            for _d in range(self.mesh_cols):
+                rks.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=self.paths["h3_qkv_nrs_hs_reader.cpp"],
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=r_ct,
+                        runtime_args=rt,
+                        common_runtime_args=[],
+                        config=ttnn.ReaderConfigDescriptor(),
+                    )
+                )
+                wks.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=self.paths["h3_qkv_nrs_hs_writer.cpp"],
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=w_ct,
+                        runtime_args=rt,
+                        common_runtime_args=[],
+                        config=ttnn.WriterConfigDescriptor(),
+                    )
+                )
+            kd_tup = (rks, wks, comp)
+            self._kd_put(kd_key, kd_tup)
+        rks, wks, comp = kd_tup
 
         qa, ka, va = _dev_addrs(q_1), _dev_addrs(k_1), _dev_addrs(v_1)
         wqa, wka = _dev_addrs(wq_32), _dev_addrs(wk_32)
@@ -11519,32 +11105,16 @@ class H3BlackholeKernels:
         sca, epsa = _dev_addrs(sc_d), _dev_addrs(self.eps_dev)
         oqa, oka, ova = _dev_addrs(oq), _dev_addrs(ok), _dev_addrs(ov)
 
+        rngs = self._get_dev_ranges()
         mpd = ttnn.MeshProgramDescriptor()
         for d in range(self.mesh_cols):
-            reader = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_qkv_nrs_hs_reader.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=r_ct,
-                runtime_args=rt,
-                common_runtime_args=[
-                    qa[d], ka[d], va[d], wqa[d], wka[d], cosa[d], sina[d], sca[d], epsa[d],
-                ],
-                config=ttnn.ReaderConfigDescriptor(),
-            )
-            writer = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_qkv_nrs_hs_writer.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=w_ct,
-                runtime_args=rt,
-                common_runtime_args=[oqa[d], oka[d], ova[d], st],
-                config=ttnn.WriterConfigDescriptor(),
-            )
-            prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=[], cbs=cbs)
+            rks[d].common_runtime_args = [
+                qa[d], ka[d], va[d], wqa[d], wka[d], cosa[d], sina[d], sca[d], epsa[d],
+            ]
+            wks[d].common_runtime_args = [oqa[d], oka[d], ova[d], st]
+            prog = ttnn.ProgramDescriptor(kernels=[rks[d], wks[d], comp], semaphores=[], cbs=cbs)
             prog.custom_program_hash = prog_hash
-            coord = ttnn.MeshCoordinate(0, d)
-            mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+            mpd[rngs[d]] = prog
         ov_ret = ttnn.generic_op(
             [q_1, k_1, v_1, wq_32, wk_32, cos_hs_fp32, sin_hs_signed_fp32, sc_d, self.eps_dev, oq, ok, ov],
             mpd,

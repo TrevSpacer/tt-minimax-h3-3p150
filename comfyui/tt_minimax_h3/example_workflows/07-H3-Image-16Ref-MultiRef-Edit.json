@@ -1,0 +1,1023 @@
+{
+  "id": "00000000-0000-4000-8000-000000000007",
+  "revision": 0,
+  "last_node_id": 19,
+  "last_link_id": 17,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        900,
+        180
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "MarkdownNote",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "## MiniMax-H3-Image 4x P150 \u2014 Full 16-Reference Composition (Picture 1 .. Picture 16)\n\n- All 16 reference slots (`ref_image_1..16`) are pre-wired! Press **`Ctrl+B`** on Refs 5..16 to enable up to all 16 simultaneously.\n- Refer to each reference by `Picture 1`, `Picture 2`, ... `Picture 16` in your prompt.\n- Backed by 24-segment multi-ref sparse routing + batched DP=4 VAE encoder + 64-entry BLAKE2b ViT/latent LRU."
+      ],
+      "title": "07 \u00b7 MiniMax-H3-Image 16-Ref Multi-Reference Edit"
+    },
+    {
+      "id": 2,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        250
+      ],
+      "size": [
+        300,
+        240
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            1
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Ref 1 (Picture 1)"
+    },
+    {
+      "id": 3,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        370
+      ],
+      "size": [
+        300,
+        240
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            2
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Ref 2 (Picture 2)"
+    },
+    {
+      "id": 4,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        490
+      ],
+      "size": [
+        300,
+        240
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            3
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Ref 3 (Picture 3)"
+    },
+    {
+      "id": 5,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        610
+      ],
+      "size": [
+        300,
+        240
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 5,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            4
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Ref 4 (Picture 4)"
+    },
+    {
+      "id": 6,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        730
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 6,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            5
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Ref 5 (Picture 5) \u2014 Ctrl+B"
+    },
+    {
+      "id": 7,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        850
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 7,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            6
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Ref 6 (Picture 6) \u2014 Ctrl+B"
+    },
+    {
+      "id": 8,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        970
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 8,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            7
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Ref 7 (Picture 7) \u2014 Ctrl+B"
+    },
+    {
+      "id": 9,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        1090
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 9,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            8
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Ref 8 (Picture 8) \u2014 Ctrl+B"
+    },
+    {
+      "id": 10,
+      "type": "LoadImage",
+      "pos": [
+        360,
+        250
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 10,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            9
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Ref 9 (Picture 9) \u2014 Ctrl+B"
+    },
+    {
+      "id": 11,
+      "type": "LoadImage",
+      "pos": [
+        360,
+        370
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 11,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            10
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Ref 10 (Picture 10) \u2014 Ctrl+B"
+    },
+    {
+      "id": 12,
+      "type": "LoadImage",
+      "pos": [
+        360,
+        490
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 12,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            11
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Ref 11 (Picture 11) \u2014 Ctrl+B"
+    },
+    {
+      "id": 13,
+      "type": "LoadImage",
+      "pos": [
+        360,
+        610
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 13,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            12
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Ref 12 (Picture 12) \u2014 Ctrl+B"
+    },
+    {
+      "id": 14,
+      "type": "LoadImage",
+      "pos": [
+        360,
+        730
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 14,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            13
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Ref 13 (Picture 13) \u2014 Ctrl+B"
+    },
+    {
+      "id": 15,
+      "type": "LoadImage",
+      "pos": [
+        360,
+        850
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 15,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            14
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Ref 14 (Picture 14) \u2014 Ctrl+B"
+    },
+    {
+      "id": 16,
+      "type": "LoadImage",
+      "pos": [
+        360,
+        970
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 16,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            15
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Ref 15 (Picture 15) \u2014 Ctrl+B"
+    },
+    {
+      "id": 17,
+      "type": "LoadImage",
+      "pos": [
+        360,
+        1090
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 17,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            16
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Ref 16 (Picture 16) \u2014 Ctrl+B"
+    },
+    {
+      "id": 18,
+      "type": "TTMiniMaxH3ImageGenerate",
+      "pos": [
+        720,
+        250
+      ],
+      "size": [
+        480,
+        440
+      ],
+      "flags": {},
+      "order": 18,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "ref_image_1",
+          "type": "IMAGE",
+          "link": 1
+        },
+        {
+          "name": "ref_image_2",
+          "type": "IMAGE",
+          "link": 2
+        },
+        {
+          "name": "ref_image_3",
+          "type": "IMAGE",
+          "link": 3
+        },
+        {
+          "name": "ref_image_4",
+          "type": "IMAGE",
+          "link": 4
+        },
+        {
+          "name": "ref_image_5",
+          "type": "IMAGE",
+          "link": 5
+        },
+        {
+          "name": "ref_image_6",
+          "type": "IMAGE",
+          "link": 6
+        },
+        {
+          "name": "ref_image_7",
+          "type": "IMAGE",
+          "link": 7
+        },
+        {
+          "name": "ref_image_8",
+          "type": "IMAGE",
+          "link": 8
+        },
+        {
+          "name": "ref_image_9",
+          "type": "IMAGE",
+          "link": 9
+        },
+        {
+          "name": "ref_image_10",
+          "type": "IMAGE",
+          "link": 10
+        },
+        {
+          "name": "ref_image_11",
+          "type": "IMAGE",
+          "link": 11
+        },
+        {
+          "name": "ref_image_12",
+          "type": "IMAGE",
+          "link": 12
+        },
+        {
+          "name": "ref_image_13",
+          "type": "IMAGE",
+          "link": 13
+        },
+        {
+          "name": "ref_image_14",
+          "type": "IMAGE",
+          "link": 14
+        },
+        {
+          "name": "ref_image_15",
+          "type": "IMAGE",
+          "link": 15
+        },
+        {
+          "name": "ref_image_16",
+          "type": "IMAGE",
+          "link": 16
+        }
+      ],
+      "outputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            17
+          ]
+        },
+        {
+          "name": "metrics_json",
+          "type": "STRING",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3ImageGenerate"
+      },
+      "widgets_values": [
+        "Compose a cinematic museum gallery scene combining the hero from Picture 1, the lighting mood of Picture 2, the architectural backdrop of Picture 3, and the props and wardrobe accents from Picture 4 through Picture 16.",
+        "2048x2048 \u00b7 4 MP Square (1:1 \u00b7 ~2s) [Default]",
+        7919,
+        "fixed",
+        6,
+        2048,
+        2048,
+        "4 MP (2048x2048) [Default]",
+        "http://127.0.0.1:8199",
+        300
+      ],
+      "title": "MiniMax-H3-Image (4x P150 \u00b7 16-Ref \u00b7 4-16 MP)"
+    },
+    {
+      "id": 19,
+      "type": "SaveImage",
+      "pos": [
+        1260,
+        250
+      ],
+      "size": [
+        380,
+        380
+      ],
+      "flags": {},
+      "order": 19,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 17
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "h3_image_16ref_edit"
+      ],
+      "title": "Save Image"
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      18,
+      0,
+      "IMAGE"
+    ],
+    [
+      2,
+      3,
+      0,
+      18,
+      1,
+      "IMAGE"
+    ],
+    [
+      3,
+      4,
+      0,
+      18,
+      2,
+      "IMAGE"
+    ],
+    [
+      4,
+      5,
+      0,
+      18,
+      3,
+      "IMAGE"
+    ],
+    [
+      5,
+      6,
+      0,
+      18,
+      4,
+      "IMAGE"
+    ],
+    [
+      6,
+      7,
+      0,
+      18,
+      5,
+      "IMAGE"
+    ],
+    [
+      7,
+      8,
+      0,
+      18,
+      6,
+      "IMAGE"
+    ],
+    [
+      8,
+      9,
+      0,
+      18,
+      7,
+      "IMAGE"
+    ],
+    [
+      9,
+      10,
+      0,
+      18,
+      8,
+      "IMAGE"
+    ],
+    [
+      10,
+      11,
+      0,
+      18,
+      9,
+      "IMAGE"
+    ],
+    [
+      11,
+      12,
+      0,
+      18,
+      10,
+      "IMAGE"
+    ],
+    [
+      12,
+      13,
+      0,
+      18,
+      11,
+      "IMAGE"
+    ],
+    [
+      13,
+      14,
+      0,
+      18,
+      12,
+      "IMAGE"
+    ],
+    [
+      14,
+      15,
+      0,
+      18,
+      13,
+      "IMAGE"
+    ],
+    [
+      15,
+      16,
+      0,
+      18,
+      14,
+      "IMAGE"
+    ],
+    [
+      16,
+      17,
+      0,
+      18,
+      15,
+      "IMAGE"
+    ],
+    [
+      17,
+      18,
+      0,
+      19,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}

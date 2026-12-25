@@ -13,7 +13,6 @@ Wraps Tenstorrent's tt_dit MiniMaxH3Encoder3d with:
 
 from __future__ import annotations
 
-import os
 import re
 import sys
 import time
@@ -41,7 +40,7 @@ register_conv3d_configs(H3_SHORTCUT_K1_BLOCKINGS)
 
 TILE_HW = 256
 IMAGE_FRAMES = 1
-IMAGE_BATCH_FRAMES = 4
+IMAGE_BATCH_FRAMES = 8
 VIDEO_CLIP_FRAMES = 17
 IMAGE_TAPS = 1
 VIDEO_TAPS = 3

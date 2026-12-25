@@ -1,0 +1,126 @@
+{
+  "id": "00000000-0000-4000-8000-000000000005",
+  "revision": 0,
+  "last_node_id": 3,
+  "last_link_id": 1,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        720,
+        180
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "MarkdownNote",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "## MiniMax-H3-Image 4x P150 \u2014 Native 16 MP (4096x4096) Text-to-Image\n\n- Requires `h3-stack h3image` (`h6-card-h3family.service` on `:8199`).\n- **6-step PDD** (no CFG): `2048x2048` (4 MP) in ~2s \u00b7 **`4096x4096` (16 MP)** in ~7-8s.\n- Shares resident Qwen3-VL-32B (`:8198`) with MiniMax-H3-Video (0 GiB duplicate encoder RAM)."
+      ],
+      "title": "05 \u00b7 MiniMax-H3-Image 16 MP T2I Guide"
+    },
+    {
+      "id": 2,
+      "type": "TTMiniMaxH3ImageGenerate",
+      "pos": [
+        40,
+        260
+      ],
+      "size": [
+        480,
+        440
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            1
+          ]
+        },
+        {
+          "name": "metrics_json",
+          "type": "STRING",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3ImageGenerate"
+      },
+      "widgets_values": [
+        "An editorial overhead photograph of a rustic wooden baker's table dusted with fresh white flour, golden sourdough loaves cooling beside a hand-forged bread knife, linen cloth, warm morning window light, shot on medium-format Hasselblad 100MP, tack-sharp micro-texture.",
+        "4096x4096 \u00b7 16 MP Ultra Square (1:1 \u00b7 ~7s)",
+        7919,
+        "fixed",
+        6,
+        2048,
+        2048,
+        "4 MP (2048x2048) [Default]",
+        "http://127.0.0.1:8199",
+        300
+      ],
+      "title": "MiniMax-H3-Image (4x P150 \u00b7 16-Ref \u00b7 4-16 MP)"
+    },
+    {
+      "id": 3,
+      "type": "SaveImage",
+      "pos": [
+        580,
+        260
+      ],
+      "size": [
+        380,
+        380
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 1
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "h3_image_16mp_t2i"
+      ],
+      "title": "Save Image"
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      3,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}

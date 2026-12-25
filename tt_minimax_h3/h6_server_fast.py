@@ -49,11 +49,17 @@ SERVER_TORCH_CPU_THREADS = 8
 SERVER_QWEN_CPU_THREADS = 32
 PRIO_MINIMAX = 0
 PRIO_FLUX3 = 1
+PRIO_IMAGE = 1
 DEFAULT_QWEN3VL_HOST = "127.0.0.1"
 DEFAULT_QWEN3VL_PORT = 8198
 DEFAULT_QWEN3VL_TOKENIZER_DIR = os.environ.get("H3_QWEN_TOKENIZER_DIR", "models/qwen25_tokenizer")
 DEFAULT_FLUX3_HOST = "0.0.0.0"
 DEFAULT_FLUX3_PORT = 8199
+DEFAULT_IMAGE_HOST = "0.0.0.0"
+DEFAULT_IMAGE_PORT = 8199
+DEFAULT_IMAGE_VAE_CKPT = os.environ.get("H3_IMAGE_VAE_CKPT", "models/vae/minimax_h3_image_vae_fp16.safetensors")
+DEFAULT_IMAGE_TRACE_BYTES = 128_000_000
+DEFAULT_LORA_SCALE = 1.0
 DEFAULT_FLUX3_TRACE_BYTES = 140_000_000
 FLUX3_PUP_BFP4_MID_RANGE = (1, 32)
 TP4_THRESHOLD = 4
@@ -368,6 +374,13 @@ def main() -> None:
     ap.add_argument("--flux3-warmup", action="store_true")
     ap.add_argument("--flux3-bfp4-pup", action="store_true")
     ap.add_argument("--flux3-no-trace", action="store_true")
+    ap.add_argument("--image-ckpt", default=None, help="Optional co-resident MiniMax-H3-Image DiT safetensors on shared MeshDevice")
+    ap.add_argument("--image-vae-ckpt", default=DEFAULT_IMAGE_VAE_CKPT, help="MiniMax-H3-Image 24L 2D VAE safetensors")
+    ap.add_argument("--image-host", default=DEFAULT_IMAGE_HOST)
+    ap.add_argument("--image-port", type=int, default=0, help="MiniMax-H3-Image HTTP port (default 8199 when --image-ckpt is set)")
+    ap.add_argument("--dit-ram-swap", action="store_true", help="Mode B: swap inactive Video/Image DiT BFP8 blocks to pinned host RAM")
+    ap.add_argument("--lora", default=None, help="Optional Turbo LoRA safetensors folded into Video DiT at load time")
+    ap.add_argument("--lora-scale", type=float, default=DEFAULT_LORA_SCALE, help="Scale for --lora (default 1.0)")
     ap.add_argument("--trace-region-bytes", type=int, default=0)
     ap.add_argument("--cpu-threads", type=int, default=None)
     a = ap.parse_args()
@@ -398,6 +411,15 @@ def main() -> None:
     trace_bytes = a.trace_region_bytes
     if trace_bytes <= 0 and a.flux3_model_dir and not a.flux3_no_trace:
         trace_bytes = DEFAULT_FLUX3_TRACE_BYTES
+    elif trace_bytes <= 0 and a.image_ckpt:
+        trace_bytes = DEFAULT_IMAGE_TRACE_BYTES
+
+    lora_obj = None
+    if a.lora:
+        from h18_lora_merge import TurboLoRA
+
+        print(f"[h6-fast] loading TurboLoRA from {a.lora} (scale={a.lora_scale}) ...", flush=True)
+        lora_obj = TurboLoRA(a.lora, scale=float(a.lora_scale))
 
     t0 = time.perf_counter()
     print(f"[h6-fast] loading 50-block H3 DiT ({a.profile}) from {a.ckpt} ...", flush=True)
@@ -410,6 +432,7 @@ def main() -> None:
         rs_num_links=a.num_links,
         sdpa_q_chunk=a.sdpa_q_chunk,
         sdpa_k_chunk=a.sdpa_k_chunk,
+        lora=lora_obj,
         trace_region_size=trace_bytes,
     )
     dev_lock = PriorityDeviceLock()
@@ -421,8 +444,15 @@ def main() -> None:
     flux3 = None
     flux3_srv = None
     flux3_th = None
+    img_dit = None
+    img_vae = None
+    img_eng = None
+    img_srv = None
+    img_th = None
     qwen_port = (a.qwen3vl_port or DEFAULT_QWEN3VL_PORT) if a.qwen3vl_ckpt else None
     flux3_port = (a.flux3_port or DEFAULT_FLUX3_PORT) if a.flux3_model_dir else None
+    image_port = (a.image_port or DEFAULT_IMAGE_PORT) if a.image_ckpt else None
+    dram_mode = "ram_swap" if (a.image_ckpt and a.dit_ram_swap) else "all_resident"
     vit_dev = ("card" if a.tp >= TP4_THRESHOLD else "cpu") if a.qwen3vl_vit_device == "auto" else a.qwen3vl_vit_device
     vae_shm = _VaeShmPool()
     srv = None
@@ -483,8 +513,70 @@ def main() -> None:
             flux3_srv, flux3_th = start_flux3_http_background(
                 flux3, a.flux3_host, flux3_port, dev_lock, prio=PRIO_FLUX3
             )
-        if vae is not None and hasattr(vae, "release_traces"):
-            dev_lock.set_vae_trace_release(vae.release_traces)
+        if a.image_ckpt:
+            from h3_image_engine import MiniMaxH3ImageEngine, start_image_http_background
+
+            if qwen is None or vae_enc is None:
+                raise RuntimeError("--image-ckpt requires --qwen3vl-ckpt and VAE encoder on shared MeshDevice")
+            print(
+                f"[h6-fast] loading TP={a.tp} co-resident MiniMax-H3-Image DiT ({dram_mode}) from {a.image_ckpt} ...",
+                flush=True,
+            )
+            img_dit = H3FastStack(
+                a.image_ckpt,
+                tp=a.tp,
+                blocks=a.blocks,
+                profile=a.profile,
+                oncard=a.oncard,
+                rs_num_links=a.num_links,
+                mesh=eng.mesh,
+            )
+            print(f"[h6-fast] loading 24-block DP={a.tp} Image VAE Decoder from {a.image_vae_ckpt} ...", flush=True)
+            img_vae = H3FastVAEDecoder(a.image_vae_ckpt, tp=a.tp, mesh=eng.mesh)
+            on_before_img_dit = None
+            if a.dit_ram_swap:
+                dt_off = img_dit.offload_blocks_to_host()
+                print(f"[h6-fast] Mode B (--dit-ram-swap): offloaded Image DiT to pinned host RAM in {dt_off:.2f}s", flush=True)
+
+                def _ensure_video_dit_resident() -> None:
+                    if not eng._blocks_on_device:
+                        if img_dit._blocks_on_device:
+                            img_dit.offload_blocks_to_host()
+                        eng.load_blocks_from_host()
+
+                def _ensure_image_dit_resident() -> None:
+                    if not img_dit._blocks_on_device:
+                        if eng._blocks_on_device:
+                            eng.offload_blocks_to_host()
+                        img_dit.load_blocks_from_host()
+
+                on_before_img_dit = _ensure_image_dit_resident
+                prev_hook = dev_lock._on_acquire.get(PRIO_MINIMAX)
+
+                def _minimax_hook() -> None:
+                    if prev_hook is not None:
+                        prev_hook()
+                    _ensure_video_dit_resident()
+
+                dev_lock.set_on_acquire(PRIO_MINIMAX, _minimax_hook)
+
+            img_eng = MiniMaxH3ImageEngine(
+                img_dit, img_vae, vae_enc, qwen, on_before_dit=on_before_img_dit
+            )
+            img_srv, img_th = start_image_http_background(
+                img_eng, a.image_host, image_port, dev_lock, prio=PRIO_IMAGE, dram_mode=dram_mode
+            )
+
+        def _release_all_vae_traces() -> None:
+            if vae is not None and hasattr(vae, "release_traces"):
+                vae.release_traces()
+            if img_vae is not None and hasattr(img_vae, "release_traces"):
+                img_vae.release_traces()
+            if img_dit is not None and hasattr(img_dit, "release_traces"):
+                img_dit.release_traces()
+
+        if vae is not None or img_vae is not None or img_dit is not None:
+            dev_lock.set_vae_trace_release(_release_all_vae_traces)
         if qwen is not None and hasattr(qwen, "release_traces"):
             dev_lock.set_qwen_trace_release(qwen.release_traces)
         load_s = time.perf_counter() - t0
@@ -496,6 +588,7 @@ def main() -> None:
             f"vae_dec={dp_tag if vae else 'off'} | vae_enc={f'{dp_tag}(1f+17f)' if vae_enc else 'off'} | "
             f"qwen3vl={f':{qwen_port}({vit_dev})' if qwen else 'off'} | "
             f"flux3={f':{flux3_port}' if flux3 else 'off'} | "
+            f"h3_image={f':{image_port}({dram_mode})' if img_eng else 'off'} | "
             f"DRAM free/card={dram_free_mib:.0f} MiB",
             flush=True,
         )
@@ -513,11 +606,15 @@ def main() -> None:
             "blocks": a.blocks,
             "profile": eng.profile,
             "ckpt": a.ckpt,
+            "lora": a.lora,
             "vae": f"dp{a.tp}_bf16" if vae else None,
+            "image_vae": f"dp{a.tp}_24l" if img_vae else None,
             "vae_enc": f"dp{a.tp}_bf16_1f_17f" if vae_enc else None,
             "qwen3vl_port": qwen_port,
             "qwen3vl_vit_device": vit_dev if qwen else None,
             "flux3_port": flux3_port,
+            "image_port": image_port,
+            "dram_mode": dram_mode if img_eng else None,
             "dram_free_mib_per_card": round(dram_free_mib, 1),
             "wire": eng.wire,
             "frame": "raw",
@@ -983,6 +1080,11 @@ def main() -> None:
         for p in (a.sock, a.ready):
             if os.path.exists(p):
                 os.unlink(p)
+        if img_srv is not None:
+            img_srv.shutdown()
+            img_srv.server_close()
+        if img_th is not None:
+            img_th.join(timeout=HTTP_JOIN_TIMEOUT_S)
         if flux3_srv is not None:
             flux3_srv.shutdown()
             flux3_srv.server_close()
@@ -993,7 +1095,11 @@ def main() -> None:
             qwen_srv.server_close()
         if qwen_th is not None:
             qwen_th.join(timeout=HTTP_JOIN_TIMEOUT_S)
-        with dev_lock.acquire(PRIO_MINIMAX):
+        with dev_lock.acquire(PRIO_MINIMAX, run_hooks=False):
+            if img_vae is not None:
+                img_vae.close()
+            if img_dit is not None:
+                img_dit.close()
             if flux3 is not None:
                 flux3.close()
             if qwen is not None:

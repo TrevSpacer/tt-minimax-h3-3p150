@@ -30,6 +30,7 @@ import io
 import sys
 from typing import Any, Callable
 import urllib.error
+import urllib.parse
 import urllib.request
 import wave
 
@@ -1167,13 +1168,219 @@ class TTMiniMaxH3GenerateRemote:
         return (wrap_fn(mp4_bytes), metrics_json)
 
 
-REMOTE_NODE_KEYS = ("TTMiniMaxH3PromptBuilder", "TTMiniMaxH3GenerateRemote")
+# --- MiniMax-H3-Image (16-Ref, 4-16 MP, :8199) Constants & Node ---
+DEFAULT_IMAGE_API_URL = "http://127.0.0.1:8199"
+MAX_IMAGE_REFS = 16
+IMAGE_MIN_DIM_PX = 512
+IMAGE_MAX_DIM_PX = 5472
+IMAGE_DEFAULT_DIM_PX = 2048
+IMAGE_DEFAULT_STEPS = 6
+IMAGE_MIN_STEPS = 1
+IMAGE_MAX_STEPS = 12
+IMAGE_DEFAULT_TIMEOUT_S = 300
+IMAGE_MIN_TIMEOUT_S = 15
+IMAGE_MAX_TIMEOUT_S = 900
+IMAGE_TIMEOUT_STEP_S = 15
+
+IMAGE_SIZE_TABLE: tuple[tuple[str | None, str], ...] = (
+    ("2048x2048", "2048x2048 · 4 MP Square (1:1 · ~2s) [Default]"),
+    ("4096x4096", "4096x4096 · 16 MP Ultra Square (1:1 · ~7s)"),
+    ("2752x1536", "2752x1536 · 4 MP Cinema 16:9"),
+    ("5472x3072", "5472x3072 · 16 MP Cinema 16:9"),
+    ("1536x2752", "1536x2752 · 4 MP Portrait 9:16"),
+    ("3072x5472", "3072x5472 · 16 MP Portrait 9:16"),
+    (None, "Auto (Match Ref 1 Aspect)"),
+    ("custom", "Custom (use custom_width & custom_height below)"),
+)
+IMAGE_SIZE_LABELS = [label for _, label in IMAGE_SIZE_TABLE]
+IMAGE_SIZE_LABEL_TO_VAL = {label: val for val, label in IMAGE_SIZE_TABLE}
+DEFAULT_IMAGE_SIZE_LABEL = IMAGE_SIZE_LABELS[0]
+
+IMAGE_DEFAULT_MIN_AREA = 2048 * 2048
+IMAGE_MIN_AREA_TABLE: tuple[tuple[int, str], ...] = (
+    (IMAGE_DEFAULT_MIN_AREA, "4 MP (2048x2048) [Default]"),
+    (4096 * 4096, "16 MP (4096x4096)"),
+    (1024 * 1024, "1 MP (1024x1024)"),
+)
+IMAGE_MIN_AREA_LABELS = [label for _, label in IMAGE_MIN_AREA_TABLE]
+IMAGE_MIN_AREA_LABEL_TO_VAL = {label: val for val, label in IMAGE_MIN_AREA_TABLE}
+DEFAULT_IMAGE_MIN_AREA_LABEL = IMAGE_MIN_AREA_LABELS[0]
+
+
+def resolve_image_size(size_preset: str, custom_width: int, custom_height: int) -> str | None:
+    val = IMAGE_SIZE_LABEL_TO_VAL.get(size_preset, size_preset)
+    if val is None or val == "auto":
+        return None
+    if val == "custom":
+        w = max(IMAGE_MIN_DIM_PX, min(IMAGE_MAX_DIM_PX, int(round(int(custom_width) / CANVAS_MULTIPLE)) * CANVAS_MULTIPLE))
+        h = max(IMAGE_MIN_DIM_PX, min(IMAGE_MAX_DIM_PX, int(round(int(custom_height) / CANVAS_MULTIPLE)) * CANVAS_MULTIPLE))
+        return f"{w}x{h}"
+    return str(val)
+
+
+def _default_image_post(endpoint: str, payload: dict[str, Any], timeout_s: int) -> dict[str, Any]:
+    parsed = urllib.parse.urlparse(endpoint)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"MiniMax-H3-Image server_url must use http:// or https://, got {endpoint!r}")
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=int(timeout_s)) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"MiniMax-H3-Image HTTP {exc.code} at {endpoint}: {body}") from exc
+    except Exception as exc:
+        raise RuntimeError(f"MiniMax-H3-Image request failed at {endpoint}: {exc}") from exc
+
+
+def _png_b64_to_comfy_image(b64_str: str) -> Any:
+    import numpy as np
+    from PIL import Image
+    import torch
+
+    raw = base64.b64decode(b64_str)
+    with Image.open(io.BytesIO(raw)) as im:
+        arr = np.asarray(im.convert("RGB"), dtype=np.float32) / UINT8_MAX_F
+    return torch.from_numpy(arr[None, ...].copy())
+
+
+_IMAGE_POST_FN: Callable[[str, dict[str, Any], int], dict[str, Any]] | None = None
+
+
+class TTMiniMaxH3ImageGenerate:
+    """MiniMax-H3-Image 4x P150 Generator & 16-Reference Editor (4-16 MP, PDD 6-step, :8199)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        opt: dict[str, Any] = {
+            "ref_images_batch": (
+                "IMAGE",
+                {"tooltip": "Optional batched IMAGE tensor of up to 16 references (Picture 1..16)."},
+            ),
+        }
+        for idx in range(1, MAX_IMAGE_REFS + 1):
+            opt[f"ref_image_{idx}"] = (
+                "IMAGE",
+                {"tooltip": f"Optional reference image slot {idx} (Picture {idx}, up to 16 total)."},
+            )
+        opt.update(
+            {
+                "custom_width": (
+                    "INT",
+                    {"default": IMAGE_DEFAULT_DIM_PX, "min": IMAGE_MIN_DIM_PX, "max": IMAGE_MAX_DIM_PX, "step": CANVAS_MULTIPLE},
+                ),
+                "custom_height": (
+                    "INT",
+                    {"default": IMAGE_DEFAULT_DIM_PX, "min": IMAGE_MIN_DIM_PX, "max": IMAGE_MAX_DIM_PX, "step": CANVAS_MULTIPLE},
+                ),
+                "min_generation_area": (IMAGE_MIN_AREA_LABELS, {"default": DEFAULT_IMAGE_MIN_AREA_LABEL}),
+                "server_url": ("STRING", {"default": DEFAULT_IMAGE_API_URL}),
+                "timeout_s": (
+                    "INT",
+                    {
+                        "default": IMAGE_DEFAULT_TIMEOUT_S,
+                        "min": IMAGE_MIN_TIMEOUT_S,
+                        "max": IMAGE_MAX_TIMEOUT_S,
+                        "step": IMAGE_TIMEOUT_STEP_S,
+                    },
+                ),
+            }
+        )
+        return {
+            "required": {
+                "prompt": (
+                    "STRING",
+                    {
+                        "multiline": True,
+                        "default": (
+                            "A cinematic medium shot photographed on 35mm film, crisp natural lighting, "
+                            "rich surface textures, ultra-detailed 16 MP clarity."
+                        ),
+                    },
+                ),
+                "size_preset": (IMAGE_SIZE_LABELS, {"default": DEFAULT_IMAGE_SIZE_LABEL}),
+                "seed": (
+                    "INT",
+                    {"default": DEFAULT_SEED, "min": 0, "max": MAX_SEED, "control_after_generate": True},
+                ),
+                "steps": (
+                    "INT",
+                    {"default": IMAGE_DEFAULT_STEPS, "min": IMAGE_MIN_STEPS, "max": IMAGE_MAX_STEPS},
+                ),
+            },
+            "optional": opt,
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("image", "metrics_json")
+    FUNCTION = "generate"
+    CATEGORY = "Tenstorrent/MiniMaxH3"
+
+    def generate(
+        self,
+        prompt: str,
+        size_preset: str,
+        seed: int,
+        steps: int,
+        ref_images_batch=None,
+        custom_width: int = IMAGE_DEFAULT_DIM_PX,
+        custom_height: int = IMAGE_DEFAULT_DIM_PX,
+        min_generation_area: str = DEFAULT_IMAGE_MIN_AREA_LABEL,
+        server_url: str = DEFAULT_IMAGE_API_URL,
+        timeout_s: int = IMAGE_DEFAULT_TIMEOUT_S,
+        **ref_slots: Any,
+    ):
+        ref_b64s: list[str] = []
+        ordered_inputs = [ref_images_batch] + [ref_slots.get(f"ref_image_{i}") for i in range(1, MAX_IMAGE_REFS + 1)]
+        for img_t in ordered_inputs:
+            if img_t is None:
+                continue
+            batch_b64 = _tensor_frames_to_png_b64_list(img_t, max_items=MAX_IMAGE_REFS + 1)
+            ref_b64s.extend(batch_b64)
+            if len(ref_b64s) > MAX_IMAGE_REFS:
+                raise ValueError(
+                    f"MiniMax-H3-Image supports at most {MAX_IMAGE_REFS} reference images, got {len(ref_b64s)}"
+                )
+
+        size_str = resolve_image_size(size_preset, custom_width, custom_height)
+        min_area = IMAGE_MIN_AREA_LABEL_TO_VAL.get(min_generation_area, IMAGE_DEFAULT_MIN_AREA)
+        payload: dict[str, Any] = {
+            "prompt": prompt,
+            "seed": int(seed),
+            "num_inference_steps": int(steps),
+            "min_generation_area": int(min_area),
+        }
+        if size_str is not None:
+            payload["size"] = size_str
+        base_url = server_url.strip().rstrip("/")
+        if ref_b64s:
+            payload["images"] = ref_b64s
+            endpoint = f"{base_url}/v1/images/edits"
+        else:
+            endpoint = f"{base_url}/v1/images/generations"
+
+        post_fn = _IMAGE_POST_FN if _IMAGE_POST_FN is not None else _default_image_post
+        resp = post_fn(endpoint, payload, int(timeout_s))
+        data = resp.get("data") or []
+        if not data or "b64_json" not in data[0]:
+            raise RuntimeError(f"MiniMax-H3-Image response missing data[0].b64_json: {resp}")
+        img_out = _png_b64_to_comfy_image(str(data[0]["b64_json"]))
+        metrics_json = json.dumps(resp.get("timing", {}))
+        return (img_out, metrics_json)
+
+
+REMOTE_NODE_KEYS = ("TTMiniMaxH3PromptBuilder", "TTMiniMaxH3GenerateRemote", "TTMiniMaxH3ImageGenerate")
 
 NODE_CLASS_MAPPINGS = {
     "TTMiniMaxH3StackLoader": TTMiniMaxH3StackLoader,
     "TTMiniMaxH3PromptBuilder": TTMiniMaxH3PromptBuilder,
     "TTMiniMaxH3CinemaSampler": TTMiniMaxH3CinemaSampler,
     "TTMiniMaxH3GenerateRemote": TTMiniMaxH3GenerateRemote,
+    "TTMiniMaxH3ImageGenerate": TTMiniMaxH3ImageGenerate,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -1181,4 +1388,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "TTMiniMaxH3PromptBuilder": "TT MiniMax H3 · Structured Cinema Prompt Builder",
     "TTMiniMaxH3CinemaSampler": "TT MiniMax H3 · 24fps Cinema Sampler Setup",
     "TTMiniMaxH3GenerateRemote": "TT MiniMax H3 · 3-Card Video Generator (Remote API)",
+    "TTMiniMaxH3ImageGenerate": "TT MiniMax H3 · 4-Card Image Generator & 16-Ref Editor (16 MP)",
 }

@@ -8,6 +8,6 @@ nodes licensed under the Apache License, Version 2.0 (see LICENSE).
 Third-Party Dependencies and Model Weights (NOT redistributed in this repository):
 - Tenstorrent TT-Metal / TT-NN / tt_dit:
   https://github.com/tenstorrent/tt-metal (Apache License 2.0)
-- MiniMax H3 Video/Audio Diffusion & Qwen3-VL model weights:
+- MiniMax H3 Video/Audio Diffusion, MiniMax H3 Image Diffusion & Qwen3-VL model weights:
   Users must obtain and comply with the respective MiniMax / Qwen model licenses
   when downloading and using model weights.

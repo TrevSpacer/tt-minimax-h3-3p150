@@ -95,10 +95,14 @@ ST_HDR_BYTES = 8
 PROGRESS_LOG_STEP = 10
 ONCARD_MODES = ("off", "final", "both")
 ONCARD_BIAS_COLS = 2
+ONCARD_IMAGE_BIAS_COLS = 1
+VIDEO_PATCH_DIM = 96
 TOKEN_REFINER_NUM_LAYERS = 2
 TOKEN_REFINER_TEXT_DIM = 5120
 TOKEN_REFINER_SDPA_CHUNK = 256
-TOKEN_REFINER_BUCKETS = (1024, 2048, 4096, 8192, 12288, 16384)
+TOKEN_REFINER_BUCKETS = (1024, 2048, 4096, 8192, 12288, 16384, 20480, 24576)
+IMAGE_DENSE_SDPA_MAX_S = 20480
+SWAP_BLOCK_WEIGHT_KEYS = ("qkv", "out", "fc1", "fc2")
 ONCARD_FINAL_CHUNKS = 2
 CTX_CACHE_MAX = 4
 AG_BUF_CACHE_MAX = 6
@@ -176,9 +180,24 @@ MM_CFG_TP4_BFP8_OUT = (12, 14, 8, 2, 4)
 MM_CFG_TP4_BFP8_FC1 = (12, 12, 16, 2, 4)
 MM_CFG_TP4_BFP8_FC2 = (12, 14, 8, 2, 4)
 MM_CFG_TP4_LOFI_QKV = (12, 12, 8, 2, 4)
+MM_CFG_TP4_LOFI_QKV_SMALL = (8, 8, 8, 2, 4)
+MM_CFG_TP4_LOFI_QKV_LARGE = (16, 12, 8, 2, 4)
 MM_CFG_TP4_LOFI_OUT = (16, 14, 8, 2, 4)
 MM_CFG_TP4_LOFI_FC1 = (12, 12, 16, 2, 4)
+MM_CFG_TP4_LOFI_FC1_SMALL = (16, 12, 12, 2, 4)
 MM_CFG_TP4_LOFI_FC2 = (16, 14, 8, 2, 4)
+TP4_SMALL_S_MAX = 8192
+TP4_LARGE_QKV_IMG4K_MIN_S = 16000
+TP4_LARGE_QKV_IMG4K_MAX_S = 20000
+TP4_LARGE_QKV_B2_MIN_S = 50000
+TP4_RANK_COUNT = 4
+IMAGE_TRACE_MAX_S = 8192
+IMAGE_PDD_K_PAD = 128
+IMAGE_LOFI_SDPA_START = 2
+IMAGE_LOFI_SDPA_END = 47
+TRACE_SIG_DIGEST_BYTES = 16
+SIGMA_KEY_DECIMALS = 6
+STEP_TIME_DECIMALS = 4
 
 LOFI_MM_BLK_START = 1
 LOFI_MM_BLK_END = 48
@@ -239,41 +258,64 @@ def _kclass(kind: str) -> str:
     return "t" if kind == "text" else ("v" if kind in ("cond", "ref_img", "video") else "a")
 
 
-def oncard_kinds(kinds, s_expect: int | None = None) -> list[tuple[int, int, str]]:
+def oncard_kinds(kinds, s_expect: int | None = None, *, audio_enabled: bool = True) -> list[tuple[int, int, str]]:
     parsed = [(int(a), int(b), str(k)) for a, b, k in kinds]
     if not parsed or parsed[0][0] != 0 or parsed[0][2] != "text":
         raise ValueError("oncard: layout must start with its text segment at row 0")
     for (_, b0, _), (a1, _, _) in zip(parsed, parsed[1:]):
         if a1 != b0:
             raise ValueError("oncard: layout segments are not contiguous")
-    if sum(1 for _, _, k in parsed if k == "text") != 1 or [k for _, _, k in parsed[-2:]] != ["audio", "video"]:
-        raise ValueError("oncard: expected one text segment and audio, video as the last two")
+    if sum(1 for _, _, k in parsed if k == "text") != 1:
+        raise ValueError("oncard: expected exactly one text segment")
+    if audio_enabled:
+        if [k for _, _, k in parsed[-2:]] != ["audio", "video"]:
+            raise ValueError("oncard: expected one text segment and audio, video as the last two")
+    else:
+        if parsed[-1][2] != "video" or any(_kclass(k) == "a" for _, _, k in parsed):
+            raise ValueError("oncard: image-only layout must end with video and contain no audio segments")
     if s_expect is not None and parsed[-1][1] != int(s_expect):
         raise ValueError(f"oncard: layout covers {parsed[-1][1]} rows but S={s_expect}")
     return parsed
 
 
-def _check_oncard_rows(kinds: list[tuple[int, int, str]], v: torch.Tensor, a: torch.Tensor, txt: torch.Tensor | None = None) -> None:
+def _check_oncard_rows(
+    kinds: list[tuple[int, int, str]],
+    v: torch.Tensor,
+    a: torch.Tensor | None,
+    txt: torch.Tensor | None = None,
+    *,
+    audio_enabled: bool = True,
+) -> None:
     nv = sum(e - s for s, e, k in kinds if _kclass(k) == "v")
     na = sum(e - s for s, e, k in kinds if _kclass(k) == "a")
-    if (nv, na) != (v.shape[0], a.shape[0]):
-        raise ValueError(f"oncard: layout consumes {nv} video / {na} audio rows, got {v.shape[0]} / {a.shape[0]}")
-    if txt is not None and txt.shape[0] != kinds[0][1]:
+    got_a = 0 if a is None else int(a.shape[0])
+    if not audio_enabled and (na != 0 or got_a != 0):
+        raise ValueError(f"oncard: audio_enabled=False forbids audio rows (layout={na}, got={got_a})")
+    if (nv, na) != (int(v.shape[0]), got_a):
+        raise ValueError(f"oncard: layout consumes {nv} video / {na} audio rows, got {v.shape[0]} / {got_a}")
+    if txt is not None and int(txt.shape[0]) != kinds[0][1]:
         raise ValueError(f"oncard: layout has {kinds[0][1]} text rows, got {txt.shape[0]}")
 
 
 def oncard_pack_into(
     kinds: list[tuple[int, int, str]],
     v: torch.Tensor,
-    a: torch.Tensor,
+    a: torch.Tensor | None,
     r_full: torch.Tensor,
     s_pad: int,
+    *,
+    audio_enabled: bool = True,
 ) -> torch.Tensor:
-    """Pack video+audio patch_proj inputs directly into a reusable [1, 1, S_pad, K] fp32 buffer (zero extra allocs)."""
-    _check_oncard_rows(kinds, v, a)
-    t_rows, s_tot = kinds[0][1], kinds[-1][1]
-    dv, da = int(v.shape[1]), int(a.shape[1])
-    k_pad = _align_up(dv + da + ONCARD_BIAS_COLS, TILE)
+    """Pack video(+audio) patch_proj inputs directly into a reusable [1, 1, S_pad, K] fp32 buffer."""
+    _check_oncard_rows(kinds, v, a, audio_enabled=audio_enabled)
+    dv = int(v.shape[1])
+    if audio_enabled:
+        assert a is not None
+        da = int(a.shape[1])
+        k_pad = _align_up(dv + da + ONCARD_BIAS_COLS, TILE)
+    else:
+        da = 0
+        k_pad = _align_up(dv + ONCARD_IMAGE_BIAS_COLS, TILE)
     if r_full.shape != (1, 1, s_pad, k_pad) or r_full.dtype != torch.float32:
         r_full = torch.zeros(1, 1, s_pad, k_pad, dtype=torch.float32)
     else:
@@ -287,10 +329,51 @@ def oncard_pack_into(
             mat[s_idx:e_idx, dv + da] = 1.0
             voff += n
         else:
+            assert a is not None
             mat[s_idx:e_idx, dv : dv + da] = a[aoff : aoff + n]
             mat[s_idx:e_idx, dv + da + 1] = 1.0
             aoff += n
     return r_full
+
+
+def resolve_pdd_head_interval(
+    sigma: float,
+    sample_sigmas: list[float] | tuple[float, ...] | torch.Tensor,
+    grid: list[float] | tuple[float, ...],
+) -> tuple[int, int]:
+    """Exact mirror of ComfyUI FinalLayer PDD interval lookup (start, stop) on decreasing sigma grid."""
+    n = len(grid) - 1
+    if n <= 0:
+        return 0, 1
+    s_list = [float(x) for x in (sample_sigmas.tolist() if torch.is_tensor(sample_sigmas) else sample_sigmas)]
+    sig = float(sigma)
+    i = min(range(len(s_list)), key=lambda k: abs(s_list[k] - sig))
+    sigma_next = s_list[min(i + 1, len(s_list) - 1)]
+    start = min(range(n + 1), key=lambda k: abs(float(grid[k]) - sig))
+    stop = min(range(n + 1), key=lambda k: abs(float(grid[k]) - sigma_next))
+    start = min(start, n - 1)
+    stop = max(stop, start + 1)
+    return start, stop
+
+
+def combine_pdd_head(
+    rows: torch.Tensor,
+    brows: torch.Tensor,
+    grid: list[float] | tuple[float, ...],
+    start: int,
+    stop: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact mirror of ComfyUI _pdd_head: dt-weighted mean of PDD head offsets spanning [start, stop)."""
+    dt = [float(grid[k]) - float(grid[k + 1]) for k in range(start, stop)]
+    w = torch.tensor(dt, dtype=torch.float32) / sum(dt)
+    first = max(start, 1)
+    if first < stop:
+        w_eff = rows[0] + torch.einsum("n,noi->oi", w[first - start :], rows[first:stop])
+        b_eff = brows[0] + torch.einsum("n,no->o", w[first - start :], brows[first:stop])
+    else:
+        w_eff = rows[0]
+        b_eff = brows[0]
+    return w_eff, b_eff
 
 
 def oncard_pack(kinds: list[tuple[int, int, str]], v: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
@@ -380,6 +463,12 @@ def _parse_sparse_bookend_k() -> int:
             f"H6_SPARSE_BOOKEND_K must be 0 or in [{SPARSE_SDPA_MIN_K}, {SPARSE_SDPA_MAX_K}], got {val}"
         )
     return val
+
+
+def _resolve_sparse_bookend_k(explicit_k: int | None, seq_len: int, audio_enabled: bool) -> int:
+    """Resolve outer bookend K: strictly opt-in via H6_SPARSE_BOOKEND_K (0 = 100% dense bookends by default)."""
+    _ = (seq_len, audio_enabled)
+    return int(explicit_k) if explicit_k is not None else 0
 
 
 def magcache_should_skip(st: dict, sigma_v: float | None, v_in: torch.Tensor) -> bool:
@@ -637,8 +726,11 @@ class H3FastStack:
                 self.cfg_fc1 = _mm_cfg(self.grid, MM_CFG_TP4_BFP8_FC1)
                 self.cfg_fc2 = _mm_cfg(self.grid, MM_CFG_TP4_BFP8_FC2)
                 self.cfg_qkv_lofi = _mm_cfg(self.grid, MM_CFG_TP4_LOFI_QKV)
+                self.cfg_qkv_lofi_small = _mm_cfg(self.grid, MM_CFG_TP4_LOFI_QKV_SMALL)
+                self.cfg_qkv_lofi_large = _mm_cfg(self.grid, MM_CFG_TP4_LOFI_QKV_LARGE)
                 self.cfg_out_lofi = _mm_cfg(self.grid, MM_CFG_TP4_LOFI_OUT)
                 self.cfg_fc1_lofi = _mm_cfg(self.grid, MM_CFG_TP4_LOFI_FC1)
+                self.cfg_fc1_lofi_small = _mm_cfg(self.grid, MM_CFG_TP4_LOFI_FC1_SMALL)
                 self.cfg_fc2_lofi = _mm_cfg(self.grid, MM_CFG_TP4_LOFI_FC2)
             else:
                 self.cfg_qkv = _mm_cfg(self.grid, MM_CFG_BFP8_QKV)
@@ -646,8 +738,11 @@ class H3FastStack:
                 self.cfg_fc1 = _mm_cfg(self.grid, MM_CFG_BFP8_FC1)
                 self.cfg_fc2 = _mm_cfg(self.grid, MM_CFG_BFP8_FC2)
                 self.cfg_qkv_lofi = _mm_cfg(self.grid, MM_CFG_LOFI_QKV)
+                self.cfg_qkv_lofi_small = self.cfg_qkv_lofi
+                self.cfg_qkv_lofi_large = self.cfg_qkv_lofi
                 self.cfg_out_lofi = _mm_cfg(self.grid, MM_CFG_LOFI_OUT)
                 self.cfg_fc1_lofi = _mm_cfg(self.grid, MM_CFG_LOFI_FC1)
+                self.cfg_fc1_lofi_small = self.cfg_fc1_lofi
                 self.cfg_fc2_lofi = _mm_cfg(self.grid, MM_CFG_LOFI_FC2)
             self.bh_kernels: H3BlackholeKernels | None = H3BlackholeKernels(self.mesh, dim=HID, eps=EPS)
         else:
@@ -656,14 +751,19 @@ class H3FastStack:
             self.cfg_fc1 = _mm_cfg(self.grid, MM_CFG_BF16_FC1)
             self.cfg_fc2 = _mm_cfg(self.grid, MM_CFG_BF16_FC2)
             self.cfg_qkv_lofi = self.cfg_qkv
+            self.cfg_qkv_lofi_small = self.cfg_qkv
+            self.cfg_qkv_lofi_large = self.cfg_qkv
             self.cfg_out_lofi = self.cfg_out
             self.cfg_fc1_lofi = self.cfg_fc1
+            self.cfg_fc1_lofi_small = self.cfg_fc1
             self.cfg_fc2_lofi = self.cfg_fc2
             self.bh_kernels = None
         self.lofi_sdpa_start, self.lofi_sdpa_end = _parse_lofi_sdpa_range()
         self.sparse_k_override = _parse_sparse_k()
         self.sparse_bookends = _parse_sparse_bookends()
+        _bk_raw = (os.environ.get("H6_SPARSE_BOOKEND_K") or "").strip()
         self.sparse_bookend_k = _parse_sparse_bookend_k()
+        self.sparse_bookend_k_explicit: int | None = self.sparse_bookend_k if _bk_raw else None
         self.magcache_enabled = os.environ.get("H6_MAGCACHE", "0").strip() == "1"
         self.last_step_magcache_skip = False
         self._magcache_slots: OrderedDict[tuple, dict] = OrderedDict()
@@ -764,6 +864,9 @@ class H3FastStack:
         self.sdpa_chunks = (SDPA_Q_CHUNK_MAX, SDPA_K_CHUNK_MAX)
         self._mod_rm_dev_cache: dict[tuple, ttnn.Tensor] = {}
         self._txt_sp_cache: OrderedDict[tuple, ttnn.Tensor] = OrderedDict()
+        self._step_traces: dict[tuple, tuple] = {}
+        self._step_trace_warmed: set[tuple] = set()
+        self.use_image_step_trace = os.environ.get("H6_IMAGE_STEP_TRACE", "0").strip() == "1"
         self._d2h_pool: concurrent.futures.ThreadPoolExecutor | None = (
             concurrent.futures.ThreadPoolExecutor(max_workers=self.tp, thread_name_prefix="h6-d2h")
             if self.tp >= D2H_POOL_MIN_TP
@@ -773,17 +876,46 @@ class H3FastStack:
 
         # Resident block weights + host-side AdaLN & static norm vectors (for folding into dynamic norm tables)
         self.W: list[dict[str, ttnn.Tensor]] = []
+        self._host_swap_w: list[dict[str, ttnn.Tensor]] = []
+        self._blocks_on_device = True
         self.adaln: list[tuple[torch.Tensor, torch.Tensor]] = []
         self.norm1_host: list[torch.Tensor] = []
         self.norm2_host: list[torch.Tensor] = []
         self.st = SafetensorsMmap(ckpt)
+        self.audio_enabled = self.st.has("audio_patch_proj.weight") and self.st.has("final_layer.audio_out.weight")
+        self.pdd_sigmas: list[float] | None = None
+        meta_raw = self.st.h.get("__metadata__")
+        if isinstance(meta_raw, dict) and "config" in meta_raw:
+            try:
+                tf_cfg = json.loads(meta_raw["config"]).get("transformer", {})
+                if "pdd_sigmas" in tf_cfg:
+                    self.pdd_sigmas = [float(s) for s in tf_cfg["pdd_sigmas"]]
+            except (ValueError, TypeError):
+                pass
+        if self.st.has("final_layer.video_out.weight"):
+            vo_dim = int(self.st.h["final_layer.video_out.weight"]["shape"][0])
+            self.pdd_steps = max(1, vo_dim // VIDEO_PATCH_DIM)
+        else:
+            self.pdd_steps = 1
+        self.adaln_t_table: torch.Tensor | None = (
+            self.st.get("adaln_t_table").float().clone() if self.st.has("adaln_t_table") else None
+        )
+        self.rope_inv_freq: torch.Tensor | None = (
+            self.st.get("rope.inv_freq").float().clone() if self.st.has("rope.inv_freq") else None
+        )
+        self.image_dense_max_s = int(os.environ.get("H6_IMAGE_DENSE_MAX_S", str(IMAGE_DENSE_SDPA_MAX_S)))
+        self.image_lofi_mid_sdpa = (not self.audio_enabled) and (
+            os.environ.get("H6_IMAGE_LOFI_MID_SDPA", "1").strip() != "0"
+        )
+        if self.image_lofi_mid_sdpa and not (os.environ.get("H6_LOFI_SDPA_RANGE") or "").strip():
+            self.lofi_sdpa_start, self.lofi_sdpa_end = IMAGE_LOFI_SDPA_START, IMAGE_LOFI_SDPA_END
         self._load_blocks()
         self.oc_kinds: list[tuple[int, int, str]] | None = None
         self.oc_ref_meta: list[dict] | None = None
         self.oc_vseg: tuple[int, int, int] | None = None
         self.oc_aseg: tuple[int, int, int] | None = None
         self.oc_w: dict[str, torch.Tensor] = {}
-        self.oc_dev: dict[str, ttnn.Tensor] = {}
+        self.oc_dev: dict[str, object] = {}
         if self.oc_level != "off":
             self._load_oncard_weights()
         self.tr_w: dict[str, object] = {}
@@ -795,38 +927,124 @@ class H3FastStack:
             self._load_token_refiner()
 
     def _load_oncard_weights(self) -> None:
-        """Load FP32 patch_proj + final_layer weights onto Cards 0,1 (<12 MiB DRAM; cuts wire traffic 30-45x!)."""
+        """Load FP32 patch_proj + final_layer (incl. 6-head PDD) weights onto cards."""
         f32 = ttnn.float32
         g = lambda k: self.st.get(k).float().clone()
-        w = {
+        w: dict[str, torch.Tensor] = {
             "norm_w": g("final_layer.norm.weight"),
             "ad_w": g("final_layer.adaln_proj.linear.weight"),
             "ad_b": g("final_layer.adaln_proj.linear.bias"),
             "vw": g("final_layer.video_out.weight"),
             "vb": g("final_layer.video_out.bias"),
-            "aw": g("final_layer.audio_out.weight"),
-            "ab": g("final_layer.audio_out.bias"),
             "pv_w": g("video_patch_proj.weight"),
             "pv_b": g("video_patch_proj.bias"),
-            "pa_w": g("audio_patch_proj.weight"),
-            "pa_b": g("audio_patch_proj.bias"),
         }
+        dv = int(w["pv_w"].shape[1])
+        if self.audio_enabled:
+            w["aw"] = g("final_layer.audio_out.weight")
+            w["ab"] = g("final_layer.audio_out.bias")
+            w["pa_w"] = g("audio_patch_proj.weight")
+            w["pa_b"] = g("audio_patch_proj.bias")
+            da = int(w["pa_w"].shape[1])
+            k_pad = _align_up(dv + da + ONCARD_BIAS_COLS, TILE)
+            wcat = torch.zeros(k_pad, HID, dtype=torch.float32)
+            wcat[:dv] = w["pv_w"].t()
+            wcat[dv : dv + da] = w["pa_w"].t()
+            wcat[dv + da] = w["pv_b"]
+            wcat[dv + da + 1] = w["pa_b"]
+        else:
+            k_pad = _align_up(dv + ONCARD_IMAGE_BIAS_COLS, TILE)
+            wcat = torch.zeros(k_pad, HID, dtype=torch.float32)
+            wcat[:dv] = w["pv_w"].t()
+            wcat[dv] = w["pv_b"]
         self.oc_w = w
-        dv, da = int(w["pv_w"].shape[1]), int(w["pa_w"].shape[1])
-        k_pad = _align_up(dv + da + ONCARD_BIAS_COLS, TILE)
-        wcat = torch.zeros(k_pad, HID, dtype=torch.float32)
-        wcat[:dv] = w["pv_w"].t()
-        wcat[dv : dv + da] = w["pa_w"].t()
-        wcat[dv + da] = w["pv_b"]
-        wcat[dv + da + 1] = w["pa_b"]
         self.oc_dev = {
             "nw": self._rep(w["norm_w"].reshape(1, 1, 1, HID), f32),
-            "vw": self._rep(w["vw"].t().contiguous().reshape(1, 1, HID, -1), f32),
-            "vb": self._rep(w["vb"].reshape(1, 1, 1, -1), f32),
-            "aw": self._rep(w["aw"].t().contiguous().reshape(1, 1, HID, -1), f32),
-            "ab": self._rep(w["ab"].reshape(1, 1, 1, -1), f32),
             "wcat": self._rep(wcat.reshape(1, 1, k_pad, HID), f32),
         }
+        if self.pdd_steps > 1:
+            rows = w["vw"].reshape(self.pdd_steps, VIDEO_PATCH_DIM, HID)
+            brows = w["vb"].reshape(self.pdd_steps, VIDEO_PATCH_DIM)
+            w["vw_rows"] = rows
+            w["vb_rows"] = brows
+            vw_pdd: list[ttnn.Tensor] = []
+            vb_pdd: list[ttnn.Tensor] = []
+            for k in range(self.pdd_steps):
+                wk = rows[0] if k == 0 else (rows[0] + rows[k])
+                bk = brows[0] if k == 0 else (brows[0] + brows[k])
+                vw_pdd.append(self._rep(wk.t().contiguous().reshape(1, 1, HID, VIDEO_PATCH_DIM), f32))
+                vb_pdd.append(self._rep(bk.reshape(1, 1, 1, VIDEO_PATCH_DIM), f32))
+            self.oc_dev["vw_pdd"] = vw_pdd
+            self.oc_dev["vb_pdd"] = vb_pdd
+            self.oc_dev["vw"] = vw_pdd[0]
+            self.oc_dev["vb"] = vb_pdd[0]
+        else:
+            self.oc_dev["vw"] = self._rep(w["vw"].t().contiguous().reshape(1, 1, HID, -1), f32)
+            self.oc_dev["vb"] = self._rep(w["vb"].reshape(1, 1, 1, -1), f32)
+        if self.audio_enabled:
+            self.oc_dev["aw"] = self._rep(w["aw"].t().contiguous().reshape(1, 1, HID, -1), f32)
+            self.oc_dev["ab"] = self._rep(w["ab"].reshape(1, 1, 1, -1), f32)
+
+    def release_traces(self) -> None:
+        """Atomically release captured 50-block DiT step traces + persistent IO buffers (0 allocator.cpp:142)."""
+        traces = getattr(self, "_step_traces", None)
+        if not traces:
+            return
+        ttnn.synchronize_device(self.mesh)
+        for rec in list(traces.values()):
+            tid = rec["tid"] if isinstance(rec, dict) else rec[0]
+            owned = rec["owned"] if isinstance(rec, dict) else rec[1:]
+            try:
+                ttnn.release_trace(self.mesh, tid)
+            except Exception:
+                pass
+            for t in owned:
+                if t is None:
+                    continue
+                try:
+                    ttnn.deallocate(t)
+                except Exception:
+                    pass
+        traces.clear()
+
+    def offload_blocks_to_host(self) -> float:
+        """Mode B (--dit-ram-swap): copy pre-tilized BFP8 block weights to host RAM and free device DRAM."""
+        if not self._blocks_on_device:
+            return 0.0
+        self.release_traces()
+        t0 = time.perf_counter()
+        ttnn.synchronize_device(self.mesh)
+        if not self._host_swap_w:
+            self._host_swap_w = [
+                {k: w[k].cpu() for k in SWAP_BLOCK_WEIGHT_KEYS if k in w}
+                for w in self.W
+            ]
+        for w in self.W:
+            for k in SWAP_BLOCK_WEIGHT_KEYS:
+                t = w.pop(k, None)
+                if t is not None:
+                    ttnn.deallocate(t)
+        self._blocks_on_device = False
+        return time.perf_counter() - t0
+
+    def load_blocks_from_host(self, target_slots: list[dict[str, ttnn.Tensor]] | None = None) -> float:
+        """Mode B (--dit-ram-swap): DMA pre-tilized BFP8 block weights back to cards (0 fragmentation with target_slots)."""
+        if self._blocks_on_device:
+            return 0.0
+        if not self._host_swap_w:
+            raise RuntimeError("offload_blocks_to_host must be called before load_blocks_from_host")
+        t0 = time.perf_counter()
+        for i, hw in enumerate(self._host_swap_w):
+            dst_slot = target_slots[i] if target_slots is not None else None
+            for k, ht in hw.items():
+                if dst_slot is not None and k in dst_slot:
+                    ttnn.copy_host_to_device_tensor(ht, dst_slot[k])
+                    self.W[i][k] = dst_slot[k]
+                else:
+                    self.W[i][k] = ht.to(self.mesh)
+        ttnn.synchronize_device(self.mesh)
+        self._blocks_on_device = True
+        return time.perf_counter() - t0
 
     def _load_token_refiner(self) -> None:
         """Load condition_proj + 2-layer TokenRefiner in pure BF16 (TP=2, ~788 MiB/card; 80-200x faster than Zen3 CPU)."""
@@ -838,7 +1056,8 @@ class H3FastStack:
         blocks: list[dict[str, ttnn.Tensor]] = []
         for bi in range(TOKEN_REFINER_NUM_LAYERS):
             pref = f"token_refiner.blocks.{bi}."
-            wq, wk, wv = self.st.get(pref + "attn.qkv_proj.weight").split(INNER, dim=0)
+            g = self._w_getter(pref)
+            wq, wk, wv = g("attn.qkv_proj.weight").split(INNER, dim=0)
             qkv_parts = [
                 torch.cat(
                     [
@@ -852,9 +1071,9 @@ class H3FastStack:
                 .contiguous()
                 for c in range(tp)
             ]
-            wo = self.st.get(pref + "attn.out_proj.weight")
+            wo = g("attn.out_proj.weight")
             out_parts = [wo[:, c * hd_c : (c + 1) * hd_c].t().contiguous() for c in range(tp)]
-            wg, wu = self.st.get(pref + "mlp.fc1.weight").split(FFN, dim=0)
+            wg, wu = g("mlp.fc1.weight").split(FFN, dim=0)
             fc1_parts = [
                 prepare_for_fused_swiglu(
                     torch.cat([wg[c * ffn_c : (c + 1) * ffn_c], wu[c * ffn_c : (c + 1) * ffn_c]], dim=0)
@@ -865,7 +1084,7 @@ class H3FastStack:
                 )
                 for c in range(tp)
             ]
-            wf2 = self.st.get(pref + "mlp.fc2.weight")
+            wf2 = g("mlp.fc2.weight")
             fc2_parts = [wf2[:, c * ffn_c : (c + 1) * ffn_c].t().contiguous() for c in range(tp)]
             blocks.append(
                 {
@@ -1059,6 +1278,7 @@ class H3FastStack:
             sq_blk_tiles=SPARSE_Q_BLK_TILES_TP4 if use_tp4_geom else SPARSE_Q_BLK_TILES,
             group_max=SPARSE_GROUP_MAX_TP4 if use_tp4_geom else SPARSE_GROUP_MAX,
             tp4_fast=(self.tp >= 4 and self.S >= SPARSE_GROUP_MIN_SEQ),
+            image_mode=(not self.audio_enabled),
         )
         self.sparse_f_lo = int(self.sparse_plan["f_lo"])
         self.sparse_f_hi = int(self.sparse_plan["f_hi"])
@@ -1066,10 +1286,17 @@ class H3FastStack:
     def set_oncard(self, info: dict, s_expect: int) -> None:
         if self.oc_level == "off":
             raise ValueError("server started with --oncard off")
-        kinds = oncard_kinds(info["kinds"], s_expect)
-        v_seg, a_seg = [tuple(int(x) for x in seg) for seg in info["final"]]
-        if (v_seg[0], v_seg[1]) != kinds[-1][:2] or (a_seg[0], a_seg[1]) != kinds[-2][:2]:
-            raise ValueError(f"oncard: final segs {v_seg} / {a_seg} disagree with layout tail {kinds[-2:]}")
+        kinds = oncard_kinds(info["kinds"], s_expect, audio_enabled=self.audio_enabled)
+        finals = info["final"]
+        v_seg = tuple(int(x) for x in finals[0])
+        if self.audio_enabled:
+            a_seg = tuple(int(x) for x in finals[1])
+            if (v_seg[0], v_seg[1]) != kinds[-1][:2] or (a_seg[0], a_seg[1]) != kinds[-2][:2]:
+                raise ValueError(f"oncard: final segs {v_seg} / {a_seg} disagree with layout tail {kinds[-2:]}")
+        else:
+            a_seg = None
+            if (v_seg[0], v_seg[1]) != kinds[-1][:2]:
+                raise ValueError(f"oncard: final seg {v_seg} disagrees with layout tail {kinds[-1]}")
         self.oc_kinds, self.oc_vseg, self.oc_aseg = kinds, v_seg, a_seg
         raw_meta = info.get("ref_meta")
         self.oc_ref_meta = list(raw_meta) if isinstance(raw_meta, list) else None
@@ -1109,6 +1336,7 @@ class H3FastStack:
             )
         if profile == "bfp8_turbo":
             self._ensure_out_lofi()
+        self.release_traces()
         self.profile = profile
         self._free_route_cache()
         self._rebuild_sparse_plan()
@@ -1246,7 +1474,7 @@ class H3FastStack:
                 self._adaln_wb_fold_t = build_adaln_prefolded_cpu_weight(
                     self.adaln, self.norm1_host, self.norm2_host, hid=HID
                 )
-        if self.profile == "bfp8_turbo":
+        if self.profile == "bfp8_turbo" or getattr(self, "image_lofi_mid_sdpa", False):
             self._ensure_out_lofi()
 
     def _free_ctx_entry(self, entry: dict) -> None:
@@ -1258,6 +1486,7 @@ class H3FastStack:
                 ttnn.deallocate(t)
 
     def _free_ctx_tensors(self) -> None:
+        self.release_traces()
         self._free_route_cache()
         for entry in self._ctx_cache.values():
             self._free_ctx_entry(entry)
@@ -1983,9 +2212,6 @@ class H3FastStack:
         S, S_tile, S_pad = self.S, self.S_tile, self.S_pad
         bh = self.bh_kernels
         rle = self.rle_pair
-        # Blackhole 0.81.1 LoFi SDPA requires S % 64 == 0 (verified 7/7); S_pad is always % 64 == 0,
-        # and rows [S..S_pad) are identically 0.0 via the zero-pad modulation slot `n_rows`.
-        turbo = self.profile == "bfp8_turbo" and S >= LOFI_SDPA_MIN_SEQ
         plan = self.sparse_plan
         is_sparse_prof = self.profile in ("bfp8_sparse", "bfp8_sparse_hi")
         n_k_chunks = int(plan["n_k"]) if plan is not None else ((S_tile + SPARSE_BLK_TOKS - 1) // SPARSE_BLK_TOKS)
@@ -2001,16 +2227,30 @@ class H3FastStack:
             target_vid_tokens=target_vid_tokens,
         )
         self.last_step_dense_early = dense_early
+        min_sparse_s = SPARSE_SDPA_MIN_SEQ if self.audio_enabled else max(SPARSE_SDPA_MIN_SEQ, self.image_dense_max_s + 1)
         use_sparse_profile = (
             is_sparse_prof
             and (not dense_early)
             and plan is not None
-            and S >= SPARSE_SDPA_MIN_SEQ
+            and S >= min_sparse_s
             and n_k_chunks <= SPARSE_MAX_CHUNKS
             and k_early < n_k_chunks
         )
+        # Blackhole 0.81.1 LoFi SDPA requires S % 64 == 0 (verified 7/7); S_pad is always % 64 == 0,
+        # and rows [S..S_pad) are identically 0.0 via the zero-pad modulation slot `n_rows`.
+        # On MiniMax-H3-Image dense 16MP (8192 <= S <= image_dense_max_s), LoFi blks 2..47 + 1.0525x out_lofi
+        # is 1:1 eye-indistinguishable from HiFi2 (PSNR=31.37 dB) and saves ~1.3-2.0s.
+        turbo = (
+            (self.profile == "bfp8_turbo" or (getattr(self, "image_lofi_mid_sdpa", False) and not use_sparse_profile))
+            and S >= LOFI_SDPA_MIN_SEQ
+        )
         sp_blk_start = self.sparse_bookends
         sp_blk_end = self.nblocks - 1 - self.sparse_bookends
+        eff_bookend_k = _resolve_sparse_bookend_k(
+            getattr(self, "sparse_bookend_k_explicit", self.sparse_bookend_k if self.sparse_bookend_k > 0 else None),
+            S,
+            self.audio_enabled,
+        )
         use_long_inner_bk = (
             use_sparse_profile
             and self.profile == "bfp8_sparse"
@@ -2026,7 +2266,7 @@ class H3FastStack:
         refresh_routes = False
         active_routes: dict[int, ttnn.Tensor] = self._route_cache
         if use_sparse_profile and self.route_reuse_stride > 1:
-            rc_key = (self._sig, self.S, self.S_pad, self.profile, k_early, k_mid, len(plan["segs"]), self.sparse_bookend_k)
+            rc_key = (self._sig, self.S, self.S_pad, self.profile, k_early, k_mid, len(plan["segs"]), eff_bookend_k)
             slot = self._route_caches.get(rc_key)
             if slot is None:
                 while len(self._route_caches) >= ROUTE_CACHE_MAX_SLOTS:
@@ -2091,24 +2331,38 @@ class H3FastStack:
 
         sq_bt = plan.get("sq_blk_tiles") if plan is not None else None
         g_max = plan.get("group_max") if plan is not None else None
+        is_small_tp4 = self.tp == TP4_RANK_COUNT and S <= TP4_SMALL_S_MAX
+        is_large_qkv = self.tp == TP4_RANK_COUNT and (
+            (TP4_LARGE_QKV_IMG4K_MIN_S <= S <= TP4_LARGE_QKV_IMG4K_MAX_S) or S >= TP4_LARGE_QKV_B2_MIN_S
+        )
+        qkv_lofi_use = (
+            getattr(self, "cfg_qkv_lofi_small", self.cfg_qkv_lofi)
+            if is_small_tp4
+            else (getattr(self, "cfg_qkv_lofi_large", self.cfg_qkv_lofi) if is_large_qkv else self.cfg_qkv_lofi)
+        )
+        fc1_lofi_use = (
+            getattr(self, "cfg_fc1_lofi_small", self.cfg_fc1_lofi)
+            if is_small_tp4
+            else self.cfg_fc1_lofi
+        )
 
         try:
             for i in range(self.nblocks):
                 w = self.W[i]
                 use_lofi_mm = LOFI_MM_BLK_START <= i <= LOFI_MM_BLK_END
                 ck_mm = self.ck_lofi if use_lofi_mm else self.ck_hifi2
-                c_qkv = self.cfg_qkv_lofi if use_lofi_mm else self.cfg_qkv
+                c_qkv = qkv_lofi_use if use_lofi_mm else self.cfg_qkv
                 c_out = self.cfg_out_lofi if use_lofi_mm else self.cfg_out
-                c_fc1 = self.cfg_fc1_lofi if use_lofi_mm else self.cfg_fc1
+                c_fc1 = fc1_lofi_use if use_lofi_mm else self.cfg_fc1
                 c_fc2 = self.cfg_fc2_lofi if use_lofi_mm else self.cfg_fc2
                 use_lofi_sdpa = turbo and (self.lofi_sdpa_start <= i <= self.lofi_sdpa_end) and ("out_lofi" in w)
                 is_long_inner_bk = use_long_inner_bk and (i == 1 or i == self.nblocks - 2)
                 is_hi_k_bookend = (
                     use_sparse_profile
-                    and self.sparse_bookend_k > 0
+                    and eff_bookend_k > 0
                     and (i < sp_blk_start or i > sp_blk_end)
                     and (not is_long_inner_bk)
-                    and self.sparse_bookend_k < n_k_chunks
+                    and eff_bookend_k < n_k_chunks
                 )
                 use_sparse_blk = (
                     (use_sparse_profile and (sp_blk_start <= i <= sp_blk_end))
@@ -2176,7 +2430,7 @@ class H3FastStack:
                 # 3. Attention: crisp Sq=256 Sk=256 multi-ref sparse HiFi2 SDPA, 64-aligned LoFi SDPA, or dense HiFi2
                 if use_sparse_blk:
                     if is_hi_k_bookend:
-                        blk_k = min(self.sparse_bookend_k, n_k_chunks - 1)
+                        blk_k = min(eff_bookend_k, n_k_chunks - 1)
                     elif is_long_inner_bk:
                         blk_k = max(k_early, min(self.sparse_long_inner_k, n_k_chunks - 1))
                     elif (
@@ -2188,7 +2442,8 @@ class H3FastStack:
                     else:
                         blk_k = k_early
                     use_adapt_blk = (
-                        self.adaptive_k_enabled
+                        self.audio_enabled
+                        and self.adaptive_k_enabled
                         and (not is_hi_k_bookend)
                         and ((not is_long_inner_bk) or getattr(self, "sparse_inner_adapt", True))
                         and self.profile == "bfp8_sparse"
@@ -2349,6 +2604,10 @@ class H3FastStack:
                     z, h = bh.addcmul_rmsnorm_tilerow(x_sp, f2_rs, dgm, dw1_n, db1_n, rle, ttnn.bfloat8_b)
                     ttnn.deallocate(dw1_n)
                     ttnn.deallocate(db1_n)
+                    self._release_rs(f2_rs)
+                    ttnn.deallocate(dgm)
+                    ttnn.deallocate(x_sp)
+                    x_sp = z
                 else:
                     if use_rm_mod:
                         b_cur = i * MOD_CHUNKS * eff_r
@@ -2360,10 +2619,10 @@ class H3FastStack:
                         dgm = self._expand_mod_row(mod_dev, i, MOD_GM_MLP)
                     z = bh.addcmul_tilerow(x_sp, f2_rs, dgm, rle)
                     h = None
-                self._release_rs(f2_rs)
-                ttnn.deallocate(dgm)
-                ttnn.deallocate(x_sp)
-                x_sp = z
+                    self._release_rs(f2_rs)
+                    ttnn.deallocate(dgm)
+                    ttnn.deallocate(x_sp)
+                    x_sp = z
         finally:
             if h is not None:
                 ttnn.deallocate(h)
@@ -2391,17 +2650,47 @@ class H3FastStack:
         return x_sp
 
     def _run_final_dev(
-        self, x_sp: ttnn.Tensor, t_emb: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Exact FP32 + HiFi4 FinalLayer on device after 50 blocks (100% 4x tile-sharded for ANY aa/ab, 0 AG!)."""
-        assert self.oc_vseg is not None and self.oc_aseg is not None
+        self,
+        x_sp: ttnn.Tensor,
+        t_emb: torch.Tensor,
+        *,
+        sigma_v: float | None = None,
+        sample_sigmas: list[float] | tuple[float, ...] | torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Exact FP32 + HiFi4 FinalLayer on device after 50 blocks (4x tile-sharded + 6-head PDD support, 0 AG!)."""
+        assert self.oc_vseg is not None
+        if self.audio_enabled:
+            assert self.oc_aseg is not None
         f32 = ttnn.float32
         shift, scale = F.linear(t_emb.float(), self.oc_w["ad_w"], self.oc_w["ad_b"]).chunk(ONCARD_FINAL_CHUNKS, dim=-1)
         va, vb, vr = self.oc_vseg
-        aa, ab, ar = self.oc_aseg
         s_half = self.S_half
-        vw_c = int(self.oc_w["vw"].shape[0])
-        aw_c = int(self.oc_w["aw"].shape[0])
+
+        vw_temp: ttnn.Tensor | None = None
+        vb_temp: ttnn.Tensor | None = None
+        if self.pdd_steps > 1:
+            grid = self.pdd_sigmas
+            if grid is None:
+                raise ValueError("PDD model requires pdd_sigmas grid")
+            if sigma_v is None:
+                start, stop = 0, 1
+            else:
+                sched = sample_sigmas if sample_sigmas is not None else grid
+                start, stop = resolve_pdd_head_interval(float(sigma_v), sched, grid)
+            if stop == start + 1:
+                vw_dev = self.oc_dev["vw_pdd"][start]
+                vb_dev = self.oc_dev["vb_pdd"][start]
+            else:
+                w_eff, b_eff = combine_pdd_head(self.oc_w["vw_rows"], self.oc_w["vb_rows"], grid, start, stop)
+                vw_temp = self._rep(w_eff.t().contiguous().reshape(1, 1, HID, VIDEO_PATCH_DIM), f32)
+                vb_temp = self._rep(b_eff.reshape(1, 1, 1, VIDEO_PATCH_DIM), f32)
+                vw_dev, vb_dev = vw_temp, vb_temp
+            vw_c = VIDEO_PATCH_DIM
+        else:
+            vw_dev = self.oc_dev["vw"]
+            vb_dev = self.oc_dev["vb"]
+            vw_c = int(self.oc_w["vw"].shape[0])
+        aw_c = int(self.oc_w["aw"].shape[0]) if self.audio_enabled else 0
 
         xs = ttnn.typecast(x_sp, f32)
         n_all = ttnn.rms_norm(xs, weight=self.oc_dev["nw"], epsilon=EPS, compute_kernel_config=self.ck_hifi4)
@@ -2416,36 +2705,44 @@ class H3FastStack:
             mv2 = ttnn.add(mv, sh_v)
             ttnn.deallocate(mv)
             ttnn.deallocate(sh_v)
-            yv = ttnn.linear(mv2, self.oc_dev["vw"], bias=self.oc_dev["vb"], compute_kernel_config=self.ck_hifi4)
+            yv = ttnn.linear(mv2, vw_dev, bias=vb_dev, compute_kernel_config=self.ck_hifi4)
             ttnn.deallocate(mv2)
 
-            c_a0 = aa // s_half
-            c_a1 = (ab - 1) // s_half
-            for c_idx in range(c_a0, c_a1 + 1):
-                la = max(0, aa - c_idx * s_half)
-                lb = min(s_half, ab - c_idx * s_half)
-                la_t = (la // TILE) * TILE
-                lb_t = _align_up(lb, TILE)
-                na_c = ttnn.slice(n_all, (0, 0, la_t, 0), (1, 1, lb_t, HID))
-                a_slices.append((c_idx, la - la_t, lb - la_t, na_c))
+            if self.audio_enabled and self.oc_aseg is not None:
+                aa, ab, _ar = self.oc_aseg
+                c_a0 = aa // s_half
+                c_a1 = (ab - 1) // s_half
+                for c_idx in range(c_a0, c_a1 + 1):
+                    la = max(0, aa - c_idx * s_half)
+                    lb = min(s_half, ab - c_idx * s_half)
+                    la_t = (la // TILE) * TILE
+                    lb_t = _align_up(lb, TILE)
+                    na_c = ttnn.slice(n_all, (0, 0, la_t, 0), (1, 1, lb_t, HID))
+                    a_slices.append((c_idx, la - la_t, lb - la_t, na_c))
         finally:
             ttnn.deallocate(n_all)
+            if vw_temp is not None:
+                ttnn.deallocate(vw_temp)
+            if vb_temp is not None:
+                ttnn.deallocate(vb_temp)
 
         ya_entries: list[tuple[int, int, int, ttnn.Tensor]] = []
-        sc_a = self._rep((1.0 + scale[ar]).reshape(1, 1, 1, HID), f32)
-        sh_a = self._rep(shift[ar].reshape(1, 1, 1, HID), f32)
-        try:
-            for c_idx, off0, off1, na_c in a_slices:
-                ma = ttnn.mul(na_c, sc_a)
-                ttnn.deallocate(na_c)
-                ma2 = ttnn.add(ma, sh_a)
-                ttnn.deallocate(ma)
-                ya_c = ttnn.linear(ma2, self.oc_dev["aw"], bias=self.oc_dev["ab"], compute_kernel_config=self.ck_hifi4)
-                ttnn.deallocate(ma2)
-                ya_entries.append((c_idx, off0, off1, ya_c))
-        finally:
-            ttnn.deallocate(sc_a)
-            ttnn.deallocate(sh_a)
+        if self.audio_enabled and self.oc_aseg is not None and a_slices:
+            _aa, _ab, ar = self.oc_aseg
+            sc_a = self._rep((1.0 + scale[ar]).reshape(1, 1, 1, HID), f32)
+            sh_a = self._rep(shift[ar].reshape(1, 1, 1, HID), f32)
+            try:
+                for c_idx, off0, off1, na_c in a_slices:
+                    ma = ttnn.mul(na_c, sc_a)
+                    ttnn.deallocate(na_c)
+                    ma2 = ttnn.add(ma, sh_a)
+                    ttnn.deallocate(ma)
+                    ya_c = ttnn.linear(ma2, self.oc_dev["aw"], bias=self.oc_dev["ab"], compute_kernel_config=self.ck_hifi4)
+                    ttnn.deallocate(ma2)
+                    ya_entries.append((c_idx, off0, off1, ya_c))
+            finally:
+                ttnn.deallocate(sc_a)
+                ttnn.deallocate(sh_a)
 
         yv_src = yv
         if hasattr(ttnn, "untilize"):
@@ -2465,11 +2762,16 @@ class H3FastStack:
             v_hi = vb - c_v0 * s_half
             v_out = torch.cat(v_parts, dim=0)[v_lo:v_hi].float().contiguous()
 
-            a_parts = [
-                ttnn.to_torch(ttnn.get_device_tensors(ya_c)[c_idx]).reshape(-1, aw_c)[off0:off1].float()
-                for c_idx, off0, off1, ya_c in ya_entries
-            ]
-            a_out = (a_parts[0] if len(a_parts) == 1 else torch.cat(a_parts, dim=0)).contiguous()
+            if self.audio_enabled:
+                a_parts = [
+                    ttnn.to_torch(ttnn.get_device_tensors(ya_c)[c_idx]).reshape(-1, aw_c)[off0:off1].float()
+                    for c_idx, off0, off1, ya_c in ya_entries
+                ]
+                a_out: torch.Tensor | None = (
+                    a_parts[0] if len(a_parts) == 1 else torch.cat(a_parts, dim=0)
+                ).contiguous()
+            else:
+                a_out = None
         finally:
             ttnn.deallocate(yv_src)
             for _c_idx, _o0, _o1, ya_c in ya_entries:
@@ -2477,7 +2779,12 @@ class H3FastStack:
         return v_out, a_out
 
     def run_io(
-        self, d: dict[str, torch.Tensor], io_mode: str, sigma_v: float | None = None, txt_key: str | None = None
+        self,
+        d: dict[str, torch.Tensor],
+        io_mode: str,
+        sigma_v: float | None = None,
+        txt_key: str | None = None,
+        sample_sigmas: list[float] | tuple[float, ...] | torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """On-card IO execution (`final` or `both`): skips host patch_proj & final_layer + 16B txt_key wire skip!"""
         if io_mode not in ("final", "both"):
@@ -2493,7 +2800,7 @@ class H3FastStack:
         t0 = time.perf_counter()
         self.last_step_magcache_skip = False
         mc_slot: dict | None = None
-        if io_mode == "both" and getattr(self, "magcache_enabled", False) and sigma_v is not None:
+        if self.audio_enabled and io_mode == "both" and getattr(self, "magcache_enabled", False) and sigma_v is not None:
             mc_key = (self._sig, S)
             mc_slots = getattr(self, "_magcache_slots", None)
             if mc_slots is not None:
@@ -2513,7 +2820,10 @@ class H3FastStack:
         if io_mode == "both":
             t_rows = self.oc_kinds[0][1]
             has_txt_tensor = "txt" in d and d["txt"] is not None
-            _check_oncard_rows(self.oc_kinds, d["v"], d["a"], d["txt"] if has_txt_tensor else None)
+            a_in = d.get("a") if self.audio_enabled else None
+            _check_oncard_rows(
+                self.oc_kinds, d["v"], a_in, d["txt"] if has_txt_tensor else None, audio_enabled=self.audio_enabled
+            )
             t_tile = _align_up(max(1, t_rows), TILE)
             txt_cache = getattr(self, "_txt_sp_cache", None)
             txt_digest: bytes | None = None
@@ -2546,12 +2856,16 @@ class H3FastStack:
                 else:
                     txt_cached = False
 
-            k_pad = _align_up(int(d["v"].shape[1]) + int(d["a"].shape[1]) + ONCARD_BIAS_COLS, TILE)
+            if self.audio_enabled:
+                assert a_in is not None
+                k_pad = _align_up(int(d["v"].shape[1]) + int(a_in.shape[1]) + ONCARD_BIAS_COLS, TILE)
+            else:
+                k_pad = _align_up(int(d["v"].shape[1]) + ONCARD_IMAGE_BIAS_COLS, TILE)
             r_buf = getattr(self, "_r_full_buf", None)
             if r_buf is None or r_buf.shape != (1, 1, S_pad, k_pad):
                 r_buf = torch.zeros(1, 1, S_pad, k_pad, dtype=torch.float32)
                 self._r_full_buf = r_buf
-            r_full = oncard_pack_into(self.oc_kinds, d["v"], d["a"], r_buf, S_pad)
+            r_full = oncard_pack_into(self.oc_kinds, d["v"], a_in, r_buf, S_pad, audio_enabled=self.audio_enabled)
             r_dev = ttnn.from_torch(
                 r_full,
                 dtype=ttnn.float32,
@@ -2623,7 +2937,7 @@ class H3FastStack:
                 ttnn.synchronize_device(self.mesh)
             t_blks = time.perf_counter() - t1
             t2 = time.perf_counter()
-            v_out, a_out = self._run_final_dev(x_sp, t_emb)
+            v_out, a_out = self._run_final_dev(x_sp, t_emb, sigma_v=sigma_v, sample_sigmas=sample_sigmas)
             t_fin = time.perf_counter() - t2
             if self.verbose:
                 print(
@@ -2635,9 +2949,389 @@ class H3FastStack:
             ttnn.deallocate(x_sp)
             if mod_dev is not None:
                 self._release_mod_dev(mod_dev)
+        if not self.audio_enabled:
+            return {"v": v_out}
+        assert a_out is not None
         if mc_slot is not None and sigma_v is not None:
             magcache_record(mc_slot, sigma_v, d["v"], v_out, a_out)
         return {"v": v_out, "a": a_out}
+
+    def _get_or_upload_txt_sp(self, txt_t: torch.Tensor, txt_key: str | None) -> tuple[ttnn.Tensor, bool]:
+        """Cache-lookup or upload [t_rows, HID] BF16 text states sharded along dim=2 across TP cards."""
+        S_pad, S_half = self.S_pad, self.S_half
+        t_rows = int(self.oc_kinds[0][1])
+        t_tile = _align_up(max(1, t_rows), TILE)
+        txt_cache = getattr(self, "_txt_sp_cache", None)
+        txt_digest: bytes | None = None
+        if txt_key:
+            try:
+                txt_digest = bytes.fromhex(str(txt_key))
+            except ValueError:
+                txt_digest = None
+        if txt_digest is None:
+            txt_digest = hashlib.blake2b(
+                memoryview(txt_t.view(torch.uint8).numpy()), digest_size=TXT_HASH_DIGEST_BYTES
+            ).digest()
+        txt_cache_key = (S_pad, S_half, t_rows, txt_digest)
+        txt_sp = txt_cache.get(txt_cache_key) if txt_cache is not None else None
+        if txt_sp is not None:
+            txt_cache.move_to_end(txt_cache_key)
+            return txt_sp, True
+        if t_tile <= S_half:
+            txt_2 = torch.zeros(1, 1, self.tp * t_tile, HID, dtype=torch.bfloat16)
+            txt_2[0, 0, :t_rows] = txt_t
+            txt_tiny = ttnn.from_torch(
+                txt_2,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh,
+                mesh_mapper=self._row_shard_mapper(),
+            )
+            if S_half > t_tile:
+                txt_sp = ttnn.pad(txt_tiny, padding=[(0, 0), (0, 0), (0, S_half - t_tile), (0, 0)], value=0.0)
+                ttnn.deallocate(txt_tiny)
+            else:
+                txt_sp = txt_tiny
+        else:
+            txt_full = torch.zeros(1, 1, S_pad, HID, dtype=torch.bfloat16)
+            txt_full[0, 0, :t_rows] = txt_t
+            txt_sp = ttnn.from_torch(
+                txt_full,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh,
+                mesh_mapper=self._row_shard_mapper(),
+            )
+        if txt_cache is not None:
+            while len(txt_cache) >= TXT_SP_CACHE_MAX:
+                _ok, old_txt = txt_cache.popitem(last=False)
+                ttnn.deallocate(old_txt)
+            txt_cache[txt_cache_key] = txt_sp
+            return txt_sp, True
+        return txt_sp, False
+
+    def _run_image_pdd_body(
+        self,
+        in_prefix: ttnn.Tensor,
+        in_v_init: ttnn.Tensor,
+        in_v_mask: ttnn.Tensor,
+        mod_devs: list[ttnn.Tensor],
+        fin_sc_devs: list[ttnn.Tensor],
+        fin_sh_devs: list[ttnn.Tensor],
+        step_heads: list[tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor | None, ttnn.Tensor | None]],
+        sigmas: list[float],
+        *,
+        step_times: list[float] | None = None,
+    ) -> ttnn.Tensor:
+        """Execute all N PDD steps (embed + 50 blocks + FP32 FinalLayer + FP32 Euler) + untilize on device."""
+        f32 = ttnn.float32
+        k_pad = IMAGE_PDD_K_PAD
+        n_steps = len(sigmas) - 1
+        v_cur = in_v_init
+        for s_idx in range(n_steps):
+            ts0 = time.perf_counter() if step_times is not None else 0.0
+            sig = float(sigmas[s_idx])
+            dt_pos = float(sig - float(sigmas[s_idx + 1]))
+            e_f32 = ttnn.linear(v_cur, self.oc_dev["wcat"], compute_kernel_config=self.ck_hifi4)
+            e_bf16 = ttnn.typecast(e_f32, ttnn.bfloat16)
+            ttnn.deallocate(e_f32)
+            x_step = ttnn.add(e_bf16, in_prefix)
+            ttnn.deallocate(e_bf16)
+
+            x_out = self._run_all_blocks(x_step, mod_devs[s_idx], sigma_v=sig)
+
+            vw_dev, vb_dev, _, _ = step_heads[s_idx]
+            xs = ttnn.typecast(x_out, f32)
+            ttnn.deallocate(x_out)
+            n_all = ttnn.rms_norm(xs, weight=self.oc_dev["nw"], epsilon=EPS, compute_kernel_config=self.ck_hifi4)
+            ttnn.deallocate(xs)
+            mv = ttnn.mul(n_all, fin_sc_devs[s_idx])
+            ttnn.deallocate(n_all)
+            mv2 = ttnn.add(mv, fin_sh_devs[s_idx])
+            ttnn.deallocate(mv)
+            yv = ttnn.linear(mv2, vw_dev, bias=vb_dev, compute_kernel_config=self.ck_hifi4)
+            ttnn.deallocate(mv2)
+
+            yv_pad = ttnn.pad(yv, padding=[(0, 0), (0, 0), (0, 0), (0, k_pad - VIDEO_PATCH_DIM)], value=0.0)
+            ttnn.deallocate(yv)
+            yv_m = ttnn.mul(yv_pad, in_v_mask)
+            ttnn.deallocate(yv_pad)
+            yv_dt = ttnn.mul(yv_m, dt_pos)
+            ttnn.deallocate(yv_m)
+            v_next = ttnn.add(v_cur, yv_dt)
+            ttnn.deallocate(yv_dt)
+            if s_idx > 0:
+                ttnn.deallocate(v_cur)
+            v_cur = v_next
+            if step_times is not None:
+                step_times.append(round(time.perf_counter() - ts0, STEP_TIME_DECIMALS))
+
+        v_rm = ttnn.untilize(v_cur, use_multicore=True) if hasattr(ttnn, "untilize") else v_cur
+        if v_rm is not v_cur:
+            ttnn.deallocate(v_cur)
+        return v_rm
+
+    def _readback_image_latent_rm(self, v_rm: ttnn.Tensor, va: int, vb: int) -> torch.Tensor:
+        S_half = self.S_half
+        k_pad = IMAGE_PDD_K_PAD
+        v_devs = ttnn.get_device_tensors(v_rm)
+        c_v0 = va // S_half
+        c_v1 = (vb - 1) // S_half
+        need_devs = v_devs[c_v0 : c_v1 + 1]
+        pool = getattr(self, "_d2h_pool", None)
+        if pool is not None and len(need_devs) > 1:
+            v_parts = list(pool.map(lambda dt: ttnn.to_torch(dt).reshape(S_half, k_pad), need_devs))
+        else:
+            v_parts = [ttnn.to_torch(dt).reshape(S_half, k_pad) for dt in need_devs]
+        v_lo = va - c_v0 * S_half
+        v_hi = vb - c_v0 * S_half
+        return torch.cat(v_parts, dim=0)[v_lo:v_hi, :VIDEO_PATCH_DIM].float().contiguous()
+
+    def run_image_pdd_loop(
+        self,
+        txt_refined: torch.Tensor,
+        v_init: torch.Tensor,
+        sigmas: list[float],
+        t_embs: list[torch.Tensor],
+        *,
+        cond_rows: torch.Tensor | None = None,
+        txt_key: str | None = None,
+    ) -> tuple[torch.Tensor, list[float]]:
+        """On-device 6-step PDD Euler loop for MiniMax-H3-Image (zero per-step CPU roundtrips + 6-step super_tid).
+
+        Embeds static text (+ ref images) ONCE before step 0, keeps FP32 latent state on-card across all
+        PDD steps, and for small-S T2I (S <= IMAGE_TRACE_MAX_S: 2.3MP & 4MP) captures ALL 6 steps + untilize
+        in ONE unified Metalium super_tid with ZERO dynamic allocations during replay (0 allocator.cpp:142!).
+        """
+        if self.audio_enabled or self.oc_kinds is None or self.oc_vseg is None:
+            raise ValueError("run_image_pdd_loop requires image-only oncard=both stack with set_oncard armed")
+        S, S_pad = self.S, self.S_pad
+        va, vb, vr = self.oc_vseg
+        f32 = ttnn.float32
+        k_pad = IMAGE_PDD_K_PAD
+        n_steps = len(sigmas) - 1
+        if n_steps <= 0 or len(t_embs) != n_steps:
+            raise ValueError(f"sigmas/t_embs mismatch: n_steps={n_steps}, len(t_embs)={len(t_embs)}")
+
+        txt_t = txt_refined.to(torch.bfloat16).contiguous()
+        t_rows = int(self.oc_kinds[0][1])
+        has_cond = cond_rows is not None and int(cond_rows.shape[0]) > 0
+        eff_r = int(getattr(self, "eff_rows", 0))
+        use_rm = self._can_use_bh_fast() and getattr(self, "mix_rows_tt", None) is not None and eff_r > 0
+        can_super_trace = (
+            use_rm
+            and (not has_cond)
+            and getattr(self, "use_image_step_trace", False)
+            and S <= IMAGE_TRACE_MAX_S
+            and S <= self.image_dense_max_s
+            and hasattr(ttnn, "begin_trace_capture")
+            and hasattr(ttnn, "copy_host_to_device_tensor")
+        )
+
+        r_tgt = torch.zeros(1, 1, S_pad, k_pad, dtype=torch.float32)
+        r_tgt[0, 0, va:vb, :VIDEO_PATCH_DIM] = v_init.float()
+        r_tgt[0, 0, va:vb, VIDEO_PATCH_DIM] = 1.0
+
+        t_embs_sig = hashlib.blake2b(
+            b"".join(te.detach().cpu().float().contiguous().numpy().tobytes() for te in t_embs),
+            digest_size=TRACE_SIG_DIGEST_BYTES,
+        ).digest()
+        sig_key = tuple(round(float(s), SIGMA_KEY_DECIMALS) for s in sigmas)
+        tkey = (self._sig, self.profile, eff_r, S_pad, va, vb, vr, sig_key, t_embs_sig)
+
+        # Fast path: ZERO-ALLOCATION replay of unified 6-step super_tid!
+        if can_super_trace:
+            rec = self._step_traces.get(tkey)
+            if rec is not None:
+                ts0 = time.perf_counter()
+                mapper = self._row_shard_mapper()
+                if txt_key is None or rec["last_txt_key"] != txt_key:
+                    pref_h = torch.zeros(1, 1, S_pad, HID, dtype=torch.bfloat16)
+                    pref_h[0, 0, :t_rows] = txt_t
+                    pref_tt = ttnn.from_torch(pref_h, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
+                    ttnn.copy_host_to_device_tensor(pref_tt, rec["in_prefix"])
+                    rec["last_txt_key"] = txt_key
+                v_tt = ttnn.from_torch(r_tgt, dtype=f32, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
+                ttnn.copy_host_to_device_tensor(v_tt, rec["in_v_init"])
+                ttnn.execute_trace(self.mesh, rec["tid"], cq_id=0, blocking=False)
+                v_final = self._readback_image_latent_rm(rec["out_v_rm"], va, vb)
+                return v_final, [round(time.perf_counter() - ts0, STEP_TIME_DECIMALS)]
+
+        # Any non-cached path allocates device buffers -> ensure active_traces == 0 first (0 allocator.cpp:142!)
+        if self._step_traces:
+            self.release_traces()
+
+        # 1. Stage static prefix (text + optional ref images)
+        mapper = self._row_shard_mapper()
+        if can_super_trace and (tkey in self._step_trace_warmed):
+            pref_h = torch.zeros(1, 1, S_pad, HID, dtype=torch.bfloat16)
+            pref_h[0, 0, :t_rows] = txt_t
+            static_prefix_sp = ttnn.from_torch(
+                pref_h, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh, mesh_mapper=mapper
+            )
+            own_prefix = True
+        else:
+            txt_sp, txt_cached = self._get_or_upload_txt_sp(txt_t, txt_key)
+            static_prefix_sp = txt_sp
+            own_prefix = not txt_cached
+            if has_cond:
+                assert cond_rows is not None
+                r_cond = torch.zeros(1, 1, S_pad, k_pad, dtype=torch.float32)
+                v_off = 0
+                for a, b, k in self.oc_kinds:
+                    if k in ("ref_img", "cond"):
+                        n = b - a
+                        r_cond[0, 0, a:b, :VIDEO_PATCH_DIM] = cond_rows[v_off : v_off + n].float()
+                        r_cond[0, 0, a:b, VIDEO_PATCH_DIM] = 1.0
+                        v_off += n
+                rc_dev = ttnn.from_torch(r_cond, dtype=f32, layout=ttnn.TILE_LAYOUT, device=self.mesh, mesh_mapper=mapper)
+                ec_f32 = ttnn.linear(rc_dev, self.oc_dev["wcat"], compute_kernel_config=self.ck_hifi4)
+                ttnn.deallocate(rc_dev)
+                ec_bf16 = ttnn.typecast(ec_f32, ttnn.bfloat16)
+                ttnn.deallocate(ec_f32)
+                static_prefix_sp = ttnn.add(ec_bf16, txt_sp)
+                ttnn.deallocate(ec_bf16)
+                if not txt_cached:
+                    ttnn.deallocate(txt_sp)
+                own_prefix = True
+
+        # 2. Upload initial target latent state & mask
+        v_init_sp = ttnn.from_torch(r_tgt, dtype=f32, layout=ttnn.TILE_LAYOUT, device=self.mesh, mesh_mapper=mapper)
+        mask_h = torch.zeros(1, 1, S_pad, k_pad, dtype=torch.float32)
+        mask_h[0, 0, va:vb, :VIDEO_PATCH_DIM] = 1.0
+        v_mask_sp = ttnn.from_torch(mask_h, dtype=f32, layout=ttnn.TILE_LAYOUT, device=self.mesh, mesh_mapper=mapper)
+
+        # 3. Stage per-step AdaLN tables, FinalLayer (1+scale, shift), and PDD head weights
+        mod_devs: list[ttnn.Tensor] = []
+        mod_owned_flags: list[bool] = []
+        for s_idx in range(n_steps):
+            if use_rm:
+                tf = t_embs[s_idx].detach().cpu().float().contiguous()
+                mh = self._compute_mod_host_buf(tf, stride_rows=eff_r, rm_buf=True).clone().reshape(
+                    1, 1, self.nblocks * MOD_CHUNKS * eff_r, HID
+                )
+                mod_devs.append(
+                    ttnn.from_torch(
+                        mh,
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                        device=self.mesh,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+                    )
+                )
+                mod_owned_flags.append(True)
+            else:
+                mod_devs.append(self._stage_step_mods(t_embs[s_idx]))
+                mod_owned_flags.append(False)
+
+        grid = self.pdd_sigmas
+        step_heads: list[tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor | None, ttnn.Tensor | None]] = []
+        for s_idx in range(n_steps):
+            sig = float(sigmas[s_idx])
+            if self.pdd_steps > 1:
+                assert grid is not None
+                start, stop = resolve_pdd_head_interval(sig, sigmas, grid)
+                if stop == start + 1:
+                    step_heads.append((self.oc_dev["vw_pdd"][start], self.oc_dev["vb_pdd"][start], None, None))
+                else:
+                    w_eff, b_eff = combine_pdd_head(self.oc_w["vw_rows"], self.oc_w["vb_rows"], grid, start, stop)
+                    vw_t = self._rep(w_eff.t().contiguous().reshape(1, 1, HID, VIDEO_PATCH_DIM), f32)
+                    vb_t = self._rep(b_eff.reshape(1, 1, 1, VIDEO_PATCH_DIM), f32)
+                    step_heads.append((vw_t, vb_t, vw_t, vb_t))
+            else:
+                step_heads.append((self.oc_dev["vw"], self.oc_dev["vb"], None, None))
+
+        fin_sc_devs: list[ttnn.Tensor] = []
+        fin_sh_devs: list[ttnn.Tensor] = []
+        for s_idx in range(n_steps):
+            sh_f, sc_f = F.linear(t_embs[s_idx].float(), self.oc_w["ad_w"], self.oc_w["ad_b"]).chunk(
+                ONCARD_FINAL_CHUNKS, dim=-1
+            )
+            fin_sc_devs.append(self._rep((1.0 + sc_f[vr]).reshape(1, 1, 1, HID), f32))
+            fin_sh_devs.append(self._rep(sh_f[vr].reshape(1, 1, 1, HID), f32))
+
+        # 4. Either capture unified 6-step super_tid (2nd call after warmup) or execute eagerly
+        capture_now = can_super_trace and (tkey in self._step_trace_warmed)
+        if capture_now:
+            ts0 = time.perf_counter()
+            ttnn.synchronize_device(self.mesh)
+            tid = None
+            out_v_rm = None
+            try:
+                tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+                try:
+                    out_v_rm = self._run_image_pdd_body(
+                        static_prefix_sp, v_init_sp, v_mask_sp, mod_devs, fin_sc_devs, fin_sh_devs, step_heads, sigmas
+                    )
+                finally:
+                    ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
+                ttnn.synchronize_device(self.mesh)
+                owned_tensors: list[ttnn.Tensor] = [static_prefix_sp, v_init_sp, v_mask_sp, out_v_rm]
+                owned_tensors.extend(mod_devs)
+                owned_tensors.extend(fin_sc_devs)
+                owned_tensors.extend(fin_sh_devs)
+                for _, _, tw, tb in step_heads:
+                    if tw is not None:
+                        owned_tensors.append(tw)
+                    if tb is not None:
+                        owned_tensors.append(tb)
+                self._step_traces[tkey] = {
+                    "tid": tid,
+                    "in_prefix": static_prefix_sp,
+                    "in_v_init": v_init_sp,
+                    "out_v_rm": out_v_rm,
+                    "last_txt_key": txt_key,
+                    "owned": owned_tensors,
+                }
+                ttnn.execute_trace(self.mesh, tid, cq_id=0, blocking=False)
+                v_final = self._readback_image_latent_rm(out_v_rm, va, vb)
+                return v_final, [round(time.perf_counter() - ts0, STEP_TIME_DECIMALS)]
+            except Exception as exc:
+                if tid is not None:
+                    try:
+                        ttnn.release_trace(self.mesh, tid)
+                    except Exception:
+                        pass
+                if out_v_rm is not None:
+                    try:
+                        ttnn.deallocate(out_v_rm)
+                    except Exception:
+                        pass
+                self.use_image_step_trace = False
+                print(f"[h3-fast] image 6-step super_tid unavailable ({exc}); running eager cleanly", flush=True)
+
+        step_times: list[float] = []
+        v_rm = None
+        try:
+            v_rm = self._run_image_pdd_body(
+                static_prefix_sp, v_init_sp, v_mask_sp, mod_devs, fin_sc_devs, fin_sh_devs, step_heads, sigmas,
+                step_times=step_times,
+            )
+            v_final = self._readback_image_latent_rm(v_rm, va, vb)
+            if can_super_trace:
+                self._step_trace_warmed.add(tkey)
+            return v_final, step_times
+        finally:
+            if v_rm is not None:
+                ttnn.deallocate(v_rm)
+            ttnn.deallocate(v_init_sp)
+            ttnn.deallocate(v_mask_sp)
+            if own_prefix:
+                ttnn.deallocate(static_prefix_sp)
+            for md, is_own in zip(mod_devs, mod_owned_flags):
+                if is_own:
+                    ttnn.deallocate(md)
+                else:
+                    self._release_mod_dev(md)
+            for t in fin_sc_devs:
+                ttnn.deallocate(t)
+            for t in fin_sh_devs:
+                ttnn.deallocate(t)
+            for _, _, tw, tb in step_heads:
+                if tw is not None:
+                    ttnn.deallocate(tw)
+                if tb is not None:
+                    ttnn.deallocate(tb)
 
     def run(
         self, x_torch: torch.Tensor, t_emb: torch.Tensor, sigma_v: float | None = None
@@ -2690,6 +3384,7 @@ class H3FastStack:
         return (mv.num_banks * mv.total_bytes_free_per_bank) / (1024 * 1024)
 
     def close(self) -> None:
+        self.release_traces()
         self._free_ctx_tensors()
         if hasattr(self, "tmat_tt") and self.tmat_tt is not None:
             ttnn.deallocate(self.tmat_tt)
@@ -2700,9 +3395,15 @@ class H3FastStack:
             ttnn.deallocate(self.bh_kernels.eps_dev)
             ttnn.deallocate(self.bh_kernels.sc_pool256_dev)
             self.bh_kernels = None
+        seen_oc: set[int] = set()
         for t in self.oc_dev.values():
-            ttnn.deallocate(t)
+            items = t if isinstance(t, list) else [t]
+            for item in items:
+                if item is not None and id(item) not in seen_oc:
+                    seen_oc.add(id(item))
+                    ttnn.deallocate(item)
         self.oc_dev.clear()
+        self._host_swap_w.clear()
         if self.tr_w:
             for k in ("cond_w", "cond_b", "final_n"):
                 if k in self.tr_w:

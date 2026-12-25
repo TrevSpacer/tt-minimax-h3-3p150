@@ -4,7 +4,7 @@ author: TrevSpacer
 license: Apache-2.0
 license_url: https://github.com/TrevSpacer/tt-minimax-h3-3p150/blob/main/LICENSE
 source_repo: https://github.com/TrevSpacer/tt-minimax-h3-3p150
-release: v3.5.0
+release: v3.6.0
 hardware:
   arch: blackhole
   device: p150
@@ -12,12 +12,12 @@ hardware:
   supported_mesh_shapes: [[1, 2], [1, 4]]
   cards: 4
   min_cards: 2
-  layout: "4x P150 K4 Ring TP=4 unified 11+-model mesh (H3 DiT + TokenRefiner + DP=4 VAE + TP=4 Qwen3-VL-32B/FP32 ViT + optional co-resident TP=4 FLUX 3 + 9B EAGLE-2 MTP PUP) OR 2x P150b TP=2 (+ optional 3rd P150 Qwen3-VL-32B)"
+  layout: "4x P150 K4 Ring TP=4 unified mesh (H3-Family Video + MiniMax-H3-Image 16-Ref 4-16MP + Shared TP=4 Qwen3-VL-32B, OR Video + FLUX 3 + 9B EAGLE-2 MTP PUP) OR 2x P150b TP=2 (+ optional 3rd P150 Qwen3-VL-32B)"
 runtime:
   python: "3.10"
   ttnn: "0.81.1"
   tt_metal_ref: "d80d9482a418cf04ddcbeecf6adb67010d3091e6"
-  optional_native_media_crate: "h3_fast_media (Rust PyO3 abi3-py310: 12.3 ms 2K PNG, 31 ms tile stitch, 366 ms 141f YUV420P)"
+  optional_native_media_crate: "h3_fast_media (Rust PyO3 abi3-py310: 12.3 ms 2K PNG, 31 ms tile stitch, 366 ms 141f YUV420P, overlapped stream-remux-av)"
   dit_entrypoint: "tt-minimax-h3-server --profile bfp8_sparse --sock /tmp/tt_minimax_h3_h6.sock"
   qwen3vl_entrypoint: "tt-minimax-h3-qwen3vl --host 127.0.0.1 --port 8198"
   api_entrypoint: "tt-minimax-h3-api --host 127.0.0.1 --port 8197"
@@ -30,8 +30,15 @@ weights:
     repo_id: Comfy-Org/MiniMax-H3
     revision: 4b53a35191437de05370da548e59aeabe2a5a09a
     gated: false
+  minimax_h3_image:
+    repo_id: MiniMaxAI/MiniMax-H3-Image
+    note: "Optional 4-card co-resident MiniMax-H3-Image DiT + 24L Image VAE via --image-ckpt and --image-vae-ckpt"
+    gated: false
 endpoints:
   qwen3vl_health: GET http://127.0.0.1:8198/health
+  h3_image_health: GET http://127.0.0.1:8199/health
+  h3_image_generations: POST http://127.0.0.1:8199/v1/images/generations
+  h3_image_edits: POST http://127.0.0.1:8199/v1/images/edits
   video_api_health: GET http://127.0.0.1:8197/health
   video_api_generate: POST http://127.0.0.1:8197/generate
 benchmarks:
@@ -62,21 +69,33 @@ benchmarks_4card_k4:
   resolution: "1280x704"
   fps: 24
   audio_hz: 32000
+  h3_family_dram_free_idle_mib_per_card: 10119.5
+  h3_family_dram_free_peak_stress_mib_per_card: 5609.7
+  h3_family_peak_card_temp_c: 72.3
+  h3_family_ram_swap_freed_mib_per_card: 4880.9
+  h3_family_ram_swap_reload_s: 0.499
+  h3_image_2048x1120_eng_s: 1.191
+  h3_image_2048x2048_eng_s: 1.815
+  h3_image_4096x4096_16mp_eng_s: 7.656
+  h3_image_1ref_4k_edit_eng_s: 9.363
+  h3_image_16ref_2k_edit_warm_s: 19.944
+  h3_image_16ref_4k_edit_warm_s: 28.185
   co_resident_models: 11
   dram_free_mib_per_card: 11062.3
   l1_small_bytes: 16384
   peak_card_temp_c: 80.3
   allocator_142_warnings: 0
-  fl2va_141f_face_hot_s: 44.25
-  fl2va_141f_anime_hot_s: 44.55
-  fl2va_141f_speedup_vs_3card: 2.04
-  fl2va_141f_speedup_vs_bf16_gold: 9.96
-  concurrent_av_decode_141f_s: 4.65
-  tmpfs_mp4_mux_141f_s: 0.81
-  ref2va_b1_141f_hot_s: 80.90
-  ref2va_b1_141f_cold_s: 119.33
-  ref2va_b2_9p3v3a_141f_hot_s: 116.37
-  ref2va_b2_9p3v3a_141f_cold_s: 164.97
+  fl2va_141f_face_hot_s: 42.93
+  fl2va_141f_face_e2e_s: 43.41
+  fl2va_243f_face_hot_s: 161.37
+  fl2va_141f_speedup_vs_3card: 2.11
+  fl2va_141f_speedup_vs_bf16_gold: 10.27
+  concurrent_av_decode_141f_s: 4.31
+  stream_remux_av_mp4_141f_s: 0.37
+  ref2va_b1_141f_hot_s: 60.26
+  ref2va_b1_141f_cold_s: 106.60
+  ref2va_b2_9p3v3a_141f_hot_s: 95.65
+  ref2va_b2_9p3v3a_141f_cold_s: 136.92
   flux3_2048x1120_ultra_hot_s: 2.123
   flux3_2048x1120_ultra_http_s: 2.203
   flux3_2048x1120_ultra_vae_s: 0.146

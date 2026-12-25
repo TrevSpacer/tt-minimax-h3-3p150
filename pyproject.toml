@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tt-minimax-h3-3p150"
-version = "3.5.0"
-description = "Sub-45s (4x P150 K4: 44.25s bible / 44.55s anime, 80.9s B1 / 116.4s B2 9p+3v+3a ref2va) / Sub-90s (2x-3x P150) MiniMax H3 20.11B Audio-Video DiT runtime, custom Blackhole C++ generic_op kernels, traced DP=2/4 VAE + optional Rust PyO3 h3_fast_media, on-card TP=4 Qwen3-VL-32B (0.111s warm Pos 24.2x, 34.2ms Neg, 3.295s 9p+3v LM 4.27x, PCC=0.99985), co-resident TP=4 FLUX 3 (2.12s / 2.20s HTTP 2K ultra, 0.146s FastGN VAE, 5.75s / 4.68s sparse 10-ref, 0 allocator warnings) + 9B EAGLE-2 MTP PUP (4.06 ms/tok med, 0.807s T2I), and ComfyUI nodes for Tenstorrent Blackhole P150."
+version = "3.6.0"
+description = "Sub-43s (4x P150 K4: 42.93s fl2va 141f, 60.26s B1 / 95.65s B2 9p+3v+3a ref2va + co-resident MiniMax-H3-Image 16-Ref 4-16MP: 1.19s 2.3MP, 1.82s 4MP, 7.66s 16MP, 9.36s 1-Ref 4K, 19.94s 16-Ref 2K, 28.19s 16-Ref 4K) / Sub-90s (2x-3x P150) MiniMax H3 runtime, custom Blackhole C++ generic_op kernels, traced DP=2/4 VAE + Rust PyO3 h3_fast_media, shared TP=4 Qwen3-VL-32B, optional co-resident FLUX 3 + 9B EAGLE-2 MTP PUP, and ComfyUI nodes for Tenstorrent Blackhole P150."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "TrevSpacer" }]
 requires-python = ">=3.10,<3.11"
-keywords = ["tenstorrent", "blackhole", "p150", "ttnn", "minimax-h3", "video-generation", "diffusion", "speculative-decoding", "comfyui"]
+keywords = ["tenstorrent", "blackhole", "p150", "ttnn", "minimax-h3", "minimax-h3-image", "video-generation", "image-generation", "diffusion", "speculative-decoding", "comfyui"]
 classifiers = [
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3.10",

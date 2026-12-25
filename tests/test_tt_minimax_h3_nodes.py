@@ -394,10 +394,14 @@ def test_example_workflows_valid_schema() -> None:
         nodes_by_id = {n["id"]: n for n in data["nodes"]}
         assert len(nodes_by_id) == len(data["nodes"]), f"{path.name}: duplicate node IDs"
         node_types = {n["type"] for n in data["nodes"]}
-        assert "TTMiniMaxH3StackLoader" in node_types, f"{path.name}: missing TTMiniMaxH3StackLoader"
-        assert "TTMiniMaxH3CinemaSampler" in node_types, f"{path.name}: missing TTMiniMaxH3CinemaSampler"
-        assert "SamplerCustomAdvanced" in node_types, f"{path.name}: missing SamplerCustomAdvanced"
-        assert "SaveVideo" in node_types, f"{path.name}: missing SaveVideo"
+        is_image_only = "TTMiniMaxH3ImageGenerate" in node_types and "TTMiniMaxH3StackLoader" not in node_types
+        if is_image_only:
+            assert "SaveImage" in node_types, f"{path.name}: missing SaveImage"
+        else:
+            assert "TTMiniMaxH3StackLoader" in node_types, f"{path.name}: missing TTMiniMaxH3StackLoader"
+            assert "TTMiniMaxH3CinemaSampler" in node_types, f"{path.name}: missing TTMiniMaxH3CinemaSampler"
+            assert "SamplerCustomAdvanced" in node_types, f"{path.name}: missing SamplerCustomAdvanced"
+            assert "SaveVideo" in node_types, f"{path.name}: missing SaveVideo"
         for link in data["links"]:
             link_id, src_id, src_slot, dst_id, dst_slot, link_type = link
             assert src_id in nodes_by_id, f"{path.name}: link {link_id} unknown src {src_id}"

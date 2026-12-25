@@ -14,6 +14,7 @@ use rayon::prelude::*;
 const MEDIA_POOL_THREADS: usize = 4;
 const RGB_CHANNELS: usize = 3;
 const PNG_INIT_BUF_DIV: usize = 2;
+const PIXEL_U8_SCALE: f32 = 255.0;
 
 static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
@@ -344,6 +345,81 @@ fn unpatchify_and_stitch_impl(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn unpatchify_stitch_image_rgb_u8_impl(
+    raw: &[u8],
+    rgb_out: &mut [u8],
+    is_bf16: bool,
+    n_tiles: usize,
+    n_tokens: usize,
+    lh: usize,
+    lw: usize,
+    ph: usize,
+    pw: usize,
+    y_idx: &[usize],
+    y_overlap: &[usize],
+    x_idx: &[usize],
+    x_overlap: &[usize],
+    height: usize,
+    width: usize,
+    pixel_mean: [f32; RGB_CHANNELS],
+    pixel_std: [f32; RGB_CHANNELS],
+) -> Result<(), String> {
+    let plane_len = height
+        .checked_mul(width)
+        .ok_or_else(|| "image plane size overflow".to_string())?;
+    let need_rgb = plane_len
+        .checked_mul(RGB_CHANNELS)
+        .ok_or_else(|| "rgb output size overflow".to_string())?;
+    if rgb_out.len() != need_rgb {
+        return Err(format!("rgb_out len {} != expected {}", rgb_out.len(), need_rgb));
+    }
+    let mut canvas = vec![0.0f32; need_rgb];
+    unpatchify_and_stitch_impl(
+        raw,
+        &mut canvas,
+        is_bf16,
+        n_tiles,
+        n_tokens,
+        1,
+        lh,
+        lw,
+        RGB_CHANNELS,
+        1,
+        ph,
+        pw,
+        y_idx,
+        y_overlap,
+        x_idx,
+        x_overlap,
+        height,
+        width,
+    )?;
+    let (r_plane, gb_planes) = canvas.split_at(plane_len);
+    let (g_plane, b_plane) = gb_planes.split_at(plane_len);
+    let row_rgb_bytes = width
+        .checked_mul(RGB_CHANNELS)
+        .ok_or_else(|| "row byte size overflow".to_string())?;
+    let (mr, mg, mb) = (pixel_mean[0], pixel_mean[1], pixel_mean[2]);
+    let (sr, sg, sb) = (pixel_std[0], pixel_std[1], pixel_std[2]);
+    media_pool().install(|| {
+        rgb_out
+            .par_chunks_exact_mut(row_rgb_bytes)
+            .enumerate()
+            .for_each(|(y, dst_row)| {
+                let row_off = y * width;
+                for x in 0..width {
+                    let p = row_off + x;
+                    let d = x * RGB_CHANNELS;
+                    dst_row[d] = clamp_u8((r_plane[p] * sr + mr).clamp(0.0, 1.0) * PIXEL_U8_SCALE);
+                    dst_row[d + 1] = clamp_u8((g_plane[p] * sg + mg).clamp(0.0, 1.0) * PIXEL_U8_SCALE);
+                    dst_row[d + 2] = clamp_u8((b_plane[p] * sb + mb).clamp(0.0, 1.0) * PIXEL_U8_SCALE);
+                }
+            });
+    });
+    Ok(())
+}
+
 #[inline(always)]
 fn clamp_u8(v: f32) -> u8 {
     v.round().clamp(0.0, 255.0) as u8
@@ -628,6 +704,66 @@ fn unpatchify_and_stitch_ptr(
 }
 
 #[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn unpatchify_stitch_image_rgb_u8_ptr(
+    py: Python<'_>,
+    outs_ptr: usize,
+    outs_nbytes: usize,
+    rgb_ptr: usize,
+    rgb_nbytes: usize,
+    is_bf16: bool,
+    n_tiles: usize,
+    n_tokens: usize,
+    lh: usize,
+    lw: usize,
+    ph: usize,
+    pw: usize,
+    y_idx: Vec<usize>,
+    y_overlap: Vec<usize>,
+    x_idx: Vec<usize>,
+    x_overlap: Vec<usize>,
+    height: usize,
+    width: usize,
+    pixel_mean: [f32; RGB_CHANNELS],
+    pixel_std: [f32; RGB_CHANNELS],
+) -> PyResult<()> {
+    if outs_ptr == 0 || rgb_ptr == 0 {
+        return Err(PyValueError::new_err("outs_ptr and rgb_ptr must be non-null"));
+    }
+    if outs_nbytes > (isize::MAX as usize) || rgb_nbytes > (isize::MAX as usize) {
+        return Err(PyValueError::new_err("buffer size exceeds isize::MAX"));
+    }
+    if ranges_overlap(outs_ptr, outs_nbytes, rgb_ptr, rgb_nbytes) {
+        return Err(PyValueError::new_err("outs_ptr and rgb_ptr memory ranges must not overlap"));
+    }
+    let res = py.allow_threads(|| {
+        // SAFETY: Caller passes live contiguous buffers pinned on the calling thread; lengths validated inside impl.
+        let raw = unsafe { std::slice::from_raw_parts(outs_ptr as *const u8, outs_nbytes) };
+        let rgb_out = unsafe { std::slice::from_raw_parts_mut(rgb_ptr as *mut u8, rgb_nbytes) };
+        unpatchify_stitch_image_rgb_u8_impl(
+            raw,
+            rgb_out,
+            is_bf16,
+            n_tiles,
+            n_tokens,
+            lh,
+            lw,
+            ph,
+            pw,
+            &y_idx,
+            &y_overlap,
+            &x_idx,
+            &x_overlap,
+            height,
+            width,
+            pixel_mean,
+            pixel_std,
+        )
+    });
+    res.map_err(PyValueError::new_err)
+}
+
+#[pyfunction]
 #[pyo3(signature = (src_ptr, src_elems, t, h, w, layout=0, bt709=true))]
 fn frames_f32_to_yuv420p_ptr<'py>(
     py: Python<'py>,
@@ -663,6 +799,7 @@ fn h3_fast_media(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(encode_png_rgb, m)?)?;
     m.add_function(wrap_pyfunction!(encode_png_rgb_ptr, m)?)?;
     m.add_function(wrap_pyfunction!(unpatchify_and_stitch_ptr, m)?)?;
+    m.add_function(wrap_pyfunction!(unpatchify_stitch_image_rgb_u8_ptr, m)?)?;
     m.add_function(wrap_pyfunction!(frames_f32_to_yuv420p_ptr, m)?)?;
     m.add("MEDIA_POOL_THREADS", MEDIA_POOL_THREADS)?;
     m.add("LAYOUT_CTHW", LAYOUT_CTHW)?;
@@ -821,5 +958,36 @@ mod tests {
         assert!(ranges_overlap(0x1000, 64, 0x1020, 64));
         assert!(!ranges_overlap(0x1000, 64, 0x1040, 64));
         assert!(!ranges_overlap(0x1000, 0, 0x1000, 64));
+
+        // Fused Image VAE stitch -> RGB u8 exact denorm + clamp check
+        let mut raw_rgb = Vec::new();
+        // 1 tile: lh=1, lw=1, ph=2, pw=2, c_out=3 -> patch_dim=12: R=0.0, G=1.0, B=-1.0
+        for &v in &[0.0f32, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0] {
+            raw_rgb.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut rgb_out = vec![0u8; 2 * 2 * 3];
+        unpatchify_stitch_image_rgb_u8_impl(
+            &raw_rgb,
+            &mut rgb_out,
+            false,
+            1,
+            1,
+            1,
+            1,
+            2,
+            2,
+            &[0],
+            &[],
+            &[0],
+            &[],
+            2,
+            2,
+            [0.5, 0.5, 0.5],
+            [0.5, 0.5, 0.5],
+        )
+        .expect("image rgb stitch");
+        // R: 0.0*0.5+0.5=0.5 -> 128, G: 1.0 -> 255, B: 0.0 -> 0
+        assert_eq!(&rgb_out[0..3], &[128, 255, 0]);
+        assert_eq!(&rgb_out[9..12], &[128, 255, 0]);
     }
 }

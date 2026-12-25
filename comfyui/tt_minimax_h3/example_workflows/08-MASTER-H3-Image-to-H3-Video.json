@@ -1,0 +1,1144 @@
+{
+  "id": "00000000-0000-4000-8000-000000000008",
+  "revision": 0,
+  "last_node_id": 15,
+  "last_link_id": 33,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        660,
+        40
+      ],
+      "size": [
+        720,
+        220
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "MarkdownNote",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "## 08 MASTER PIPELINE \u2014 MiniMax-H3-Image (16-Ref 4-16 MP) -> MiniMax-H3-Video (24fps + Audio)\n\n- **Zero model switching (Mode A All-Resident, `h3-stack h3image`):** Both Image DiT and Video DiT + Shared Qwen3-VL-32B stay resident simultaneously on 4x P150!\n- **Stage 1 (`~2-3 s`):** Generate or 16-ref-edit your locked 16:9 cinema keyframe with `TTMiniMaxH3ImageGenerate`.\n- **Stage 2 (`~38-44 s`):** Feeds straight into `MiniMaxH3ImageToVideo` (`first_frame`) -> 141f 24fps Cinema Video + Synced Audio!"
+      ],
+      "title": "08 \u00b7 MASTER H3-Image -> H3-Video (100% Co-Resident 4x P150)"
+    },
+    {
+      "id": 2,
+      "type": "TTMiniMaxH3StackLoader",
+      "pos": [
+        660,
+        300
+      ],
+      "size": [
+        430,
+        400
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "slot_index": 0,
+          "links": [
+            17
+          ]
+        },
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "slot_index": 1,
+          "links": [
+            1,
+            9
+          ]
+        },
+        {
+          "name": "video_vae",
+          "type": "VAE",
+          "slot_index": 2,
+          "links": [
+            2,
+            10,
+            26
+          ]
+        },
+        {
+          "name": "audio_vae",
+          "type": "VAE",
+          "slot_index": 3,
+          "links": [
+            28
+          ]
+        },
+        {
+          "name": "width",
+          "type": "INT",
+          "slot_index": 4,
+          "links": [
+            6,
+            14
+          ]
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "slot_index": 5,
+          "links": [
+            7,
+            15
+          ]
+        },
+        {
+          "name": "length",
+          "type": "INT",
+          "slot_index": 6,
+          "links": [
+            8,
+            16
+          ]
+        },
+        {
+          "name": "status_info",
+          "type": "STRING",
+          "slot_index": 7,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3StackLoader"
+      },
+      "widgets_values": [
+        "fl2va \u2014 Image / Text / First+Last to Video (Sub-90s) [Default]",
+        "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
+        "HD Widescreen 16:9 (1280x704) [Default]",
+        "5.9s Standard Cinema (141 frames, ~90s) [Default]",
+        true,
+        1280,
+        704,
+        141,
+        12.0,
+        3.0,
+        256,
+        "/tmp/tt_minimax_h3_h6.sock",
+        "http://127.0.0.1:8198",
+        180
+      ],
+      "title": "1. H3 3-Card Stack (fl2va \u00b7 bfp8_sparse v3)"
+    },
+    {
+      "id": 3,
+      "type": "TTMiniMaxH3ImageGenerate",
+      "pos": [
+        40,
+        300
+      ],
+      "size": [
+        480,
+        440
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "ref_image_1",
+          "type": "IMAGE",
+          "link": 32
+        }
+      ],
+      "outputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            3,
+            11,
+            33
+          ]
+        },
+        {
+          "name": "metrics_json",
+          "type": "STRING",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3ImageGenerate"
+      },
+      "widgets_values": [
+        "A cinematic 16:9 widescreen still of a weathered ancient traveler holding a warm glowing oil lantern in a stone sanctuary, crisp 35mm anamorphic film grain, dramatic chiaroscuro lighting, rich natural texture.",
+        "2752x1536 \u00b7 4 MP Cinema 16:9",
+        7919,
+        "fixed",
+        6,
+        2048,
+        2048,
+        "4 MP (2048x2048) [Default]",
+        "http://127.0.0.1:8199",
+        300
+      ],
+      "title": "MiniMax-H3-Image (4x P150 \u00b7 16-Ref \u00b7 4-16 MP)"
+    },
+    {
+      "id": 4,
+      "type": "LoadImage",
+      "pos": [
+        1030,
+        740
+      ],
+      "size": [
+        340,
+        120
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 3,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            4,
+            12
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Optional Last Frame (<Picture 2> \u2014 Ctrl+B)"
+    },
+    {
+      "id": 5,
+      "type": "TTMiniMaxH3PromptBuilder",
+      "pos": [
+        1140,
+        300
+      ],
+      "size": [
+        460,
+        400
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "positive_prompt",
+          "type": "STRING",
+          "slot_index": 0,
+          "links": [
+            5
+          ]
+        },
+        {
+          "name": "negative_prompt",
+          "type": "STRING",
+          "slot_index": 1,
+          "links": [
+            13
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3PromptBuilder"
+      },
+      "widgets_values": [
+        "From 0.0 to 2.0 seconds, <Picture 1> turns his gaze steadily toward the camera as warm lantern light flickers across his weathered face and beard.\nFrom 2.0 to 4.0 seconds, he breathes deeply and shifts his shoulders forward with subtle natural eye movement.\nFrom 4.0 to 5.9 seconds, he holds a calm composed expression as dust motes drift through the warm beam.",
+        "The camera performs a slow intimate dolly-in on 35mm anamorphic cinema film, shallow depth of field, authentic skin pores, fine film grain. Nobody speaks. No readable text, signs or lettering anywhere in the frame.",
+        "Soft quiet interior ambiance, gentle crackling oil lantern flame, calm steady breathing, subtle coarse fabric shift. No voices, no speech.",
+        "N/A",
+        true,
+        true,
+        false,
+        "Cinema Default (Anti-Artifact + Anti-Freeze)",
+        ""
+      ],
+      "title": "3. Structured Cinema Prompt Builder"
+    },
+    {
+      "id": 6,
+      "type": "MiniMaxH3ImageToVideo",
+      "pos": [
+        1650,
+        260
+      ],
+      "size": [
+        340,
+        240
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 1
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 2
+        },
+        {
+          "name": "first_frame",
+          "type": "IMAGE",
+          "link": 3
+        },
+        {
+          "name": "last_frame",
+          "type": "IMAGE",
+          "link": 4
+        },
+        {
+          "name": "prompt",
+          "type": "STRING",
+          "link": 5,
+          "widget": {
+            "name": "prompt"
+          }
+        },
+        {
+          "name": "width",
+          "type": "INT",
+          "link": 6,
+          "widget": {
+            "name": "width"
+          }
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "link": 7,
+          "widget": {
+            "name": "height"
+          }
+        },
+        {
+          "name": "length",
+          "type": "INT",
+          "link": 8,
+          "widget": {
+            "name": "length"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "slot_index": 0,
+          "links": [
+            18
+          ]
+        },
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "slot_index": 1,
+          "links": [
+            24
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MiniMaxH3ImageToVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "",
+        1280,
+        704,
+        141
+      ],
+      "title": "Positive Conditioning (FL2VA)"
+    },
+    {
+      "id": 7,
+      "type": "MiniMaxH3ImageToVideo",
+      "pos": [
+        1650,
+        540
+      ],
+      "size": [
+        340,
+        240
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 9
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 10
+        },
+        {
+          "name": "first_frame",
+          "type": "IMAGE",
+          "link": 11
+        },
+        {
+          "name": "last_frame",
+          "type": "IMAGE",
+          "link": 12
+        },
+        {
+          "name": "prompt",
+          "type": "STRING",
+          "link": 13,
+          "widget": {
+            "name": "prompt"
+          }
+        },
+        {
+          "name": "width",
+          "type": "INT",
+          "link": 14,
+          "widget": {
+            "name": "width"
+          }
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "link": 15,
+          "widget": {
+            "name": "height"
+          }
+        },
+        {
+          "name": "length",
+          "type": "INT",
+          "link": 16,
+          "widget": {
+            "name": "length"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "slot_index": 0,
+          "links": [
+            19
+          ]
+        },
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MiniMaxH3ImageToVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "",
+        1280,
+        704,
+        141
+      ],
+      "title": "Negative Conditioning (APG Anchor)"
+    },
+    {
+      "id": 8,
+      "type": "TTMiniMaxH3CinemaSampler",
+      "pos": [
+        2040,
+        260
+      ],
+      "size": [
+        420,
+        270
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 17
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 18
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "link": 19
+        }
+      ],
+      "outputs": [
+        {
+          "name": "noise",
+          "type": "NOISE",
+          "slot_index": 0,
+          "links": [
+            20
+          ]
+        },
+        {
+          "name": "guider",
+          "type": "GUIDER",
+          "slot_index": 1,
+          "links": [
+            21
+          ]
+        },
+        {
+          "name": "sampler",
+          "type": "SAMPLER",
+          "slot_index": 2,
+          "links": [
+            22
+          ]
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "slot_index": 3,
+          "links": [
+            23
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3CinemaSampler"
+      },
+      "widgets_values": [
+        "Sub-90s Cinema Master v3 (10st res_2m, APG s>=0.98 stride=2) [Default]",
+        7919,
+        "fixed",
+        0,
+        0.0,
+        0.0,
+        -1.0
+      ],
+      "title": "4. 24fps Cinema Sampler (Sub-90s v3)"
+    },
+    {
+      "id": 9,
+      "type": "SamplerCustomAdvanced",
+      "pos": [
+        2510,
+        260
+      ],
+      "size": [
+        300,
+        146
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "noise",
+          "type": "NOISE",
+          "link": 20
+        },
+        {
+          "name": "guider",
+          "type": "GUIDER",
+          "link": 21
+        },
+        {
+          "name": "sampler",
+          "type": "SAMPLER",
+          "link": 22
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "link": 23
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 24
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "type": "LATENT",
+          "slot_index": 0,
+          "links": [
+            25,
+            27
+          ]
+        },
+        {
+          "name": "denoised_output",
+          "type": "LATENT",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SamplerCustomAdvanced",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 10,
+      "type": "VAEDecode",
+      "pos": [
+        2860,
+        260
+      ],
+      "size": [
+        260,
+        74
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 25
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 26
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            29
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecode",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 11,
+      "type": "VAEDecodeAudio",
+      "pos": [
+        2860,
+        380
+      ],
+      "size": [
+        260,
+        74
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 27
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 28
+        }
+      ],
+      "outputs": [
+        {
+          "name": "AUDIO",
+          "type": "AUDIO",
+          "slot_index": 0,
+          "links": [
+            30
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecodeAudio",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 12,
+      "type": "CreateVideo",
+      "pos": [
+        3170,
+        260
+      ],
+      "size": [
+        260,
+        98
+      ],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 29
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 30
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "slot_index": 0,
+          "links": [
+            31
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CreateVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        24.0
+      ]
+    },
+    {
+      "id": 13,
+      "type": "SaveVideo",
+      "pos": [
+        3170,
+        400
+      ],
+      "size": [
+        320,
+        122
+      ],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 31
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "slot_index": 0,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "SaveVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "video/h3_fl2va_sub90s_v3",
+        "auto",
+        "auto"
+      ]
+    },
+    {
+      "id": 14,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        780
+      ],
+      "size": [
+        300,
+        110
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 14,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            32
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "bakeoff_bible_face_closeup.png",
+        "image"
+      ],
+      "title": "Optional Stage-1 Ref (Picture 1 \u2014 Ctrl+B)"
+    },
+    {
+      "id": 15,
+      "type": "SaveImage",
+      "pos": [
+        40,
+        920
+      ],
+      "size": [
+        380,
+        380
+      ],
+      "flags": {},
+      "order": 15,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 33
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "h3_master_stage1_keyframe"
+      ],
+      "title": "Save Image"
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      1,
+      6,
+      0,
+      "CLIP"
+    ],
+    [
+      2,
+      2,
+      2,
+      6,
+      1,
+      "VAE"
+    ],
+    [
+      3,
+      3,
+      0,
+      6,
+      2,
+      "IMAGE"
+    ],
+    [
+      4,
+      4,
+      0,
+      6,
+      3,
+      "IMAGE"
+    ],
+    [
+      5,
+      5,
+      0,
+      6,
+      4,
+      "STRING"
+    ],
+    [
+      6,
+      2,
+      4,
+      6,
+      5,
+      "INT"
+    ],
+    [
+      7,
+      2,
+      5,
+      6,
+      6,
+      "INT"
+    ],
+    [
+      8,
+      2,
+      6,
+      6,
+      7,
+      "INT"
+    ],
+    [
+      9,
+      2,
+      1,
+      7,
+      0,
+      "CLIP"
+    ],
+    [
+      10,
+      2,
+      2,
+      7,
+      1,
+      "VAE"
+    ],
+    [
+      11,
+      3,
+      0,
+      7,
+      2,
+      "IMAGE"
+    ],
+    [
+      12,
+      4,
+      0,
+      7,
+      3,
+      "IMAGE"
+    ],
+    [
+      13,
+      5,
+      1,
+      7,
+      4,
+      "STRING"
+    ],
+    [
+      14,
+      2,
+      4,
+      7,
+      5,
+      "INT"
+    ],
+    [
+      15,
+      2,
+      5,
+      7,
+      6,
+      "INT"
+    ],
+    [
+      16,
+      2,
+      6,
+      7,
+      7,
+      "INT"
+    ],
+    [
+      17,
+      2,
+      0,
+      8,
+      0,
+      "MODEL"
+    ],
+    [
+      18,
+      6,
+      0,
+      8,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      19,
+      7,
+      0,
+      8,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      20,
+      8,
+      0,
+      9,
+      0,
+      "NOISE"
+    ],
+    [
+      21,
+      8,
+      1,
+      9,
+      1,
+      "GUIDER"
+    ],
+    [
+      22,
+      8,
+      2,
+      9,
+      2,
+      "SAMPLER"
+    ],
+    [
+      23,
+      8,
+      3,
+      9,
+      3,
+      "SIGMAS"
+    ],
+    [
+      24,
+      6,
+      1,
+      9,
+      4,
+      "LATENT"
+    ],
+    [
+      25,
+      9,
+      0,
+      10,
+      0,
+      "LATENT"
+    ],
+    [
+      26,
+      2,
+      2,
+      10,
+      1,
+      "VAE"
+    ],
+    [
+      27,
+      9,
+      0,
+      11,
+      0,
+      "LATENT"
+    ],
+    [
+      28,
+      2,
+      3,
+      11,
+      1,
+      "VAE"
+    ],
+    [
+      29,
+      10,
+      0,
+      12,
+      0,
+      "IMAGE"
+    ],
+    [
+      30,
+      11,
+      0,
+      12,
+      1,
+      "AUDIO"
+    ],
+    [
+      31,
+      12,
+      0,
+      13,
+      0,
+      "VIDEO"
+    ],
+    [
+      32,
+      14,
+      0,
+      3,
+      0,
+      "IMAGE"
+    ],
+    [
+      33,
+      3,
+      0,
+      15,
+      0,
+      "IMAGE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.72,
+      "offset": [
+        40,
+        40
+      ]
+    }
+  },
+  "version": 0.4
+}

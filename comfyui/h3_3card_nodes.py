@@ -20,7 +20,9 @@ Provides three drop-in nodes (zero edits to ComfyUI vendor files or h6_nodes.py)
 
 from __future__ import annotations
 
+import atexit
 from collections import OrderedDict
+import contextlib
 import copy
 import hashlib
 import io
@@ -32,8 +34,11 @@ import socket
 import stat
 from concurrent.futures import ThreadPoolExecutor
 import struct
+import sys
+import tempfile
 import threading
 import time
+import types
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -489,13 +494,45 @@ class _BoundedLRU:
             return len(self._data)
 
 
-_REF_IMG_LATENT_CACHE = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
-_REF_VID_LATENT_CACHE = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
-_REF_AUD_LATENT_CACHE = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
-_CARD2_COND_CACHE = _BoundedLRU(COND_CACHE_MAX_ITEMS)
-_CARD2_SERVER_MEDIA_KEYS = _BoundedLRU(CARD2_VIT_KEY_CACHE_MAX)
-_VAE_TILE_ENC_CACHE = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
-_CONCURRENT_AV_STATE = threading.local()
+_SHARED_STATE_MOD_NAME = "_h3_3card_shared_runtime"
+FAST_MEDIA_FALLBACK_DIRS = tuple(p for p in os.environ.get("H3_FAST_MEDIA_DIRS", "").split(os.pathsep) if p) or (os.path.dirname(os.path.abspath(__file__)),)
+
+
+def _get_shared_runtime():
+    """Return a single process-wide state object shared across dual-imported h3_3card_nodes copies."""
+    mod = sys.modules.get(_SHARED_STATE_MOD_NAME)
+    if mod is None:
+        mod = types.ModuleType(_SHARED_STATE_MOD_NAME)
+        mod.ref_img_cache = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
+        mod.ref_vid_cache = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
+        mod.ref_aud_cache = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
+        mod.card2_cond_cache = _BoundedLRU(COND_CACHE_MAX_ITEMS)
+        mod.card2_media_keys = _BoundedLRU(CARD2_VIT_KEY_CACHE_MAX)
+        mod.vae_tile_enc_cache = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
+        mod.concurrent_av_state = threading.local()
+        mod.cpu_thr_lock = threading.Lock()
+        mod.cpu_thr_stack = []
+        mod.cpu_thr_state = {"saved": 0}
+        mod.preencoded_video_lock = threading.Lock()
+        mod.preencoded_video_cache = OrderedDict()
+        mod.preencoded_audio_lock = threading.Lock()
+        mod.preencoded_audio_cache = OrderedDict()
+        sys.modules[_SHARED_STATE_MOD_NAME] = mod
+    if not hasattr(mod, "preencoded_audio_lock"):
+        mod.preencoded_audio_lock = threading.Lock()
+    if not hasattr(mod, "preencoded_audio_cache"):
+        mod.preencoded_audio_cache = OrderedDict()
+    return mod
+
+
+_SHARED_RT = _get_shared_runtime()
+_REF_IMG_LATENT_CACHE = _SHARED_RT.ref_img_cache
+_REF_VID_LATENT_CACHE = _SHARED_RT.ref_vid_cache
+_REF_AUD_LATENT_CACHE = _SHARED_RT.ref_aud_cache
+_CARD2_COND_CACHE = _SHARED_RT.card2_cond_cache
+_CARD2_SERVER_MEDIA_KEYS = _SHARED_RT.card2_media_keys
+_VAE_TILE_ENC_CACHE = _SHARED_RT.vae_tile_enc_cache
+_CONCURRENT_AV_STATE = _SHARED_RT.concurrent_av_state
 
 
 def clear_ref_conditioning_caches() -> None:
@@ -1024,9 +1061,9 @@ def _install_fast_bong_iter() -> bool:
     return True
 
 
-_CPU_THR_LOCK = threading.Lock()
-_CPU_THR_STACK: list[int] = []
-_CPU_THR_SAVED = 0
+_CPU_THR_LOCK = _SHARED_RT.cpu_thr_lock
+_CPU_THR_STACK: list[int] = _SHARED_RT.cpu_thr_stack
+_CPU_THR_STATE: dict[str, int] = _SHARED_RT.cpu_thr_state
 
 
 class _CpuThreadCap:
@@ -1037,12 +1074,11 @@ class _CpuThreadCap:
         self._entered = False
 
     def __enter__(self):
-        global _CPU_THR_SAVED
         with _CPU_THR_LOCK:
             if not _CPU_THR_STACK:
-                _CPU_THR_SAVED = torch.get_num_threads()
+                _CPU_THR_STATE["saved"] = torch.get_num_threads()
             _CPU_THR_STACK.append(self.max_threads)
-            target = min(_CPU_THR_SAVED, min(_CPU_THR_STACK))
+            target = min(_CPU_THR_STATE["saved"], min(_CPU_THR_STACK))
             if torch.get_num_threads() != target:
                 torch.set_num_threads(target)
             self._entered = True
@@ -1056,7 +1092,8 @@ class _CpuThreadCap:
                 _CPU_THR_STACK.remove(self.max_threads)
             except ValueError:
                 pass
-            target = min(_CPU_THR_SAVED, min(_CPU_THR_STACK)) if _CPU_THR_STACK else _CPU_THR_SAVED
+            saved = _CPU_THR_STATE["saved"]
+            target = min(saved, min(_CPU_THR_STACK)) if _CPU_THR_STACK else saved
             if target > 0 and torch.get_num_threads() != target:
                 torch.set_num_threads(target)
         self._entered = False
@@ -1290,6 +1327,12 @@ def _decode_temporal_pipelined(model, z: torch.Tensor, output_buffer: torch.Tens
     dec = output_buffer
     dec_overlap = [None]
     write_pos = [0]
+    dec_b, dec_c, dec_t, dec_h, dec_w = [int(s) for s in dec.shape]
+    stream_pipe: _StreamH264Pipe | None = (
+        _StreamH264Pipe(dec_t, dec_h, dec_w)
+        if (not sync_mode and num_chunks > 1 and dec_b == 1 and dec_c == RGB_CHANNELS)
+        else None
+    )
 
     def _write_part(part: torch.Tensor) -> None:
         part_frames = part.shape[2]
@@ -1299,8 +1342,11 @@ def _decode_temporal_pipelined(model, z: torch.Tensor, output_buffer: torch.Tens
         dst_start = write_pos[0]
         copy_frames = min(part_frames, max(0, dec.shape[2] - dst_start))
         if copy_frames > 0:
-            dec[:, :, dst_start : dst_start + copy_frames, :, :].copy_(part[:, :, :copy_frames, :, :])
+            part_slice = part[:, :, :copy_frames, :, :]
+            dec[:, :, dst_start : dst_start + copy_frames, :, :].copy_(part_slice)
             write_pos[0] = dst_start + copy_frames
+            if stream_pipe is not None and stream_pipe.active:
+                stream_pipe.feed_bcthw(part_slice)
 
     def _consume_chunk(chunk_idx: int, clip_dec: torch.Tensor) -> None:
         for j in range(split_count):
@@ -1338,19 +1384,26 @@ def _decode_temporal_pipelined(model, z: torch.Tensor, output_buffer: torch.Tens
             clip_dec = stitch_fn(*payload) if use_split_stage else payload
             _consume_chunk(chunk_idx, clip_dec)
 
-    with _CpuThreadCap(VAE_DECODE_CPU_THREADS):
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            prev_fut = None
-            for i in range(num_chunks):
-                t0 = i * model.tokens_chunk_size
-                t1 = t0 + model.tokens_chunk_size + model.token_overlap
-                clip_z = z[:, :, t0:t1, :, :]
-                payload = rpc_fn(clip_z) if use_split_stage else model._adaptive_decode(clip_z)
+    try:
+        with _CpuThreadCap(VAE_DECODE_CPU_THREADS):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                prev_fut = None
+                for i in range(num_chunks):
+                    t0 = i * model.tokens_chunk_size
+                    t1 = t0 + model.tokens_chunk_size + model.token_overlap
+                    clip_z = z[:, :, t0:t1, :, :]
+                    payload = rpc_fn(clip_z) if use_split_stage else model._adaptive_decode(clip_z)
+                    if prev_fut is not None:
+                        prev_fut.result()
+                    prev_fut = pool.submit(_worker_stage, i, payload)
                 if prev_fut is not None:
                     prev_fut.result()
-                prev_fut = pool.submit(_worker_stage, i, payload)
-            if prev_fut is not None:
-                prev_fut.result()
+        if stream_pipe is not None and stream_pipe.active:
+            stream_pipe.finish(dec)
+    except Exception:
+        if stream_pipe is not None:
+            stream_pipe.abort()
+        raise
     return dec
 
 
@@ -1405,30 +1458,307 @@ def _get_vae_stitch_pool() -> ThreadPoolExecutor:
 
 _FAST_MEDIA_MOD = None
 _FAST_MEDIA_TRIED = False
+YUV_LAYOUT_CTHW = 0
 YUV_LAYOUT_NHWC = 2
 RGB_CHANNELS = 3
 PACKED_TILES_NDIM = 3
 IMGS_NHWC_NDIM = 4
 YUV420_H_NUM = 3
 YUV420_H_DEN = 2
+STREAM_MP4_FPS = 24
+STREAM_MP4_THREADS = 4
+STREAM_MP4_CACHE_MAX = 2
+STREAM_MP4_DIGEST_BYTES = 16
+STREAM_AUDIO_HASH_SLICE = 4096
+STREAM_AUDIO_HASH_SLICES = 3
+AUDIO_LAYOUT_BY_CH = {1: "mono", 2: "stereo", 6: "5.1"}
+VIDEO_LATENT_NDIM = 5
+
+_PREENCODED_VIDEO_LOCK = _SHARED_RT.preencoded_video_lock
+_PREENCODED_VIDEO_CACHE: OrderedDict[tuple, str] = _SHARED_RT.preencoded_video_cache
+_PREENCODED_AUDIO_LOCK = _SHARED_RT.preencoded_audio_lock
+_PREENCODED_AUDIO_CACHE: OrderedDict[tuple, str] = _SHARED_RT.preencoded_audio_cache
+
+
+def _unlink_quiet(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _cleanup_preencoded_videos() -> None:
+    with _PREENCODED_VIDEO_LOCK:
+        for p in _PREENCODED_VIDEO_CACHE.values():
+            _unlink_quiet(p)
+        _PREENCODED_VIDEO_CACHE.clear()
+    with _PREENCODED_AUDIO_LOCK:
+        for p in _PREENCODED_AUDIO_CACHE.values():
+            _unlink_quiet(p)
+        _PREENCODED_AUDIO_CACHE.clear()
+
+
+atexit.register(_cleanup_preencoded_videos)
+
+
+def _video_frames_fingerprint(t: torch.Tensor, *, layout: str) -> bytes:
+    """Layout-invariant BLAKE2b-128 fingerprint matching BCTHW [1,3,T,H,W] <-> NHWC [T,H,W,3] in <0.05ms."""
+    h = hashlib.blake2b(digest_size=STREAM_MP4_DIGEST_BYTES)
+    if layout == "bcthw":
+        _, _, t_len, h_len, w_len = [int(s) for s in t.shape]
+        f_ids = (0, t_len // 2, t_len - 1)
+        y_ids = (0, h_len // 2, h_len - 1)
+        for fi in f_ids:
+            for yi in y_ids:
+                row = t[0, :, fi, yi, :].transpose(0, 1).detach().to(device="cpu", dtype=torch.float32).contiguous()
+                h.update(row.numpy().tobytes())
+    elif layout == "nhwc":
+        t_len, h_len, w_len = int(t.shape[0]), int(t.shape[1]), int(t.shape[2])
+        f_ids = (0, t_len // 2, t_len - 1)
+        y_ids = (0, h_len // 2, h_len - 1)
+        for fi in f_ids:
+            for yi in y_ids:
+                row = t[fi, yi, :, :RGB_CHANNELS].detach().to(device="cpu", dtype=torch.float32).contiguous()
+                h.update(row.numpy().tobytes())
+    else:
+        raise ValueError(f"Unsupported fingerprint layout {layout!r}")
+    h.update(struct.pack("<III", t_len, h_len, w_len))
+    return h.digest()
+
+
+def _pop_preencoded_video(key: tuple) -> str | None:
+    with _PREENCODED_VIDEO_LOCK:
+        path = _PREENCODED_VIDEO_CACHE.pop(key, None)
+    if path is not None and os.path.isfile(path):
+        return path
+    return None
+
+
+def _audio_waveform_fingerprint(wf_2d: torch.Tensor, sample_rate: int, layout: str) -> bytes:
+    """BLAKE2b-128 fingerprint of clipped [C, N] audio waveform for zero-reencode AAC cache lookup."""
+    h = hashlib.blake2b(digest_size=STREAM_MP4_DIGEST_BYTES)
+    wf_c = wf_2d.detach().to(device="cpu", dtype=torch.float32).contiguous()
+    ch, n_s = int(wf_c.shape[0]), int(wf_c.shape[1])
+    if n_s <= STREAM_AUDIO_HASH_SLICE * STREAM_AUDIO_HASH_SLICES:
+        h.update(wf_c.numpy().tobytes())
+    else:
+        mid = max(0, (n_s - STREAM_AUDIO_HASH_SLICE) // 2)
+        h.update(wf_c[:, :STREAM_AUDIO_HASH_SLICE].contiguous().numpy().tobytes())
+        h.update(wf_c[:, mid : mid + STREAM_AUDIO_HASH_SLICE].contiguous().numpy().tobytes())
+        h.update(wf_c[:, n_s - STREAM_AUDIO_HASH_SLICE :].contiguous().numpy().tobytes())
+    h.update(struct.pack("<III", ch, n_s, int(sample_rate)))
+    h.update(layout.encode("ascii"))
+    return h.digest()
+
+
+def _pop_preencoded_audio(key: tuple) -> str | None:
+    with _PREENCODED_AUDIO_LOCK:
+        path = _PREENCODED_AUDIO_CACHE.pop(key, None)
+    if path is not None and os.path.isfile(path):
+        return path
+    return None
+
+
+def _preencode_aac_track(audio: dict, n_frames: int, fps: float) -> bool:
+    """Pre-encode AAC audio in /tmp while DP=4 Video VAE finishes so fast_save_to stream-copies both A+V."""
+    if (
+        not audio
+        or n_frames <= 0
+        or os.environ.get("H3_STREAM_MP4", "1").strip() == "0"
+        or os.environ.get("H3_FAST_MP4", "1").strip() == "0"
+    ):
+        return False
+    tmp_path: str | None = None
+    try:
+        from fractions import Fraction
+        import av  # type: ignore[import-not-found]
+
+        if not hasattr(av.container.OutputContainer, "add_stream_from_template"):
+            return False
+        audio_sample_rate = int(audio["sample_rate"])
+        waveform = audio["waveform"]
+        frame_rate = Fraction(round(float(fps) * 1000), 1000)
+        max_samples = math.ceil((audio_sample_rate / frame_rate) * int(n_frames))
+        wf_2d = waveform[0, :, :max_samples].detach().float().cpu().contiguous()
+        layout = AUDIO_LAYOUT_BY_CH.get(int(wf_2d.shape[0]), "stereo")
+        a_key = (_audio_waveform_fingerprint(wf_2d, audio_sample_rate, layout), audio_sample_rate, layout)
+        tmp_dir = os.environ.get("H3_FAST_MP4_TMPFS_DIR", FAST_MP4_TMPFS_DIR).strip()
+        dir_use = tmp_dir if (tmp_dir and os.path.isdir(tmp_dir)) else None
+        fd, tmp_path = tempfile.mkstemp(prefix="h3_stream_a_", suffix=".mp4", dir=dir_use)
+        os.close(fd)
+        with av.open(tmp_path, mode="w", format="mp4") as a_out:
+            a_st = a_out.add_stream("aac", rate=audio_sample_rate, layout=layout)
+            aframe = av.AudioFrame.from_ndarray(wf_2d.numpy(), format="fltp", layout=layout)
+            aframe.sample_rate = audio_sample_rate
+            aframe.pts = 0
+            for pkt in a_st.encode(aframe):
+                a_out.mux(pkt)
+            for pkt in a_st.encode(None):
+                a_out.mux(pkt)
+        with _PREENCODED_AUDIO_LOCK:
+            old = _PREENCODED_AUDIO_CACHE.pop(a_key, None)
+            if old is not None:
+                _unlink_quiet(old)
+            _PREENCODED_AUDIO_CACHE[a_key] = tmp_path
+            while len(_PREENCODED_AUDIO_CACHE) > STREAM_MP4_CACHE_MAX:
+                _, ev_path = _PREENCODED_AUDIO_CACHE.popitem(last=False)
+                _unlink_quiet(ev_path)
+        tmp_path = None
+        return True
+    except Exception:
+        if tmp_path is not None:
+            _unlink_quiet(tmp_path)
+        return False
+
+
+class _StreamH264Pipe:
+    """Background 17f-chunk Rust AVX2 YUV420P -> libx264 pipe overlapped behind DP=4 Video VAE waves."""
+
+    def __init__(self, n_frames: int, height: int, width: int) -> None:
+        self.active = False
+        self.n_frames = int(n_frames)
+        self.height = int(height)
+        self.width = int(width)
+        self.fed_frames = 0
+        self.tmp_path: str | None = None
+        self._out = None
+        self._vstream = None
+        self._fm = None
+        self._av = None
+        self._np = None
+        self.preset = os.environ.get("H3_FAST_MP4_PRESET", FAST_MP4_PRESET).strip() or FAST_MP4_PRESET
+        self.crf_val = os.environ.get("H3_FAST_MP4_CRF", str(FAST_MP4_CRF)).strip() or str(FAST_MP4_CRF)
+        if (
+            os.environ.get("H3_STREAM_MP4", "1").strip() == "0"
+            or os.environ.get("H3_FAST_MP4", "1").strip() == "0"
+            or os.environ.get("H3_RUST_YUV", "1").strip() == "0"
+            or (self.height % YUV420_H_DEN) != 0
+            or (self.width % YUV420_H_DEN) != 0
+            or self.n_frames <= 0
+        ):
+            return
+        fm = _try_import_fast_media()
+        if fm is None:
+            return
+        try:
+            import av  # type: ignore[import-not-found]
+            import numpy as np
+            from fractions import Fraction
+
+            if not hasattr(av.container.OutputContainer, "add_stream_from_template"):
+                return
+            tmp_dir = os.environ.get("H3_FAST_MP4_TMPFS_DIR", FAST_MP4_TMPFS_DIR).strip()
+            dir_use = tmp_dir if (tmp_dir and os.path.isdir(tmp_dir)) else None
+            fd, path = tempfile.mkstemp(prefix="h3_stream_v_", suffix=".mp4", dir=dir_use)
+            os.close(fd)
+            out = av.open(path, mode="w", format="mp4")
+            vs = out.add_stream("h264", rate=Fraction(STREAM_MP4_FPS, 1))
+            vs.width = self.width
+            vs.height = self.height
+            vs.pix_fmt = "yuv420p"
+            vs.thread_type = "FRAME"
+            vs.thread_count = STREAM_MP4_THREADS
+            vs.options = {
+                "preset": self.preset,
+                "crf": self.crf_val,
+                "threads": str(STREAM_MP4_THREADS),
+            }
+            self.tmp_path = path
+            self._out = out
+            self._vstream = vs
+            self._fm = fm
+            self._av = av
+            self._np = np
+            self.active = True
+        except Exception:
+            self.abort()
+
+    def feed_bcthw(self, part: torch.Tensor) -> None:
+        if not self.active:
+            return
+        try:
+            nf = int(part.shape[2])
+            if nf <= 0:
+                return
+            part_c = part.detach().to(device="cpu", dtype=torch.float32).contiguous()
+            yuv_bytes = self._fm.frames_f32_to_yuv420p_ptr(
+                part_c.data_ptr(), part_c.numel(), nf, self.height, self.width, YUV_LAYOUT_CTHW, False
+            )
+            yuv_arr = self._np.frombuffer(yuv_bytes, dtype=self._np.uint8).reshape(
+                nf, self.height * YUV420_H_NUM // YUV420_H_DEN, self.width
+            )
+            for idx in range(nf):
+                frame = self._av.VideoFrame.from_ndarray(yuv_arr[idx], format="yuv420p")
+                for pkt in self._vstream.encode(frame):
+                    self._out.mux(pkt)
+            self.fed_frames += nf
+        except Exception:
+            self.abort()
+
+    def finish(self, dec_bcthw: torch.Tensor) -> None:
+        if not self.active:
+            return
+        try:
+            for pkt in self._vstream.encode(None):
+                self._out.mux(pkt)
+            self._out.close()
+            self._out = None
+            if self.fed_frames != int(dec_bcthw.shape[2]) or self.tmp_path is None:
+                self.abort()
+                return
+            fp = _video_frames_fingerprint(dec_bcthw, layout="bcthw")
+            key = (fp, self.n_frames, self.height, self.width, self.preset, self.crf_val, STREAM_MP4_FPS)
+            with _PREENCODED_VIDEO_LOCK:
+                old = _PREENCODED_VIDEO_CACHE.pop(key, None)
+                if old is not None:
+                    _unlink_quiet(old)
+                _PREENCODED_VIDEO_CACHE[key] = self.tmp_path
+                while len(_PREENCODED_VIDEO_CACHE) > STREAM_MP4_CACHE_MAX:
+                    _, ev_path = _PREENCODED_VIDEO_CACHE.popitem(last=False)
+                    _unlink_quiet(ev_path)
+            self.tmp_path = None
+            self.active = False
+        except Exception:
+            self.abort()
+
+    def abort(self) -> None:
+        self.active = False
+        if self._out is not None:
+            try:
+                self._out.close()
+            except Exception:
+                pass
+            self._out = None
+        if self.tmp_path is not None:
+            _unlink_quiet(self.tmp_path)
+            self.tmp_path = None
 
 
 def _try_import_fast_media():
     global _FAST_MEDIA_MOD, _FAST_MEDIA_TRIED
     if not _FAST_MEDIA_TRIED:
         _FAST_MEDIA_TRIED = True
+        _fm = None
         try:
             import h3_fast_media as _fm  # type: ignore[import-not-found]
-            _FAST_MEDIA_MOD = (
-                _fm
-                if (
-                    callable(getattr(_fm, "unpatchify_and_stitch_ptr", None))
-                    and callable(getattr(_fm, "frames_f32_to_yuv420p_ptr", None))
-                )
-                else None
-            )
         except Exception:
-            _FAST_MEDIA_MOD = None
+            cand_dirs = [os.path.dirname(os.path.abspath(__file__)), *FAST_MEDIA_FALLBACK_DIRS]
+            for d in cand_dirs:
+                if d and os.path.isdir(d) and d not in sys.path:
+                    sys.path.insert(0, d)
+            try:
+                import h3_fast_media as _fm  # type: ignore[import-not-found]
+            except Exception:
+                _fm = None
+        _FAST_MEDIA_MOD = (
+            _fm
+            if (
+                _fm is not None
+                and callable(getattr(_fm, "unpatchify_and_stitch_ptr", None))
+                and callable(getattr(_fm, "frames_f32_to_yuv420p_ptr", None))
+            )
+            else None
+        )
     return _FAST_MEDIA_MOD
 
 
@@ -2629,75 +2959,134 @@ def _install_fast_video_save() -> bool:
         else:
             open_kwargs = {"mode": "w", "options": {"movflags": "use_metadata_tags+faststart"}}
 
+        n_frames = int(images.shape[0])
+        imgs_cpu = images.detach().cpu()
+        img_h, img_w = int(imgs_cpu.shape[1]), int(imgs_cpu.shape[2])
+        pre_path: str | None = None
+        if (
+            os.environ.get("H3_STREAM_MP4", "1").strip() != "0"
+            and frame_rate == Fraction(STREAM_MP4_FPS, 1)
+            and imgs_cpu.dtype == torch.float32
+            and imgs_cpu.ndim == IMGS_NHWC_NDIM
+            and int(imgs_cpu.shape[-1]) == RGB_CHANNELS
+            and hasattr(av.container.OutputContainer, "add_stream_from_template")
+        ):
+            fp_key = (
+                _video_frames_fingerprint(imgs_cpu, layout="nhwc"),
+                n_frames,
+                img_h,
+                img_w,
+                preset,
+                crf_val,
+                STREAM_MP4_FPS,
+            )
+            pre_path = _pop_preencoded_video(fp_key)
+
+        stream_copied = False
+        audio_stream_copied = False
+        pre_audio_path: str | None = None
         try:
-            with av.open(mux_target, **open_kwargs) as output:
+            with contextlib.ExitStack() as stack:
+                output = stack.enter_context(av.open(mux_target, **open_kwargs))
                 if metadata is not None:
                     for key, value in metadata.items():
                         output.metadata[key] = json.dumps(value)
-
-                video_stream = output.add_stream("h264", rate=frame_rate)
-                video_stream.width = int(images.shape[2])
-                video_stream.height = int(images.shape[1])
-                video_stream.pix_fmt = "yuv420p"
-                video_stream.thread_type = "FRAME"
-                video_stream.thread_count = FAST_MP4_THREADS
-                video_stream.options = {
-                    "preset": preset,
-                    "crf": crf_val,
-                    "threads": str(FAST_MP4_THREADS),
-                }
 
                 audio_sample_rate = 1
                 audio_stream = None
                 waveform = None
                 layout = "stereo"
+                a_in = None
+                in_as = None
                 if audio:
                     audio_sample_rate = int(audio["sample_rate"])
                     waveform = audio["waveform"]
                     max_samples = math.ceil((audio_sample_rate / frame_rate) * images.shape[0])
                     waveform = waveform[0, :, :max_samples]
-                    layout = {1: "mono", 2: "stereo", 6: "5.1"}.get(int(waveform.shape[0]), "stereo")
-                    audio_stream = output.add_stream("aac", rate=audio_sample_rate, layout=layout)
+                    layout = AUDIO_LAYOUT_BY_CH.get(int(waveform.shape[0]), "stereo")
+                    if (
+                        os.environ.get("H3_STREAM_MP4", "1").strip() != "0"
+                        and hasattr(av.container.OutputContainer, "add_stream_from_template")
+                    ):
+                        a_key = (_audio_waveform_fingerprint(waveform, audio_sample_rate, layout), audio_sample_rate, layout)
+                        pre_audio_path = _pop_preencoded_audio(a_key)
+                        if pre_audio_path is not None:
+                            a_in = stack.enter_context(av.open(pre_audio_path, "r"))
+                            in_as = a_in.streams.audio[0]
 
-                n_frames = int(images.shape[0])
-                imgs_cpu = images.detach().cpu()
-                img_h, img_w = int(imgs_cpu.shape[1]), int(imgs_cpu.shape[2])
-
-                fm = _try_import_fast_media() if os.environ.get("H3_RUST_YUV", "1").strip() != "0" else None
-                if (
-                    fm is not None
-                    and imgs_cpu.dtype == torch.float32
-                    and imgs_cpu.ndim == IMGS_NHWC_NDIM
-                    and int(imgs_cpu.shape[-1]) == RGB_CHANNELS
-                    and (img_h % YUV420_H_DEN) == 0
-                    and (img_w % YUV420_H_DEN) == 0
-                ):
-                    import numpy as np
-                    imgs_c = imgs_cpu if imgs_cpu.is_contiguous() else imgs_cpu.contiguous()
-                    yuv_bytes = fm.frames_f32_to_yuv420p_ptr(
-                        imgs_c.data_ptr(), imgs_c.numel(), n_frames, img_h, img_w, YUV_LAYOUT_NHWC, False
-                    )
-                    yuv_arr = np.frombuffer(yuv_bytes, dtype=np.uint8).reshape(
-                        n_frames, img_h * YUV420_H_NUM // YUV420_H_DEN, img_w
-                    )
-                    for idx in range(n_frames):
-                        frame = av.VideoFrame.from_ndarray(yuv_arr[idx], format="yuv420p")
-                        for packet in video_stream.encode(frame):
-                            output.mux(packet)
+                if pre_path is not None:
+                    v_in = stack.enter_context(av.open(pre_path, "r"))
+                    in_vs = v_in.streams.video[0]
+                    out_vs = output.add_stream_from_template(in_vs)
+                    if in_as is not None:
+                        audio_stream = output.add_stream_from_template(in_as)
+                    elif audio and waveform is not None:
+                        audio_stream = output.add_stream("aac", rate=audio_sample_rate, layout=layout)
+                    for pkt in v_in.demux(in_vs):
+                        if pkt.dts is None:
+                            continue
+                        pkt.stream = out_vs
+                        output.mux(pkt)
+                    stream_copied = True
                 else:
-                    def _rgb_to_yuv(idx: int):
-                        f_u8 = imgs_cpu[idx].mul(PIXEL_U8_MAX).clamp_(0.0, PIXEL_U8_MAX).to(torch.uint8).contiguous().numpy()
-                        return av.VideoFrame.from_ndarray(f_u8, format="rgb24").reformat(format="yuv420p")
+                    video_stream = output.add_stream("h264", rate=frame_rate)
+                    video_stream.width = int(images.shape[2])
+                    video_stream.height = int(images.shape[1])
+                    video_stream.pix_fmt = "yuv420p"
+                    video_stream.thread_type = "FRAME"
+                    video_stream.thread_count = FAST_MP4_THREADS
+                    video_stream.options = {
+                        "preset": preset,
+                        "crf": crf_val,
+                        "threads": str(FAST_MP4_THREADS),
+                    }
+                    if in_as is not None:
+                        audio_stream = output.add_stream_from_template(in_as)
+                    elif audio and waveform is not None:
+                        audio_stream = output.add_stream("aac", rate=audio_sample_rate, layout=layout)
 
-                    pool = _get_mp4_yuv_pool()
-                    for frame in pool.map(_rgb_to_yuv, range(n_frames)):
-                        for packet in video_stream.encode(frame):
-                            output.mux(packet)
+                    fm = _try_import_fast_media() if os.environ.get("H3_RUST_YUV", "1").strip() != "0" else None
+                    if (
+                        fm is not None
+                        and imgs_cpu.dtype == torch.float32
+                        and imgs_cpu.ndim == IMGS_NHWC_NDIM
+                        and int(imgs_cpu.shape[-1]) == RGB_CHANNELS
+                        and (img_h % YUV420_H_DEN) == 0
+                        and (img_w % YUV420_H_DEN) == 0
+                    ):
+                        import numpy as np
+                        imgs_c = imgs_cpu if imgs_cpu.is_contiguous() else imgs_cpu.contiguous()
+                        yuv_bytes = fm.frames_f32_to_yuv420p_ptr(
+                            imgs_c.data_ptr(), imgs_c.numel(), n_frames, img_h, img_w, YUV_LAYOUT_NHWC, False
+                        )
+                        yuv_arr = np.frombuffer(yuv_bytes, dtype=np.uint8).reshape(
+                            n_frames, img_h * YUV420_H_NUM // YUV420_H_DEN, img_w
+                        )
+                        for idx in range(n_frames):
+                            frame = av.VideoFrame.from_ndarray(yuv_arr[idx], format="yuv420p")
+                            for packet in video_stream.encode(frame):
+                                output.mux(packet)
+                    else:
+                        def _rgb_to_yuv(idx: int):
+                            f_u8 = imgs_cpu[idx].mul(PIXEL_U8_MAX).clamp_(0.0, PIXEL_U8_MAX).to(torch.uint8).contiguous().numpy()
+                            return av.VideoFrame.from_ndarray(f_u8, format="rgb24").reformat(format="yuv420p")
 
-                for packet in video_stream.encode(None):
-                    output.mux(packet)
+                        pool = _get_mp4_yuv_pool()
+                        for frame in pool.map(_rgb_to_yuv, range(n_frames)):
+                            for packet in video_stream.encode(frame):
+                                output.mux(packet)
 
-                if audio_stream is not None and waveform is not None:
+                    for packet in video_stream.encode(None):
+                        output.mux(packet)
+
+                if a_in is not None and in_as is not None and audio_stream is not None:
+                    for pkt in a_in.demux(in_as):
+                        if pkt.dts is None:
+                            continue
+                        pkt.stream = audio_stream
+                        output.mux(pkt)
+                    audio_stream_copied = True
+                elif audio_stream is not None and waveform is not None:
                     aframe = av.AudioFrame.from_ndarray(
                         waveform.detach().float().cpu().contiguous().numpy(),
                         format="fltp",
@@ -2712,16 +3101,25 @@ def _install_fast_video_save() -> bool:
             if tmp_stage_path is not None:
                 shutil.copyfile(tmp_stage_path, os.fspath(path))
         finally:
+            if pre_path is not None:
+                _unlink_quiet(pre_path)
+            if pre_audio_path is not None:
+                _unlink_quiet(pre_audio_path)
             if tmp_stage_path is not None:
-                try:
-                    os.unlink(tmp_stage_path)
-                except OSError:
-                    pass
+                _unlink_quiet(tmp_stage_path)
 
         dt = time.perf_counter() - t0
+        if stream_copied and audio_stream_copied:
+            mode_tag = "stream-remux-av"
+        elif stream_copied:
+            mode_tag = "stream-remux"
+        elif audio_stream_copied:
+            mode_tag = f"preset={preset} crf={crf_val} audio-remux"
+        else:
+            mode_tag = f"preset={preset} crf={crf_val}"
         print(
             f"[h3-3card] Fast H.264 MP4 mux ({int(images.shape[0])}f {int(images.shape[2])}x{int(images.shape[1])}, "
-            f"preset={preset} crf={crf_val}): {dt:.2f}s",
+            f"{mode_tag}): {dt:.2f}s",
             flush=True,
         )
 
@@ -2973,18 +3371,35 @@ class TTMiniMaxH3DecodeAV:
         v_lat = lat.unbind()[0] if getattr(lat, "is_nested", False) else lat
         in_inf_mode = torch.is_inference_mode_enabled()
 
+        v_fsm = getattr(video_vae, "first_stage_model", None)
+        expected_frames: int | None = None
+        if v_fsm is not None and hasattr(v_fsm, "decode_output_shape") and getattr(v_lat, "ndim", 0) == VIDEO_LATENT_NDIM:
+            try:
+                expected_frames = int(v_fsm.decode_output_shape(v_lat.shape)[2])
+            except Exception:
+                expected_frames = None
+
+        timings = {"video": 0.0, "audio": 0.0}
+
         def _run_video():
+            tv0 = time.perf_counter()
             with torch.inference_mode(in_inf_mode), torch.no_grad():
                 imgs = video_vae.decode(v_lat)
                 if imgs.ndim == 5:
                     imgs = imgs[0] if imgs.shape[0] == 1 else imgs.reshape(-1, imgs.shape[-3], imgs.shape[-2], imgs.shape[-1])
+                timings["video"] = time.perf_counter() - tv0
                 return imgs
 
         def _run_audio():
+            ta0 = time.perf_counter()
             _CONCURRENT_AV_STATE.active = True
             try:
                 with torch.inference_mode(in_inf_mode), torch.no_grad():
-                    return _decode_audio_latent_exact(audio_vae, samples)
+                    out_a = _decode_audio_latent_exact(audio_vae, samples)
+                    if expected_frames is not None and expected_frames > 0:
+                        _preencode_aac_track(out_a, expected_frames, float(fps))
+                    timings["audio"] = time.perf_counter() - ta0
+                    return out_a
             finally:
                 _CONCURRENT_AV_STATE.active = False
 
@@ -2996,7 +3411,8 @@ class TTMiniMaxH3DecodeAV:
                 audio = f_aud.result()
         dt = time.perf_counter() - t0
         print(
-            f"[h3-3card] Concurrent AV decode ({int(images.shape[0])}f video + audio overlapped): {dt:.2f}s total",
+            f"[h3-3card] Concurrent AV decode ({int(images.shape[0])}f: "
+            f"video={timings['video']:.2f}s audio={timings['audio']:.2f}s, total={dt:.2f}s)",
             flush=True,
         )
         video = _build_comfy_video_from_components(images, audio, float(fps))

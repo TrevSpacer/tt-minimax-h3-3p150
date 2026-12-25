@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-title: "tt-minimax-h3-3p150: MiniMax H3 20.11B Audio-Video DiT Engine on 3x Tenstorrent Blackhole P150 (2x DiT/VAE + 1x Qwen3-VL)"
+title: "tt-minimax-h3-3p150: MiniMax H3 20.11B Audio-Video & Image DiT Engine on 2x-4x Tenstorrent Blackhole P150"
 message: "If you use this software, custom Blackhole C++ kernels, or ComfyUI nodes, please cite this repository."
 type: software
 authors:
@@ -8,8 +8,8 @@ authors:
 repository-code: "https://github.com/TrevSpacer/tt-minimax-h3-3p150"
 url: "https://github.com/TrevSpacer/tt-minimax-h3-3p150"
 license: Apache-2.0
-version: "3.5.0"
-date-released: "2026-12-24"
+version: "3.6.0"
+date-released: "2026-12-25"
 keywords:
   - tenstorrent
   - blackhole
@@ -17,7 +17,9 @@ keywords:
   - ttnn
   - tt-metal
   - minimax-h3
+  - minimax-h3-image
   - video-generation
+  - image-generation
   - diffusion
   - sparse-attention
   - generic-op

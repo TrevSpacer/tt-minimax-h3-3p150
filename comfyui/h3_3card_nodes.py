@@ -35,9 +35,19 @@ import struct
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import torch
+
+QWEN_SHM_DIR = "/dev/shm"
+QWEN_SHM_PREFIX = "/dev/shm/h3_qwen3vl_resp_"
+QWEN_SHM_MIME = "application/vnd.h3-shm+json"
+QWEN_SHM_HEADER = "X-H3-Shm"
+QWEN_SHM_HAVE_COND_HEADER = "X-H3-Have-Cond"
+QWEN_SHM_LOCAL_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
+QWEN_SHM_COND_ELEM_BYTES = 2
+QWEN_SHM_TAG_ELEM_BYTES = 8
 
 DEFAULT_CARD2_URL = "http://127.0.0.1:8198"
 DEFAULT_H6_SOCK = os.environ.get("H3_H6_SOCK", "/tmp/tt_minimax_h3_h6.sock")
@@ -548,6 +558,76 @@ def _build_card2_wire_payload(url: str, tokens: dict, *, allow_key_only: bool) -
     return {"prompt": str(tokens.get("prompt", "")), "images": imgs_out, "ref_items": refs_out}, sent_keys
 
 
+def _is_loopback_url(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host in QWEN_SHM_LOCAL_HOSTS
+
+
+def _read_qwen_shm_response(meta: dict, *, parent_cond: torch.Tensor | None = None) -> dict:
+    """Read raw BF16 cond (or prefix-delta suffix) + int64 tags written to /dev/shm with CWE-22 containment."""
+    raw_path = str(meta.get("shm_path", ""))
+    if not raw_path or ".." in raw_path.split(os.sep):
+        raise ValueError(f"Refusing invalid shm_path: {raw_path!r}")
+    real_p = os.path.realpath(raw_path)
+    if os.path.dirname(real_p) != QWEN_SHM_DIR or not real_p.startswith(QWEN_SHM_PREFIX):
+        raise ValueError(f"Refusing shm_path outside {QWEN_SHM_PREFIX}: {raw_path!r}")
+    cond_shape = tuple(int(v) for v in meta["cond_shape"])
+    tags_shape = tuple(int(v) for v in meta["tags_shape"])
+    cond_nbytes = int(meta["cond_nbytes"])
+    tags_nbytes = int(meta["tags_nbytes"])
+    exp_cond = math.prod(cond_shape) * QWEN_SHM_COND_ELEM_BYTES
+    exp_tags = math.prod(tags_shape) * QWEN_SHM_TAG_ELEM_BYTES
+    if cond_nbytes != exp_cond or tags_nbytes != exp_tags or cond_nbytes < 0 or tags_nbytes < 0:
+        raise ValueError(f"SHM metadata byte mismatch: {cond_nbytes} vs {exp_cond}, {tags_nbytes} vs {exp_tags}")
+    total_nbytes = cond_nbytes + tags_nbytes
+    try:
+        st_size = os.stat(real_p).st_size
+        if st_size != total_nbytes:
+            raise ValueError(f"SHM file size mismatch: {st_size} != {total_nbytes}")
+        if total_nbytes == 0:
+            cond = torch.empty(cond_shape, dtype=torch.bfloat16)
+            tags = torch.empty(tags_shape, dtype=torch.int64)
+        else:
+            with open(real_p, "rb") as f:
+                with mmap.mmap(f.fileno(), total_nbytes, access=mmap.ACCESS_COPY) as mm:
+                    cond = (
+                        torch.frombuffer(mm, dtype=torch.uint8, count=cond_nbytes, offset=0)
+                        .view(torch.bfloat16)
+                        .reshape(cond_shape)
+                        .clone()
+                    )
+                    tags = (
+                        torch.frombuffer(mm, dtype=torch.uint8, count=tags_nbytes, offset=cond_nbytes)
+                        .view(torch.int64)
+                        .reshape(tags_shape)
+                        .clone()
+                    )
+    finally:
+        try:
+            os.unlink(real_p)
+        except FileNotFoundError:
+            pass
+    delta_prefix_len = int(meta.get("delta_prefix_len", 0))
+    if delta_prefix_len > 0:
+        if parent_cond is None or int(parent_cond.shape[1]) < delta_prefix_len:
+            raise ValueError(f"Prefix-delta SHM response requires parent_cond of length >= {delta_prefix_len}")
+        cond = torch.cat((parent_cond[:, :delta_prefix_len, :].to(torch.bfloat16), cond), dim=1).contiguous()
+    return {
+        "cond": cond,
+        "minimax_token_tags": tags,
+        "full_hash": str(meta.get("full_hash", "")),
+        "seq_len": int(meta["seq_len"]),
+        "seq_pad": int(meta["seq_pad"]),
+        "vit_s": float(meta.get("vit_s", 0.0)),
+        "lm_s": float(meta.get("lm_s", 0.0)),
+        "total_s": float(meta.get("total_s", 0.0)),
+    }
+
+
+_CARD2_LAST_COND_BY_URL: dict[str, tuple[str, torch.Tensor]] = {}
+_CARD2_LAST_COND_LOCK = threading.Lock()
+
+
 def _card2_tokens_cache_key(url: str, tokens: dict) -> tuple:
     img_sig = tuple(_tensor_content_hash(im) for im in (tokens.get("images") or []))
     ref_sig = []
@@ -595,8 +675,17 @@ class _TTCard2CLIP:
         else:
             t0 = time.perf_counter()
             raw = None
+            resp_ct = ""
             body = b""
             sent_keys: list[bytes] = []
+            req_headers = {"Content-Type": "application/octet-stream"}
+            last_entry = None
+            if _is_loopback_url(self.url):
+                req_headers[QWEN_SHM_HEADER] = "1"
+                with _CARD2_LAST_COND_LOCK:
+                    last_entry = _CARD2_LAST_COND_BY_URL.get(self.url)
+                if last_entry is not None and last_entry[0]:
+                    req_headers[QWEN_SHM_HAVE_COND_HEADER] = last_entry[0]
             for allow_key_only in (True, False):
                 wire_payload, sent_keys = _build_card2_wire_payload(self.url, tokens, allow_key_only=allow_key_only)
                 buf = io.BytesIO()
@@ -605,11 +694,12 @@ class _TTCard2CLIP:
                 req = urllib.request.Request(
                     f"{self.url}/encode",
                     data=body,
-                    headers={"Content-Type": "application/octet-stream"},
+                    headers=req_headers,
                     method="POST",
                 )
                 try:
                     with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                        resp_ct = resp.headers.get("Content-Type", "")
                         raw = resp.read()
                     break
                 except urllib.error.HTTPError as exc:
@@ -626,7 +716,16 @@ class _TTCard2CLIP:
                     ) from exc
             for mk in sent_keys:
                 _CARD2_SERVER_MEDIA_KEYS.put((self.url, mk), True)
-            res = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=False)
+            if QWEN_SHM_MIME in resp_ct:
+                meta = json.loads(raw.decode("utf-8"))
+                parent_c = last_entry[1] if last_entry is not None else None
+                res = _read_qwen_shm_response(meta, parent_cond=parent_c)
+                fhash = res.get("full_hash", "")
+                if fhash and int(meta.get("delta_prefix_len", 0)) == 0:
+                    with _CARD2_LAST_COND_LOCK:
+                        _CARD2_LAST_COND_BY_URL[self.url] = (fhash, res["cond"])
+            else:
+                res = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=False)
             cond = res["cond"].to(torch.float32).contiguous()
             tags = res["minimax_token_tags"].to(torch.int64).contiguous()
             dt = time.perf_counter() - t0
@@ -1304,6 +1403,35 @@ def _get_vae_stitch_pool() -> ThreadPoolExecutor:
         return _VAE_STITCH_POOL
 
 
+_FAST_MEDIA_MOD = None
+_FAST_MEDIA_TRIED = False
+YUV_LAYOUT_NHWC = 2
+RGB_CHANNELS = 3
+PACKED_TILES_NDIM = 3
+IMGS_NHWC_NDIM = 4
+YUV420_H_NUM = 3
+YUV420_H_DEN = 2
+
+
+def _try_import_fast_media():
+    global _FAST_MEDIA_MOD, _FAST_MEDIA_TRIED
+    if not _FAST_MEDIA_TRIED:
+        _FAST_MEDIA_TRIED = True
+        try:
+            import h3_fast_media as _fm  # type: ignore[import-not-found]
+            _FAST_MEDIA_MOD = (
+                _fm
+                if (
+                    callable(getattr(_fm, "unpatchify_and_stitch_ptr", None))
+                    and callable(getattr(_fm, "frames_f32_to_yuv420p_ptr", None))
+                )
+                else None
+            )
+        except Exception:
+            _FAST_MEDIA_MOD = None
+    return _FAST_MEDIA_MOD
+
+
 def _stitch_decoded_tiles_fast(
     dec,
     outs,
@@ -1321,9 +1449,46 @@ def _stitch_decoded_tiles_fast(
     n_cols = len(x_idx)
     n_tiles = n_rows * n_cols
     meta0 = metas[0]
-    b, lt, _lh, _lw, _np, out_dt = meta0
+    b, lt, lh, lw, _np, out_dt = meta0
     t_frames = lt * dec.patch_size_t
     canvas = torch.empty((b, dec.out_channels, t_frames, height, width), dtype=out_dt, device=z_device)
+
+    fm = _try_import_fast_media() if os.environ.get("H3_RUST_STITCH", "1").strip() != "0" else None
+    if (
+        fm is not None
+        and b == 1
+        and out_dt == torch.float32
+        and z_device.type == "cpu"
+        and isinstance(outs, torch.Tensor)
+        and outs.ndim == PACKED_TILES_NDIM
+        and int(outs.shape[0]) == n_tiles
+        and outs.dtype in (torch.bfloat16, torch.float32)
+        and all(m == meta0 for m in metas)
+    ):
+        outs_c = outs if outs.is_contiguous() else outs.contiguous()
+        fm.unpatchify_and_stitch_ptr(
+            outs_c.data_ptr(),
+            outs_c.numel() * outs_c.element_size(),
+            canvas.data_ptr(),
+            canvas.numel(),
+            outs_c.dtype == torch.bfloat16,
+            n_tiles,
+            int(outs_c.shape[1]),
+            lt,
+            lh,
+            lw,
+            int(dec.out_channels),
+            int(dec.patch_size_t),
+            int(dec.patch_size),
+            int(dec.patch_size),
+            [int(v) for v in y_idx],
+            [int(v) for v in y_overlap],
+            [int(v) for v in x_idx],
+            [int(v) for v in x_overlap],
+            int(height),
+            int(width),
+        )
+        return canvas
 
     def _ep(idx: int) -> torch.Tensor:
         return _vae_tile_epilogue(dec, outs[idx], metas[idx], z_device)
@@ -2457,7 +2622,12 @@ def _install_fast_video_save() -> bool:
             fd, tmp_stage_path = tempfile.mkstemp(prefix="h3_mp4_", suffix=".mp4", dir=tmp_dir)
             os.close(fd)
             mux_target = tmp_stage_path
-        open_kwargs = vt.mp4_output_open_kwargs(mux_target, format, codec)
+        if hasattr(vt, "mp4_output_open_kwargs"):
+            open_kwargs = vt.mp4_output_open_kwargs(mux_target, format, codec)
+        elif hasattr(vt, "get_open_write_kwargs"):
+            open_kwargs = vt.get_open_write_kwargs(mux_target, "mp4", format)
+        else:
+            open_kwargs = {"mode": "w", "options": {"movflags": "use_metadata_tags+faststart"}}
 
         try:
             with av.open(mux_target, **open_kwargs) as output:
@@ -2491,15 +2661,38 @@ def _install_fast_video_save() -> bool:
 
                 n_frames = int(images.shape[0])
                 imgs_cpu = images.detach().cpu()
+                img_h, img_w = int(imgs_cpu.shape[1]), int(imgs_cpu.shape[2])
 
-                def _rgb_to_yuv(idx: int):
-                    f_u8 = imgs_cpu[idx].mul(PIXEL_U8_MAX).clamp_(0.0, PIXEL_U8_MAX).to(torch.uint8).contiguous().numpy()
-                    return av.VideoFrame.from_ndarray(f_u8, format="rgb24").reformat(format="yuv420p")
+                fm = _try_import_fast_media() if os.environ.get("H3_RUST_YUV", "1").strip() != "0" else None
+                if (
+                    fm is not None
+                    and imgs_cpu.dtype == torch.float32
+                    and imgs_cpu.ndim == IMGS_NHWC_NDIM
+                    and int(imgs_cpu.shape[-1]) == RGB_CHANNELS
+                    and (img_h % YUV420_H_DEN) == 0
+                    and (img_w % YUV420_H_DEN) == 0
+                ):
+                    import numpy as np
+                    imgs_c = imgs_cpu if imgs_cpu.is_contiguous() else imgs_cpu.contiguous()
+                    yuv_bytes = fm.frames_f32_to_yuv420p_ptr(
+                        imgs_c.data_ptr(), imgs_c.numel(), n_frames, img_h, img_w, YUV_LAYOUT_NHWC, False
+                    )
+                    yuv_arr = np.frombuffer(yuv_bytes, dtype=np.uint8).reshape(
+                        n_frames, img_h * YUV420_H_NUM // YUV420_H_DEN, img_w
+                    )
+                    for idx in range(n_frames):
+                        frame = av.VideoFrame.from_ndarray(yuv_arr[idx], format="yuv420p")
+                        for packet in video_stream.encode(frame):
+                            output.mux(packet)
+                else:
+                    def _rgb_to_yuv(idx: int):
+                        f_u8 = imgs_cpu[idx].mul(PIXEL_U8_MAX).clamp_(0.0, PIXEL_U8_MAX).to(torch.uint8).contiguous().numpy()
+                        return av.VideoFrame.from_ndarray(f_u8, format="rgb24").reformat(format="yuv420p")
 
-                pool = _get_mp4_yuv_pool()
-                for frame in pool.map(_rgb_to_yuv, range(n_frames)):
-                    for packet in video_stream.encode(frame):
-                        output.mux(packet)
+                    pool = _get_mp4_yuv_pool()
+                    for frame in pool.map(_rgb_to_yuv, range(n_frames)):
+                        for packet in video_stream.encode(frame):
+                            output.mux(packet)
 
                 for packet in video_stream.encode(None):
                     output.mux(packet)

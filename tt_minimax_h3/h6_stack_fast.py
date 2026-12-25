@@ -53,6 +53,9 @@ from h3_bh_kernels import (
     build_multiref_route_plan,
 )
 
+halfsplit_head_perm = getattr(_bhk, "halfsplit_head_perm", None)
+to_halfsplit_rope = getattr(_bhk, "to_halfsplit_rope", None)
+
 adaptive_delta_logit_for_plan = getattr(
     _bhk, "adaptive_delta_logit_for_plan", lambda plan, default_delta=SPARSE_ADAPTIVE_DELTA_LOGIT: float(default_delta)
 )
@@ -199,13 +202,25 @@ SPARSE_DEFAULT_BOOKENDS = 2
 SPARSE_LONG_SEQ_INNER_MIN_S = 36000
 SPARSE_LONG_SEQ_INNER_K = 64
 SPARSE_LONG_INNER_ADAPT_MIN_K = 44
-TXT_SP_CACHE_MAX = 2
+H3_QKV_HS_HGRP = 7
+TXT_SP_CACHE_MAX = 4
 TXT_HASH_DIGEST_BYTES = 16
 D2H_POOL_MIN_TP = 2
 SPARSE_DENSE_EARLY_MIN_S = 56000
 SPARSE_DENSE_EARLY_MIN_TARGET_VID = 50000
 SPARSE_DENSE_EARLY_SIGMA = 0.80
 SPARSE_DEFAULT_ROUTE_REUSE_STRIDE = 1
+ROUTE_CACHE_MAX_SLOTS = 2
+MAGCACHE_SIGMA_LO = 0.25
+MAGCACHE_SIGMA_HI = 0.85
+MAGCACHE_REL_IN_MAX = 0.22
+MAGCACHE_ERR_BUDGET = 0.40
+MAGCACHE_MAX_CONSEC_SKIPS = 1
+MAGCACHE_MAX_TOTAL_SKIPS = 4
+MAGCACHE_TAYLOR_DAMP = 0.5
+MAGCACHE_MAX_SLOTS = 2
+MAGCACHE_EPS = 1e-6
+MAGCACHE_SIGMA_STEP_EPS = 1e-6
 SPARSE_HD_SEQ_THRESH = 24000
 SPARSE_FRAME_STRIDE_HD = (3, 4)
 SPARSE_FRAME_STRIDE_SD = (1, 2)
@@ -352,6 +367,94 @@ def _parse_sparse_bookends() -> int:
     if val < 1 or val > 4:
         raise ValueError(f"H6_SPARSE_BOOKENDS must be in [1, 4], got {val}")
     return val
+
+
+def _parse_sparse_bookend_k() -> int:
+    """Opt-in high-K sparse SDPA on outer bookend blocks (H6_SPARSE_BOOKEND_K=96..112; 0 = dense bookends)."""
+    raw = (os.environ.get("H6_SPARSE_BOOKEND_K") or "").strip()
+    if not raw or raw == "0":
+        return 0
+    val = int(raw)
+    if val < SPARSE_SDPA_MIN_K or val > SPARSE_SDPA_MAX_K:
+        raise ValueError(
+            f"H6_SPARSE_BOOKEND_K must be 0 or in [{SPARSE_SDPA_MIN_K}, {SPARSE_SDPA_MAX_K}], got {val}"
+        )
+    return val
+
+
+def magcache_should_skip(st: dict, sigma_v: float | None, v_in: torch.Tensor) -> bool:
+    """Opt-in MagCache gate (middle steps [0.25, 0.85] only; resets on new clip or shape change)."""
+    if sigma_v is None:
+        return False
+    prev_s = st.get("prev_sigma")
+    prev_v = st.get("prev_v_in")
+    if prev_s is None or prev_v is None:
+        return False
+    sv = float(sigma_v)
+    if sv >= float(prev_s) - MAGCACHE_SIGMA_STEP_EPS or tuple(prev_v.shape) != tuple(v_in.shape):
+        st.clear()
+        return False
+    if sv < MAGCACHE_SIGMA_LO or sv > MAGCACHE_SIGMA_HI:
+        return False
+    if int(st.get("consec_skips", 0)) >= MAGCACHE_MAX_CONSEC_SKIPS:
+        return False
+    if int(st.get("total_skips", 0)) >= MAGCACHE_MAX_TOTAL_SKIPS:
+        return False
+    denom = float(prev_v.float().norm()) + MAGCACHE_EPS
+    rel_in = float((v_in.float() - prev_v.float()).norm()) / denom
+    err_next = float(st.get("err_acc", 0.0)) + rel_in
+    if rel_in > MAGCACHE_REL_IN_MAX or err_next > MAGCACHE_ERR_BUDGET:
+        return False
+    st["_pending_rel_in"] = rel_in
+    return True
+
+
+def magcache_record(
+    st: dict,
+    sigma_v: float,
+    v_in: torch.Tensor,
+    v_out: torch.Tensor,
+    a_out: torch.Tensor,
+) -> None:
+    """Record a computed DiT step into per-branch MagCache state."""
+    sv = float(sigma_v)
+    prev_s = st.get("prev_sigma")
+    if prev_s is not None and (sv >= float(prev_s) - MAGCACHE_SIGMA_STEP_EPS):
+        st.clear()
+    if st.get("prev_v_out") is not None and st.get("prev_sigma") is not None:
+        st["prev2_sigma"] = st["prev_sigma"]
+        st["prev2_v_out"] = st["prev_v_out"]
+        st["prev2_a_out"] = st["prev_a_out"]
+    st["prev_sigma"] = sv
+    st["prev_v_in"] = v_in.detach().float().clone()
+    st["prev_v_out"] = v_out.detach().float().clone()
+    st["prev_a_out"] = a_out.detach().float().clone()
+    st["consec_skips"] = 0
+    st["err_acc"] = 0.0
+    st.pop("_pending_rel_in", None)
+
+
+def magcache_predict(st: dict, sigma_v: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Damped Taylor-1 velocity extrapolation from the last 1-2 computed DiT steps."""
+    sv = float(sigma_v)
+    v1 = st["prev_v_out"]
+    a1 = st["prev_a_out"]
+    s1 = float(st["prev_sigma"])
+    v0 = st.get("prev2_v_out")
+    a0 = st.get("prev2_a_out")
+    s0 = st.get("prev2_sigma")
+    if v0 is not None and a0 is not None and s0 is not None and abs(s1 - float(s0)) > MAGCACHE_SIGMA_STEP_EPS:
+        ratio = max(-1.0, min(1.0, (sv - s1) / (s1 - float(s0)))) * MAGCACHE_TAYLOR_DAMP
+        vp = (v1 + ratio * (v1 - v0)).contiguous()
+        ap = (a1 + ratio * (a1 - a0)).contiguous()
+    else:
+        vp = v1.clone().contiguous()
+        ap = a1.clone().contiguous()
+    st["consec_skips"] = int(st.get("consec_skips", 0)) + 1
+    st["total_skips"] = int(st.get("total_skips", 0)) + 1
+    st["err_acc"] = float(st.get("err_acc", 0.0)) + float(st.get("_pending_rel_in", 0.0))
+    st.pop("_pending_rel_in", None)
+    return vp, ap
 
 
 def _parse_route_reuse_stride() -> int:
@@ -560,6 +663,10 @@ class H3FastStack:
         self.lofi_sdpa_start, self.lofi_sdpa_end = _parse_lofi_sdpa_range()
         self.sparse_k_override = _parse_sparse_k()
         self.sparse_bookends = _parse_sparse_bookends()
+        self.sparse_bookend_k = _parse_sparse_bookend_k()
+        self.magcache_enabled = os.environ.get("H6_MAGCACHE", "0").strip() == "1"
+        self.last_step_magcache_skip = False
+        self._magcache_slots: OrderedDict[tuple, dict] = OrderedDict()
         _inner_k_env = (os.environ.get("H6_SPARSE_LONG_INNER_K") or "").strip()
         self.sparse_long_inner_k = int(_inner_k_env) if _inner_k_env else SPARSE_LONG_SEQ_INNER_K
         _inner_min_env = (os.environ.get("H6_SPARSE_LONG_INNER_MIN_S") or "").strip()
@@ -570,6 +677,14 @@ class H3FastStack:
         self.last_step_dense_early = False
         self.adaptive_k_enabled = os.environ.get("H6_ADAPTIVE_K", "1").strip() != "0"
         self.use_fused_qkv_nrs = os.environ.get("H6_FUSED_QKV_NRS", "1").strip() != "0"
+        self.use_halfsplit_rope = bool(
+            self.use_fused_qkv_nrs
+            and self.bh_kernels is not None
+            and halfsplit_head_perm is not None
+            and to_halfsplit_rope is not None
+            and os.environ.get("H6_HALFSPLIT_ROPE", "1").strip() != "0"
+        )
+        self.qkv_hgrp = H3_QKV_HS_HGRP if (self.hc % H3_QKV_HS_HGRP) == 0 else 1
         self.use_sparse_sq512 = os.environ.get("H6_SPARSE_SQ512", "1").strip() != "0"
         self.use_hbw_ag = (self.tp == 4) and (os.environ.get("H6_HBW_AG", "1").strip() != "0")
         self.use_fast_rs = (
@@ -610,6 +725,7 @@ class H3FastStack:
         _ak_min_env = os.environ.get("H6_ADAPTIVE_K_MIN", "").strip()
         self.adaptive_k_min_override: int | None = int(_ak_min_env) if _ak_min_env else None
         self._route_cache: dict[int, ttnn.Tensor] = {}
+        self._route_caches: OrderedDict[tuple, dict] = OrderedDict()
         self._route_cache_key: tuple | None = None
         self._route_step_idx = 0
         self._out_lofi_loaded = False
@@ -912,8 +1028,16 @@ class H3FastStack:
 
     def _free_route_cache(self) -> None:
         for t in self._route_cache.values():
-            ttnn.deallocate(t)
+            if t is not None and hasattr(t, "is_allocated"):
+                ttnn.deallocate(t)
         self._route_cache.clear()
+        for slot in getattr(self, "_route_caches", {}).values():
+            for t in slot.get("routes", {}).values():
+                if t is not None and hasattr(t, "is_allocated"):
+                    ttnn.deallocate(t)
+            slot.get("routes", {}).clear()
+        if hasattr(self, "_route_caches"):
+            self._route_caches.clear()
         self._route_cache_key = None
         self._route_step_idx = 0
 
@@ -1034,6 +1158,8 @@ class H3FastStack:
     def _load_blocks(self) -> None:
         t0 = time.perf_counter()
         perm = rope_channel_permutation(HDIM, ROT)
+        if getattr(self, "use_halfsplit_rope", False):
+            perm = perm[halfsplit_head_perm(HDIM)]
         tp, hd_c, ffn_c = self.tp, self.hd_c, self.ffn_c
 
         for i in range(self.nblocks):
@@ -1229,6 +1355,8 @@ class H3FastStack:
             torch.cat([s_raw, s_raw], dim=-1),
             HDIM,
         )
+        if getattr(self, "use_halfsplit_rope", False):
+            cos_int, sin_int = to_halfsplit_rope(cos_int, sin_int)
         self.cos_tt = self._rep(cos_int.reshape(1, 1, self.S_tile, HDIM), ttnn.float32)
         self.sin_tt = self._rep(sin_int.reshape(1, 1, self.S_tile, HDIM), ttnn.float32)
         if self.S_pad > self.S_tile:
@@ -1239,6 +1367,8 @@ class H3FastStack:
                 torch.cat([s_pad, s_pad], dim=-1),
                 HDIM,
             )
+            if getattr(self, "use_halfsplit_rope", False):
+                cos_p, sin_p = to_halfsplit_rope(cos_p, sin_p)
             self.cos_pad_tt = self._rep(cos_p.reshape(1, 1, self.S_pad, HDIM), ttnn.float32)
             self.sin_pad_tt = self._rep(sin_p.reshape(1, 1, self.S_pad, HDIM), ttnn.float32)
         else:
@@ -1703,30 +1833,38 @@ class H3FastStack:
         )
         self._release_ag(hf)
 
-        # 4. Fused per-head QK-norm + head-split + interleaved 96/128 RoPE -> direct BFP8!
-        q = ttnn.experimental.dit_fused_distributed_rmsnorm(
-            q_1, None, self.mesh, [],
-            topology=ttnn.Topology.Linear, epsilon=EPS, weight=w["qn"],
-            num_heads_per_device=self.hc, per_head_norm=True,
-            transformation_mat=self.tmat_tt, rope_cos=self.cos_tt, rope_sin=self.sin_tt,
-            dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
-        )
-        k = ttnn.experimental.dit_fused_distributed_rmsnorm(
-            k_1, None, self.mesh, [],
-            topology=ttnn.Topology.Linear, epsilon=EPS, weight=w["kn"],
-            num_heads_per_device=self.hc, per_head_norm=True,
-            transformation_mat=self.tmat_tt, rope_cos=self.cos_tt, rope_sin=self.sin_tt,
-            dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
-        )
-        ttnn.deallocate(q_1)
-        ttnn.deallocate(k_1)
-        v_h, _, _ = ttnn.experimental.nlp_create_qkv_heads(
-            v_1, num_heads=self.hc, num_kv_heads=0, transpose_k_heads=False,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        ttnn.deallocate(v_1)
-        v = ttnn.typecast(v_h, ttnn.bfloat8_b)
-        ttnn.deallocate(v_h)
+        # 4. Fused per-head QK-norm + head-split + RoPE -> direct BFP8!
+        if getattr(self, "use_halfsplit_rope", False) and self.bh_kernels is not None:
+            q, k, v = self.bh_kernels.qkv_nrs_halfsplit_bfp8(
+                q_1, k_1, v_1, w["qn32"], w["kn32"], self.cos_tt, self.sin_tt, self.hc, hgrp=self.qkv_hgrp,
+            )
+            ttnn.deallocate(q_1)
+            ttnn.deallocate(k_1)
+            ttnn.deallocate(v_1)
+        else:
+            q = ttnn.experimental.dit_fused_distributed_rmsnorm(
+                q_1, None, self.mesh, [],
+                topology=ttnn.Topology.Linear, epsilon=EPS, weight=w["qn"],
+                num_heads_per_device=self.hc, per_head_norm=True,
+                transformation_mat=self.tmat_tt, rope_cos=self.cos_tt, rope_sin=self.sin_tt,
+                dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+            )
+            k = ttnn.experimental.dit_fused_distributed_rmsnorm(
+                k_1, None, self.mesh, [],
+                topology=ttnn.Topology.Linear, epsilon=EPS, weight=w["kn"],
+                num_heads_per_device=self.hc, per_head_norm=True,
+                transformation_mat=self.tmat_tt, rope_cos=self.cos_tt, rope_sin=self.sin_tt,
+                dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+            )
+            ttnn.deallocate(q_1)
+            ttnn.deallocate(k_1)
+            v_h, _, _ = ttnn.experimental.nlp_create_qkv_heads(
+                v_1, num_heads=self.hc, num_kv_heads=0, transpose_k_heads=False,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(v_1)
+            v = ttnn.typecast(v_h, ttnn.bfloat8_b)
+            ttnn.deallocate(v_h)
 
         # 5. SDPA with exact logical S (padded == S_tile == ceil(S/32)*32) + output_concat_heads=True
         if S < S_tile:
@@ -1883,22 +2021,35 @@ class H3FastStack:
             and self.sparse_long_inner_k < n_k_chunks
         )
 
-        # Optional cross-step route reuse (H6_ROUTE_REUSE_STRIDE > 1): reuse per-block idx_tbl across adjacent evals
+        # Optional cross-step route reuse (H6_ROUTE_REUSE_STRIDE > 1): 2-slot CFG-safe cache keyed by self._sig
         reuse_routes = False
         refresh_routes = False
+        active_routes: dict[int, ttnn.Tensor] = self._route_cache
         if use_sparse_profile and self.route_reuse_stride > 1:
-            rc_key = (self._sig, self.S, self.S_pad, self.profile, k_early, k_mid, len(plan["segs"]))
-            if self._route_cache_key != rc_key:
-                self._free_route_cache()
-                self._route_cache_key = rc_key
-            if (self._route_step_idx % self.route_reuse_stride) == 0 or not self._route_cache:
+            rc_key = (self._sig, self.S, self.S_pad, self.profile, k_early, k_mid, len(plan["segs"]), self.sparse_bookend_k)
+            slot = self._route_caches.get(rc_key)
+            if slot is None:
+                while len(self._route_caches) >= ROUTE_CACHE_MAX_SLOTS:
+                    _ok, old_slot = self._route_caches.popitem(last=False)
+                    for t in old_slot.get("routes", {}).values():
+                        ttnn.deallocate(t)
+                    old_slot["routes"].clear()
+                slot = {"step_idx": 0, "routes": {}}
+                self._route_caches[rc_key] = slot
+            else:
+                self._route_caches.move_to_end(rc_key)
+            active_routes = slot["routes"]
+            self._route_cache = active_routes
+            self._route_cache_key = rc_key
+            if (slot["step_idx"] % self.route_reuse_stride) == 0 or not active_routes:
                 refresh_routes = True
-                for t in self._route_cache.values():
+                for t in active_routes.values():
                     ttnn.deallocate(t)
-                self._route_cache.clear()
+                active_routes.clear()
             else:
                 reuse_routes = True
-            self._route_step_idx += 1
+            slot["step_idx"] += 1
+            self._route_step_idx = slot["step_idx"]
 
         owned_mod_dev = False
         mod_blk0: ttnn.Tensor | None = None
@@ -1952,7 +2103,18 @@ class H3FastStack:
                 c_fc2 = self.cfg_fc2_lofi if use_lofi_mm else self.cfg_fc2
                 use_lofi_sdpa = turbo and (self.lofi_sdpa_start <= i <= self.lofi_sdpa_end) and ("out_lofi" in w)
                 is_long_inner_bk = use_long_inner_bk and (i == 1 or i == self.nblocks - 2)
-                use_sparse_blk = (use_sparse_profile and (sp_blk_start <= i <= sp_blk_end)) or is_long_inner_bk
+                is_hi_k_bookend = (
+                    use_sparse_profile
+                    and self.sparse_bookend_k > 0
+                    and (i < sp_blk_start or i > sp_blk_end)
+                    and (not is_long_inner_bk)
+                    and self.sparse_bookend_k < n_k_chunks
+                )
+                use_sparse_blk = (
+                    (use_sparse_profile and (sp_blk_start <= i <= sp_blk_end))
+                    or is_long_inner_bk
+                    or is_hi_k_bookend
+                )
                 keep_s_pad = use_lofi_sdpa or use_sparse_blk
                 ck_sdpa = self.ck_lofi if use_lofi_sdpa else self.ck_hifi2
                 w_out = w["out_lofi"] if use_lofi_sdpa else w["out"]
@@ -1977,10 +2139,17 @@ class H3FastStack:
                 )
                 self._release_ag(hf)
                 if self.use_fused_qkv_nrs:
-                    q, k, v = bh.qkv_nrs_bfp8(
-                        q_1, k_1, v_1, w["qn32"], w["kn32"], cos_use, sin_use, self.tmat_tt, self.hc,
-                        out_seq_len=S_tile if skip_bookend_slice else None,
-                    )
+                    if getattr(self, "use_halfsplit_rope", False):
+                        q, k, v = bh.qkv_nrs_halfsplit_bfp8(
+                            q_1, k_1, v_1, w["qn32"], w["kn32"], cos_use, sin_use, self.hc,
+                            out_seq_len=S_tile if skip_bookend_slice else None,
+                            hgrp=self.qkv_hgrp,
+                        )
+                    else:
+                        q, k, v = bh.qkv_nrs_bfp8(
+                            q_1, k_1, v_1, w["qn32"], w["kn32"], cos_use, sin_use, self.tmat_tt, self.hc,
+                            out_seq_len=S_tile if skip_bookend_slice else None,
+                        )
                     ttnn.deallocate(q_1)
                     ttnn.deallocate(k_1)
                     ttnn.deallocate(v_1)
@@ -2006,7 +2175,9 @@ class H3FastStack:
 
                 # 3. Attention: crisp Sq=256 Sk=256 multi-ref sparse HiFi2 SDPA, 64-aligned LoFi SDPA, or dense HiFi2
                 if use_sparse_blk:
-                    if is_long_inner_bk:
+                    if is_hi_k_bookend:
+                        blk_k = min(self.sparse_bookend_k, n_k_chunks - 1)
+                    elif is_long_inner_bk:
                         blk_k = max(k_early, min(self.sparse_long_inner_k, n_k_chunks - 1))
                     elif (
                         self.profile == "bfp8_sparse"
@@ -2018,6 +2189,7 @@ class H3FastStack:
                         blk_k = k_early
                     use_adapt_blk = (
                         self.adaptive_k_enabled
+                        and (not is_hi_k_bookend)
                         and ((not is_long_inner_bk) or getattr(self, "sparse_inner_adapt", True))
                         and self.profile == "bfp8_sparse"
                         and self.sparse_k_override is None
@@ -2221,100 +2393,93 @@ class H3FastStack:
     def _run_final_dev(
         self, x_sp: ttnn.Tensor, t_emb: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Exact FP32 + HiFi4 FinalLayer on device after 50 blocks (4x tile-sharded fast path, 0.000000 diff!)."""
+        """Exact FP32 + HiFi4 FinalLayer on device after 50 blocks (100% 4x tile-sharded for ANY aa/ab, 0 AG!)."""
         assert self.oc_vseg is not None and self.oc_aseg is not None
         f32 = ttnn.float32
         shift, scale = F.linear(t_emb.float(), self.oc_w["ad_w"], self.oc_w["ad_b"]).chunk(ONCARD_FINAL_CHUNKS, dim=-1)
         va, vb, vr = self.oc_vseg
         aa, ab, ar = self.oc_aseg
-        aa_t = (aa // TILE) * TILE
-        ab_t = _align_up(ab, TILE)
+        s_half = self.S_half
+        vw_c = int(self.oc_w["vw"].shape[0])
+        aw_c = int(self.oc_w["aw"].shape[0])
 
-        if ab_t <= self.S_half:
-            xs = ttnn.typecast(x_sp, f32)
-            n_all = ttnn.rms_norm(xs, weight=self.oc_dev["nw"], epsilon=EPS, compute_kernel_config=self.ck_hifi4)
-            ttnn.deallocate(xs)
-            try:
-                sc_v = self._rep((1.0 + scale[vr]).reshape(1, 1, 1, HID), f32)
-                sh_v = self._rep(shift[vr].reshape(1, 1, 1, HID), f32)
-                mv = ttnn.mul(n_all, sc_v)
-                ttnn.deallocate(sc_v)
-                mv2 = ttnn.add(mv, sh_v)
-                ttnn.deallocate(mv)
-                ttnn.deallocate(sh_v)
-                yv = ttnn.linear(mv2, self.oc_dev["vw"], bias=self.oc_dev["vb"], compute_kernel_config=self.ck_hifi4)
-                ttnn.deallocate(mv2)
-
-                na = ttnn.slice(n_all, (0, 0, aa_t, 0), (1, 1, ab_t, HID))
-            finally:
-                ttnn.deallocate(n_all)
-
-            sc_a = self._rep((1.0 + scale[ar]).reshape(1, 1, 1, HID), f32)
-            sh_a = self._rep(shift[ar].reshape(1, 1, 1, HID), f32)
-            ma = ttnn.mul(na, sc_a)
-            ttnn.deallocate(na)
-            ttnn.deallocate(sc_a)
-            ma2 = ttnn.add(ma, sh_a)
-            ttnn.deallocate(ma)
-            ttnn.deallocate(sh_a)
-            ya = ttnn.linear(ma2, self.oc_dev["aw"], bias=self.oc_dev["ab"], compute_kernel_config=self.ck_hifi4)
-            ttnn.deallocate(ma2)
-
-            vw_c = int(self.oc_w["vw"].shape[0])
-            aw_c = int(self.oc_w["aw"].shape[0])
-            yv_src = yv
-            if hasattr(ttnn, "untilize"):
-                yv_src = ttnn.untilize(yv, use_multicore=True)
-                ttnn.deallocate(yv)
-            try:
-                v_devs = ttnn.get_device_tensors(yv_src)
-                pool = getattr(self, "_d2h_pool", None)
-                if pool is not None and len(v_devs) > 1:
-                    v_parts = list(pool.map(lambda dt: ttnn.to_torch(dt).reshape(self.S_half, vw_c), v_devs))
-                else:
-                    v_parts = [ttnn.to_torch(dt).reshape(self.S_half, vw_c) for dt in v_devs]
-                v_out = torch.cat(v_parts, dim=0)[va:vb].float().contiguous()
-                a_out = ttnn.to_torch(ttnn.get_device_tensors(ya)[0]).reshape(-1, aw_c)[aa - aa_t : ab - aa_t].float().contiguous()
-            finally:
-                ttnn.deallocate(yv_src)
-                ttnn.deallocate(ya)
-            return v_out, a_out
-
-        x_full = self._all_gather_sp(x_sp)
-        outs: list[torch.Tensor] = []
+        xs = ttnn.typecast(x_sp, f32)
+        n_all = ttnn.rms_norm(xs, weight=self.oc_dev["nw"], epsilon=EPS, compute_kernel_config=self.ck_hifi4)
+        ttnn.deallocate(xs)
+        yv = None
+        a_slices: list[tuple[int, int, int, ttnn.Tensor]] = []
         try:
-            for (a_i, b_i, row_i), w_k, b_k in (
-                (self.oc_vseg, "vw", "vb"),
-                (self.oc_aseg, "aw", "ab"),
-            ):
-                xs_bf = ttnn.slice(x_full, (0, 0, a_i, 0), (1, 1, b_i, HID))
-                xs = ttnn.typecast(xs_bf, f32)
-                ttnn.deallocate(xs_bf)
-                n_out = ttnn.rms_norm(xs, weight=self.oc_dev["nw"], epsilon=EPS, compute_kernel_config=self.ck_hifi4)
-                ttnn.deallocate(xs)
-                sc1 = self._rep((1.0 + scale[row_i]).reshape(1, 1, 1, HID), f32)
-                sh1 = self._rep(shift[row_i].reshape(1, 1, 1, HID), f32)
-                m_mul = ttnn.mul(n_out, sc1)
-                ttnn.deallocate(n_out)
-                ttnn.deallocate(sc1)
-                m_out = ttnn.add(m_mul, sh1)
-                ttnn.deallocate(m_mul)
-                ttnn.deallocate(sh1)
-                y_dev = ttnn.linear(m_out, self.oc_dev[w_k], bias=self.oc_dev[b_k], compute_kernel_config=self.ck_hifi4)
-                ttnn.deallocate(m_out)
-                w_out_c = int(self.oc_w[w_k].shape[0])
-                outs.append(
-                    ttnn.to_torch(ttnn.get_device_tensors(y_dev)[0]).reshape(-1, w_out_c)[: b_i - a_i].float().contiguous()
-                )
-                ttnn.deallocate(y_dev)
+            sc_v = self._rep((1.0 + scale[vr]).reshape(1, 1, 1, HID), f32)
+            sh_v = self._rep(shift[vr].reshape(1, 1, 1, HID), f32)
+            mv = ttnn.mul(n_all, sc_v)
+            ttnn.deallocate(sc_v)
+            mv2 = ttnn.add(mv, sh_v)
+            ttnn.deallocate(mv)
+            ttnn.deallocate(sh_v)
+            yv = ttnn.linear(mv2, self.oc_dev["vw"], bias=self.oc_dev["vb"], compute_kernel_config=self.ck_hifi4)
+            ttnn.deallocate(mv2)
+
+            c_a0 = aa // s_half
+            c_a1 = (ab - 1) // s_half
+            for c_idx in range(c_a0, c_a1 + 1):
+                la = max(0, aa - c_idx * s_half)
+                lb = min(s_half, ab - c_idx * s_half)
+                la_t = (la // TILE) * TILE
+                lb_t = _align_up(lb, TILE)
+                na_c = ttnn.slice(n_all, (0, 0, la_t, 0), (1, 1, lb_t, HID))
+                a_slices.append((c_idx, la - la_t, lb - la_t, na_c))
         finally:
-            self._release_ag(x_full)
-        return outs[0], outs[1]
+            ttnn.deallocate(n_all)
+
+        ya_entries: list[tuple[int, int, int, ttnn.Tensor]] = []
+        sc_a = self._rep((1.0 + scale[ar]).reshape(1, 1, 1, HID), f32)
+        sh_a = self._rep(shift[ar].reshape(1, 1, 1, HID), f32)
+        try:
+            for c_idx, off0, off1, na_c in a_slices:
+                ma = ttnn.mul(na_c, sc_a)
+                ttnn.deallocate(na_c)
+                ma2 = ttnn.add(ma, sh_a)
+                ttnn.deallocate(ma)
+                ya_c = ttnn.linear(ma2, self.oc_dev["aw"], bias=self.oc_dev["ab"], compute_kernel_config=self.ck_hifi4)
+                ttnn.deallocate(ma2)
+                ya_entries.append((c_idx, off0, off1, ya_c))
+        finally:
+            ttnn.deallocate(sc_a)
+            ttnn.deallocate(sh_a)
+
+        yv_src = yv
+        if hasattr(ttnn, "untilize"):
+            yv_src = ttnn.untilize(yv, use_multicore=True)
+            ttnn.deallocate(yv)
+        try:
+            v_devs = ttnn.get_device_tensors(yv_src)
+            c_v0 = va // s_half
+            c_v1 = (vb - 1) // s_half
+            need_devs = v_devs[c_v0 : c_v1 + 1]
+            pool = getattr(self, "_d2h_pool", None)
+            if pool is not None and len(need_devs) > 1:
+                v_parts = list(pool.map(lambda dt: ttnn.to_torch(dt).reshape(s_half, vw_c), need_devs))
+            else:
+                v_parts = [ttnn.to_torch(dt).reshape(s_half, vw_c) for dt in need_devs]
+            v_lo = va - c_v0 * s_half
+            v_hi = vb - c_v0 * s_half
+            v_out = torch.cat(v_parts, dim=0)[v_lo:v_hi].float().contiguous()
+
+            a_parts = [
+                ttnn.to_torch(ttnn.get_device_tensors(ya_c)[c_idx]).reshape(-1, aw_c)[off0:off1].float()
+                for c_idx, off0, off1, ya_c in ya_entries
+            ]
+            a_out = (a_parts[0] if len(a_parts) == 1 else torch.cat(a_parts, dim=0)).contiguous()
+        finally:
+            ttnn.deallocate(yv_src)
+            for _c_idx, _o0, _o1, ya_c in ya_entries:
+                ttnn.deallocate(ya_c)
+        return v_out, a_out
 
     def run_io(
-        self, d: dict[str, torch.Tensor], io_mode: str, sigma_v: float | None = None
+        self, d: dict[str, torch.Tensor], io_mode: str, sigma_v: float | None = None, txt_key: str | None = None
     ) -> dict[str, torch.Tensor]:
-        """On-card IO execution (`final` or `both`): skips host patch_proj & final_layer + cuts wire 30-45x!"""
+        """On-card IO execution (`final` or `both`): skips host patch_proj & final_layer + 16B txt_key wire skip!"""
         if io_mode not in ("final", "both"):
             raise ValueError(f"Unsupported io_mode {io_mode!r}")
         if self.oc_level == "off" or (io_mode == "both" and self.oc_level != "both"):
@@ -2326,10 +2491,61 @@ class H3FastStack:
             raise ValueError(f"oncard: octx covers {self.oc_kinds[-1][1]} rows, ctx S={S}")
 
         t0 = time.perf_counter()
+        self.last_step_magcache_skip = False
+        mc_slot: dict | None = None
+        if io_mode == "both" and getattr(self, "magcache_enabled", False) and sigma_v is not None:
+            mc_key = (self._sig, S)
+            mc_slots = getattr(self, "_magcache_slots", None)
+            if mc_slots is not None:
+                mc_slot = mc_slots.get(mc_key)
+                if mc_slot is None:
+                    while len(mc_slots) >= MAGCACHE_MAX_SLOTS:
+                        mc_slots.popitem(last=False)
+                    mc_slot = {}
+                    mc_slots[mc_key] = mc_slot
+                else:
+                    mc_slots.move_to_end(mc_key)
+                if magcache_should_skip(mc_slot, sigma_v, d["v"]):
+                    v_pred, a_pred = magcache_predict(mc_slot, sigma_v)
+                    self.last_step_magcache_skip = True
+                    return {"v": v_pred, "a": a_pred}
         t_emb = d["t_emb"]
         if io_mode == "both":
             t_rows = self.oc_kinds[0][1]
-            _check_oncard_rows(self.oc_kinds, d["v"], d["a"], d["txt"])
+            has_txt_tensor = "txt" in d and d["txt"] is not None
+            _check_oncard_rows(self.oc_kinds, d["v"], d["a"], d["txt"] if has_txt_tensor else None)
+            t_tile = _align_up(max(1, t_rows), TILE)
+            txt_cache = getattr(self, "_txt_sp_cache", None)
+            txt_digest: bytes | None = None
+            if txt_key:
+                try:
+                    txt_digest = bytes.fromhex(str(txt_key))
+                except ValueError:
+                    txt_digest = None
+            if not has_txt_tensor:
+                if txt_digest is None or txt_cache is None:
+                    raise ValueError("txt_key_miss")
+                txt_cache_key = (S_pad, S_half, t_rows, txt_digest)
+                txt_sp = txt_cache.get(txt_cache_key)
+                if txt_sp is None:
+                    raise ValueError("txt_key_miss")
+                txt_cache.move_to_end(txt_cache_key)
+                txt_cached = True
+                txt_t = None
+            else:
+                txt_t = d["txt"].to(torch.bfloat16).contiguous()
+                if txt_digest is None:
+                    txt_digest = hashlib.blake2b(
+                        memoryview(txt_t.view(torch.uint8).numpy()), digest_size=TXT_HASH_DIGEST_BYTES
+                    ).digest()
+                txt_cache_key = (S_pad, S_half, t_rows, txt_digest)
+                txt_sp = txt_cache.get(txt_cache_key) if txt_cache is not None else None
+                if txt_sp is not None:
+                    txt_cache.move_to_end(txt_cache_key)
+                    txt_cached = True
+                else:
+                    txt_cached = False
+
             k_pad = _align_up(int(d["v"].shape[1]) + int(d["a"].shape[1]) + ONCARD_BIAS_COLS, TILE)
             r_buf = getattr(self, "_r_full_buf", None)
             if r_buf is None or r_buf.shape != (1, 1, S_pad, k_pad):
@@ -2347,19 +2563,8 @@ class H3FastStack:
             ttnn.deallocate(r_dev)
             e_bf16 = ttnn.typecast(e_fp32, ttnn.bfloat16)
             ttnn.deallocate(e_fp32)
-            t_tile = _align_up(max(1, t_rows), TILE)
-            txt_t = d["txt"].to(torch.bfloat16).contiguous()
-            txt_digest = hashlib.blake2b(
-                memoryview(txt_t.view(torch.uint8).numpy()), digest_size=TXT_HASH_DIGEST_BYTES
-            ).digest()
-            txt_key = (S_pad, S_half, t_rows, txt_digest)
-            txt_cache = getattr(self, "_txt_sp_cache", None)
-            txt_sp = txt_cache.get(txt_key) if txt_cache is not None else None
-            if txt_sp is not None:
-                txt_cache.move_to_end(txt_key)
-                txt_cached = True
-            else:
-                txt_cached = False
+            if txt_sp is None:
+                assert txt_t is not None
                 if t_tile <= S_half:
                     # Upload ONLY t_tile rows (~0.5-12 MiB) -> symmetric tile-aligned pad -> exact add into [0..t_rows)
                     txt_2 = torch.zeros(1, 1, self.tp * t_tile, HID, dtype=torch.bfloat16)
@@ -2390,7 +2595,7 @@ class H3FastStack:
                     while len(txt_cache) >= TXT_SP_CACHE_MAX:
                         _ok, old_txt = txt_cache.popitem(last=False)
                         ttnn.deallocate(old_txt)
-                    txt_cache[txt_key] = txt_sp
+                    txt_cache[txt_cache_key] = txt_sp
                     txt_cached = True
             x_sp = ttnn.add(e_bf16, txt_sp)
             ttnn.deallocate(e_bf16)
@@ -2430,6 +2635,8 @@ class H3FastStack:
             ttnn.deallocate(x_sp)
             if mod_dev is not None:
                 self._release_mod_dev(mod_dev)
+        if mc_slot is not None and sigma_v is not None:
+            magcache_record(mc_slot, sigma_v, d["v"], v_out, a_out)
         return {"v": v_out, "a": a_out}
 
     def run(

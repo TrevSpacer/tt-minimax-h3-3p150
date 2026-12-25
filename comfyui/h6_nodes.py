@@ -403,8 +403,11 @@ class _Card:
     oncard = None       # h3-oncard: "final" | "both" when negotiated for the current layout (server advert AND $H6_ONCARD AND an `octx` sent); None = today's path
     srv_ctx_lru = 0     # server ctx LRU depth (>=4 keeps pos/neg x n_rows=6/9 hot)
     srv_ctx_raw = False # server accepts zero-pickle raw ctx & JSON octx
+    srv_txt_key = False # server supports 16B txt_key wire skip on oncard=both
     srv_token_refiner = False  # server holds TP=2 BF16 condition_proj + token_refiner
     ctx_lru = []        # sigs currently resident in server's ctx LRU
+    txt_key_lru = []    # (S, T, txt_key) triples resident in server's _txt_sp_cache
+    txt_hash_cache = [] # tiny 4-entry [(tensor_ref, data_ptr, T, hex_digest), ...]
 
     @classmethod
     def connect(cls, path, timeout_s=1800):
@@ -449,8 +452,11 @@ class _Card:
         cls.frame = None
         cls.srv_oncard = cls.oncard = _OC["okinds"] = _OC["ofin"] = None
         cls.srv_ctx_lru = 0
+        cls.srv_txt_key = False
         cls.srv_token_refiner = False
         cls.ctx_lru = []
+        cls.txt_key_lru = []
+        cls.txt_hash_cache = []
         _OC["known_kinds"] = []
         t0 = time.time()
         # the server spends minutes sharding 37.46 GiB onto the mesh before it binds
@@ -495,11 +501,27 @@ class _Card:
     # pickle path carries inside its blob, minus four whole-tensor host copies per direction; the tensors come out bit-identical.
     RAW_ALIGN = 64
     ROPE_SIG_DIGEST_BYTES = 16
+    TXT_KEY_LRU_MAX = 4
 
     @classmethod
     def rope_sig(cls, tag, tensor):
         raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
         return f"{tag}:{hashlib.blake2b(raw, digest_size=cls.ROPE_SIG_DIGEST_BYTES).hexdigest()}"
+
+    @classmethod
+    def txt_sig(cls, src_tensor, txt_bf16, t_rows):
+        ptr = int(src_tensor.data_ptr())
+        for ref, r_ptr, r_t, dig in cls.txt_hash_cache:
+            if ref is src_tensor and r_ptr == ptr and r_t == t_rows:
+                return dig
+        dig = hashlib.blake2b(
+            memoryview(txt_bf16.contiguous().view(torch.uint8).numpy()),
+            digest_size=cls.ROPE_SIG_DIGEST_BYTES,
+        ).hexdigest()
+        cls.txt_hash_cache.append((src_tensor, ptr, t_rows, dig))
+        if len(cls.txt_hash_cache) > cls.TXT_KEY_LRU_MAX:
+            cls.txt_hash_cache.pop(0)
+        return dig
 
 
     @staticmethod
@@ -1475,6 +1497,7 @@ class MiniMaxH3TTCard:
                     _Card.srv_oncard = ch.get("oncard") or "off"      # h3-oncard: the server's offer; absent (old or off server) = "off"
                     _Card.srv_ctx_lru = int(ch.get("ctx_lru") or 0)
                     _Card.srv_ctx_raw = bool(ch.get("ctx_raw"))
+                    _Card.srv_txt_key = bool(ch.get("txt_key"))
                     if sig in _Card.ctx_lru:
                         _Card.ctx_lru.remove(sig)
                     _Card.ctx_lru.append(sig)
@@ -1545,12 +1568,37 @@ class MiniMaxH3TTCard:
                         if "v" not in cap or "a" not in cap or cap["kinds"][-1][1] != S:
                             raise RuntimeError("h6 oncard: mode both without the captured embedder rows")
                         T = cap["kinds"][0][1]
-                        pay = {"v": cap["v"].contiguous(), "a": cap["a"].contiguous(),
-                               "txt": xc[:T].to(torch.bfloat16) if _Card.wire == "bf16" else xc[:T], "t_emb": tc}
+                        txt_send = xc[:T].to(torch.bfloat16).contiguous() if _Card.wire == "bf16" else xc[:T]
+                        t_key = _Card.txt_sig(h, txt_send, T) if (_Card.srv_txt_key and _Card.wire == "bf16") else None
+                        t_entry = (S, T, t_key) if t_key is not None else None
+                        omit_txt = t_entry is not None and t_entry in _Card.txt_key_lru
+                        pay = {"v": cap["v"].contiguous(), "a": cap["a"].contiguous(), "t_emb": tc}
+                        if not omit_txt:
+                            pay["txt"] = txt_send
+                        if t_key is not None:
+                            run_hdr["txt_key"] = t_key
                     else:
+                        omit_txt = False
+                        t_entry = None
+                        txt_send = None
                         pay = {"x": xc.to(torch.bfloat16) if _Card.wire == "bf16" else xc, "t_emb": tc}
                     run_hdr["io"] = mode
-                    _, out = _Card.call(sock, "run", pay, hdr=run_hdr)
+                    try:
+                        _, out = _Card.call(sock, "run", pay, hdr=run_hdr)
+                    except RuntimeError as exc:
+                        if omit_txt and "txt_key_miss" in str(exc):
+                            if t_entry in _Card.txt_key_lru:
+                                _Card.txt_key_lru.remove(t_entry)
+                            pay["txt"] = txt_send
+                            _, out = _Card.call(sock, "run", pay, hdr=run_hdr)
+                        else:
+                            raise
+                    if t_entry is not None:
+                        if t_entry in _Card.txt_key_lru:
+                            _Card.txt_key_lru.remove(t_entry)
+                        _Card.txt_key_lru.append(t_entry)
+                        if len(_Card.txt_key_lru) > _Card.TXT_KEY_LRU_MAX:
+                            _Card.txt_key_lru.pop(0)
                 t_c = time.perf_counter()
                 if mode is None:
                     r = out["x"].to(h.dtype).to(h.device)

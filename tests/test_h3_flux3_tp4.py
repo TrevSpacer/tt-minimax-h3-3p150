@@ -931,6 +931,267 @@ def test_floor4_saudit_pup_trace_capture_error_releases_tid():
     assert pup.use_trace is False
 
 
+def test_floor5_wave0_flux3_png_once_trace_guards_vae_convin_and_pup_traced():
+    """Floor 5 Wave 0 red-first: single PNG encode in HTTP handler, vae.conv_in Conv3dConfig,
+    _dev_sig_cache kept across clear_trace_cache, bfloat16 rs_bufs dropped on std tier,
+    on-device typecast(dev_lat_f32->bf16), exact ref-grid trace guard, and pup_traced flag."""
+    from pathlib import Path
+    import types
+    import h3_flux3_tp4 as f3
+    import h3_flux3_kernels as f3k
+
+    # 1. VAE decoder conv_in blocking present and wired; encoder fallback covers cfg is None
+    assert "conv_in" in f3k.VAE_DEC_CONV3D_BLOCKINGS
+    f3k_src = ((Path(__file__).resolve().parent.parent / "tt_minimax_h3") / "h3_flux3_kernels.py").read_text(encoding="utf-8")
+    assert 'set_c3d(vae.conv_in, "conv_in")' in f3k_src
+    assert "cfg is None or (" in f3k_src
+
+    # 2. HTTP handler encodes PNG once (even when both out_path and return_png=True)
+    tp4_src = ((Path(__file__).resolve().parent.parent / "tt_minimax_h3") / "h3_flux3_tp4.py").read_text(encoding="utf-8")
+    post_idx = tp4_src.index("def do_POST(self):")
+    post_src = tp4_src[post_idx:]
+    assert post_src.count("encode_pil_png_fast(") == 1 and post_src.count("img.save(") == 0, (
+        "HTTP handler must encode PNG at most once per /generate via encode_pil_png_fast"
+    )
+
+    # 3. clear_trace_cache keeps _dev_sig_cache; denoise uses on-device typecast to dev_lat
+    clear_idx = tp4_src.index("def clear_trace_cache(self)")
+    close_idx = tp4_src.index("def close(self)", clear_idx)
+    clear_src = tp4_src[clear_idx:close_idx]
+    assert "_clear_dev_sig_cache" not in clear_src, "clear_trace_cache must keep _dev_sig_cache"
+    assert "ttnn.typecast(" in tp4_src and 'sl["dev_lat"]' in tp4_src
+
+    # 4. PUP pup_traced reflects decode_tids (on-card embedding path) as well as decode_tid
+    assert "bool(self.decode_tid is not None or self.decode_tids)" in tp4_src
+
+    # 5. CoResidentFlux3Engine exact slot key check catches 1-ref vs 10-ref mismatch before textenc
+    gen_idx = tp4_src.index("def generate(")
+    gen_src = tp4_src[gen_idx : gen_idx + 3500]
+    assert "tuple(ref_grids)" in gen_src, "generate() must check exact ref_grids before reusing slot/traces"
+    assert "on_before_encode" in gen_src, "generate() must release traces before ref VAE encoding on miss"
+
+
+def test_floor5_wave1_pup_4part_exact_lm_wpb1_dn_fused_tp_argmax_and_clean_trace():
+    """Floor 5 Wave 1 Part 1: 4-part lm_head (ibw=4 bit-exact parity), wpb=1 mlp_dn -> 8c L1,
+    fused 16B-aligned multi-row pup_argmax_pair_l1 + pup_select_tp_winner, persistent q_dec_buf/out_id_packed,
+    and clean release_trace() before _run_prefill (0 allocator.cpp:142 warnings)."""
+    from pathlib import Path
+    import h3_flux3_tp4 as f3
+    import h3_flux3_kernels as f3k
+
+    assert f3.PUP_LM_SPLIT_PARTS == 4, f"expected 4-part bit-exact lm_head, got {f3.PUP_LM_SPLIT_PARTS}"
+    assert f3.PUP_DRAM_IN0_BLK_W_LM == 4, f"expected ibw=4 for lm_head, got {f3.PUP_DRAM_IN0_BLK_W_LM}"
+
+    f3k_src = ((Path(__file__).resolve().parent.parent / "tt_minimax_h3") / "h3_flux3_kernels.py").read_text(encoding="utf-8")
+    tp4_src = ((Path(__file__).resolve().parent.parent / "tt_minimax_h3") / "h3_flux3_tp4.py").read_text(encoding="utf-8")
+
+    for sym in (
+        "def pup_argmax_pair_l1(",
+        "def pup_select_tp_winner(",
+        "f3_pup_dec_argmax_pair_reader.cpp",
+        "f3_pup_select_tp_winner_reader.cpp",
+    ):
+        assert sym in f3k_src, f"missing {sym} in h3_flux3_kernels.py"
+
+    assert "_pup_local_argmax_tp_fused" in tp4_src
+    assert "q_dec_buf" in tp4_src, "pup_attn_prep_l1 must support persistent q_dec_buf"
+    assert "out_id_packed" in tp4_src, "4-step decode trace must pack token IDs into 1x16B D2H read"
+    up_idx = tp4_src.index("    def upsample_prompt(\n        self, prompt: str")
+    up_head = tp4_src[up_idx : up_idx + 300]
+    assert "\n        self.release_trace()\n" in up_head, "upsample_prompt must release trace before prefill DRAM allocs"
+
+
+def test_floor5_wave1_mtp_tree_speculative_kernels_and_verifier():
+    """Floor 5 Wave 1 Part 2 red-first: 1-tile (M=32) EAGLE-2 MTP tree verify kernels,
+    32-row argmax support, exact tree mask & greedy tree walk verifier."""
+    from pathlib import Path
+    import numpy as np
+    import h3_flux3_tp4 as f3
+    import h3_flux3_kernels as f3k
+
+    assert f3k.PUP_DEC_ARGMAX_MAX_ROWS >= 32, f"argmax must support 32-row tree, got {f3k.PUP_DEC_ARGMAX_MAX_ROWS}"
+    f3k_src = ((Path(__file__).resolve().parent.parent / "tt_minimax_h3") / "h3_flux3_kernels.py").read_text(encoding="utf-8")
+    for sym in (
+        "def pup_gdn_verify_tree_tp4(",
+        "def pup_attn_prep_tree_l1(",
+        "def pup_attn_gate_tree_sh8(",
+        "def pup_kv_commit_path(",
+        "def pup_mtp_topk_l1(",
+        "f3_pup_gdn_tree_reader.cpp",
+        "f3_pup_gdn_tree_compute.cpp",
+        "f3_pup_gdn_tree_writer.cpp",
+        "f3_pup_kv_commit_reader.cpp",
+        "f3_pup_mtp_topk_reader.cpp",
+    ):
+        assert sym in f3k_src, f"missing {sym} in h3_flux3_kernels.py"
+
+    # Pure-logic EAGLE-2 tree walk & mask verification
+    # Tree: 0(root, tok=10) -> 1(tok=20), 2(tok=21); 1 -> 3(tok=30); 2 -> 4(tok=31), 5(tok=32)
+    nodes = [
+        {"tok": 10, "parent": -1, "depth": 0},
+        {"tok": 20, "parent": 0, "depth": 1},
+        {"tok": 21, "parent": 0, "depth": 1},
+        {"tok": 30, "parent": 1, "depth": 2},
+        {"tok": 31, "parent": 2, "depth": 2},
+        {"tok": 32, "parent": 2, "depth": 2},
+    ]
+    # Suppose target predicts: from 0 -> 21 (matches node 2!), from 2 -> 32 (matches node 5!), from 5 -> 40 (new!)
+    target_preds = [21, 99, 32, 99, 99, 40]
+    emitted, win_path = f3.verify_greedy_tree(nodes, target_preds)
+    assert emitted == [21, 32, 40], f"wrong emitted tokens: {emitted}"
+    assert win_path == [0, 2, 5], f"wrong win_path: {win_path}"
+
+    # Immediate mismatch at depth 0: from 0 -> 77 (no matching child)
+    emitted2, win_path2 = f3.verify_greedy_tree(nodes, [77, 1, 2, 3, 4, 5])
+    assert emitted2 == [77]
+    assert win_path2 == [0]
+
+    # Exact tree attention mask: node 5 attends to prefix [0..cur_pos) + ancestors {0, 2, 5} at slot [kv_pad-32..]
+    mask = f3.build_tree_sdpa_mask(nodes, cur_pos=80, kv_pad=128)
+    assert mask.shape == (1, 1, 32, 128)
+    assert float(mask[0, 0, 5, 0]) == 0.0
+    assert float(mask[0, 0, 5, 79]) == 0.0
+    assert float(mask[0, 0, 5, 80]) < -1e4  # masked gap
+    slot0 = 128 - 32
+    assert float(mask[0, 0, 5, slot0 + 0]) == 0.0
+    assert float(mask[0, 0, 5, slot0 + 1]) < -1e4  # sibling branch masked!
+    assert float(mask[0, 0, 5, slot0 + 2]) == 0.0
+    assert float(mask[0, 0, 5, slot0 + 5]) == 0.0
+    assert float(mask[0, 0, 5, slot0 + 4]) < -1e4  # sibling leaf masked!
+
+
+def test_floor5_wave3c_flux3_optimizations():
+    """Floor 5 Wave 3C bit-exact wins: 110-core FP32 VAE GroupNorm+SiLU, preserved LoFi K=12 & SDPA chunks,
+    and single unified super-trace (0 allocator.cpp:142 warnings)."""
+    from pathlib import Path
+    import h3_flux3_tp4 as f3
+
+    f3k_src = ((Path(__file__).resolve().parent.parent / "tt_minimax_h3") / "h3_flux3_kernels.py").read_text(encoding="utf-8")
+    tp4_src = ((Path(__file__).resolve().parent.parent / "tt_minimax_h3") / "h3_flux3_tp4.py").read_text(encoding="utf-8")
+
+    # 1. Custom 2-pass FP32 110-core w_parallel=4 VAE GroupNorm (+ fused SiLU) + device-graph helper
+    for sym in (
+        "f3_vae_gn_p1_reader.cpp",
+        "f3_vae_gn_p1_compute.cpp",
+        "f3_vae_gn_p1_writer.cpp",
+        "f3_vae_gn_p2_reader.cpp",
+        "f3_vae_gn_p2_compute.cpp",
+        "f3_vae_gn_p2_writer.cpp",
+        "def _patch_vae_fast_dist_gn(",
+        "def decode_flux3_vae_wpar_device(",
+    ):
+        assert sym in f3k_src, f"missing {sym} in h3_flux3_kernels.py"
+
+    # 2. Preserved bit-exact SDPA chunking and LoFi QKV K_block_size=12 invariant
+    tx_stub = f3.Flux3TransformerTP4.__new__(f3.Flux3TransformerTP4)
+    assert tx_stub._pick_sdpa_chunks(9984, True) == (256, 768)
+    assert tx_stub._pick_sdpa_chunks(9216, True) == (256, 1024)
+    assert tx_stub._pick_sdpa_chunks(10240, True) == (320, 640)
+    assert tx_stub._pick_sdpa_chunks(19200, True) == (384, 640)
+    assert f3.MM_BLOCK_K_QKV == 12
+    assert f3.MM_BLOCK_N_QKV_10REF == 12
+
+    # 3. Unified single super-trace (0 multi-trace allocator.cpp:142 warnings)
+    assert "super_tid" in tp4_src
+    assert "def prepare_host_inputs(" in tp4_src
+    assert "def stage_trace_inputs(" in tp4_src
+
+
+def test_floor5_wave3d_flux3_10ref_sparse_optin():
+    """Floor 5 Wave 3D red-first: opt-in FLUX 3 10-ref mid-step block-sparse SDPA profile & helper."""
+    import h3_flux3_tp4 as f3
+
+    assert "ultra_sparse_ref" in f3.PROFILES
+    assert f3.PROFILES["ultra_sparse_ref"]["n_steps"] == 16
+    # Default ultra profile stays 100% dense unless FLUX3_10REF_SPARSE_MID=1
+    assert f3.should_use_flux3_sparse_step("ultra", step_idx=6, seq_pad=19200, env_flag=False) is False
+    assert f3.should_use_flux3_sparse_step("ultra", step_idx=6, seq_pad=19200, env_flag=True) is True
+    # Profile ultra_sparse_ref enables sparse ONLY on middle steps [2..13] and S >= 16384
+    assert f3.should_use_flux3_sparse_step("ultra_sparse_ref", step_idx=0, seq_pad=19200) is False
+    assert f3.should_use_flux3_sparse_step("ultra_sparse_ref", step_idx=1, seq_pad=19200) is False
+    assert f3.should_use_flux3_sparse_step("ultra_sparse_ref", step_idx=2, seq_pad=19200) is True
+    assert f3.should_use_flux3_sparse_step("ultra_sparse_ref", step_idx=13, seq_pad=19200) is True
+    assert f3.should_use_flux3_sparse_step("ultra_sparse_ref", step_idx=14, seq_pad=19200) is False
+    assert f3.should_use_flux3_sparse_step("ultra_sparse_ref", step_idx=15, seq_pad=19200) is False
+    assert f3.should_use_flux3_sparse_step("ultra_sparse_ref", step_idx=6, seq_pad=9216) is False
+    assert f3.should_use_flux3_sparse_step("ultra_sparse_ref", step_idx=6, seq_pad=10240) is False
+
+
+def test_floor5_wave4_rust_fast_media_png_helper():
+    """Floor 5 Wave 4 red-first: encode_pil_png_fast uses h3_fast_media when present and falls back cleanly."""
+    import io
+    import numpy as np
+    from PIL import Image
+    import h3_flux3_tp4 as f3
+
+    arr = np.arange(16 * 8 * 3, dtype=np.uint8).reshape(8, 16, 3)
+    img = Image.fromarray(arr, mode="RGB")
+    img._h3_rgb_u8 = arr
+    raw = f3.encode_pil_png_fast(img)
+    assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+    dec = np.asarray(Image.open(io.BytesIO(raw)))
+    assert np.array_equal(dec, arr)
+
+
+def test_floor5_wave5_flux3_wpar_readback_zero_device_ops():
+    """Floor 5 Wave 5 red-first: decode_flux3_vae_wpar_device flattens inside trace; readback runs 0 ttnn.reshape ops."""
+    from pathlib import Path
+    import sys
+    import types
+    import torch
+    import numpy as np
+
+    reshape_calls = []
+
+    class _FakeDevTensor:
+        def __init__(self, t: torch.Tensor):
+            self.t = t
+            self.shape = tuple(t.shape)
+
+        def is_allocated(self) -> bool:
+            return True
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.reshape = lambda x, sh: (reshape_calls.append(sh), _FakeDevTensor(x.t.reshape(sh)))[1]
+    fake_ttnn.get_device_tensors = lambda x: [x]
+    fake_ttnn.to_torch = lambda x: x.t
+    fake_ttnn.deallocate = lambda x: None
+    fake_ttnn.synchronize_device = lambda m: None
+
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import importlib
+        import h3_flux3_kernels as f3k
+        importlib.reload(f3k)
+
+        # Already-flattened [1, 1, H, W_local*3] output from decode_flux3_vae_wpar_device must trigger ZERO ttnn.reshape!
+        hl, wl = 4, 8
+        raw = torch.zeros((1, 1, hl, wl * 3), dtype=torch.bfloat16)
+        u8 = f3k.readback_flux3_vae_wpar_u8(_FakeDevTensor(raw), width=wl, pad_w_lat=0, mesh=None, dealloc_out=False)
+        assert u8.shape == (hl, wl, 3) and u8.dtype == np.uint8
+        assert reshape_calls == [], f"readback triggered device reshape under active trace: {reshape_calls}"
+
+        # And decode_flux3_vae_wpar_device itself performs the flatten inside the traced graph
+        src = ((Path(__file__).resolve().parent.parent / "tt_minimax_h3") / "h3_flux3_kernels.py").read_text(encoding="utf-8")
+        fn_idx = src.find("def decode_flux3_vae_wpar_device(")
+        fn_end = src.find("def readback_flux3_vae_wpar_u8(", fn_idx)
+        assert "ttnn.reshape(out, (1, 1, hl, wl * RGB_CHANNELS))" in src[fn_idx:fn_end]
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+
+
+
+
+
+
+
+
 
 
 

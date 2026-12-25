@@ -4,7 +4,7 @@ author: TrevSpacer
 license: Apache-2.0
 license_url: https://github.com/TrevSpacer/tt-minimax-h3-3p150/blob/main/LICENSE
 source_repo: https://github.com/TrevSpacer/tt-minimax-h3-3p150
-release: v3.4.0
+release: v3.5.0
 hardware:
   arch: blackhole
   device: p150
@@ -12,11 +12,12 @@ hardware:
   supported_mesh_shapes: [[1, 2], [1, 4]]
   cards: 4
   min_cards: 2
-  layout: "4x P150 K4 Ring TP=4 unified 11-model mesh (H3 DiT + TokenRefiner + DP=4 VAE + TP=4 Qwen3-VL-32B/FP32 ViT + optional co-resident TP=4 FLUX 3 + 9B PUP) OR 2x P150b TP=2 (+ optional 3rd P150 Qwen3-VL-32B)"
+  layout: "4x P150 K4 Ring TP=4 unified 11+-model mesh (H3 DiT + TokenRefiner + DP=4 VAE + TP=4 Qwen3-VL-32B/FP32 ViT + optional co-resident TP=4 FLUX 3 + 9B EAGLE-2 MTP PUP) OR 2x P150b TP=2 (+ optional 3rd P150 Qwen3-VL-32B)"
 runtime:
   python: "3.10"
   ttnn: "0.81.1"
   tt_metal_ref: "d80d9482a418cf04ddcbeecf6adb67010d3091e6"
+  optional_native_media_crate: "h3_fast_media (Rust PyO3 abi3-py310: 12.3 ms 2K PNG, 31 ms tile stitch, 366 ms 141f YUV420P)"
   dit_entrypoint: "tt-minimax-h3-server --profile bfp8_sparse --sock /tmp/tt_minimax_h3_h6.sock"
   qwen3vl_entrypoint: "tt-minimax-h3-qwen3vl --host 127.0.0.1 --port 8198"
   api_entrypoint: "tt-minimax-h3-api --host 127.0.0.1 --port 8197"
@@ -56,34 +57,40 @@ benchmarks:
   token_refiner_pcc: 0.99997
 benchmarks_4card_k4:
   mesh_shape: [1, 4]
+  tdp_w: 150
   fabric: "FABRIC_1D_RING (num_links=2, 4352B packets)"
   resolution: "1280x704"
   fps: 24
   audio_hz: 32000
   co_resident_models: 11
-  dram_free_mib_per_card: 10854.4
+  dram_free_mib_per_card: 11062.3
   l1_small_bytes: 16384
-  fl2va_141f_face_hot_s: 47.12
-  fl2va_141f_anime_hot_s: 49.59
-  fl2va_141f_speedup_vs_3card: 1.92
-  fl2va_141f_speedup_vs_bf16_gold: 9.36
-  dit_s_per_eval_141f: 2.51
-  concurrent_av_decode_141f_s: 4.62
-  tmpfs_mp4_mux_141f_s: 0.74
-  ref2va_b1_141f_hot_s: 87.62
-  ref2va_b2_9p3v3a_141f_hot_s: 120.33
-  ref2va_b2_9p3v3a_141f_ewarp_mean: 0.00905
-  flux3_2048x1120_ultra_hot_s: 2.15
-  flux3_2048x1120_ultra_vae_s: 0.20
-  flux3_2048x1120_i2i_1ref_hot_s: 2.50
-  flux3_2048x1120_i2i_10ref_hot_s: 5.65
-  pup_9b_decode_ms_tok: 7.68
-  pup_9b_decode_tok_s: 130.2
-  pup_9b_prefill_t2i_s: 0.093
-  pup_9b_prefill_i2i_10ref_s: 0.193
+  peak_card_temp_c: 80.3
+  allocator_142_warnings: 0
+  fl2va_141f_face_hot_s: 44.25
+  fl2va_141f_anime_hot_s: 44.55
+  fl2va_141f_speedup_vs_3card: 2.04
+  fl2va_141f_speedup_vs_bf16_gold: 9.96
+  concurrent_av_decode_141f_s: 4.65
+  tmpfs_mp4_mux_141f_s: 0.81
+  ref2va_b1_141f_hot_s: 80.90
+  ref2va_b1_141f_cold_s: 119.33
+  ref2va_b2_9p3v3a_141f_hot_s: 116.37
+  ref2va_b2_9p3v3a_141f_cold_s: 164.97
+  flux3_2048x1120_ultra_hot_s: 2.123
+  flux3_2048x1120_ultra_http_s: 2.203
+  flux3_2048x1120_ultra_vae_s: 0.146
+  flux3_2048x1120_i2i_1ref_hot_s: 2.490
+  flux3_2048x1120_i2i_10ref_hot_s: 5.749
+  flux3_2048x1120_i2i_10ref_sparse_optin_hot_s: 4.684
+  pup_9b_mtp_median_ms_tok: 4.06
+  pup_9b_mtp_avg_accept: 3.28
+  pup_9b_t2i_total_s: 0.807
+  pup_9b_i2i_1ref_total_s: 0.950
+  pup_9b_i2i_10ref_total_s: 1.247
   pup_9b_tcap_max_tokens: 4608
-  qwen3vl_tp4_fp32_vit_pcc: 0.999983
-  qwen3vl_vit_cold_s: 0.214
-  qwen3vl_lm_neg_traced_s: 0.038
-  qwen3vl_lm_9img_neg_traced_s: 0.074
-  qwen3vl_lm_9p3v_neg_traced_s: 0.103
+  qwen3vl_tp4_exact_pcc: 0.9998523
+  qwen3vl_fl2va_warm_pos_s: 0.111
+  qwen3vl_fl2va_neg_lm_s: 0.0342
+  qwen3vl_9p3v_pos_lm_s: 3.295
+  qwen3vl_9p3v_neg_total_s: 0.0908

@@ -12,3 +12,5 @@ build/
 *.pt
 *.mp4
 *.wav
+target/
+Cargo.lock

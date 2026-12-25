@@ -2,20 +2,20 @@
 
 **Created by [TrevSpacer](https://github.com/TrevSpacer)** · Licensed under [Apache-2.0](LICENSE) · Target Hardware: **4× Blackhole P150 K4 Ring (`MeshShape(1, 4)`, `TP=4` Unified 11-Model Engine)** or **2× Blackhole P150 (`MeshShape(1, 2)`, `TP=2`)** *(+ optional 3rd P150 for resident Qwen3-VL-32B)*
 
-**Live Links:** [GitHub Tag `v3.4.0`](https://github.com/TrevSpacer/tt-minimax-h3-3p150/tree/v3.4.0) · [Hugging Face (`tt-model-catalog`)](https://huggingface.co/TrevSpacer/minimax-h3_p150x3) · [Sister 1× P150 FLUX 3 Port](https://github.com/TrevSpacer/tt-flux3-1p150)
+**Live Links:** [GitHub Tag `v3.5.0`](https://github.com/TrevSpacer/tt-minimax-h3-3p150/tree/v3.5.0) · [Hugging Face (`tt-model-catalog`)](https://huggingface.co/TrevSpacer/minimax-h3_p150x3) · [Sister 1× P150 FLUX 3 Port](https://github.com/TrevSpacer/tt-flux3-1p150)
 
 Run **MiniMax H3 (`fl2va`, `t2va`, and full multi-reference `ref2va` + 3D Blender playblasts)** with synchronized 24fps video and 32 kHz stereo audio natively on **Tenstorrent Blackhole P150 cards** — built directly on stock `ttnn==0.81.1` + unmodified `tt-metal v0.81.1` with **zero wheel rebuilds** and **zero edits to upstream `tt_dit`**:
 
-- **NEW in `v3.4.0` — Floor 4 All-4-Engines Push on Unified 4× Blackhole P150 K4 Ring (`MeshShape(1, 4)`, `L1_SMALL_BYTES=16384`, `--flux3-bfp4-pup`):**
-  - **MiniMax H3 `1280×704 × 141f`:** `47.12 s` `bible` / `49.59 s` `anime` (`0` spikes, `ewarp_max=0.07934`), target-video-gated `should_use_dense_early` (**`ref2va` B2 `9p+3v+3a` `120.33 s` hot [`2.27×` vs `273.68 s`]**, `ewarp=0.00905` [2× better], `0%` clay), Audio BigVGAN `PAR-3RES` concurrent fix, overlapped Blocks `1..49` FP32 AdaLN
-  - **11 Models Co-Resident on ONE `MeshDevice(1, 4)` (`10.85 GiB/card` FREE DRAM, zero weight reloads):** Co-Resident `TP=4` **FLUX 3 2K `ultra` `2.15–2.20 s` hot** (`w_parallel=4` VAE `0.198–0.207 s`, **`2.50 s` 1-ref I2I [`1.70×`]**, **`5.65 s` 10-ref MAX-LOAD 2K I2I [`1.68×`]**, `0 B` masked SDPA), **`TP=4` 9B Qwen3.5 `PUP` `128–130 tok/s` (`7.68 ms/tok`, `2.83×`)** with **100% on-card FP32/HiFi4 GDN prefill (`0.093 s` T2I [`19×`] / `0.099 s` 1-ref [`30×`] / `0.193 s` 10-ref MAX-LOAD [`108×`!])**, and **100% On-Card `TP=4` Qwen3-VL-32B** (`0.214–0.242 s` FP32 ViT [`2.3–2.6×`], **`37.5–40.8 ms` traced Neg LM**, **`74–85 ms` 9-img Neg**, **`102.9 ms` LM / `0.194 s` total `9p+3v` Neg [`12.8×`]**, `0` `L43` flips)
+- **NEW in `v3.5.0` — Floor 5 Full-Stack Silicon, EAGLE-2 MTP, FastGN & Rust `h3_fast_media` Push on Unified 4× Blackhole P150 K4 Ring (`MeshShape(1, 4)`, `150 W` stock TDP, `L1_SMALL_BYTES=16384`, `--flux3-bfp4-pup`, `0` `allocator.cpp:142` warnings):**
+  - **MiniMax H3 `1280×704 × 141f`:** **`44.25 s` `bible` / `44.55 s` `anime`** (`9.96×` vs `440.9 s` BF16 gold, `2.04×` vs 3-card; odd-tile cliff eliminated via unconditional `H3_SPARSE_ODD_LOFI=1`, `0` spikes), Zero-JRot `qkv_nrs_halfsplit_bfp8` (`HGRP=7`), 3-op `route_sparse_indices`, pipelined `V[s]+K[s+1]` sparse SDPA, shape-invariant `prog_hash` (**`ref2va` B1 `80.90 s` hot / `119.33 s` cold [`-39.2 s` cold]**, **B2 `9p+3v+3a` `116.37 s` hot / `164.97 s` cold [`-30.9 s` cold]**, `0%` clay, `2` spikes), 4× sharded `_run_final_dev`, 16B `txt_key` wire skip, plus optional **Rust `PyO3` `h3_fast_media`** (`31 ms` 15-tile stitch, `366 ms` `141f` AVX2 YUV420P, `12.3 ms` 2K PNG)
+  - **11+ Models Co-Resident on ONE `MeshDevice(1, 4)` (`11.06 GiB/card` FREE DRAM, `<= 80.3 °C`, `0 UE`, zero weight reloads):** Co-Resident `TP=4` **FLUX 3 2K `ultra` `2.123 s` hot (`2.203 s` HTTP)** (`0.146 s` 110-core FP32 `FastGN` VAE, unified `super_tid`, `2.49 s` 1-ref, `5.75 s` dense / `4.68 s` opt-in sparse 10-ref I2I), **`TP=4` 9B Qwen3.5 `PUP` + Native 1L EAGLE-2 MTP Depth-3 Tree** (`4.06 ms/tok` med, `acc=3.28`, **`0.807 s` T2I [`1.73×`] / `0.950 s` 1-ref / `1.247 s` 10-ref**, exact WY FP32 GDN tree rollback), and **100% On-Card `TP=4` Qwen3-VL-32B** (**`0.111 s` warm Pos [`24.2×`]**, **`34.2 ms` Neg LM**, **`3.295 s` `9p3v` LM [`4.27×`]**, **`90.8 ms` `9p3v` Neg**, `float64 PCC=0.9998523` on BOTH `POS` & `NEG`, `0` `L43` flips)
   - **Floor 2 Blackhole Silicon & Pipeline Upgrades:** `dim=2` contiguous Ring `reduce_scatter_minimal_async` (`2.02 ms` vs `3.22 ms`, `0.0` diff), `high_bw_all_gather(dim=2, L=2)` (`2.01 ms`), 4× tile-aligned sharded `FinalLayer` (`13.03 ms` vs `40.64 ms`, `3.12×`, `0.0` diff), `H3_ACMRMS_MCAST` NOC multicast, pre-folded contiguous FP32 CPU AdaLN GEMM (`14.72 ms`), 1-wave `DP=4` VAE `b_card=7` (`VAE_BATCH_MAX_S=2112`, `pc_sdpa_q160`, on-device FP32 `z_embed`, 2-slot `/dev/shm` zero-copy mmap), `TTMiniMaxH3DecodeAV` concurrent Video+Audio decode, local tmpfs `+faststart` MP4 mux (`0.74 s` vs `3.0 s`), and `ref2va 141f` Blender `0` spikes (`ewarp_mean=0.00795`, `0%` clay bleed)
 - **2× / 3× Blackhole P150 Mode (`MeshShape(1, 2)`, `TP=2`, fully preserved):**
   - **`89.0–91.7 s` (`1.48–1.53 min`)** for `1280×704 × 141 frames` (**`4.95×`** vs `440.9 s` BF16 gold; **`~63 s`** unguided daily tier)
   - **`166.1 s` (`2.77 min`)** for `1280×704 × 243 frames` pure-sparse (`10` st APG), or **`340.1 s`** (`1.51×` vs `515 s` BF16 gold) in default **Hybrid Dense-Early (`σ ≥ 0.80`) → Sparse-Late** `243f` cinema mode
   - **`133.2 s` cold / `119.9 s` cached** on full **`ref2va` Multi-Ref + 39f Blender clay playblast + ref audio** (`0%` clay leakage, `0` spikes), and **`185–189 s` cold / `169.3 s` cached** at max load (`9` pics + `3` vids + `3` audios, `S = 66,366`)
   - **`416 TFLOPS` sustained** (`54.0%` precision-weighted MFU on 2× P150b @ `1140 MHz` `135 W` cap) with **`18.4–19.0 GiB/card` FREE DRAM**
-- Includes **JIT-compiled Blackhole C++ `ttnn.generic_op` kernels**, drop-in **ComfyUI custom nodes + native templates**, guarded loopback HTTP gateway (`h3_video_api.py`), and **`109/109` card-free unit & license tests**
+- Includes **JIT-compiled Blackhole C++ `ttnn.generic_op` kernels**, drop-in **ComfyUI custom nodes + native templates**, guarded loopback HTTP gateway (`h3_video_api.py`), and **`123/123` card-free Python unit & license tests + `4/4` Rust `h3_fast_media` tests**
 
 | `fl2va` Close-Up Face (`141f`, Gold `440.9 s` vs v3 `89.0 s`, 1:1 Crops) | `ref2va` 4-Ref + 39f Blender Clay (`141f`, Gold `348.2 s` vs v3 `133 s`, `0%` Clay) |
 |---|---|
@@ -46,7 +46,7 @@ All measurements taken on **2× Blackhole P150b (`110` active Tensix cores/card 
 | `pristine_bf16` Gold | `fl2va` `141f`, `res_2m` 16st `eta=0.25`, APG `σ≥0.82` `stride=1` | 29 | `~13.9 s` | `440.2–440.9 s` (`7.35 min`) | `1.00×` | Pure BF16 reference master |
 | `bfp8_fast` Dense `HiFi2` | `fl2va` `141f`, `res_2m` 16st `eta=0.25`, APG `σ≥0.82` `stride=1` | 29 | `9.88 s` | `354.6 s` (`5.91 min`) | `1.24×` | 100% dense `HiFi2` SDPA + L1 SRAM ops |
 | `bfp8_turbo` Guided | `fl2va` `141f`, `res_2m` 12st `eta=0.25`, APG `σ≥0.82` `stride=2` | 19 | `9.0–9.2 s` | `215.4 s` (`3.59 min`) | `2.05×` | 64-aligned `LoFi` SDPA blks `8..41` |
-| **`bfp8_sparse` v3.2 (4× P150 K4)** | **`fl2va` `141f`, `TP=4` Ring + `DP=4` VAE + Concurrent AV + tmpfs MP4** | **15** | **`2.60–2.71 s`** | **`47.34–48.93 s` (`0.79–0.82 min`)** | **`9.01×–9.31×`** | Face `47.34 s` (`ewarp 0.00744`), Anime `48.93 s` (`ewarp_max 0.08722`, `0` spk); `+91%` vs 3-card |
+| **`bfp8_sparse` v3.5 (4× P150 K4 Floor 5)** | **`fl2va` `141f`, `TP=4` Ring + `DP=4` VAE + Rust `h3_fast_media` + `150 W` TDP** | **15** | **`2.31–2.36 s`** | **`44.25–44.55 s` (`0.74 min`)** | **`9.90×–9.96×`** | Face `44.25 s` (`SSIM=0.981`), Anime `44.55 s` (`SSIM=0.984`, `0` spk); **`2.04×`** vs 3-card (`ref2va` B1 `80.9 s` / B2 `116.4 s` hot) |
 | **`bfp8_sparse` v3 (2×/3× P150)** | **`fl2va` `141f`, `res_2m` 10st `eta=0.25`, APG `cfg_v=1.6` `σ≥0.98` `stride=2`** | **15** | **`4.96–5.25 s`** | **`89.0–91.7 s` (`1.48–1.53 min`)** | **`4.80×–4.95×`** | Face `89.0 s` (`ewarp 0.00735`), Anime `90.2 s` (`0` phantom), Torches `91.7 s` (`0` spk) |
 | **`bfp8_sparse` v3 `243f` (10.1 s)** | **`fl2va` `243f`, `res_2m` 10st `eta=0.25`, APG `σ≥0.98` `stride=2`** | **15** | **`9.25–9.48 s`** | **`166.1 s` (`2.77 min`)** | **`3.17×` (vs S2) / `~5.8×` (APG)** | `den 145.4 s`, `dec 20.7 s`, `shTail 0.958`, sharper than `526 s` BF16 gold at `f=242` |
 | **`ref2va` B1 Multi-Ref + Blender** | **`4` imgs + `39f` Blender clay + `1` audio (`141f`, `S=50,842`)** | **15** | **`7.20–7.53 s`** | **`133.2 s` cold / `119.9 s` cached** | **`2.61×–2.90×`** | vs `348.2 s` gold: `0` spk, `ewarp 0.00666` (`-27.7%`), `0%` clay leakage |
@@ -155,10 +155,11 @@ Restart ComfyUI and open **Workflow → Browse Templates → `tt_minimax_h3`**:
 
 *(Optional multi-user sandboxed serving: run `tt_minimax_h3/h3_video_api.py` on `127.0.0.1:8197` and use `TTMiniMaxH3GenerateRemote` + `comfyui/tt_minimax_h3/remote_workflows/`.)*
 
-### 5. Run Card-Free Unit Tests
+### 5. Run Card-Free Unit, Rust & License Tests
 
 ```bash
 pytest -q tests/
+cargo test --manifest-path rust/h3_fast_media/Cargo.toml -- --test-threads=1
 ```
 
 ---

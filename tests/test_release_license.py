@@ -12,7 +12,7 @@ EXPECTED_REPO_URL = "https://github.com/TrevSpacer/tt-minimax-h3-3p150"
 EXPECTED_LICENSE_URL = f"{EXPECTED_REPO_URL}/blob/main/LICENSE"
 LICENSE_SPDX_ID = "Apache-2.0"
 OLD_LICENSE_ID = "NoAnthropic"
-SOURCE_HEADER_SUFFIXES = frozenset({".py", ".cpp", ".hpp", ".h", ".sh"})
+SOURCE_HEADER_SUFFIXES = frozenset({".py", ".cpp", ".hpp", ".h", ".sh", ".rs"})
 ATTRIBUTION_FILES = ("LICENSE", "NOTICE", "CITATION.cff", "README.md", "pyproject.toml")
 
 
@@ -54,7 +54,7 @@ def test_license_is_apache_and_metadata_consistent() -> None:
         assert OLD_LICENSE_ID not in text
 
     for src_path in sorted(REPO_ROOT.rglob("*")):
-        if ".git" in src_path.parts or not src_path.is_file():
+        if ".git" in src_path.parts or "target" in src_path.parts or not src_path.is_file():
             continue
         if src_path.suffix not in SOURCE_HEADER_SUFFIXES:
             continue

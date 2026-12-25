@@ -1,0 +1,26 @@
+[package]
+name = "h3_fast_media"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["TrevSpacer"]
+description = "Zero-GIL Rust PyO3 media/stitch acceleration for MiniMax H3 and FLUX 3 on EPYC Zen 3"
+
+[lib]
+name = "h3_fast_media"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["abi3-py310"] }
+png = "0.18"
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

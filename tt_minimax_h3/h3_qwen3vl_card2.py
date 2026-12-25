@@ -25,6 +25,7 @@ import mmap
 import os
 import signal
 import struct
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -106,7 +107,10 @@ VIT_MAX_BATCH_LARGE = 4
 VIT_MAX_BATCH_SMALL = 8
 VIT_SMALL_SEQ_THRESH = 2048
 VIT_MERGE_FACTOR = VIT_MERGE_SIZE ** 2
-VIT_GRID_DEV_CACHE_MAX = 8
+VIT_GRID_DEV_CACHE_MAX = 16
+VIT_SEQ_BUCKETS = (1600, 2560, 2880, 3200, 3520, 4096, 5120, 6400)
+VIT_MERGED_BUCKETS = (320, 640, 960, 1024, 1280, 1600)
+VIT_GRID_ROW_ALIGN = 320
 VIT_HALFSPLIT_HALF = VIT_HEAD_DIM // 2
 VIT_HALFSPLIT_T0_END = TILE_SIZE
 VIT_HALFSPLIT_T1_END = TILE_SIZE * 2
@@ -121,6 +125,28 @@ QWEN_LM_SEQ_BUCKETS = (
 )
 QWEN_LM_SMALL_M_THRESH = 1536
 QWEN_LM_SMALL_M_BLK = 4
+QWEN_LM_LONG_M_THRESH = 2048
+QWEN_LM_LONG_M_BLK = 8
+QWEN_LM_LONG_K_BLK = 12
+QWEN_LM_LONG_N_BLK = 8
+QWEN_LM_LONG_MLP_N_BLK = 12
+QWEN_LM_SP_MIN_SEQ = 4096
+QWEN_RS_CONTIG_NUM_WORKERS = 8
+QWEN_RS_CONTIG_CHUNKS_PER_SYNC = 160
+QWEN_RS_CONTIG_BUFFERS_PER_CHANNEL = 2
+QWEN_RS_CONTIG_SEM_COUNT = 3
+QWEN_RS_PINGPONG_DEPTH = 2
+QWEN_RS_BUF_CACHE_MAX = 2
+QWEN_AG_BUF_CACHE_MAX = 2
+QWEN_SHM_DIR = "/dev/shm"
+QWEN_SHM_PREFIX = "/dev/shm/h3_qwen3vl_resp_"
+QWEN_SHM_MIME = "application/vnd.h3-shm+json"
+QWEN_SHM_HEADER = "X-H3-Shm"
+QWEN_SHM_HAVE_COND_HEADER = "X-H3-Have-Cond"
+QWEN_SHM_FILE_MODE = 0o600
+QWEN_SHM_COND_ELEM_BYTES = 2
+QWEN_SHM_TAG_ELEM_BYTES = 8
+TENSOR_4D_RANK = 4
 QWEN_LM_NEG_MATMUL_THRESH = 64
 QWEN_LM_NEG_1D_GRID_80 = (10, 8)
 QWEN_LM_NEG_1D_GRID_100 = (10, 10)
@@ -142,6 +168,8 @@ PREFIX_KV_RETAIN_MAX_LEN = 2048
 PREFIX_KV_HASH_BYTES = 16
 PREFIX_SUF_BUCKETS = (32, 64, 128, 256, 512)
 PREFIX_KV_RESERVE_SUF = 128
+PREFIX_KV_CAP_STEP = 256
+PREFIX_KV_CAP_FL2VA_MIN = 1536
 PREFIX_SDPA_Q_CHUNK = 32
 PREFIX_SDPA_K_CHUNK = 128
 HTTP_CONFLICT = 409
@@ -157,6 +185,9 @@ SDPA_VIT_MASKED_Q_CHUNK = 128
 SDPA_VIT_MASKED_K_CHUNK = 256
 SDPA_LM_Q_CHUNK = 256
 SDPA_LM_K_CHUNK = 256
+SDPA_LM_LONG_SEQ_THRESH = 4096
+SDPA_LM_LONG_Q_CHUNK = 128
+SDPA_LM_LONG_K_CHUNK = 512
 ORACLE_W = 1280
 ORACLE_H = 704
 BLENDER_DEMO_FRAMES = 20
@@ -194,12 +225,165 @@ def align_up(n: int, mult: int = TILE_SIZE) -> int:
     return ((n + mult - 1) // mult) * mult
 
 
+def write_qwen_shm_response(
+    res: dict[str, Any],
+    *,
+    delta_prefix_len: int = 0,
+    parent_hash: str = "",
+) -> dict[str, Any]:
+    """Write raw contiguous BF16 cond (full or prefix-delta suffix) + int64 tags into /dev/shm via mmap."""
+    cond_raw = res["cond"]
+    if delta_prefix_len > 0 and not res.get("cond_is_delta", False):
+        cond_raw = cond_raw[:, delta_prefix_len:, :]
+    cond_bf16 = cond_raw.to(torch.bfloat16).contiguous()
+    tags_i64 = res["minimax_token_tags"].to(torch.int64).contiguous()
+    cond_u8 = cond_bf16.view(torch.uint8).numpy()
+    tags_u8 = tags_i64.view(torch.uint8).numpy()
+    cond_nbytes = int(cond_u8.nbytes)
+    tags_nbytes = int(tags_u8.nbytes)
+    total_nbytes = cond_nbytes + tags_nbytes
+    fd, shm_path = tempfile.mkstemp(prefix="h3_qwen3vl_resp_", suffix=".bin", dir=QWEN_SHM_DIR)
+    try:
+        os.chmod(shm_path, QWEN_SHM_FILE_MODE)
+        if total_nbytes > 0:
+            os.ftruncate(fd, total_nbytes)
+            with mmap.mmap(fd, total_nbytes, access=mmap.ACCESS_WRITE) as mm:
+                if cond_nbytes > 0:
+                    mm[:cond_nbytes] = memoryview(cond_u8).cast("B")
+                if tags_nbytes > 0:
+                    mm[cond_nbytes:] = memoryview(tags_u8).cast("B")
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(shm_path)
+        except FileNotFoundError:
+            pass
+        raise
+    os.close(fd)
+    return {
+        "shm_path": shm_path,
+        "cond_shape": list(cond_bf16.shape),
+        "cond_nbytes": cond_nbytes,
+        "tags_shape": list(tags_i64.shape),
+        "tags_nbytes": tags_nbytes,
+        "delta_prefix_len": int(delta_prefix_len),
+        "parent_hash": str(parent_hash),
+        "full_hash": str(res.get("full_hash", "")),
+        "seq_len": int(res["seq_len"]),
+        "seq_pad": int(res["seq_pad"]),
+        "vit_s": float(res["vit_s"]),
+        "lm_s": float(res["lm_s"]),
+        "total_s": float(res["total_s"]),
+    }
+
+
+def read_qwen_shm_response(
+    meta: dict[str, Any],
+    *,
+    parent_cond: torch.Tensor | None = None,
+) -> dict[str, Any]:
+    """Read & unlink /dev/shm raw BF16 cond (or prefix-delta suffix) + int64 tags via mmap (CWE-22 safe)."""
+    raw_path = str(meta.get("shm_path", ""))
+    if not raw_path or ".." in raw_path.split(os.sep):
+        raise ValueError(f"Refusing invalid shm_path: {raw_path!r}")
+    real_p = os.path.realpath(raw_path)
+    if os.path.dirname(real_p) != QWEN_SHM_DIR or not real_p.startswith(QWEN_SHM_PREFIX):
+        raise ValueError(f"Refusing shm_path outside {QWEN_SHM_PREFIX}: {raw_path!r}")
+    cond_shape = tuple(int(v) for v in meta["cond_shape"])
+    tags_shape = tuple(int(v) for v in meta["tags_shape"])
+    if any(v < 0 for v in cond_shape) or any(v < 0 for v in tags_shape):
+        raise ValueError(f"SHM metadata has negative shape dimensions: {cond_shape}, {tags_shape}")
+    cond_nbytes = int(meta["cond_nbytes"])
+    tags_nbytes = int(meta["tags_nbytes"])
+    exp_cond = math.prod(cond_shape) * QWEN_SHM_COND_ELEM_BYTES
+    exp_tags = math.prod(tags_shape) * QWEN_SHM_TAG_ELEM_BYTES
+    if cond_nbytes != exp_cond or tags_nbytes != exp_tags or cond_nbytes < 0 or tags_nbytes < 0:
+        raise ValueError(f"SHM metadata byte mismatch: {cond_nbytes} vs {exp_cond}, {tags_nbytes} vs {exp_tags}")
+    total_nbytes = cond_nbytes + tags_nbytes
+    fd = -1
+    try:
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(real_p, open_flags)
+        st_size = os.fstat(fd).st_size
+        if st_size != total_nbytes:
+            raise ValueError(f"SHM file size mismatch: {st_size} != {total_nbytes}")
+        if total_nbytes == 0:
+            cond = torch.empty(cond_shape, dtype=torch.bfloat16)
+            tags = torch.empty(tags_shape, dtype=torch.int64)
+        else:
+            with mmap.mmap(fd, total_nbytes, access=mmap.ACCESS_COPY) as mm:
+                cond = (
+                    torch.frombuffer(mm, dtype=torch.uint8, count=cond_nbytes, offset=0)
+                    .view(torch.bfloat16)
+                    .reshape(cond_shape)
+                    .clone()
+                )
+                tags = (
+                    torch.frombuffer(mm, dtype=torch.uint8, count=tags_nbytes, offset=cond_nbytes)
+                    .view(torch.int64)
+                    .reshape(tags_shape)
+                    .clone()
+                )
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(real_p)
+        except FileNotFoundError:
+            pass
+    delta_prefix_len = int(meta.get("delta_prefix_len", 0))
+    if delta_prefix_len > 0:
+        if parent_cond is None or int(parent_cond.shape[1]) < delta_prefix_len:
+            raise ValueError(f"Prefix-delta SHM response requires parent_cond of length >= {delta_prefix_len}")
+        cond = torch.cat((parent_cond[:, :delta_prefix_len, :].to(torch.bfloat16), cond), dim=1).contiguous()
+    return {
+        "cond": cond,
+        "minimax_token_tags": tags,
+        "full_hash": str(meta.get("full_hash", "")),
+        "seq_len": int(meta["seq_len"]),
+        "seq_pad": int(meta["seq_pad"]),
+        "vit_s": float(meta.get("vit_s", 0.0)),
+        "lm_s": float(meta.get("lm_s", 0.0)),
+        "total_s": float(meta.get("total_s", 0.0)),
+    }
+
+
+def bucket_prefix_kv_cap(run_pad: int, save_p: int) -> int:
+    """Bucket causal prefix KV capacity so consecutive fl2va shots reuse identical device KV addresses."""
+    need = max(int(run_pad), int(save_p)) + PREFIX_KV_RESERVE_SUF
+    if need <= PREFIX_KV_CAP_FL2VA_MIN:
+        return PREFIX_KV_CAP_FL2VA_MIN
+    return align_up(need, PREFIX_KV_CAP_STEP)
+
+
 def bucket_lm_seq_len(seq_len: int) -> int:
     """Coarse-bucket LM sequence length to avoid per-32-token ProgramCache JIT stalls (causal-invariant)."""
     for bucket in QWEN_LM_SEQ_BUCKETS:
         if seq_len <= bucket:
             return bucket
     return align_up(seq_len, TILE_SIZE)
+
+
+def bucket_vit_seq_len(n_real: int) -> int:
+    """Coarse-bucket ViT token length to 320-aligned (10-tile grid-aligned) shapes (exact via n_real mask)."""
+    for bucket in VIT_SEQ_BUCKETS:
+        if n_real <= bucket:
+            return bucket
+    return align_up(n_real, VIT_GRID_ROW_ALIGN)
+
+
+def bucket_vit_merged_len(n_merged: int) -> int:
+    """Coarse-bucket ViT merger token length to 320-aligned (10-tile grid-aligned) shapes."""
+    for bucket in VIT_MERGED_BUCKETS:
+        if n_merged <= bucket:
+            return bucket
+    return align_up(n_merged, VIT_GRID_ROW_ALIGN)
 
 
 def interleave_swiglu_weight(w_gate_t: torch.Tensor, w_up_t: torch.Tensor) -> torch.Tensor:
@@ -978,6 +1162,22 @@ class OnCardMiniMaxQwen3VL:
             subblock_w=MM_SUBBLOCK_FP32[1],
             compute_with_storage_grid_size=self.grid,
         )
+        self.mm_cfg_long = ttnn.MinimalMatmulConfig(
+            M_block_size=QWEN_LM_LONG_M_BLK,
+            K_block_size=QWEN_LM_LONG_K_BLK,
+            N_block_size=QWEN_LM_LONG_N_BLK,
+            subblock_h=MM_SUBBLOCK_FP32[0],
+            subblock_w=MM_SUBBLOCK_FP32[1],
+            compute_with_storage_grid_size=self.grid,
+        )
+        self.mm_cfg_long_mlp = ttnn.MinimalMatmulConfig(
+            M_block_size=QWEN_LM_LONG_M_BLK,
+            K_block_size=QWEN_LM_LONG_K_BLK,
+            N_block_size=QWEN_LM_LONG_MLP_N_BLK,
+            subblock_h=MM_SUBBLOCK_FP32[0],
+            subblock_w=MM_SUBBLOCK_FP32[1],
+            compute_with_storage_grid_size=self.grid,
+        )
         self.mm_cfg_neg_gu_32 = ttnn.MinimalMatmulConfig(
             M_block_size=1,
             K_block_size=QWEN_LM_NEG_GU_M32_K,
@@ -1051,6 +1251,29 @@ class OnCardMiniMaxQwen3VL:
         self._neg_trace_cache: dict[str, Any] | None = None
         self._vit_trace_cache: dict[str, Any] | None = None
         self._vit_use_fused_fp32 = bool(vit_device == "card" and vit_fp32 and self.bh_kernels is not None)
+        self._rs_sems: list[list] = []
+        self._rs_bar_sems: list = []
+        self._rs_bufs: dict[tuple, list] = {}
+        self._ag_bufs: dict[tuple, Any] = {}
+        self._use_sp_ring = bool(
+            self.tp == QWEN_TP4
+            and hasattr(ttnn, "create_global_semaphore")
+            and hasattr(ttnn.experimental, "reduce_scatter_minimal_async")
+            and hasattr(ttnn.experimental, "reduce_scatter_minimal_async_create_intermediate_buffer")
+            and hasattr(ttnn.experimental, "high_bw_all_gather")
+        )
+        if self._use_sp_ring:
+            all_cores = ttnn.CoreRangeSet(
+                {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(int(self.grid.x) - 1, int(self.grid.y) - 1))}
+            )
+            self._rs_sems = [
+                [ttnn.create_global_semaphore(self.device, all_cores, 0) for _ in range(QWEN_RS_CONTIG_SEM_COUNT)]
+                for _ in range(QWEN_RS_PINGPONG_DEPTH)
+            ]
+            self._rs_bar_sems = [
+                ttnn.create_global_semaphore(self.device, all_cores, 0) for _ in range(QWEN_RS_PINGPONG_DEPTH)
+            ]
+            ttnn.synchronize_device(self.device)
 
         self.tokenizer = Qwen2Tokenizer.from_pretrained(tokenizer_dir)
         self.embed_tokens: torch.Tensor | None = None
@@ -1127,6 +1350,134 @@ class OnCardMiniMaxQwen3VL:
             return t8
         return tt
 
+    def _put_sp(self, t_4d: torch.Tensor, dtype=ttnn.bfloat16):
+        """Shard a [1, 1, S, D] tensor across dim=2 onto the (1, 4) MeshDevice for Sequence Parallel LM."""
+        mapper = (
+            ttnn.ShardTensor2dMesh(self.device, mesh_shape=(1, self.tp), dims=(None, 2))
+            if hasattr(ttnn, "ShardTensor2dMesh")
+            else ttnn.ShardTensorToMesh(self.device, dim=2)
+        )
+        t_host = t_4d.float().contiguous() if dtype == ttnn.float32 else t_4d.to(torch.bfloat16).contiguous()
+        return ttnn.from_torch(
+            t_host,
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=mapper,
+        )
+
+    def _clear_sp_bufs(self) -> None:
+        for slot_list in getattr(self, "_rs_bufs", {}).values():
+            for ib, ob, pb in slot_list:
+                for _t in (ib, ob, pb):
+                    if _t is not None:
+                        try:
+                            ttnn.deallocate(_t)
+                        except Exception:
+                            pass
+        if hasattr(self, "_rs_bufs"):
+            self._rs_bufs.clear()
+        for buf in getattr(self, "_ag_bufs", {}).values():
+            if buf is not None:
+                try:
+                    ttnn.deallocate(buf)
+                except Exception:
+                    pass
+        if hasattr(self, "_ag_bufs"):
+            self._ag_bufs.clear()
+
+    def _release_rs(self, t) -> None:
+        if t is None:
+            return
+        t_id = id(t)
+        t_addr = t.buffer_address() if hasattr(t, "buffer_address") else None
+        for slot_list in self._rs_bufs.values():
+            for _ib, ob, _pb in slot_list:
+                if id(ob) == t_id or (
+                    t_addr is not None and hasattr(ob, "buffer_address") and ob.buffer_address() == t_addr
+                ):
+                    return
+        ttnn.deallocate(t)
+
+    def _release_ag(self, t) -> None:
+        if t is None:
+            return
+        t_id = id(t)
+        t_addr = t.buffer_address() if hasattr(t, "buffer_address") else None
+        for buf in self._ag_bufs.values():
+            if id(buf) == t_id or (
+                t_addr is not None and hasattr(buf, "buffer_address") and buf.buffer_address() == t_addr
+            ):
+                return
+        ttnn.deallocate(t)
+
+    def _reduce_scatter_sp(self, x, slot: int = 0):
+        in_shape = tuple(int(v) for v in x.shape)
+        out_shape = (in_shape[0], in_shape[1], in_shape[2] // self.tp, in_shape[-1])
+        key = (in_shape, x.dtype)
+        slot_list = self._rs_bufs.get(key)
+        if slot_list is None:
+            while len(self._rs_bufs) >= QWEN_RS_BUF_CACHE_MAX:
+                old_k, old_slots = next(iter(self._rs_bufs.items()))
+                del self._rs_bufs[old_k]
+                for ib, ob, pb in old_slots:
+                    ttnn.deallocate(ib)
+                    ttnn.deallocate(ob)
+                    ttnn.deallocate(pb)
+            slot_list = []
+            for _ in range(QWEN_RS_PINGPONG_DEPTH):
+                ic_pair = ttnn.experimental.reduce_scatter_minimal_async_create_intermediate_buffer(
+                    x, 2, cluster_axis=1, topology=ttnn.Topology.Ring
+                )
+                out_b = ttnn.empty(
+                    out_shape,
+                    dtype=x.dtype,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                slot_list.append((ic_pair[0], out_b, ic_pair[1]))
+            ttnn.synchronize_device(self.device)
+            self._rs_bufs[key] = slot_list
+        s_idx = slot % QWEN_RS_PINGPONG_DEPTH
+        inter_b, out_b, pen_b = slot_list[s_idx]
+        return ttnn.experimental.reduce_scatter_minimal_async(
+            x,
+            dim=2,
+            multi_device_global_semaphore=self._rs_sems[s_idx],
+            barrier_semaphore=self._rs_bar_sems[s_idx],
+            persistent_output_buffers=[inter_b, out_b, pen_b],
+            num_links=self.ccl_num_links,
+            topology=ttnn.Topology.Ring,
+            cluster_axis=1,
+            num_workers_per_link=QWEN_RS_CONTIG_NUM_WORKERS,
+            num_buffers_per_channel=QWEN_RS_CONTIG_BUFFERS_PER_CHANNEL,
+            chunks_per_sync=QWEN_RS_CONTIG_CHUNKS_PER_SYNC,
+        )
+
+    def _all_gather_sp(self, x):
+        out_shape = (int(x.shape[0]), int(x.shape[1]), int(x.shape[2]) * self.tp, int(x.shape[-1]))
+        key = (out_shape, x.dtype)
+        buf = self._ag_bufs.get(key)
+        if buf is None:
+            while len(self._ag_bufs) >= QWEN_AG_BUF_CACHE_MAX:
+                old_k, old_b = next(iter(self._ag_bufs.items()))
+                del self._ag_bufs[old_k]
+                ttnn.deallocate(old_b)
+            buf = ttnn.empty(
+                out_shape,
+                dtype=x.dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            self._ag_bufs[key] = buf
+        ttnn.experimental.high_bw_all_gather(
+            x, 2, output_tensor=buf, cluster_axis=1, num_links=self.ccl_num_links
+        )
+        return buf
+
     def _vit_split_pair(self, a):
         """Split FP32 tensor into (ah_bf16, al_bf16) via single-pass L1 Blackhole kernel when available."""
         if self.bh_kernels is not None:
@@ -1140,15 +1491,25 @@ class OnCardMiniMaxQwen3VL:
         return ah_b, al_b
 
     def _vit_split_mm(self, a, b_bf16):
-        """Exact FP32 activation x BF16 weight matmul via (ah + al) @ b in FP32 dest (zero TF32 shrink!)."""
+        """Exact FP32 activation x BF16 weight matmul via 2D-flattened ttnn.matmul (zero minimal_matmul LTO JIT!)."""
         ah_b, al_b = self._vit_split_pair(a)
-        o1 = ttnn.matmul(ah_b, b_bf16, dtype=ttnn.float32, compute_kernel_config=self.kc_vit_split_hi)
+        orig_shape = tuple(int(v) for v in ah_b.shape)
+        flat_m = len(orig_shape) == TENSOR_4D_RANK and orig_shape[1] > 1
+        if flat_m:
+            bsz, s_len, k_dim = orig_shape[1], orig_shape[2], orig_shape[-1]
+            ah_2d = ttnn.reshape(ah_b, (1, 1, bsz * s_len, k_dim))
+            al_2d = ttnn.reshape(al_b, (1, 1, bsz * s_len, k_dim))
+        else:
+            ah_2d, al_2d = ah_b, al_b
+        o1 = ttnn.matmul(ah_2d, b_bf16, dtype=ttnn.float32, compute_kernel_config=self.kc_vit_split_hi)
         ttnn.deallocate(ah_b)
-        o2 = ttnn.matmul(al_b, b_bf16, dtype=ttnn.float32, compute_kernel_config=self.kc_vit_split_lo)
+        o2 = ttnn.matmul(al_2d, b_bf16, dtype=ttnn.float32, compute_kernel_config=self.kc_vit_split_lo)
         ttnn.deallocate(al_b)
         out = ttnn.add(o1, o2)
         ttnn.deallocate(o1)
         ttnn.deallocate(o2)
+        if flat_m:
+            out = ttnn.reshape(out, (1, bsz, s_len, int(out.shape[-1])))
         return out
 
     def _vit_split_mm_fp32(self, a, b, *, b_pair=None):
@@ -1177,9 +1538,7 @@ class OnCardMiniMaxQwen3VL:
         if self.vit_fp32:
             out = self._vit_split_mm(a, b)
             if all_reduce and self.tp > 1:
-                g = ttnn.all_gather(
-                    out, dim=0, cluster_axis=1, num_links=self.ccl_num_links, topology=ttnn.Topology.Ring
-                )
+                g = ttnn.all_gather(out, dim=0, cluster_axis=1)
                 ttnn.deallocate(out)
                 if self.tp == QWEN_TP4 and self.bh_kernels is not None:
                     out = self.bh_kernels.vit_sum4_bias_res_fp32(g, bias, res)
@@ -1233,19 +1592,27 @@ class OnCardMiniMaxQwen3VL:
         return out
 
     def _vit_mm_from_pair(self, pair, b, bias=None, all_reduce: bool = False, res=None):
-        """Exact split_mm directly from pre-split (ah_bf16, al_bf16) pair — skips vit_split_bf16_pair."""
+        """Exact split_mm directly from pre-split (ah_bf16, al_bf16) via 2D-flattened ttnn.matmul."""
         ah_b, al_b = pair
-        o1 = ttnn.matmul(ah_b, b, dtype=ttnn.float32, compute_kernel_config=self.kc_vit_split_hi)
+        orig_shape = tuple(int(v) for v in ah_b.shape)
+        flat_m = len(orig_shape) == TENSOR_4D_RANK and orig_shape[1] > 1
+        if flat_m:
+            bsz, s_len, k_dim = orig_shape[1], orig_shape[2], orig_shape[-1]
+            ah_2d = ttnn.reshape(ah_b, (1, 1, bsz * s_len, k_dim))
+            al_2d = ttnn.reshape(al_b, (1, 1, bsz * s_len, k_dim))
+        else:
+            ah_2d, al_2d = ah_b, al_b
+        o1 = ttnn.matmul(ah_2d, b, dtype=ttnn.float32, compute_kernel_config=self.kc_vit_split_hi)
         ttnn.deallocate(ah_b)
-        o2 = ttnn.matmul(al_b, b, dtype=ttnn.float32, compute_kernel_config=self.kc_vit_split_lo)
+        o2 = ttnn.matmul(al_2d, b, dtype=ttnn.float32, compute_kernel_config=self.kc_vit_split_lo)
         ttnn.deallocate(al_b)
         out = ttnn.add(o1, o2)
         ttnn.deallocate(o1)
         ttnn.deallocate(o2)
+        if flat_m:
+            out = ttnn.reshape(out, (1, bsz, s_len, int(out.shape[-1])))
         if all_reduce and self.tp > 1:
-            g = ttnn.all_gather(
-                out, dim=0, cluster_axis=1, num_links=self.ccl_num_links, topology=ttnn.Topology.Ring
-            )
+            g = ttnn.all_gather(out, dim=0, cluster_axis=1)
             ttnn.deallocate(out)
             if self.tp == QWEN_TP4 and self.bh_kernels is not None:
                 out = self.bh_kernels.vit_sum4_bias_res_fp32(g, bias, res)
@@ -1581,7 +1948,7 @@ class OnCardMiniMaxQwen3VL:
         bsz = int(x_dev.shape[1])
         n_pad = int(x_dev.shape[2])
         n_merged = n_real // VIT_MERGE_FACTOR
-        n_merged_pad = align_up(n_merged, TILE_SIZE)
+        n_merged_pad = bucket_vit_merged_len(n_merged) if self._vit_use_fused_fp32 else align_up(n_merged, TILE_SIZE)
         if pre_shuffle_norm:
             xn = self._vit_exact_ln(x_dev, m["n_w"], m["n_b"], VIT_DIM, out_pair=False)
         else:
@@ -1715,7 +2082,7 @@ class OnCardMiniMaxQwen3VL:
         vdt = self.vit_dtype
         bsz = len(flats)
         n_real = int(flats[0].shape[0])
-        n_pad = align_up(n_real, TILE_SIZE)
+        n_pad = bucket_vit_seq_len(n_real) if self._vit_use_fused_fp32 else align_up(n_real, TILE_SIZE)
 
         fp_list = []
         for fl in flats:
@@ -1972,7 +2339,9 @@ class OnCardMiniMaxQwen3VL:
                         ttnn.deallocate(t)
                     except Exception:
                         pass
-        # Release oversized (>2048) prefix KV caches (e.g. 9p+3v ~800 MiB/card) before H3/FLUX3 runs
+        # Release oversized (>2048) prefix KV caches (e.g. 9p+3v ~800 MiB/card) and SP scratch before H3/FLUX3 runs
+        if drop_large_kv:
+            self._clear_sp_bufs()
         pc = getattr(self, "_prefix_kv_cache", None) if drop_large_kv else None
         if pc is not None and pc.get("k_list"):
             kv_len = int(pc["k_list"][0].shape[2])
@@ -2011,10 +2380,12 @@ class OnCardMiniMaxQwen3VL:
         new_v_list: list[Any],
         dealloc_ds: bool = True,
         reuse_kv_lists: tuple[list[Any], list[Any]] | None = None,
+        use_sp: bool = False,
     ):
-        """Execute all LM layers (used by both untraced Pos/Neg and Metal-traced Neg)."""
+        """Execute all LM layers (used by untraced Pos/Neg, SP long-seq Pos, and Metal-traced Neg)."""
         lm_scale = LM_HEAD_DIM ** -0.5
         use_small_m = run_pad <= QWEN_LM_SMALL_M_THRESH
+        use_long_m = run_pad >= QWEN_LM_LONG_M_THRESH
         use_neg_mm = run_pad <= QWEN_LM_NEG_MATMUL_THRESH
         neg_gu_cfg = self.mm_cfg_neg_gu_32 if run_pad <= TILE_SIZE else self.mm_cfg_neg_gu_64
         use_gqa_fused = bool(self.use_fused_gqa_qkv_nrs and self.bh_kernels is not None)
@@ -2045,13 +2416,31 @@ class OnCardMiniMaxQwen3VL:
                 return out_t
             return ttnn.rms_norm(x_t, epsilon=LM_EPS, weight=w_t, compute_kernel_config=kc)
 
+        pre_n = None
+        n_layers = len(self.lm_layers)
         for i, ly in enumerate(self.lm_layers):
             ly_kc = ly["kc"]
             ly_kc_mlp = ly.get("kc_mlp", ly_kc)
-            ly_cfg = self.mm_cfg_small_m if use_small_m else ly["cfg"]
-            n = _rms_norm(h, ly["in_norm"], ly_kc)
+            ly_cfg = self.mm_cfg_small_m if use_small_m else (self.mm_cfg_long if use_long_m else ly["cfg"])
+            ly_cfg_mlp = (
+                self.mm_cfg_small_m
+                if use_small_m
+                else (self.mm_cfg_long_mlp if (use_long_m and not ly.get("is_exact", False)) else ly_cfg)
+            )
+            if pre_n is not None:
+                n = pre_n
+                pre_n = None
+            elif use_sp:
+                n_sp = _rms_norm(h, ly["in_norm"], ly_kc)
+                n = self._all_gather_sp(n_sp)
+                ttnn.deallocate(n_sp)
+            else:
+                n = _rms_norm(h, ly["in_norm"], ly_kc)
             qkv = _mm_lin(n, ly["w_qkv"], ly_kc, ly_cfg, "qkv")
-            ttnn.deallocate(n)
+            if use_sp:
+                self._release_ag(n)
+            else:
+                ttnn.deallocate(n)
 
             if use_gqa_fused:
                 qr, kr, v = self.bh_kernels.qwen_gqa_qkv_nrs(
@@ -2152,7 +2541,7 @@ class OnCardMiniMaxQwen3VL:
                 )
                 ttnn.deallocate(qr)
                 if save_prefix:
-                    kv_cap = max(run_pad, save_p + PREFIX_KV_RESERVE_SUF)
+                    kv_cap = bucket_prefix_kv_cap(run_pad, save_p)
                     if reuse_kv_lists is not None and len(reuse_kv_lists[0]) > i:
                         k_buf = reuse_kv_lists[0][i]
                         v_buf = reuse_kv_lists[1][i]
@@ -2166,14 +2555,14 @@ class OnCardMiniMaxQwen3VL:
                         new_k_list.append(kr)
                         new_v_list.append(v)
                     else:
-                        k_buf = ttnn.empty(
+                        k_buf = ttnn.zeros(
                             (1, self.lm_kv_heads_local, kv_cap, LM_HEAD_DIM),
                             dtype=ttnn.bfloat16,
                             layout=ttnn.TILE_LAYOUT,
                             device=self.device,
                             memory_config=ttnn.DRAM_MEMORY_CONFIG,
                         )
-                        v_buf = ttnn.empty(
+                        v_buf = ttnn.zeros(
                             (1, self.lm_kv_heads_local, kv_cap, LM_HEAD_DIM),
                             dtype=ttnn.bfloat16,
                             layout=ttnn.TILE_LAYOUT,
@@ -2192,35 +2581,60 @@ class OnCardMiniMaxQwen3VL:
 
             o_proj = _mm_lin(attn_flat, ly["w_o"], ly_kc, ly_cfg, "wo")
             ttnn.deallocate(attn_flat)
-            if self.tp > 1:
-                o_proj_ar = ttnn.all_reduce(
-                    o_proj, cluster_axis=1, num_links=self.ccl_num_links, topology=ttnn.Topology.Ring
-                )
+            ly_fused_arms = bool(use_fused_arms and not ly.get("is_exact", False))
+            if use_sp:
+                o_red = self._reduce_scatter_sp(o_proj, slot=0)
                 ttnn.deallocate(o_proj)
-                o_proj = o_proj_ar
-            if use_fused_arms:
-                h2, n2 = self.bh_kernels.add_rmsnorm_bfp8(h, o_proj, ly["post_norm"], out_dtype=ttnn.bfloat16)
-                ttnn.deallocate(h)
-                ttnn.deallocate(o_proj)
+                if ly_fused_arms:
+                    h2, n2_sp = self.bh_kernels.add_rmsnorm_bfp8(h, o_red, ly["post_norm"], out_dtype=ttnn.bfloat16)
+                    ttnn.deallocate(h)
+                    self._release_rs(o_red)
+                else:
+                    h2 = ttnn.add(h, o_red)
+                    ttnn.deallocate(h)
+                    self._release_rs(o_red)
+                    n2_sp = _rms_norm(h2, ly["post_norm"], ly_kc)
+                n2 = self._all_gather_sp(n2_sp)
+                ttnn.deallocate(n2_sp)
             else:
-                h2 = ttnn.add(h, o_proj)
-                ttnn.deallocate(h)
-                ttnn.deallocate(o_proj)
-                n2 = _rms_norm(h2, ly["post_norm"], ly_kc)
+                if self.tp > 1:
+                    o_proj_ar = ttnn.all_reduce(
+                        o_proj, cluster_axis=1, num_links=self.ccl_num_links, topology=ttnn.Topology.Ring
+                    )
+                    ttnn.deallocate(o_proj)
+                    o_proj = o_proj_ar
+                if ly_fused_arms:
+                    h2, n2 = self.bh_kernels.add_rmsnorm_bfp8(h, o_proj, ly["post_norm"], out_dtype=ttnn.bfloat16)
+                    ttnn.deallocate(h)
+                    ttnn.deallocate(o_proj)
+                else:
+                    h2 = ttnn.add(h, o_proj)
+                    ttnn.deallocate(h)
+                    ttnn.deallocate(o_proj)
+                    n2 = _rms_norm(h2, ly["post_norm"], ly_kc)
             if self.fuse_swiglu:
                 gu_pc1d = self._neg_1d_pcs.get(("gu", run_pad)) if use_neg_mm else None
                 if gu_pc1d is not None and self.bh_kernels is not None:
                     gu_raw = ttnn.matmul(n2, ly["w_gu"], program_config=gu_pc1d, compute_kernel_config=ly_kc_mlp)
-                    ttnn.deallocate(n2)
+                    if use_sp:
+                        self._release_ag(n2)
+                    else:
+                        ttnn.deallocate(n2)
                     sw = self.bh_kernels.qwen_swiglu_tilepairs(gu_raw)
                     ttnn.deallocate(gu_raw)
                 else:
-                    sw = self._lm_mm(n2, ly["w_gu"], kc=ly_kc_mlp, cfg=neg_gu_cfg if use_neg_mm else ly_cfg, fuse_swiglu=True)
-                    ttnn.deallocate(n2)
+                    sw = self._lm_mm(n2, ly["w_gu"], kc=ly_kc_mlp, cfg=neg_gu_cfg if use_neg_mm else ly_cfg_mlp, fuse_swiglu=True)
+                    if use_sp:
+                        self._release_ag(n2)
+                    else:
+                        ttnn.deallocate(n2)
             else:
-                gate = _mm_lin(n2, ly["w_gate"], ly_kc_mlp, ly_cfg, "gate")
-                up = _mm_lin(n2, ly["w_up"], ly_kc_mlp, ly_cfg, "up")
-                ttnn.deallocate(n2)
+                gate = _mm_lin(n2, ly["w_gate"], ly_kc_mlp, ly_cfg_mlp, "gate")
+                up = _mm_lin(n2, ly["w_up"], ly_kc_mlp, ly_cfg_mlp, "up")
+                if use_sp:
+                    self._release_ag(n2)
+                else:
+                    ttnn.deallocate(n2)
                 sw = ttnn.mul(
                     gate,
                     up,
@@ -2231,17 +2645,47 @@ class OnCardMiniMaxQwen3VL:
 
             down = _mm_lin(sw, ly["w_down"], ly_kc_mlp, ly_cfg, "dn")
             ttnn.deallocate(sw)
-            if self.tp > 1:
-                down_ar = ttnn.all_reduce(
-                    down, cluster_axis=1, num_links=self.ccl_num_links, topology=ttnn.Topology.Ring
-                )
+            has_ds_here = bool(ds_devs is not None and i < len(ds_devs) and ds_devs[i] is not None)
+            can_fuse_next = bool(
+                use_fused_arms
+                and (not has_ds_here)
+                and (i + 1 < n_layers)
+                and (not self.lm_layers[i + 1].get("is_exact", False))
+            )
+            if use_sp:
+                down_red = self._reduce_scatter_sp(down, slot=1)
                 ttnn.deallocate(down)
-                down = down_ar
-            h = ttnn.add(h2, down)
-            ttnn.deallocate(h2)
-            ttnn.deallocate(down)
+                if can_fuse_next:
+                    h, n_next_sp = self.bh_kernels.add_rmsnorm_bfp8(
+                        h2, down_red, self.lm_layers[i + 1]["in_norm"], out_dtype=ttnn.bfloat16
+                    )
+                    ttnn.deallocate(h2)
+                    self._release_rs(down_red)
+                    pre_n = self._all_gather_sp(n_next_sp)
+                    ttnn.deallocate(n_next_sp)
+                else:
+                    h = ttnn.add(h2, down_red)
+                    ttnn.deallocate(h2)
+                    self._release_rs(down_red)
+            else:
+                if self.tp > 1:
+                    down_ar = ttnn.all_reduce(
+                        down, cluster_axis=1, num_links=self.ccl_num_links, topology=ttnn.Topology.Ring
+                    )
+                    ttnn.deallocate(down)
+                    down = down_ar
+                if can_fuse_next:
+                    h, pre_n = self.bh_kernels.add_rmsnorm_bfp8(
+                        h2, down, self.lm_layers[i + 1]["in_norm"], out_dtype=ttnn.bfloat16
+                    )
+                    ttnn.deallocate(h2)
+                    ttnn.deallocate(down)
+                else:
+                    h = ttnn.add(h2, down)
+                    ttnn.deallocate(h2)
+                    ttnn.deallocate(down)
 
-            if ds_devs is not None and i < len(ds_devs) and ds_devs[i] is not None:
+            if has_ds_here and ds_devs is not None:
                 h_ds = ttnn.add(h, ds_devs[i])
                 ttnn.deallocate(h)
                 if dealloc_ds:
@@ -2286,6 +2730,8 @@ class OnCardMiniMaxQwen3VL:
             gkey = tuple(tuple(int(v) for v in row) for row in grid.tolist())
             misses_by_grid.setdefault(gkey, []).append((idx, ckey, flat, grid))
 
+        if misses_by_grid and getattr(self, "_neg_trace_cache", None) is not None:
+            self.release_traces(drop_large_kv=False)
         for group in misses_by_grid.values():
             n_pad = align_up(int(group[0][2].shape[0]), TILE_SIZE)
             max_b = VIT_MAX_BATCH_SMALL if n_pad <= VIT_SMALL_SEQ_THRESH else VIT_MAX_BATCH_LARGE
@@ -2430,16 +2876,17 @@ class OnCardMiniMaxQwen3VL:
             add_token_id(PAD_TOKEN_ID)
         return plan
 
-    def finish_sequence_device(
+    def _finish_sequence_sparse(
         self, host_plan: list[tuple[str, Any]]
-    ) -> tuple[torch.Tensor, list[dict[str, Any]], torch.Tensor, list[torch.Tensor] | None]:
-        """Resolve any ViT cache misses on-device (batched by grid) and splice final embeds + DeepStack tensors."""
+    ) -> tuple[list[torch.Tensor], int, list[dict[str, Any]], torch.Tensor, list[tuple[int, int, list[torch.Tensor]]]]:
+        """Resolve ViT cache misses on-device without materializing full-seq embeds or DeepStack tensors."""
         vit_cache = getattr(self, "_vit_host_cache", None)
         media_cache = getattr(self, "_vit_media_cache", None)
         media_lock = getattr(self, "_vit_media_lock", None)
         vit_items = [(p[0], p[1], p[2]) for kind, p in host_plan if kind == "vit"]
-        if vit_items and getattr(self, "_neg_trace_cache", None) is not None:
-            # Release active Neg trace before ViT allocates fresh device buffers (0 allocator.cpp:142 warnings)
+        has_vit_miss = any(vit_cache is None or ckey not in vit_cache for _fl, _gr, ckey in vit_items)
+        if has_vit_miss and getattr(self, "_neg_trace_cache", None) is not None:
+            # Release active Neg trace ONLY on actual ViT cache misses (keeps trace hot on warm ViT hits!)
             self.release_traces(drop_large_kv=False)
         vit_outputs = self.encode_vision_blocks_batch(vit_items) if vit_items else []
         vit_iter = iter(vit_outputs)
@@ -2499,16 +2946,58 @@ class OnCardMiniMaxQwen3VL:
                 ds_spans.append((start, start + size, deepstack))
                 cursor += size
 
-        embeds = torch.cat(chunks, dim=0)
         tags = token_tags_from_embeds_info(cursor, embeds_info)
-        deepstack_full = None
-        if ds_spans:
-            deepstack_full = [
-                torch.zeros((cursor, LM_DIM), dtype=torch.bfloat16) for _ in range(len(VIT_DEEPSTACK_LAYERS))
-            ]
-            for s, e, ds_list in ds_spans:
-                for k in range(len(VIT_DEEPSTACK_LAYERS)):
-                    deepstack_full[k][s:e] = ds_list[k]
+        return chunks, cursor, embeds_info, tags, ds_spans
+
+    @staticmethod
+    def _slice_sparse_chunks(chunks: list[torch.Tensor], start: int, end: int) -> torch.Tensor:
+        """Materialize ONLY tokens in [start, end) from sparse chunks (skips prefix copy!)."""
+        parts: list[torch.Tensor] = []
+        cur = 0
+        for c in chunks:
+            sz = int(c.shape[0])
+            c_end = cur + sz
+            if c_end > start and cur < end:
+                ov0 = max(cur, start) - cur
+                ov1 = min(c_end, end) - cur
+                parts.append(c[ov0:ov1])
+            cur = c_end
+            if cur >= end:
+                break
+        if len(parts) == 1:
+            return parts[0]
+        return torch.cat(parts, dim=0)
+
+    @staticmethod
+    def _slice_sparse_ds(
+        ds_spans: list[tuple[int, int, list[torch.Tensor]]],
+        start: int,
+        end: int,
+    ) -> list[torch.Tensor] | None:
+        """Materialize ONLY DeepStack spans overlapping [start, end) (0 B allocated on prefix hit!)."""
+        overlaps = [(s, max(s, start), min(e, end), ds_list) for s, e, ds_list in ds_spans if e > start and s < end]
+        if not overlaps:
+            return None
+        length = end - start
+        out = [torch.zeros((length, LM_DIM), dtype=torch.bfloat16) for _ in range(len(VIT_DEEPSTACK_LAYERS))]
+        for s, ov0, ov1, ds_list in overlaps:
+            dst0 = ov0 - start
+            dst1 = ov1 - start
+            src0 = ov0 - s
+            src1 = ov1 - s
+            for k in range(len(VIT_DEEPSTACK_LAYERS)):
+                out[k][dst0:dst1] = ds_list[k][src0:src1]
+        if start > 0 and not any(bool(d.any()) for d in out):
+            return None
+        return out
+
+    def finish_sequence_device(
+        self, host_plan: list[tuple[str, Any]]
+    ) -> tuple[torch.Tensor, list[dict[str, Any]], torch.Tensor, list[torch.Tensor] | None]:
+        """Resolve any ViT cache misses on-device (batched by grid) and splice final embeds + DeepStack tensors."""
+        chunks, cursor, embeds_info, tags, ds_spans = self._finish_sequence_sparse(host_plan)
+        embeds = self._slice_sparse_chunks(chunks, 0, cursor)
+        deepstack_full = self._slice_sparse_ds(ds_spans, 0, cursor)
         return embeds, embeds_info, tags, deepstack_full
 
     def clear_prefix_kv_cache(self) -> None:
@@ -2533,15 +3022,31 @@ class OnCardMiniMaxQwen3VL:
         return align_up(run_len, TILE_SIZE)
 
     @staticmethod
-    def _prefix_block_hashes(
-        embeds_h: torch.Tensor,
+    def _prefix_block_hashes_sparse(
+        chunks: list[torch.Tensor],
         embeds_info: list[dict[str, Any]],
         position_ids: torch.Tensor | None,
-        ds_full: list[torch.Tensor] | None,
+        has_ds: bool,
         n_blocks: int,
     ) -> tuple[list[bytes], bytes]:
-        """O(text_tokens + vision_blocks) exact causal-invariant digests (~0.25 ms vs 750 ms raw tensor hash!)."""
-        seq_len = int(embeds_h.shape[0])
+        """Bit-identical causal-invariant digests directly over sparse chunks (0 full-seq concat!)."""
+        chunk_spans: list[tuple[int, int, torch.Tensor]] = []
+        seq_len = 0
+        for c in chunks:
+            sz = int(c.shape[0])
+            chunk_spans.append((seq_len, seq_len + sz, c))
+            seq_len += sz
+
+        def _hash_text_span(h_obj, a: int, b: int) -> None:
+            for c0, c1, c in chunk_spans:
+                if c1 <= a:
+                    continue
+                if c0 >= b:
+                    break
+                ov0 = max(a, c0) - c0
+                ov1 = min(b, c1) - c0
+                h_obj.update(memoryview(c[ov0:ov1].contiguous().view(torch.uint8).numpy()))
+
         vis_spans: list[tuple[int, int, bytes]] = []
         for e in embeds_info:
             if e.get("type") == "image":
@@ -2550,18 +3055,17 @@ class OnCardMiniMaxQwen3VL:
                 ck = e.get("vit_ckey")
                 if ck is None:
                     h_fb = hashlib.blake2b(digest_size=PREFIX_KV_HASH_BYTES)
-                    h_fb.update(memoryview(embeds_h[s : s + sz].contiguous().view(torch.uint8).numpy()))
+                    _hash_text_span(h_fb, s, s + sz)
                     ck = h_fb.digest()
                 vis_spans.append((s, s + sz, ck))
         vis_spans.sort()
 
-        e_u8 = embeds_h.contiguous().view(torch.uint8).numpy()
         pos_u8 = (
             position_ids.transpose(0, 1).contiguous().view(torch.uint8).numpy()
             if position_ids is not None
             else None
         )
-        has_ds_b = b"1" if ds_full is not None else b"0"
+        has_ds_b = b"1" if has_ds else b"0"
 
         def _update_range(h_obj, r0: int, r1: int) -> None:
             h_obj.update(has_ds_b)
@@ -2577,7 +3081,7 @@ class OnCardMiniMaxQwen3VL:
                     break
                 if vs > cur:
                     h_obj.update(b"T")
-                    h_obj.update(memoryview(e_u8[cur:vs]))
+                    _hash_text_span(h_obj, cur, vs)
                 ov0 = max(cur, vs)
                 ov1 = min(r1, ve)
                 h_obj.update(b"V")
@@ -2586,7 +3090,7 @@ class OnCardMiniMaxQwen3VL:
                 cur = ov1
             if cur < r1:
                 h_obj.update(b"T")
-                h_obj.update(memoryview(e_u8[cur:r1]))
+                _hash_text_span(h_obj, cur, r1)
 
         hashes: list[bytes] = []
         h_full = hashlib.blake2b(digest_size=PREFIX_KV_HASH_BYTES)
@@ -2602,6 +3106,19 @@ class OnCardMiniMaxQwen3VL:
         if rem_start < seq_len:
             _update_range(h_full, rem_start, seq_len)
         return hashes, h_full.digest()
+
+    @staticmethod
+    def _prefix_block_hashes(
+        embeds_h: torch.Tensor,
+        embeds_info: list[dict[str, Any]],
+        position_ids: torch.Tensor | None,
+        ds_full: list[torch.Tensor] | None,
+        n_blocks: int,
+    ) -> tuple[list[bytes], bytes]:
+        """O(text_tokens + vision_blocks) exact causal-invariant digests (~0.25 ms vs 750 ms raw tensor hash!)."""
+        return OnCardMiniMaxQwen3VL._prefix_block_hashes_sparse(
+            [embeds_h], embeds_info, position_ids, ds_full is not None, n_blocks
+        )
 
     def build_sequence(
         self,
@@ -2621,29 +3138,33 @@ class OnCardMiniMaxQwen3VL:
         *,
         _precomputed_seq: tuple[torch.Tensor, list[dict[str, Any]], torch.Tensor, list[torch.Tensor] | None, float] | None = None,
         _host_plan: list[tuple[str, Any]] | None = None,
+        _have_cond_hash: str = "",
     ) -> dict[str, Any]:
         """Full Qwen3-VL-32B forward (TP=1 or TP=4) with 1-slot causal prefix KV cache -> dict(cond, tags, timing)."""
         if _precomputed_seq is not None:
-            embeds_h, embeds_info, token_tags, ds_full, t_vit = _precomputed_seq
+            embeds_pre, embeds_info, token_tags, ds_pre, t_vit = _precomputed_seq
             t0 = time.perf_counter() - t_vit
+            chunks = [embeds_pre]
+            seq_len = int(embeds_pre.shape[0])
+            ds_spans = [(0, seq_len, ds_pre)] if ds_pre is not None else []
         elif _host_plan is not None:
             t0 = time.perf_counter()
-            embeds_h, embeds_info, token_tags, ds_full = self.finish_sequence_device(_host_plan)
+            chunks, seq_len, embeds_info, token_tags, ds_spans = self._finish_sequence_sparse(_host_plan)
             t_vit = time.perf_counter() - t0
         else:
             t0 = time.perf_counter()
-            embeds_h, embeds_info, token_tags, ds_full = self.build_sequence(prompt, images=images, ref_items=ref_items)
+            plan = self.prepare_sequence_host(prompt, images=images, ref_items=ref_items)
+            chunks, seq_len, embeds_info, token_tags, ds_spans = self._finish_sequence_sparse(plan)
             t_vit = time.perf_counter() - t0
 
-        seq_len = int(embeds_h.shape[0])
         seq_pad = bucket_lm_seq_len(seq_len)
         position_ids = build_qwen2vl_mrope_position_ids(embeds_info, seq_len)
         cos_h, sin_h = build_lm_rope_cos_sin(position_ids, seq_len, seq_pad)
 
         t_lm0 = time.perf_counter()
         n_full_blocks = seq_len // TILE_SIZE
-        cur_block_hashes, cur_full_hash = self._prefix_block_hashes(
-            embeds_h, embeds_info, position_ids, ds_full, n_full_blocks if seq_len >= PREFIX_KV_MIN_MATCH else 0
+        cur_block_hashes, cur_full_hash = self._prefix_block_hashes_sparse(
+            chunks, embeds_info, position_ids, bool(ds_spans), n_full_blocks if seq_len >= PREFIX_KV_MIN_MATCH else 0
         )
 
         # Check 1-slot causal prefix KV + hidden cache
@@ -2655,6 +3176,7 @@ class OnCardMiniMaxQwen3VL:
             return {
                 "cond": out_torch,
                 "minimax_token_tags": token_tags,
+                "full_hash": cur_full_hash.hex(),
                 "seq_len": seq_len,
                 "seq_pad": seq_pad,
                 "vit_s": round(t_vit, TIMING_DECIMALS),
@@ -2679,7 +3201,7 @@ class OnCardMiniMaxQwen3VL:
             self._prefix_kv_hits = getattr(self, "_prefix_kv_hits", 0) + 1
             run_len = seq_len - prefix_len
             run_pad = self._bucket_prefix_suf_len(run_len)
-            embeds_run = embeds_h[prefix_len:seq_len]
+            embeds_run = self._slice_sparse_chunks(chunks, prefix_len, seq_len)
             cos_run = cos_h[:, :, prefix_len : prefix_len + run_len, :]
             sin_run = sin_h[:, :, prefix_len : prefix_len + run_len, :]
             if run_pad > run_len:
@@ -2692,27 +3214,26 @@ class OnCardMiniMaxQwen3VL:
                 )
             else:
                 embeds_pad = embeds_run
-            ds_run = [d[prefix_len:seq_len] for d in ds_full] if ds_full is not None else None
-            if ds_run is not None and not any(bool(d.any()) for d in ds_run):
-                ds_run = None
+            ds_run = self._slice_sparse_ds(ds_spans, prefix_len, seq_len)
         else:
             run_len = seq_len
             run_pad = seq_pad
             cos_run = cos_h
             sin_run = sin_h
+            embeds_all = self._slice_sparse_chunks(chunks, 0, seq_len)
             if run_pad > run_len:
                 embeds_pad = torch.cat(
-                    (embeds_h, torch.zeros((run_pad - run_len, LM_DIM), dtype=torch.bfloat16)), dim=0
+                    (embeds_all, torch.zeros((run_pad - run_len, LM_DIM), dtype=torch.bfloat16)), dim=0
                 )
             else:
-                embeds_pad = embeds_h
-            ds_run = ds_full
+                embeds_pad = embeds_all
+            ds_run = self._slice_sparse_ds(ds_spans, 0, seq_len)
 
         save_prefix = (not use_prefix) and (PREFIX_KV_MIN_MATCH <= seq_len <= PREFIX_KV_MAX_LEN) and (n_full_blocks > 0)
         save_p = n_full_blocks * TILE_SIZE if save_prefix else 0
         reuse_kv_lists: tuple[list[Any], list[Any]] | None = None
         if save_prefix:
-            want_kv_cap = max(run_pad, save_p + PREFIX_KV_RESERVE_SUF)
+            want_kv_cap = bucket_prefix_kv_cap(run_pad, save_p)
             if (
                 pcache is not None
                 and pcache.get("k_list")
@@ -2762,6 +3283,14 @@ class OnCardMiniMaxQwen3VL:
                     k_chunk_size=min(SDPA_LM_SMALL_K_CHUNK, run_pad),
                     exp_approx_mode=False,
                 )
+            elif run_pad >= SDPA_LM_LONG_SEQ_THRESH:
+                mask_h = None
+                sdpa_pc = ttnn.SDPAProgramConfig(
+                    compute_with_storage_grid_size=self.grid,
+                    q_chunk_size=min(SDPA_LM_LONG_Q_CHUNK, run_pad),
+                    k_chunk_size=min(SDPA_LM_LONG_K_CHUNK, run_pad),
+                    exp_approx_mode=False,
+                )
             else:
                 mask_h = None
                 sdpa_pc = ttnn.SDPAProgramConfig(
@@ -2789,6 +3318,20 @@ class OnCardMiniMaxQwen3VL:
                         if run_pad > run_len:
                             ds_t = torch.cat((ds_t, torch.zeros((run_pad - run_len, LM_DIM), dtype=torch.bfloat16)), dim=0)
                         ds_pad_list.append(ds_t.reshape(1, 1, run_pad, LM_DIM))
+                pos_sig = (
+                    hashlib.blake2b(
+                        memoryview(position_ids[:, prefix_len:seq_len].contiguous().view(torch.uint8).numpy()),
+                        digest_size=PREFIX_KV_HASH_BYTES,
+                    ).digest()
+                    if position_ids is not None
+                    else ("1d", prefix_len, seq_len)
+                )
+                ds_entries = [
+                    (e.get("vit_ckey"), int(e["index"]), int(e["size"]))
+                    for e in embeds_info
+                    if e.get("type") == "image" and int(e["index"]) + int(e["size"]) > prefix_len
+                ] if has_ds else []
+                ds_sig = tuple(ds_entries) if (has_ds and all(ck is not None for ck, _, _ in ds_entries)) else None
                 if tc is None or tc["key"] != tkey:
                     self.release_traces(drop_large_kv=False)
                     h_in = cos_in = sin_in = mask_in = h_w_out = h_out = tid = None
@@ -2833,6 +3376,8 @@ class OnCardMiniMaxQwen3VL:
                             "mask_in": mask_in,
                             "ds_in": ds_in,
                             "h_out": h_out,
+                            "last_pos_sig": pos_sig,
+                            "last_ds_sig": ds_sig,
                         }
                         self._neg_trace_cache = tc
                     except Exception:
@@ -2856,18 +3401,35 @@ class OnCardMiniMaxQwen3VL:
                         raise
                 else:
                     ttnn.copy_host_to_device_tensor(self._to_host_replicated(h_4d, ttnn.bfloat16), tc["h_in"])
-                    ttnn.copy_host_to_device_tensor(self._to_host_replicated(cos_run, rope_dt), tc["cos_in"])
-                    ttnn.copy_host_to_device_tensor(self._to_host_replicated(sin_run, rope_dt), tc["sin_in"])
-                    ttnn.copy_host_to_device_tensor(self._to_host_replicated(mask_h, ttnn.bfloat16), tc["mask_in"])
-                    if has_ds and tc.get("ds_in"):
+                    if tc.get("last_pos_sig") != pos_sig:
+                        ttnn.copy_host_to_device_tensor(self._to_host_replicated(cos_run, rope_dt), tc["cos_in"])
+                        ttnn.copy_host_to_device_tensor(self._to_host_replicated(sin_run, rope_dt), tc["sin_in"])
+                        tc["last_pos_sig"] = pos_sig
+                    if has_ds and tc.get("ds_in") and (ds_sig is None or tc.get("last_ds_sig") != ds_sig):
                         for dt_h, dt_dev in zip(ds_pad_list, tc["ds_in"]):
                             ttnn.copy_host_to_device_tensor(self._to_host_replicated(dt_h, ttnn.bfloat16), dt_dev)
+                        tc["last_ds_sig"] = ds_sig
                     ttnn.execute_trace(self.device, tc["tid"], cq_id=0, blocking=False)
                     h_read = ttnn.get_device_tensors(tc["h_out"])[0] if self.tp > 1 else tc["h_out"]
                     out_run = ttnn.to_torch(h_read).reshape(-1, LM_DIM)[:run_len].to(torch.bfloat16)
-                out_torch = torch.cat((pcache["cond_host"][0, :prefix_len], out_run), dim=0).unsqueeze(0).contiguous()
+                parent_hex = pcache["full_hash"].hex()
+                cond_is_delta = bool(_have_cond_hash and _have_cond_hash == parent_hex)
+                if cond_is_delta:
+                    out_torch = out_run.unsqueeze(0).contiguous()
+                else:
+                    out_torch = torch.cat((pcache["cond_host"][0, :prefix_len], out_run), dim=0).unsqueeze(0).contiguous()
             else:
-                h = self._put(embeds_pad.reshape(1, 1, run_pad, LM_DIM), ttnn.bfloat16)
+                if getattr(self, "_neg_trace_cache", None) is not None:
+                    self.release_traces(drop_large_kv=False)
+                use_sp = bool(
+                    self._use_sp_ring
+                    and (not use_prefix)
+                    and run_pad >= QWEN_LM_SP_MIN_SEQ
+                    and (run_pad % (self.tp * TILE_SIZE)) == 0
+                    and os.environ.get("H3_QWEN_LM_SP", "0") == "1"
+                )
+                h_4d_in = embeds_pad.reshape(1, 1, run_pad, LM_DIM)
+                h = self._put_sp(h_4d_in, ttnn.bfloat16) if use_sp else self._put(h_4d_in, ttnn.bfloat16)
                 cos_d = self._put(cos_run, rope_dt)
                 sin_d = self._put(sin_run, rope_dt)
                 if mask_h is not None:
@@ -2877,7 +3439,8 @@ class OnCardMiniMaxQwen3VL:
                     for ds_t in ds_run:
                         if run_pad > run_len:
                             ds_t = torch.cat((ds_t, torch.zeros((run_pad - run_len, LM_DIM), dtype=torch.bfloat16)), dim=0)
-                        ds_devs.append(self._put(ds_t.reshape(1, 1, run_pad, LM_DIM), ttnn.bfloat16))
+                        ds_4d = ds_t.reshape(1, 1, run_pad, LM_DIM)
+                        ds_devs.append(self._put_sp(ds_4d, ttnn.bfloat16) if use_sp else self._put(ds_4d, ttnn.bfloat16))
 
                 h = self._run_lm_layers(
                     h, cos_d, sin_d,
@@ -2885,12 +3448,24 @@ class OnCardMiniMaxQwen3VL:
                     pcache=pcache, use_fill_cache=use_fill_cache, suf_mask_d=suf_mask_d,
                     sdpa_pc=sdpa_pc, ds_devs=ds_devs, save_prefix=save_prefix, save_p=save_p,
                     new_k_list=new_k_list, new_v_list=new_v_list, reuse_kv_lists=reuse_kv_lists,
+                    use_sp=use_sp,
                 )
-                h_read = ttnn.get_device_tensors(h)[0] if self.tp > 1 else h
-                out_run = ttnn.to_torch(h_read).reshape(-1, LM_DIM)[:run_len].to(torch.bfloat16)
-                if use_prefix:
-                    out_torch = torch.cat((pcache["cond_host"][0, :prefix_len], out_run), dim=0).unsqueeze(0).contiguous()
+                if use_sp:
+                    shards = [ttnn.to_torch(s).reshape(-1, LM_DIM) for s in ttnn.get_device_tensors(h)]
+                    out_run = torch.cat(shards, dim=0)[:run_len].to(torch.bfloat16)
                 else:
+                    h_read = ttnn.get_device_tensors(h)[0] if self.tp > 1 else h
+                    out_run = ttnn.to_torch(h_read).reshape(-1, LM_DIM)[:run_len].to(torch.bfloat16)
+                if use_prefix:
+                    parent_hex = pcache["full_hash"].hex() if pcache is not None else ""
+                    cond_is_delta = bool(_have_cond_hash and _have_cond_hash == parent_hex)
+                    if cond_is_delta:
+                        out_torch = out_run.unsqueeze(0).contiguous()
+                    else:
+                        out_torch = torch.cat((pcache["cond_host"][0, :prefix_len], out_run), dim=0).unsqueeze(0).contiguous()
+                else:
+                    parent_hex = ""
+                    cond_is_delta = False
                     out_torch = out_run.unsqueeze(0).contiguous()
                     if save_prefix:
                         self._prefix_kv_cache = {
@@ -2936,6 +3511,10 @@ class OnCardMiniMaxQwen3VL:
         return {
             "cond": out_torch,
             "minimax_token_tags": token_tags,
+            "full_hash": cur_full_hash.hex(),
+            "parent_hash": parent_hex if use_prefix else "",
+            "prefix_len": prefix_len if use_prefix else 0,
+            "cond_is_delta": cond_is_delta if use_prefix else False,
             "seq_len": seq_len,
             "seq_pad": seq_pad,
             "vit_s": round(t_vit, TIMING_DECIMALS),
@@ -2947,6 +3526,7 @@ class OnCardMiniMaxQwen3VL:
     def close(self) -> None:
         """Release all device-resident weights and optional kernel scratch (does not close shared MeshDevice)."""
         self.clear_prefix_kv_cache()
+        self._clear_sp_bufs()
         for old_ts in self._vit_grid_dev_cache.values():
             for t in old_ts:
                 ttnn.deallocate(t)
@@ -3112,11 +3692,14 @@ def _build_qwen_http_server(
                         return
                     raise
 
+                want_shm = self.headers.get(QWEN_SHM_HEADER) == "1"
+                have_cond_hdr = self.headers.get(QWEN_SHM_HAVE_COND_HEADER, "").strip() if want_shm else ""
                 with _dev_ctx():
                     try:
                         res = enc.encode(
                             prompt, images=images, ref_items=ref_items,
                             _precomputed_seq=precomp, _host_plan=host_plan,
+                            _have_cond_hash=have_cond_hdr,
                         )
                         stats["requests"] += 1
                         stats["last_s"] = res["total_s"]
@@ -3128,16 +3711,38 @@ def _build_qwen_http_server(
                     finally:
                         cached_dram[0] = dram_mib(enc.device)
 
-                buf = io.BytesIO()
-                torch.save(res, buf)
-                out_bytes = buf.getvalue()
-                self.send_response(HTTP_OK)
-                self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Length", str(len(out_bytes)))
-                self.send_header("X-Encode-Seconds", str(res["total_s"]))
-                self.send_header("X-Seq-Len", str(res["seq_len"]))
-                self.end_headers()
-                self.wfile.write(out_bytes)
+                if want_shm:
+                    delta_p = int(res.get("prefix_len", 0)) if res.get("cond_is_delta", False) else 0
+                    meta = write_qwen_shm_response(
+                        res,
+                        delta_prefix_len=delta_p,
+                        parent_hash=str(res.get("parent_hash", "")) if delta_p > 0 else "",
+                    )
+                    out_bytes = json.dumps(meta).encode("utf-8")
+                    try:
+                        self.send_response(HTTP_OK)
+                        self.send_header("Content-Type", QWEN_SHM_MIME)
+                        self.send_header("Content-Length", str(len(out_bytes)))
+                        self.send_header("X-Encode-Seconds", str(res["total_s"]))
+                        self.send_header("X-Seq-Len", str(res["seq_len"]))
+                        self.end_headers()
+                        self.wfile.write(out_bytes)
+                    except (BrokenPipeError, ConnectionResetError):
+                        try:
+                            os.unlink(meta["shm_path"])
+                        except FileNotFoundError:
+                            pass
+                else:
+                    buf = io.BytesIO()
+                    torch.save(res, buf)
+                    out_bytes = buf.getvalue()
+                    self.send_response(HTTP_OK)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(out_bytes)))
+                    self.send_header("X-Encode-Seconds", str(res["total_s"]))
+                    self.send_header("X-Seq-Len", str(res["seq_len"]))
+                    self.end_headers()
+                    self.wfile.write(out_bytes)
             except Exception as exc:
                 self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 

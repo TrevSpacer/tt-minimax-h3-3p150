@@ -88,3 +88,28 @@ All kernels JIT-compile directly from Python via `ttnn.generic_op` with zero `tt
 4. **MiniMax H3 `ref2va` MAX-LOAD (`120.33 s` hot `2.27×`, `ewarp=0.00905`) & Additional Verified 4-Card K4 Dead Ends:**
    - Gate `should_use_dense_early` on target video tokens (`v_end - v_start >= 50,000`), not total `S`, so `141f` `ref2va` B1/B2 stay 100% sparse (`-153 s` on B2 with 2× lower `ewarp` and `0%` clay).
    - Verified dead ends on 4× P150 6-cable K4 (`num_links=2`, `ttnn 0.81.1`): `dim=3` `all_gather_minimal_matmul_async` + `minimal_matmul_strided_reduce_scatter_async` on H3/FLUX3, `SP=4 ring_joint_scaled_dot_product_attention`, `SubDevice 90/20`, `SP (RS+AG)` on LM `M=1024`, tracing 27L ViT or 50-block DiT, and `H6_SPARSE_INNER_ADAPTIVE_BK=1` (morphs anime faces).
+
+---
+
+## 5. Floor 5 Unified 4× Blackhole P150 K4 Silicon, EAGLE-2 MTP, FastGN & Rust `h3_fast_media` Laws (`v1.3.0` / `v3.5.0`, 2026-12-24)
+
+Measured at stock `150 W` TDP (`bh-mod res chip_limits.tdp_limit` + `80%` active fan, peak `80.3 °C <= 82 °C`, `0 UE`, **`11,062.3 MiB/card` FREE DRAM**, **`0` `allocator.cpp:142` warnings** across boot, FLUX 3, Qwen3-VL, and MiniMax H3):
+
+1. **9B Qwen3.5 `PUP` — Native 1L EAGLE-2 MTP Depth-3 Tree (`4.06 ms/tok` med, `0.807 / 0.950 / 1.247 s`, `1.22×–1.73×`):**
+   - Exact WY-form FP32 GDN tree verification (`pup_gdn_verify_tree_tp4`) + winning-path KV commit (`pup_kv_commit_path`) + fused top-12 MTP draft (`(8, 10, 12)` 31-node tree, `acc=2.95–3.28` tok/iter) + bit-exact 4-part `lm_head` (`ibw=4`) + fused 16B-aligned multi-row `pup_argmax_pair_l1` & `pup_select_tp_winner`.
+   - **Critical trace law:** Never replace bare `ttnn.all_gather` inside captured PUP traces with `all_gather_async` lacking a `persistent_output_tensor` — semaphore/buffer reuse silently corrupts decoded tokens.
+2. **Qwen3-VL-32B — Zero-Copy `/dev/shm` + Prefix-Delta, Zero-Init Coarse KV Buckets & Shape-Invariant ViT/LM (`0.111 s` warm Pos `24.2×`, `3.295 s` `9p3v` LM `4.27×`, `90.8 ms` `9p3v` Neg `2.13×`):**
+   - **Critical padded-KV zero-init law:** When `bucket_prefix_kv_cap` allocates reusable prefix KV buffers with `kv_cap > run_pad`, `k_buf`/`v_buf` **MUST** use `ttnn.zeros` — `ttnn.empty` leaves uninitialized DRAM bit-patterns in `[run_pad..kv_cap)` that overpower `SDPA_MASK_NEG_INF = -1e4` and explode suffix tokens (`4567..11458`). Fixing to `ttnn.zeros` restores exact **`float64 PCC = 0.9998523` on BOTH `POS` and `NEG`** (`0` `L43` sink flips `[56,41,89,0,169]`, `0` NaNs).
+   - Removing dynamic shape dims from ViT/LM `prog_hash`, widening long-seq causal SDPA (`k_chunk=512` + `mm_cfg_long`), skipping full-sequence DeepStack/embed allocation on prefix hit, serving `/dev/shm` raw BF16 + prefix-delta (`O_NOFOLLOW` + `fstat` hardened), and calling `release_traces(drop_large_kv=False)` before untraced LM paths yields `0` `allocator.cpp:142` warnings.
+3. **MiniMax H3 `fl2va` (`44.25 / 44.55 s`) & `ref2va` (`80.90 / 116.37 s` hot, `-31 to -39 s` cold):**
+   - Unconditional `H3_SPARSE_ODD_LOFI=1` (`2.02×` faster odd-`valid_skt_eff` SDPA) eliminates the `anime` odd-tile cliff (`49.59 -> 44.55 s`, `0` spikes).
+   - Zero-JRot `qkv_nrs_halfsplit_bfp8` (`HGRP=7`), 3-op `route_sparse_indices` (`-144` launches/eval), pipelined `V[s]+K[s+1]` mcast reader, shape-invariant H3 `prog_hash` (`-31 to -39 s` cold `ref2va`), generalized 4× sharded `_run_final_dev` for `ref2va`, 16B `txt_key` wire skip over `h6.sock`, plus opt-in `H6_SPARSE_BOOKEND_K`, 2-slot CFG-safe `_route_caches`, and opt-in `H6_MAGCACHE`.
+4. **FLUX 3 `2048×1120` `ultra` (`2.123 s` hot / `2.203 s` HTTP, `0.146 s` VAE, `0` `allocator.cpp:142`):**
+   - 110-core 2-pass FP32 `vae_groupnorm_silu_wpar` (`FastGN`, `3.19×` faster `up3 norm1`, `4.1×` lower error than `DistributedGroupNorm`) cuts 2K `w_parallel=4` VAE `0.206 -> 0.146–0.149 s`.
+   - Single unified **`super_tid`** captures `TE(256) + txt_prep + 16 steps + VAE + flatten` (`ttnn.reshape` moved inside `decode_flux3_vae_wpar_device` so `readback_flux3_vae_wpar_u8` runs zero device ops after `execute_trace` → **`0` `allocator.cpp:142` warnings**, `PCC=1.0000000`).
+   - Opt-in `ultra_sparse_ref` mid-step block-sparse profile cuts 10-ref 2K I2I `5.75 -> 4.684 s` hot (`-1.08 s`).
+5. **Surgical Rust `PyO3` `h3_fast_media` Crate (`rust/h3_fast_media/`):**
+   - Optional zero-GIL `abi3-py310` native extension (with automatic pure-Python fallback) accelerates 2K RGB PNG (`fdeflate`: `197 -> 12.3 ms`, `16×`), 15-tile Video VAE stitch (`51.2 -> 31.0 ms`), and `141f` AVX2 NHWC→YUV420P (`789 -> 366 ms`, `0.81 s` MP4 mux), hardened with `checked_mul`/`checked_add`, zero-dim rejection, `isize::MAX` bounds, and non-overlapping pointer checks.
+6. **Additional Verified Floor 5 Dead Ends (Do Not Retest):**
+   - `ttnn.experimental.reduce_scatter_minimal_direct` (`3.3–4.6×` slower than `reduce_scatter_minimal_async` on 4× P150 K4 Ring).
+   - FLUX 3 `_run_ref_blocks_batched` (`PCC=0.953`), `SDPA_Q_CHUNK_10REF_REF=192` (`+19 ms`, `PCC=0.982`), `QKV K_block_size=8` (`PCC=0.919`).

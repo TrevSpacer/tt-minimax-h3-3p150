@@ -668,6 +668,7 @@ def main() -> None:
                                 "ctx_raw": True,
                                 "oncard": eng.oc_level,
                                 "ctx_lru": CTX_CACHE_MAX,
+                                "txt_key": True,
                                 "vae_batch": bool(vae),
                                 "vae_batch_z": bool(vae),
                                 "vae_encode_batch": bool(vae_enc),
@@ -702,13 +703,14 @@ def main() -> None:
                         io_mode = h.get("io")
                         sigma_raw = h.get("sigma_v")
                         sigma_v = float(sigma_raw) if sigma_raw is not None else None
+                        txt_key = h.get("txt_key")
                         d = _raw_views(h["raw"], blob) if raw else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=False)
                         t_deser = time.perf_counter() - t2
                         t1 = time.perf_counter()
                         try:
                             with dev_lock.acquire(PRIO_MINIMAX):
                                 out_dict = (
-                                    eng.run_io(d, io_mode, sigma_v=sigma_v)
+                                    eng.run_io(d, io_mode, sigma_v=sigma_v, txt_key=txt_key)
                                     if io_mode
                                     else {"x": eng.run(d["x"], d["t_emb"], sigma_v=sigma_v)}
                                 )
@@ -726,9 +728,12 @@ def main() -> None:
                             _send(conn, {"ok": True, "s": dt}, ob)
                             n_out = len(ob)
                         t_send = time.perf_counter() - t3
-                        mode_tag = (
-                            f"{eng.profile}/dense" if getattr(eng, "last_step_dense_early", False) else eng.profile
-                        )
+                        if getattr(eng, "last_step_magcache_skip", False):
+                            mode_tag = f"{eng.profile}/magcache"
+                        elif getattr(eng, "last_step_dense_early", False):
+                            mode_tag = f"{eng.profile}/dense"
+                        else:
+                            mode_tag = eng.profile
                         sig_tag = f" σ={sigma_v:.3f}" if sigma_v is not None else ""
                         seam.append({
                             "step": steps, "profile": mode_tag, "io": io_mode or "host",

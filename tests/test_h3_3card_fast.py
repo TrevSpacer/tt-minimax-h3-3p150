@@ -3799,9 +3799,9 @@ def test_wave2g_sync_prefolded_mod_dev_zero_contention_and_quality_gate():
     assert "_adaln_dev_w_f32" not in stack_src
     assert "_mod_prep_pool" not in stack_src
     assert "def build_adaln_prefolded_cpu_weight(" in stack_src
-    # 2. Keep bit-exact tile-aligned 4x sharded FinalLayer
-    assert "ab_t <= self.S_half" in stack_src
-    assert "aa_t = (aa // TILE) * TILE" in stack_src
+    # 2. Keep bit-exact tile-aligned 4x sharded FinalLayer (generalized to ALL aa/ab in Floor 5 Wave 3A)
+    assert "c_a0 = aa // s_half" in stack_src
+    assert "la_t = (la // TILE) * TILE" in stack_src
     # 3. Revert gate: no concurrent yuv_sink during Concurrent AV decode (+5.8s CPU contention); keep tmpfs MP4
     assert "_h3_yuv_sink" not in nodes_src
     assert "_DECODE_AV_STREAM_CTX" not in nodes_src
@@ -4483,6 +4483,394 @@ def test_floor4_saudit_qwen3vl_media_cache_and_neg_trace_error_cleanup() -> None
             sys.modules.pop("ttnn", None)
         else:
             sys.modules["ttnn"] = saved
+
+
+def test_floor5_wave0_qwen3vl_kv_cap_bucket_and_service_flag() -> None:
+    """Floor 5 Wave 0 red-first: bucketed prefix KV cap keeps fl2va anime/bible on identical KV addr + service enables fused add+rmsnorm."""
+    import importlib
+    from pathlib import Path
+    import types
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.bfloat16 = "bf16"
+    fake_ttnn.bfloat8_b = "bfp8_b"
+    fake_ttnn.float32 = "f32"
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import h3_qwen3vl_card2 as q2  # noqa: E402
+        importlib.reload(q2)
+
+        # 1. fl2va anime (~927 tok -> run_pad=928) and bible (~1178 tok -> run_pad=1184) MUST land in same bucket!
+        cap_anime = q2.bucket_prefix_kv_cap(run_pad=928, save_p=896)
+        cap_bible = q2.bucket_prefix_kv_cap(run_pad=1184, save_p=1152)
+        cap_bible2 = q2.bucket_prefix_kv_cap(run_pad=1216, save_p=1184)
+        assert cap_anime == cap_bible == cap_bible2, (
+            f"fl2va shots fragmented KV cap: anime={cap_anime} bible={cap_bible} bible2={cap_bible2}"
+        )
+        assert cap_bible >= 1184 + q2.PREFIX_KV_RESERVE_SUF
+        assert (cap_bible % q2.TILE_SIZE) == 0
+
+        # Long multi-ref sequences (e.g. 9p3v 10306 -> run_pad=10336) also align cleanly >= run_pad + reserve
+        cap_b2 = q2.bucket_prefix_kv_cap(run_pad=10336, save_p=10304)
+        assert cap_b2 >= 10336 + q2.PREFIX_KV_RESERVE_SUF
+        assert (cap_b2 % q2.PREFIX_KV_CAP_STEP) == 0
+
+        # 2. Server keeps unfused LM add+rmsnorm default False for exact PCC >= 0.99985 (Wave 2 silicon gate)
+        srv_src = (Path(ENGINE_DIR) / "h6_server_fast.py").read_text(encoding="utf-8")
+        assert '"--qwen3vl-fused-add-rmsnorm", action="store_true"' in srv_src
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+def test_floor5_wave2_qwen3vl_vit_jit_shm_sparse_ds_and_lm_fusion() -> None:
+    """Floor 5 Wave 2 red-first: shape-invariant ViT prog_hash, 2D-flattened ViT MM, /dev/shm CWE-22 codec,
+    sparse DeepStack/prefix hashing (0 full-seq alloc on prefix hit), and post-MLP add+in_norm fusion."""
+    import importlib
+    import os
+    from pathlib import Path
+    import types
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.bfloat16 = "bf16"
+    fake_ttnn.bfloat8_b = "bfp8_b"
+    fake_ttnn.float32 = "f32"
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import h3_bh_kernels as bhk  # noqa: E402
+        import h3_qwen3vl_card2 as q2  # noqa: E402
+        importlib.reload(bhk)
+        importlib.reload(q2)
+
+        bhk_src = Path(bhk.__file__).read_text(encoding="utf-8")
+        q2_src = Path(q2.__file__).read_text(encoding="utf-8")
+
+        # 1. All 6 ViT kernels + qwen_swiglu_tilepairs exclude dynamic shape dims from cache keys
+        assert '("vit_split_bf16_v2", n_tiles)' not in bhk_src
+        assert '("vit_tanh_gelu_fp32_v3", n_tiles, out_p)' not in bhk_src
+        assert '("vit_sum4_f32_v5", shard_tiles,' not in bhk_src
+        assert '("vit_exact_ln_v4", n_tr,' not in bhk_src
+        assert '("vit_qkv_rope_split_v1", bsz, s_t,' not in bhk_src
+        assert '("vit_flash_attn_fp32_v3", bsz, nh_local, s_t,' not in bhk_src
+        assert '("qwen_swiglu_tp_v1", n_tiles,' not in bhk_src
+
+        # 2. Zero-copy /dev/shm codec round-trips bit-exact & enforces CWE-22 containment
+        assert hasattr(q2, "write_qwen_shm_response") and hasattr(q2, "read_qwen_shm_response")
+        cond_in = torch.randn((1, 48, 5120), dtype=torch.bfloat16)
+        tags_in = torch.arange(48, dtype=torch.int64)
+        meta = q2.write_qwen_shm_response(
+            {"cond": cond_in, "minimax_token_tags": tags_in, "seq_len": 48, "seq_pad": 64, "vit_s": 0.1, "lm_s": 0.2, "total_s": 0.3}
+        )
+        shm_p = meta["shm_path"]
+        assert shm_p.startswith(q2.QWEN_SHM_PREFIX) and os.path.isfile(shm_p)
+        res_out = q2.read_qwen_shm_response(meta)
+        assert not os.path.exists(shm_p), "read_qwen_shm_response must unlink shm file"
+        assert torch.equal(res_out["cond"], cond_in)
+        assert torch.equal(res_out["minimax_token_tags"], tags_in)
+        with pytest.raises(ValueError):
+            q2.read_qwen_shm_response({**meta, "shm_path": "/tmp/evil_escape.bin"})
+        with pytest.raises(ValueError):
+            q2.read_qwen_shm_response({**meta, "shm_path": "/dev/shm/../etc/passwd"})
+
+        # 3. Sparse prefix hashing matches dense _prefix_block_hashes bit-identically
+        chunks = [
+            torch.randn((20, q2.LM_DIM), dtype=torch.bfloat16),
+            torch.randn((44, q2.LM_DIM), dtype=torch.bfloat16),
+            torch.randn((16, q2.LM_DIM), dtype=torch.bfloat16),
+        ]
+        e_dense = torch.cat(chunks, dim=0)
+        e_info = [{"type": "image", "index": 20, "size": 44, "grid": torch.tensor([[1, 2, 2]]), "vit_ckey": b"0123456789abcdef"}]
+        pos_ids = q2.build_qwen2vl_mrope_position_ids(e_info, 80)
+        ds_dummy = [torch.zeros((80, q2.LM_DIM), dtype=torch.bfloat16) for _ in q2.VIT_DEEPSTACK_LAYERS]
+        h_d, f_d = q2.OnCardMiniMaxQwen3VL._prefix_block_hashes(e_dense, e_info, pos_ids, ds_dummy, 2)
+        h_s, f_s = q2.OnCardMiniMaxQwen3VL._prefix_block_hashes_sparse(chunks, e_info, pos_ids, True, 2)
+        assert h_s == h_d and f_s == f_d
+
+        # 4. Long-seq LM config + post-MLP add+in_norm fusion + flattened ViT MM
+        assert "mm_cfg_long" in q2_src
+        assert "QWEN_LM_SP_MIN_SEQ" in q2_src
+        assert "X-H3-Shm" in q2_src
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+def test_floor5_wave3_h3_dit_halfsplit_route3_jit_final_and_txtkey() -> None:
+    """Floor 5 Wave 3A red-first: Zero-JRot half-split H3 DiT, 3-op tiled routing, shape-invariant H3 prog_hash,
+    generalized 4x sharded _run_final_dev (ab_t > S_half), 16B txt_key wire skip, and mcast reader pipelining."""
+    import importlib
+    from pathlib import Path
+    import types
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.bfloat16 = "bf16"
+    fake_ttnn.bfloat8_b = "bfp8_b"
+    fake_ttnn.float32 = "f32"
+    fake_ttnn.TILE_LAYOUT = "tile"
+    fake_ttnn.ROW_MAJOR_LAYOUT = "rm"
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import h3_bh_kernels as bhk  # noqa: E402
+        importlib.reload(bhk)
+
+        eng_dir = Path(ENGINE_DIR)
+        nodes_dir = Path(TOOLS_DIR)
+        bhk_src = (eng_dir / "h3_bh_kernels.py").read_text(encoding="utf-8")
+        h6s_src = (eng_dir / "h6_stack_fast.py").read_text(encoding="utf-8")
+        srv_src = (eng_dir / "h6_server_fast.py").read_text(encoding="utf-8")
+        nod_src = (nodes_dir / "h6_nodes.py").read_text(encoding="utf-8")
+
+        # 1. Half-split RoPE exact dot-product equivalence for H3 (HDIM=128, ROT=96) and VAE (HDIM=64, ROT=48)
+        for hdim, rot in ((128, 96), (64, 48)):
+            half_rot = rot // 2
+            q_raw = torch.randn(4, hdim, dtype=torch.float64)
+            k_raw = torch.randn(4, hdim, dtype=torch.float64)
+            ang = torch.randn(4, half_rot, dtype=torch.float64)
+            c_r, s_r = torch.cos(ang), torch.sin(ang)
+            # Adjacent-pair reference: pairs (2j, 2j+1) for j < half_rot, identity for [rot..hdim)
+            cos_adj = torch.cat([c_r.repeat_interleave(2, dim=-1), torch.ones(4, hdim - rot, dtype=torch.float64)], dim=-1)
+            sin_adj = torch.cat([s_r.repeat_interleave(2, dim=-1), torch.zeros(4, hdim - rot, dtype=torch.float64)], dim=-1)
+            def _rot_adj(x):
+                x2 = x.reshape(4, hdim // 2, 2)
+                x_rot = torch.stack((-x2[..., 1], x2[..., 0]), dim=-1).reshape(4, hdim)
+                return x * cos_adj + x_rot * sin_adj
+            dot_adj = (_rot_adj(q_raw) * _rot_adj(k_raw)).sum(dim=-1)
+
+            perm_hs = bhk.halfsplit_head_perm(hdim)
+            cos_hs, sin_hs = bhk.to_halfsplit_rope(cos_adj.float(), sin_adj.float())
+            def _rot_hs(x):
+                xp = x[:, perm_hs]
+                xh = torch.cat((xp[:, hdim // 2 :], xp[:, : hdim // 2]), dim=-1)
+                return xp * cos_hs.double() + xh * sin_hs.double()
+            dot_hs = (_rot_hs(q_raw) * _rot_hs(k_raw)).sum(dim=-1)
+            assert float((dot_adj - dot_hs).abs().max()) < 1e-6
+
+        # 2. H3 DiT wires Zero-JRot qkv_nrs_halfsplit_bfp8 (HGRP=7)
+        assert "qkv_nrs_halfsplit_bfp8" in h6s_src
+        assert "H3_QKV_HS_HGRP" in h6s_src
+
+        # 3. Route 6->3 ops/blk: pool_qk_256_tiled + tiled topk_route_multiref_u32 + zero tilize/untilize in route_sparse_indices
+        assert hasattr(bhk.H3BlackholeKernels, "pool_qk_256_tiled")
+        rsi_body = bhk_src.split("def route_sparse_indices(")[1].split("def route_and_sparse_sdpa(")[0]
+        assert "pool_qk_256_tiled" in rsi_body
+        assert "tilize_with_val_padding" not in rsi_body
+        assert "ttnn.untilize" not in rsi_body
+        assert "h3_topk_multiref_tiled_router.cpp" in bhk_src
+
+        # 4. Shape-invariant prog_hash across H3 kernels (no st / tensor_st / valid_st_logical in key!)
+        vs_body = bhk_src.split("def v_split_bfp8(")[1].split("def addcmul_tilerow(")[0]
+        assert 'key = ("v", w_t, hd_t)' in vs_body
+        acm_body = bhk_src.split("def addcmul_tilerow(")[1].split("def addcmul_rmsnorm_tilerow(")[0]
+        assert 'key = ("acm_1p_v2", pad_runs, w_t, p_bit, batch)' in acm_body
+        acmrms_body = bhk_src.split("def addcmul_rmsnorm_tilerow(")[1].split("def addcmul_rmsnorm_tilerow_rm(")[0]
+        assert 'key = ("acmrms", pad_runs, w_t, p_bit, o_bit, pin_t, use_mcast)' in acmrms_body
+        ssdpa_body = bhk_src.split("def sparse_sdpa_hifi2(")[1].split("def dense_sdpa_masked(")[0]
+        assert "tensor_st," not in ssdpa_body.split("key = (")[1].split(")")[0]
+        assert "valid_st_logical," not in ssdpa_body.split("key = (")[1].split(")")[0]
+
+        # 5. Generalized 4x sharded _run_final_dev handles ab_t > S_half without _all_gather_sp!
+        final_body = h6s_src.split("def _run_final_dev(")[1].split("def run_io(")[0]
+        assert "_all_gather_sp" not in final_body, "_run_final_dev must stay 4x sharded even when ab_t > S_half"
+
+        # 6. 16B txt_key wire skip over h6.sock
+        assert '"txt_key": True' in srv_src
+        assert "txt_key" in h6s_src
+        assert "txt_key_miss" in h6s_src
+        assert "txt_key" in nod_src
+        assert "TXT_SP_CACHE_MAX = 4" in h6s_src
+
+        # 7. Sparse SDPA mcast reader pipelines V[s]+K[s+1] and odd valid_skt_eff directly unlocks mm_lofi
+        assert "H3_SPARSE_ODD_LOFI" in bhk_src
+        mcast_body = bhk_src.split("_SPARSE_SDPA_MCAST_READER_CPP = r\"\"\"")[1].split("\"\"\"")[0]
+        assert "read_k_super_async" in mcast_body
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+def test_floor5_wave3d_optin_stretch_contracts():
+    """Floor 5 Wave 3D red-first: opt-in high-K sparse bookends, 2-slot CFG _route_caches, and opt-in MagCache."""
+    import importlib
+    import types
+    from pathlib import Path
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.__path__ = []
+    fake_ttnn.float32 = "float32"
+    fake_ttnn.bfloat16 = "bfloat16"
+    fake_ttnn.bfloat8_b = "bfloat8_b"
+    fake_ttnn.int32 = "int32"
+    fake_ttnn.uint32 = "uint32"
+    fake_ttnn.TILE_LAYOUT = "TILE"
+    fake_ttnn.ROW_MAJOR_LAYOUT = "RM"
+    fake_ttnn.DRAM_MEMORY_CONFIG = "DRAM"
+    fake_ttnn.deallocate = lambda *_a, **_kw: None
+    fake_dev = types.ModuleType("ttnn.device")
+    fake_dev.Arch = types.SimpleNamespace(BLACKHOLE="BH", WORMHOLE_B0="WH")
+    fake_ttnn.device = fake_dev
+    fake_attn = types.ModuleType("models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3")
+    fake_attn.prepare_rope_tables = lambda c, s, hdim: (c, s)
+    fake_attn.rope_channel_permutation = lambda hdim, _rot: torch.arange(hdim)
+    fake_adaln = types.ModuleType("models.tt_dit.models.transformers.minimax_h3.adaln_tilerow")
+    fake_adaln.tilerow_remap = lambda *a, **kw: None
+    fake_tensor = types.ModuleType("models.tt_dit.utils.tensor")
+    fake_tensor.prepare_for_fused_swiglu = lambda x: x
+    fake_mochi = types.ModuleType("models.tt_dit.utils.mochi")
+    fake_mochi.get_rot_transformation_mat = lambda *_a, **_kw: torch.eye(4)
+    stubs = {
+        "ttnn": fake_ttnn,
+        "ttnn.device": fake_dev,
+        "models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3": fake_attn,
+        "models.tt_dit.models.transformers.minimax_h3.adaln_tilerow": fake_adaln,
+        "models.tt_dit.utils.tensor": fake_tensor,
+        "models.tt_dit.utils.mochi": fake_mochi,
+    }
+    saved_mods = {k: sys.modules.get(k) for k in stubs}
+    sys.modules.update(stubs)
+    try:
+        import h6_stack_fast as sf
+        importlib.reload(sf)
+
+        h6s_src = (Path(ENGINE_DIR) / "h6_stack_fast.py").read_text(encoding="utf-8")
+
+        # 1. Opt-in High-K sparse bookends parser (default 0 = off)
+        assert sf._parse_sparse_bookend_k() == 0
+        assert "H6_SPARSE_BOOKEND_K" in h6s_src
+
+        # 2. 2-slot CFG-safe route cache (ROUTE_CACHE_MAX_SLOTS >= 2 so cond & uncond do not evict each other!)
+        assert sf.ROUTE_CACHE_MAX_SLOTS == 2
+        assert "_route_caches" in h6s_src
+
+        # 3. Opt-in MagCache pure gating & damped Taylor-1 prediction
+        assert sf.MAGCACHE_SIGMA_LO == 0.25
+        assert sf.MAGCACHE_SIGMA_HI == 0.85
+        st: dict = {}
+        v0 = torch.ones((1, 8))
+        o0 = torch.full((1, 8), 2.0)
+        a0 = torch.full((1, 4), 1.0)
+        # First step cannot skip
+        assert not sf.magcache_should_skip(st, 0.90, v0)
+        sf.magcache_record(st, 0.90, v0, o0, a0)
+        # Outside sigma window (>0.85) cannot skip
+        assert not sf.magcache_should_skip(st, 0.88, v0 * 1.01)
+        # Second computed point at sigma=0.70
+        v1 = v0 * 1.02
+        o1 = torch.full((1, 8), 1.8)
+        a1 = torch.full((1, 4), 0.9)
+        sf.magcache_record(st, 0.70, v1, o1, a1)
+        # Inside [0.25, 0.85] with small input delta -> skips!
+        assert sf.magcache_should_skip(st, 0.60, v1 * 1.01)
+        vp, ap = sf.magcache_predict(st, 0.60)
+        # Damped linear extrapolation: o1 + 0.5 * ((0.60 - 0.70) / (0.70 - 0.90)) * (o1 - o0) = 1.8 + 0.25 * (-0.2) = 1.75
+        assert abs(float(vp.mean()) - 1.75) < 1e-4
+        assert abs(float(ap.mean()) - 0.875) < 1e-4
+        # Consecutive skip blocked after 1 skip
+        st["consec_skips"] = sf.MAGCACHE_MAX_CONSEC_SKIPS
+        assert not sf.magcache_should_skip(st, 0.50, v1 * 1.01)
+        # Sigma jump (new generation) resets & blocks skip
+        st["consec_skips"] = 0
+        assert not sf.magcache_should_skip(st, 0.95, v1 * 1.01)
+        # Below 0.25 (crisp final steps) never skips
+        assert not sf.magcache_should_skip(st, 0.15, v1 * 1.01)
+    finally:
+        for k, v in saved_mods.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_floor5_wave4_rust_fast_media_nodes_wiring():
+    """Floor 5 Wave 4 red-first: h3_3card_nodes wires h3_fast_media stitch + YUV420P with pure-Python fallback."""
+    from pathlib import Path
+    import h3_3card_nodes as nodes
+
+    src = (Path(TOOLS_DIR) / "h3_3card_nodes.py").read_text(encoding="utf-8")
+    assert hasattr(nodes, "_try_import_fast_media")
+    assert "unpatchify_and_stitch_ptr" in src
+    assert "frames_f32_to_yuv420p_ptr" in src
+    assert "H3_RUST_STITCH" in src
+    assert "H3_RUST_YUV" in src
+
+
+def test_floor5_wave5_qwen_prefix_kv_zero_initialized():
+    """Floor 5 Wave 5 red-first: padded prefix KV buffers (kv_cap > run_pad) must be zero-initialized, never ttnn.empty."""
+    from pathlib import Path
+
+    src = (Path(ENGINE_DIR) / "h3_qwen3vl_card2.py").read_text(encoding="utf-8")
+    idx = src.find("kv_cap = bucket_prefix_kv_cap(run_pad, save_p)")
+    assert idx != -1, "save_prefix bucket_prefix_kv_cap block missing"
+    block = src[idx : idx + 1500]
+    assert "k_buf = ttnn.zeros(" in block, "k_buf must use ttnn.zeros to avoid uninitialized DRAM garbage in masked tail"
+    assert "v_buf = ttnn.zeros(" in block, "v_buf must use ttnn.zeros to avoid uninitialized DRAM garbage in masked tail"
+    assert "k_buf = ttnn.empty(" not in block
+    assert "v_buf = ttnn.empty(" not in block
+
+
+def test_saudit_qwen_shm_nofollow_neg_dims_and_untraced_trace_release():
+    """Floor 5 /saudit red-first (VULN-2 & VULN-3): O_NOFOLLOW+fstat, negative-dim rejection, release_traces before untraced LM."""
+    from pathlib import Path
+    import importlib
+    import types
+    import pytest
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.bfloat8_b = "bfp8_b"
+    fake_ttnn.bfloat16 = "bf16"
+    saved = sys.modules.get("ttnn")
+    sys.modules["ttnn"] = fake_ttnn
+    try:
+        import h3_qwen3vl_card2 as q2
+        importlib.reload(q2)
+
+        # VULN-2: negative paired dims (-1, -1) whose math.prod > 0 must be rejected before file open!
+        bad_meta = {
+            "shm_path": "/dev/shm/h3_qwen3vl_resp_fake_negdim.bin",
+            "cond_shape": [-1, -1, 1],
+            "tags_shape": [1],
+            "cond_nbytes": 2,
+            "tags_nbytes": 8,
+            "seq_len": 1,
+            "seq_pad": 32,
+        }
+        with pytest.raises(ValueError, match="shape"):
+            q2.read_qwen_shm_response(bad_meta)
+
+        src = (Path(ENGINE_DIR) / "h3_qwen3vl_card2.py").read_text(encoding="utf-8")
+        # VULN-2: TOCTOU-safe O_NOFOLLOW + fstat on fd inside read_qwen_shm_response
+        r_idx = src.find("def read_qwen_shm_response(")
+        r_end = src.find("def bucket_prefix_kv_cap(", r_idx)
+        r_body = src[r_idx:r_end]
+        assert "O_NOFOLLOW" in r_body, "read_qwen_shm_response must open with O_NOFOLLOW"
+        assert "os.fstat(" in r_body, "read_qwen_shm_response must fstat opened fd (no stat->open TOCTOU)"
+
+        # VULN-3: non-traced LM branch releases active _neg_trace_cache before allocating device buffers
+        e_idx = src.find("use_sp = bool(")
+        assert e_idx != -1
+        pre_branch = src[e_idx - 250 : e_idx + 120]
+        assert "self.release_traces(drop_large_kv=False)" in pre_branch
+    finally:
+        if saved is None:
+            sys.modules.pop("ttnn", None)
+        else:
+            sys.modules["ttnn"] = saved
+
+
+
+
+
+
+
+
 
 
 

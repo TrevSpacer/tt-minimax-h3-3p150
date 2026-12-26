@@ -1241,6 +1241,308 @@ def test_floor10_image_http_batch_n_seeds_and_bounds() -> None:
         srv.server_close()
 
 
+def test_floor11_per_ref_blake2b_latent_cache_prompt_edit_and_1ref_swap() -> None:
+    """Floor 11 Track 1.1 red-first: per-ref (blake2b_raw_bytes, target_w, target_h) LRU gives 16/16 hit on prompt edit, 15/16 on 1-ref swap, max_abs=0.0."""
+    import io
+    import numpy as np
+    from PIL import Image
+
+    ieng = _load_mod_with_stubs("_h3_img_f11_refcache", TOOLS_DIR / "h3_image_engine.py")
+
+    enc_tile_calls: list[int] = []
+
+    class _DetVaeEnc:
+        def encode_tiles_batch(self, tiles):
+            enc_tile_calls.append(len(tiles))
+            out = []
+            for t in tiles:
+                mean_val = float(t.float().mean().item())
+                m = torch.full((1, 48, 1, 16, 16), mean_val, dtype=torch.float32)
+                out.append(m)
+            return out
+
+    class _FakeVaeDec:
+        latents_mean = torch.zeros(24)
+        latents_std = torch.ones(24)
+
+    class _FakeDit:
+        pdd_sigmas = [1.0, 0.5, 0.0]
+        adaln_t_table = torch.zeros(16, 8)
+        rope_inv_freq = torch.ones(16)
+
+    eng = ieng.MiniMaxH3ImageEngine(_FakeDit(), _FakeVaeDec(), _DetVaeEnc(), qwen_enc=None)
+
+    def _make_ref(idx: int) -> tuple[Image.Image, bytes]:
+        arr = np.full((256, 256, 3), (idx * 15) % 250, dtype=np.uint8)
+        arr[:, :64, 0] = (idx * 37) % 250
+        im = Image.fromarray(arr, mode="RGB")
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return im, buf.getvalue()
+
+    refs_16 = [_make_ref(i) for i in range(16)]
+    pils_16 = [im for im, _ in refs_16]
+    raws_16 = [b for _, b in refs_16]
+
+    # 1. Cold encode of 16 refs -> 16 misses, 0 hits
+    lats_cold = eng.encode_ref_images_batched(pils_16, raw_ref_bytes=raws_16)
+    assert len(lats_cold) == 16
+    assert len(enc_tile_calls) == 1
+    assert eng._last_ref_cache_stats == {"hits": 0, "misses": 16}
+
+    # Verify key format is (blake2b_raw_bytes: bytes, target_w: int, target_h: int)
+    sample_key = next(iter(eng._ref_latent_lru.keys()))
+    assert isinstance(sample_key, tuple) and len(sample_key) == 3
+    assert isinstance(sample_key[0], bytes) and isinstance(sample_key[1], int) and isinstance(sample_key[2], int)
+
+    # 2. Prompt-only re-roll (same 16 refs) -> 16/16 hits, ZERO VAE encode calls, bit-exact max_abs == 0.0!
+    lats_warm = eng.encode_ref_images_batched(pils_16, raw_ref_bytes=raws_16)
+    assert len(enc_tile_calls) == 1, "Prompt re-roll must NOT call VAE encode when all 16 refs hit cache!"
+    assert eng._last_ref_cache_stats == {"hits": 16, "misses": 0}
+    for a, b in zip(lats_cold, lats_warm):
+        assert float((a - b).abs().max().item()) == 0.0
+
+    # 3. Swap 1 of 16 refs -> 15/16 hits, ONLY 1 ref encoded!
+    new_im, new_raw = _make_ref(99)
+    pils_swap = list(pils_16)
+    raws_swap = list(raws_16)
+    pils_swap[7] = new_im
+    raws_swap[7] = new_raw
+    lats_swap = eng.encode_ref_images_batched(pils_swap, raw_ref_bytes=raws_swap)
+    assert len(enc_tile_calls) == 2
+    assert enc_tile_calls[-1] == 1, f"1-ref swap should encode only 1 tile (1 ref), got {enc_tile_calls[-1]}"
+    assert eng._last_ref_cache_stats == {"hits": 15, "misses": 1}
+
+    # Bit-exact parity vs uncached fresh engine
+    eng_fresh = ieng.MiniMaxH3ImageEngine(_FakeDit(), _FakeVaeDec(), _DetVaeEnc(), qwen_enc=None)
+    lats_uncached = eng_fresh.encode_ref_images_batched(pils_swap, raw_ref_bytes=raws_swap)
+    for a, b in zip(lats_swap, lats_uncached):
+        assert float((a - b).abs().max().item()) == 0.0
+
+
+def test_floor11_image_async_jobs_progress_cancel_overlapped_png_and_metrics() -> None:
+    """Floor 11 Track 3+4 red-first: :8199 /v1/images/jobs progress, mid-step cancel, overlapped PNG batch, and /metrics."""
+    import io
+    import json
+    import threading
+    import time
+    import urllib.error
+    import urllib.request
+    import numpy as np
+    from PIL import Image
+
+    ieng = _load_mod_with_stubs("_h3_img_f11_jobs", TOOLS_DIR / "h3_image_engine.py")
+    step_gate = threading.Event()
+    step_reached = threading.Event()
+    cancel_seen = [False]
+    png_threads: list[str] = []
+
+    class _FakeImgEng:
+        pdd_sigmas = [1.0, 0.8, 0.5, 0.2, 0.0]
+        _stats = {"requests": 0, "last_s": 0.0, "ref_cache_hits": 4, "ref_cache_misses": 1}
+        _ref_latent_lru: dict = {(b"k", 256, 256): torch.zeros(1)}
+
+        def generate_rgb(
+            self,
+            prompt,
+            *,
+            size=None,
+            ref_images=None,
+            raw_ref_bytes=None,
+            seed=42,
+            steps=None,
+            on_progress=None,
+            cancel_event=None,
+            **kw,
+        ):
+            n_st = int(steps or 4)
+            for s in range(1, n_st + 1):
+                if cancel_event is not None and cancel_event.is_set():
+                    cancel_seen[0] = True
+                    raise ieng.ImageJobCancelledError("cancelled mid-step")
+                if on_progress is not None:
+                    on_progress(s, n_st, f"Denoising DiT {s}/{n_st}")
+                if "SLOW_CANCEL" in prompt and s == 2:
+                    step_reached.set()
+                    step_gate.wait(timeout=3.0)
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancel_seen[0] = True
+                        raise ieng.ImageJobCancelledError("cancelled at step 2")
+            rgb = np.full((16, 16, 3), int(seed) % 250, dtype=np.uint8)
+            return rgb, {
+                "total_s": 0.05,
+                "qwen_s": 0.01,
+                "ref_enc_s": 0.0,
+                "refiner_s": 0.0,
+                "dit_s": 0.03,
+                "vae_s": 0.01,
+                "png_s": 0.0,
+                "S": 128,
+                "out_size": size or "2048x2048",
+                "n_refs": len(ref_images or []),
+            }
+
+        def generate(self, prompt, **kw):
+            rgb, timing = self.generate_rgb(prompt, **kw)
+            png_bytes = ieng.encode_png_fast(rgb, fast=True)
+            return png_bytes, timing
+
+    orig_encode = ieng.encode_png_fast
+
+    def _tracked_encode(rgb, *, fast=True):
+        png_threads.append(threading.current_thread().name)
+        return orig_encode(rgb, fast=fast)
+
+    ieng.encode_png_fast = _tracked_encode
+    srv, _th = ieng.start_image_http_background(
+        _FakeImgEng(),
+        "127.0.0.1",
+        0,
+        threading.Lock(),
+        metrics_provider=lambda: {
+            "active_ckpt": "minimax_h3_fl2va_pruned_bf16.safetensors",
+            "warmed_shapes": ["img_2048_4mp"],
+            "dram_free_mib_per_card": 10200.0,
+        },
+    )
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # 1. GET /metrics exposes observability fields
+        with urllib.request.urlopen(f"{base}/metrics", timeout=5) as r:
+            m = json.loads(r.read().decode("utf-8"))
+        assert m["ok"] is True
+        assert m["active_ckpt"] == "minimax_h3_fl2va_pruned_bf16.safetensors"
+        assert m["warmed_shapes"] == ["img_2048_4mp"]
+        assert m["dram_free_mib_per_card"] == 10200.0
+        assert "max_temp_c" in m and "edac_ue" in m and "queue_depth" in m and "errors_total" in m
+
+        # 2. Async n=2 job completes with overlapped PNG encode + valid /result
+        req = urllib.request.Request(
+            f"{base}/v1/images/jobs",
+            data=json.dumps({"prompt": "Fast batch", "seed": 10, "n": 2, "steps": 4}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert r.status == 202
+            j1 = json.loads(r.read().decode("utf-8"))
+        jid1 = j1["job_id"]
+        st1 = {}
+        for _ in range(100):
+            with urllib.request.urlopen(f"{base}/v1/images/jobs/{jid1}", timeout=5) as r:
+                st1 = json.loads(r.read().decode("utf-8"))
+            if st1["status"] == "done":
+                break
+            time.sleep(0.02)
+        assert st1["status"] == "done" and st1["batch_count"] == 2 and st1["overall_max_steps"] == 8
+        with urllib.request.urlopen(f"{base}/v1/images/jobs/{jid1}/result", timeout=5) as r:
+            res1 = json.loads(r.read().decode("utf-8"))
+        assert len(res1["data"]) == 2
+        assert [d["seed"] for d in res1["data"]] == [10, 11]
+        assert any("png" in tn.lower() for tn in png_threads), f"Expected overlapped PNG worker thread, got {png_threads}"
+
+        # 3. Mid-step cancel stops cleanly between PDD steps and returns 410 on /result
+        req2 = urllib.request.Request(
+            f"{base}/v1/images/jobs",
+            data=json.dumps({"prompt": "SLOW_CANCEL batch", "seed": 20, "n": 2, "steps": 4}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req2, timeout=5) as r:
+            jid2 = json.loads(r.read().decode("utf-8"))["job_id"]
+        assert step_reached.wait(timeout=3.0)
+        creq = urllib.request.Request(
+            f"{base}/v1/images/jobs/{jid2}/cancel",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(creq, timeout=5) as r:
+            cres = json.loads(r.read().decode("utf-8"))
+        assert cres["ok"] is True and cres["status"] in ("cancelling", "cancelled")
+        step_gate.set()
+        st2 = {}
+        for _ in range(100):
+            with urllib.request.urlopen(f"{base}/v1/images/jobs/{jid2}", timeout=5) as r:
+                st2 = json.loads(r.read().decode("utf-8"))
+            if st2["status"] == "cancelled":
+                break
+            time.sleep(0.02)
+        assert st2["status"] == "cancelled" and cancel_seen[0] is True
+        with pytest.raises(urllib.error.HTTPError) as exc_gone:
+            urllib.request.urlopen(f"{base}/v1/images/jobs/{jid2}/result", timeout=5)
+        assert exc_gone.value.code == 410
+    finally:
+        ieng.encode_png_fast = orig_encode
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_saudit_async_image_cancel_terminal_immutable_and_stage_guard() -> None:
+    """saudit VULN-2 red-first repro: cancel() must not destroy done result, and _on_prog must not overwrite Cancelling."""
+    import contextlib
+    import threading
+    import time
+
+    ieng = _load_mod_with_stubs("_h3_img_saudit_jobs", TOOLS_DIR / "h3_image_engine.py")
+    ev_step1 = threading.Event()
+    ev_release = threading.Event()
+    stage_after_prog: list[str] = []
+
+    class _Eng:
+        pdd_sigmas = [1.0, 0.5, 0.0]
+
+        def generate(self, prompt, *, on_progress=None, cancel_event=None, **kw):
+            if "slow" in prompt:
+                if on_progress:
+                    on_progress(1, 2, "Denoising DiT 1/2")
+                ev_step1.set()
+                ev_release.wait(timeout=3.0)
+                if on_progress:
+                    on_progress(2, 2, "Denoising DiT 2/2")
+                if cancel_event and cancel_event.is_set():
+                    raise ieng.ImageJobCancelledError("cancelled")
+            return b"\x89PNG\r\n\x1a\n", {"total_s": 0.01}
+
+    @contextlib.contextmanager
+    def _noop_ctx():
+        yield
+
+    store = ieng._AsyncImageJobStore(_Eng(), _noop_ctx)
+    req_fast = {
+        "prompt": "fast", "size": "512x512", "ref_imgs": [], "raw_ref_bytes": [],
+        "seed": 1, "steps": 2, "min_area": 1024, "ref_max_short": 0,
+        "q_gate": False, "q_retries": 0, "batch_n": 1,
+    }
+    jid1, _ = store.submit(req_fast)
+    for _ in range(100):
+        st = store.status(jid1)
+        if st and st["status"] == "done":
+            break
+        time.sleep(0.01)
+    assert store.status(jid1)["status"] == "done"
+    # Calling cancel() on an already-done job MUST NOT destroy its completed result!
+    store.cancel(jid1)
+    code, payload = store.pop_result(jid1)
+    assert code == 200 and "data" in payload
+
+    # Calling _on_prog while status == "cancelling" MUST NOT overwrite stage back from "Cancelling"
+    req_slow = dict(req_fast, prompt="slow")
+    jid2, _ = store.submit(req_slow)
+    assert ev_step1.wait(timeout=3.0)
+    cst = store.cancel(jid2)
+    assert cst is not None and cst["status"] == "cancelling"
+    ev_release.set()
+    for _ in range(100):
+        st2 = store.status(jid2)
+        if st2:
+            stage_after_prog.append(st2["stage"])
+            if st2["status"] == "cancelled":
+                break
+        time.sleep(0.005)
+    assert "Denoising DiT 2/2" not in stage_after_prog
+    assert store.status(jid2)["status"] == "cancelled"
+
+
+
 
 
 

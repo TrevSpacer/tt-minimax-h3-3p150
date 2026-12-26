@@ -428,12 +428,19 @@ def test_fast_vae_tiled_encode_matches_vendor_blend() -> None:
                 hdr, req_raw = _recv_h6_nodes_style(conn)
                 assert hdr["op"] == "vae_encode_batch"
                 if hdr.get("raw"):
-                    tiles_in = [req_raw[f"t{i}"] for i in range(int(hdr["n"]))]
+                    if "t_packed" in req_raw:
+                        tp = req_raw["t_packed"]
+                        tiles_in = [tp[i : i + 1] for i in range(int(tp.shape[0]))]
+                    else:
+                        tiles_in = [req_raw[f"t{i}"] for i in range(int(hdr["n"]))]
                 else:
                     tiles_in = req_raw["tiles"]
                 seen_batch.append(len(tiles_in))
                 moms = [ref_model._encode_moments(t) for t in tiles_in]
-                _send_h6_nodes_style_raw(conn, {"ok": True, "n": len(moms)}, {f"m{i}": m for i, m in enumerate(moms)})
+                if "t_packed" in req_raw:
+                    _send_h6_nodes_style_raw(conn, {"ok": True, "n": len(moms)}, {"m_packed": torch.cat(moms, dim=0).contiguous()})
+                else:
+                    _send_h6_nodes_style_raw(conn, {"ok": True, "n": len(moms)}, {f"m{i}": m for i, m in enumerate(moms)})
             finally:
                 conn.close()
                 srv.close()
@@ -5913,6 +5920,262 @@ def test_saudit_floor10_warmup_cleans_ctx_cache_and_skips_offloaded_mode_b(monke
     )
     srv._run_h3_background_warmup(vid_eng, _OffloadedImgEng(), _DummyLock(), [False], "/tmp/_unused_ready.json", {})
     assert img_called[0] == 0, f"VULN-2: warmup ran on offloaded Mode B Image DiT ({img_called[0]} calls)!"
+
+
+def test_floor11_nvme_tensor_disk_cache_security_and_parity(tmp_path) -> None:
+    """Floor 11 Track 1.2 red-first: 0o700 O_NOFOLLOW zero-pickle BLAKE2b NVMe cache roundtrips bit-exact & rejects attacks."""
+    import os
+    import stat
+    import torch
+    import h3_weight_cache as wc
+
+    cache_dir = tmp_path / "ref_nvme_cache"
+    cache = wc.NvmeTensorDiskCache(cache_dir, namespace="ref_vid", max_entries=3, max_total_bytes=64 * 1024 * 1024)
+
+    t1 = torch.randn(1, 24, 5, 16, 16, dtype=torch.float32)
+    t2 = torch.randn(4, 16, 32, dtype=torch.bfloat16)
+    key = "a" * 32
+    assert cache.get(key) is None
+    cache.put(key, {"z": t1, "ds": t2}, meta={"tag": "blender_clip1"})
+
+    # Verify 0o700 permissions on directory
+    st_dir = os.lstat(cache_dir)
+    assert stat.S_IMODE(st_dir.st_mode) == 0o700
+
+    loaded = cache.get(key)
+    assert loaded is not None
+    tensors, meta = loaded
+    assert meta == {"tag": "blender_clip1"}
+    assert float((tensors["z"] - t1).abs().max().item()) == 0.0
+    assert tensors["ds"].dtype == torch.bfloat16
+    assert float((tensors["ds"].float() - t2.float()).abs().max().item()) == 0.0
+
+    # Reject path traversal keys (CWE-22) and symlinks (O_NOFOLLOW)
+    with pytest.raises(ValueError):
+        cache.put("../escape", {"z": t1})
+    assert cache.get("../escape") is None
+
+    evil_target = tmp_path / "outside.bin"
+    evil_target.write_bytes(b"SECRET")
+    sym_key = "b" * 32
+    os.symlink(evil_target, cache_dir / f"ref_vid_{sym_key}.h3bin")
+    assert cache.get(sym_key) is None
+
+    # Bounded LRU eviction when exceeding max_entries=3 (excluding untouched non-regular symlink)
+    for i in range(4):
+        cache.put(f"{i:032x}", {"z": torch.full((4,), float(i), dtype=torch.float32)})
+    reg_files = [p for p in cache_dir.glob("ref_vid_*.h3bin") if not p.is_symlink()]
+    assert len(reg_files) <= 3
+    assert evil_target.read_bytes() == b"SECRET"
+
+
+def test_floor11_parallel_ref_cond_patches_comfy050_node_mappings(monkeypatch) -> None:
+    """Floor 11 Track 1.2 red-first: _install_parallel_ref_conditioning patches live ComfyUI 0.50.0 NODE_CLASS_MAPPINGS module too."""
+    import types
+    import h3_3card_nodes as c3
+
+    # Simulate ComfyUI 0.50.0 loading comfy_extras/nodes_minimax_h3.py under its full-path module key
+    fake_mod_name = "/opt/comfyui/comfy_extras/nodes_minimax_h3"
+    fake_mod = types.ModuleType(fake_mod_name)
+    fake_mod.CANVAS_MULTIPLE = 32
+    fake_mod.REF_IMAGE_SHORT_EDGE = 2048
+    fake_mod.FPS = 24
+    fake_mod._empty_av_latent = lambda w, h, l: ({}, l)
+    fake_mod._resize = lambda img, w, h, m: img
+    fake_mod.adapt_canvas = lambda w, h: (w, h)
+
+    class _LiveRefNode:
+        __module__ = fake_mod_name
+
+        @classmethod
+        def execute(cls, *a, **kw):
+            return "UNPATCHED_REF"
+
+    class _LiveImgNode:
+        __module__ = fake_mod_name
+
+        @classmethod
+        def execute(cls, *a, **kw):
+            return "UNPATCHED_IMG"
+
+    fake_mod.MiniMaxH3ReferenceToVideo = _LiveRefNode
+    fake_mod.MiniMaxH3ImageToVideo = _LiveImgNode
+
+    fake_nodes = types.ModuleType("nodes")
+    fake_nodes.NODE_CLASS_MAPPINGS = {
+        "MiniMaxH3ReferenceToVideo": _LiveRefNode,
+        "MiniMaxH3ImageToVideo": _LiveImgNode,
+    }
+    fake_nh = types.ModuleType("node_helpers")
+    fake_nh.conditioning_set_values = lambda c, v: c
+    fake_cio = types.ModuleType("comfy_api.latest")
+    fake_cio.io = types.SimpleNamespace(NodeOutput=lambda *a: a)
+
+    monkeypatch.setitem(sys.modules, fake_mod_name, fake_mod)
+    monkeypatch.setitem(sys.modules, "nodes", fake_nodes)
+    monkeypatch.setitem(sys.modules, "node_helpers", fake_nh)
+    monkeypatch.setitem(sys.modules, "comfy_api", types.ModuleType("comfy_api"))
+    monkeypatch.setitem(sys.modules, "comfy_api.latest", fake_cio)
+
+    ok = c3._install_parallel_ref_conditioning()
+    assert ok is True
+    assert getattr(_LiveRefNode.execute, "_h3_parallel_cond", False) is True
+    assert getattr(_LiveImgNode.execute, "_h3_parallel_cond", False) is True
+
+
+def test_floor11_alt_ckpt_materialize_and_fabric_pkt_gate(monkeypatch) -> None:
+    """Floor 11 Track 2 red-first: materialize_alt_ckpt_bundles replaces mmap host tensors with owned CPU buffers, 0 DRAM loss; fabric pkt env default=4352."""
+    import contextlib
+    from pathlib import Path
+    import test_h3_image_floor6 as f6
+
+    smod = f6._load_mod_with_stubs("_h6_st_f11_mat", f6.TOOLS_DIR / "h6_stack_fast.py")
+
+    # Fabric packet resolver defaults to 4352 B for BFP8 and allows explicit override (4352 or 8192)
+    monkeypatch.delenv("H6_FABRIC_PKT_BYTES", raising=False)
+    assert smod.resolve_fabric_pkt_bytes("bfp8_sparse") == 4352
+    monkeypatch.setenv("H6_FABRIC_PKT_BYTES", "8192")
+    assert smod.resolve_fabric_pkt_bytes("bfp8_sparse") == 8192
+    monkeypatch.setenv("H6_FABRIC_PKT_BYTES", "99999")
+    with pytest.raises(ValueError):
+        smod.resolve_fabric_pkt_bytes("bfp8_sparse")
+    monkeypatch.delenv("H6_FABRIC_PKT_BYTES", raising=False)
+
+    # Materialize alt-ckpt host bundle converts mmap-loaded tensors via to(mesh)->cpu()->deallocate without leaking DRAM
+    deallocated: list[str] = []
+
+    class _FakeHostTensor:
+        def __init__(self, name: str, owned: bool = False):
+            self.name = name
+            self.owned = owned
+
+        def to(self, mesh):
+            return _FakeDevTensor(self.name)
+
+    class _FakeDevTensor:
+        def __init__(self, name: str):
+            self.name = name
+
+        def cpu(self):
+            return _FakeHostTensor(self.name, owned=True)
+
+    monkeypatch.setattr(smod.ttnn, "deallocate", lambda t: deallocated.append(t.name), raising=False)
+    monkeypatch.setattr(smod.ttnn, "synchronize_device", lambda m: None, raising=False)
+
+    eng = object.__new__(smod.H3FastStack)
+    eng.mesh = "MESH"
+    eng.ckpt = "/m/fl2va.safetensors"
+    eng._ckpt_host_bundles = {
+        "/m/fl2va.safetensors": {
+            "W": [{"qkv": _FakeHostTensor("fl_qkv", owned=True)}],
+            "oc_dev": {},
+            "tr_w": {},
+            "_materialized": True,
+        },
+        "/m/ref2va.safetensors": {
+            "W": [{"qkv": _FakeHostTensor("ref_qkv", owned=False)}],
+            "oc_dev": {"nw": _FakeHostTensor("ref_nw", owned=False)},
+            "tr_w": {"cond_w": _FakeHostTensor("ref_cw", owned=False), "blocks": [{"qkv": _FakeHostTensor("ref_tr", owned=False)}]},
+            "_materialized": False,
+        },
+    }
+
+    class _Lock:
+        @contextlib.contextmanager
+        def acquire(self, _prio, run_hooks=True):
+            yield
+
+    res = eng.materialize_alt_ckpt_bundles(dev_lock=_Lock(), prio=10, stop_flag=[False])
+    assert res["materialized_bundles"] == 1
+    b_ref = eng._ckpt_host_bundles["/m/ref2va.safetensors"]
+    assert b_ref["_materialized"] is True
+    assert b_ref["W"][0]["qkv"].owned is True
+    assert b_ref["oc_dev"]["nw"].owned is True
+    assert b_ref["tr_w"]["cond_w"].owned is True
+    assert b_ref["tr_w"]["blocks"][0]["qkv"].owned is True
+    assert set(deallocated) == {"ref_qkv", "ref_nw", "ref_cw", "ref_tr"}
+
+
+def test_saudit_nvme_disk_cache_bool_shape_ndim_and_optin(tmp_path, monkeypatch) -> None:
+    """saudit VULN-1 red-first repro: reject JSON bool shape / excessive ndim and default NVMe ref cache to opt-in."""
+    import json
+    import struct
+    import h3_weight_cache as wc
+
+    monkeypatch.delenv("H3_REF_NVME_CACHE", raising=False)
+    assert wc.ref_nvme_cache_enabled() is False
+
+    cache = wc.NvmeTensorDiskCache(tmp_path / "nvme_c", namespace="ref_vid")
+    key = "c" * 32
+    cache.put(key, {"z": torch.zeros((1, 4), dtype=torch.float32)})
+    # Forge a tampered .h3bin with JSON bool in shape ([true, 4]) — isinstance(True, int) is True in Python!
+    bad_hdr = json.dumps(
+        {"v": 1, "meta": {}, "tensors": [{"name": "z", "dtype": "float32", "shape": [True, 4], "offset": 0, "nbytes": 16}]},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    bad_blob = b"H3TBIN01" + struct.pack("<I", len(bad_hdr)) + bad_hdr + (b"\x00" * 16)
+    (tmp_path / "nvme_c" / f"ref_vid_{key}.h3bin").write_bytes(bad_blob)
+    assert cache.get(key) is None
+
+
+def test_saudit_materialize_alt_ckpt_concurrent_switch_guard(monkeypatch) -> None:
+    """saudit VULN-3 red-first repro: materialize_alt_ckpt_bundles must abort if bundle evicted or ckpt switched mid-run."""
+    import contextlib
+    from pathlib import Path
+    import test_h3_image_floor6 as f6
+
+    smod = f6._load_mod_with_stubs("_h6_st_saudit_mat", f6.TOOLS_DIR / "h6_stack_fast.py")
+
+    class _H:
+        def __init__(self, n: str):
+            self.n = n
+            self.owned = False
+
+        def to(self, _m):
+            return _D(self.n)
+
+    class _D:
+        def __init__(self, n: str):
+            self.n = n
+
+        def cpu(self):
+            h = _H(self.n)
+            h.owned = True
+            return h
+
+    monkeypatch.setattr(smod.ttnn, "deallocate", lambda _t: None, raising=False)
+    monkeypatch.setattr(smod.ttnn, "synchronize_device", lambda _m: None, raising=False)
+
+    eng = object.__new__(smod.H3FastStack)
+    eng.mesh = "MESH"
+    eng.ckpt = "/m/fl2va.safetensors"
+    stale_bundle = {
+        "W": [{"qkv": _H("b0")}, {"qkv": _H("b1")}],
+        "oc_dev": {"nw": _H("nw")},
+        "tr_w": {},
+        "_materialized": False,
+    }
+    eng._ckpt_host_bundles = {"/m/ref2va.safetensors": stale_bundle}
+
+    acqs = [0]
+
+    class _RacingLock:
+        is_priority_lock = True
+
+        @contextlib.contextmanager
+        def acquire(self, _prio, run_hooks=True):
+            acqs[0] += 1
+            if acqs[0] == 2:
+                # Simulate concurrent switch_ckpt / _ensure_out_lofi clearing the bundle between chunks
+                eng._ckpt_host_bundles.clear()
+                eng.ckpt = "/m/ref2va.safetensors"
+            yield
+
+    res = eng.materialize_alt_ckpt_bundles(dev_lock=_RacingLock(), prio=10, batch_blocks=1)
+    assert res["materialized_bundles"] == 0
+    assert stale_bundle["_materialized"] is False
+    assert stale_bundle["W"][1]["qkv"].owned is False
+
 
 
 

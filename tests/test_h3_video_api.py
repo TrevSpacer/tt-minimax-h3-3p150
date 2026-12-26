@@ -1052,6 +1052,70 @@ def test_saudit_floor10_ws_monitor_preserves_coalesced_first_frame_after_101() -
     assert seen == [(7, 17, None, False)], f"VULN-1: coalesced WS frame after 101 was lost: {seen}"
 
 
+def test_floor11_video_api_metrics_endpoint(tmp_path: Path) -> None:
+    """Floor 11 Track 4 red-first: GET /metrics on :8197 returns active_ckpt, warmed_shapes, DRAM, passive temp/EDAC, queue & job counts."""
+    import http.server
+    import threading
+    import urllib.request
+
+    class _FakeComfy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_GET(self):
+            body = b'{"queue_running": [], "queue_pending": []}' if self.path == "/queue" else b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    comfy_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeComfy)
+    comfy_port = comfy_srv.server_address[1]
+    threading.Thread(target=comfy_srv.serve_forever, daemon=True).start()
+
+    ready_p = tmp_path / "h6.ready"
+    ready_p.write_text(
+        json.dumps(
+            {
+                "ckpt": "/m/minimax_h3_fl2va_pruned_bf16.safetensors",
+                "profile": "bfp8_sparse",
+                "dram_free_mib_per_card": 10333.5,
+                "warmed_shapes": ["img_2048_4mp", "vid_fl2va_141f"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url=f"http://127.0.0.1:{comfy_port}",
+        comfy_input_dir=tmp_path / "in",
+        comfy_output_dir=tmp_path / "out",
+        ready_file=ready_p,
+    )
+    gw = api.create_gateway_server(cfg)
+    gw_port = gw.server_address[1]
+    threading.Thread(target=gw.serve_forever, daemon=True).start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{gw_port}/metrics", timeout=5) as r:
+            assert r.status == 200
+            m = json.loads(r.read().decode("utf-8"))
+        assert m["ok"] is True
+        assert m["active_ckpt"] == "minimax_h3_fl2va_pruned_bf16.safetensors"
+        assert m["warmed_shapes"] == ["img_2048_4mp", "vid_fl2va_141f"]
+        assert m["dram_free_mib_per_card"] == 10333.5
+        assert "max_temp_c" in m and "edac_ue" in m
+        assert m["queue_running"] == 0 and m["queue_pending"] == 0
+        assert "active_job_stage" in m and "errors_total" in m
+    finally:
+        gw.shutdown()
+        gw.server_close()
+        comfy_srv.shutdown()
+        comfy_srv.server_close()
+
+
+
 
 
 

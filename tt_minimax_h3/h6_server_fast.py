@@ -401,13 +401,31 @@ def _run_h3_background_warmup(
     stop_flag: list[bool],
     ready_path: str,
     ready_info: dict[str, Any],
+    *,
+    run_shape_warmup: bool = True,
+    materialize_alt: bool = True,
 ) -> None:
-    """Non-blocking lowest-priority ProgramCache hydration for hero 4 MP / 16-Ref / 141f shapes after h6.ready."""
+    """Non-blocking lowest-priority post-ready background tasks: alt-ckpt RAM materialization + hero shape ProgramCache warmup."""
     time.sleep(WARMUP_START_DELAY_S)
     warmed: list[str] = []
     t_all = time.perf_counter()
+    ready_dirty = False
 
-    img_on_dev = img_eng is not None and bool(getattr(getattr(img_eng, "dit", None), "_blocks_on_device", True))
+    if materialize_alt and not stop_flag[0] and callable(getattr(eng, "materialize_alt_ckpt_bundles", None)):
+        try:
+            mat_res = eng.materialize_alt_ckpt_bundles(dev_lock=dev_lock, prio=PRIO_WARMUP, stop_flag=stop_flag)
+            if mat_res.get("materialized_bundles", 0) > 0 and not stop_flag[0]:
+                ready_info["alt_ckpt_materialized"] = True
+                ready_dirty = True
+                print(
+                    f"[h6-fast] background alt-ckpt materialize complete ({mat_res['materialized_tensors']} tensors) "
+                    f"in {mat_res['elapsed_s']:.2f}s",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[h6-fast] background alt-ckpt materialize skipped ({exc})", flush=True)
+
+    img_on_dev = run_shape_warmup and img_eng is not None and bool(getattr(getattr(img_eng, "dit", None), "_blocks_on_device", True))
     if img_on_dev and not stop_flag[0]:
         try:
             with dev_lock.acquire(PRIO_WARMUP):
@@ -443,7 +461,7 @@ def _run_h3_background_warmup(
         except Exception as exc:
             print(f"[h6-fast] warmup img_16ref_4mp skipped ({exc})", flush=True)
 
-    if bool(getattr(eng, "_blocks_on_device", True)) and not stop_flag[0] and callable(getattr(eng, "warmup_synthetic_step", None)):
+    if run_shape_warmup and bool(getattr(eng, "_blocks_on_device", True)) and not stop_flag[0] and callable(getattr(eng, "warmup_synthetic_step", None)):
         try:
             with dev_lock.acquire(PRIO_WARMUP):
                 if not stop_flag[0] and bool(getattr(eng, "_blocks_on_device", True)):
@@ -453,16 +471,17 @@ def _run_h3_background_warmup(
         except Exception as exc:
             print(f"[h6-fast] warmup vid_fl2va_141f skipped ({exc})", flush=True)
 
-    if warmed and not stop_flag[0]:
+    if (warmed or ready_dirty) and not stop_flag[0]:
         try:
             with dev_lock.acquire(PRIO_WARMUP, run_hooks=False):
                 dram_free = round(eng.dram_free_mib(), 1)
-            ready_info["warmed_shapes"] = warmed
+            if warmed:
+                ready_info["warmed_shapes"] = warmed
             ready_info["dram_free_mib_per_card"] = dram_free
             _atomic_write_json(ready_path, ready_info)
             print(
-                f"[h6-fast] background warmup complete ({warmed}) in {time.perf_counter() - t_all:.2f}s | "
-                f"DRAM free/card={dram_free:.1f} MiB",
+                f"[h6-fast] background post-ready complete (warmed={warmed}, alt_mat={ready_info.get('alt_ckpt_materialized', False)}) "
+                f"in {time.perf_counter() - t_all:.2f}s | DRAM free/card={dram_free:.1f} MiB",
                 flush=True,
             )
         except Exception as exc:
@@ -607,6 +626,7 @@ def main() -> None:
     e_tiles, tot_enc_s = 0, 0.0
     seam = []
     load_s = 0.0
+    ready_info: dict[str, Any] = {}
     try:
         if not a.no_vae:
             print(f"[h6-fast] loading 36-block DP={a.tp} Video VAE Decoder from {a.vae_ckpt} ...", flush=True)
@@ -708,11 +728,28 @@ def main() -> None:
 
             dev_lock.set_on_acquire(PRIO_MINIMAX, _minimax_hook)
 
+            def _img_metrics_provider() -> dict[str, Any]:
+                ckpt_s = str(ready_info.get("ckpt") or eng.ckpt or "")
+                return {
+                    "active_ckpt": os.path.basename(ckpt_s) if ckpt_s else None,
+                    "active_profile": ready_info.get("profile") or eng.profile,
+                    "warmed_shapes": list(ready_info.get("warmed_shapes") or ()),
+                    "dram_free_mib_per_card": ready_info.get("dram_free_mib_per_card"),
+                    "fabric_pkt_bytes": ready_info.get("fabric_pkt_bytes"),
+                    "alt_ckpt_materialized": bool(ready_info.get("alt_ckpt_materialized", False)),
+                }
+
             img_eng = MiniMaxH3ImageEngine(
                 img_dit, img_vae, vae_enc, qwen, on_before_dit=_on_before_img_dit
             )
             img_srv, img_th = start_image_http_background(
-                img_eng, a.image_host, image_port, dev_lock, prio=PRIO_IMAGE, dram_mode=dram_mode
+                img_eng,
+                a.image_host,
+                image_port,
+                dev_lock,
+                prio=PRIO_IMAGE,
+                dram_mode=dram_mode,
+                metrics_provider=_img_metrics_provider,
             )
 
         def _release_all_vae_traces() -> None:
@@ -747,7 +784,7 @@ def main() -> None:
         srv.listen(SOCKET_BACKLOG)
         srv.settimeout(SOCKET_TIMEOUT_S)
 
-        ready_info = {
+        ready_info.update({
             "engine": "h6_stack_fast_081",
             "load_s": round(load_s, 2),
             "tp": a.tp,
@@ -755,6 +792,8 @@ def main() -> None:
             "profile": eng.profile,
             "ckpt": eng.ckpt,
             "hot_swap_ckpt": lora_obj is None,
+            "alt_ckpt_materialized": False,
+            "fabric_pkt_bytes": getattr(eng, "fabric_pkt_bytes", None),
             "lora": a.lora,
             "vae": f"dp{a.tp}_bf16" if vae else None,
             "image_vae": f"dp{a.tp}_24l" if img_vae else None,
@@ -769,13 +808,17 @@ def main() -> None:
             "frame": "raw",
             "oncard": eng.oc_level,
             "token_refiner": bool(eng.tr_w),
-        }
+        })
         _atomic_write_json(a.ready, ready_info)
         print(f"[h6-fast] listening on {a.sock}", flush=True)
-        if a.warmup_h3_shapes:
+        if a.warmup_h3_shapes or (a.alt_ckpt and lora_obj is None):
             threading.Thread(
                 target=_run_h3_background_warmup,
                 args=(eng, img_eng, dev_lock, stop_flag, a.ready, ready_info),
+                kwargs={
+                    "run_shape_warmup": bool(a.warmup_h3_shapes),
+                    "materialize_alt": bool(a.alt_ckpt and lora_obj is None),
+                },
                 name="h6-bg-warmup",
                 daemon=True,
             ).start()

@@ -1141,6 +1141,90 @@ def test_floor10_remote_multiref_9p3v3a_progress_cancel_and_image_batch(monkeypa
     assert len(cancel_posted) == 1 and cancel_posted[0].endswith("/jobs/abcdef012345/cancel")
 
 
+def test_floor11_image_node_async_jobs_progressbar_cancel_and_404_fallback() -> None:
+    """Floor 11 Track 3 red-first: TTMiniMaxH3ImageGenerate streams live ProgressBar, cancels on interrupt, falls back on 404."""
+    progress_seen: list[tuple[int, int]] = []
+    cancel_posted: list[str] = []
+
+    # 1. Happy path: POST /v1/images/jobs -> poll 1/6, 6/6 -> GET /result
+    polls = [0]
+
+    def _http_ok(method: str, url: str, body=None, timeout_s: int = 30):
+        if method == "POST" and url.endswith("/v1/images/jobs"):
+            return 202, json.dumps({"ok": True, "job_id": "112233445566", "status": "queued"}).encode("utf-8"), {}
+        if method == "GET" and url.endswith("/v1/images/jobs/112233445566"):
+            polls[0] += 1
+            st = "running" if polls[0] == 1 else "done"
+            step = 2 if polls[0] == 1 else 6
+            return (
+                200,
+                json.dumps({"ok": True, "status": st, "overall_step": step, "overall_max_steps": 6}).encode("utf-8"),
+                {},
+            )
+        if method == "GET" and url.endswith("/v1/images/jobs/112233445566/result"):
+            return 200, json.dumps({"data": [{"b64_json": "AA==", "seed": 7}], "timing": {"total_s": 1.2}}).encode("utf-8"), {}
+        raise AssertionError(f"Unexpected call: {method} {url}")
+
+    resp = h3_pack._image_post_via_async_jobs(
+        "http://127.0.0.1:8199/v1/images/generations",
+        {"prompt": "hi", "seed": 7},
+        60,
+        http_fn=_http_ok,
+        progress_fn=lambda v, m: progress_seen.append((v, m)),
+        poll_interval_s=0.0,
+    )
+    assert resp["data"][0]["seed"] == 7
+    assert progress_seen == [(2, 6), (6, 6)]
+
+    # 2. Interrupt forwards POST /v1/images/jobs/<id>/cancel and re-raises
+    class _ImgInterrupt(BaseException):
+        pass
+
+    intr_polls = [0]
+
+    def _http_intr(method: str, url: str, body=None, timeout_s: int = 30):
+        if method == "POST" and url.endswith("/v1/images/jobs"):
+            return 202, json.dumps({"ok": True, "job_id": "aabbccddeeff", "status": "queued"}).encode("utf-8"), {}
+        if method == "GET" and url.endswith("/v1/images/jobs/aabbccddeeff"):
+            intr_polls[0] += 1
+            return 200, json.dumps({"ok": True, "status": "running", "overall_step": intr_polls[0], "overall_max_steps": 12}).encode("utf-8"), {}
+        if method == "POST" and url.endswith("/v1/images/jobs/aabbccddeeff/cancel"):
+            cancel_posted.append(url)
+            return 200, b'{"ok":true,"status":"cancelled"}', {}
+        raise AssertionError(f"Unexpected call: {method} {url}")
+
+    with pytest.raises(_ImgInterrupt):
+        h3_pack._image_post_via_async_jobs(
+            "http://127.0.0.1:8199/v1/images/edits",
+            {"prompt": "edit", "images": ["AA=="], "seed": 9},
+            60,
+            http_fn=_http_intr,
+            interrupt_check_fn=lambda: (_ for _ in ()).throw(_ImgInterrupt("stop")) if intr_polls[0] >= 1 else None,
+            poll_interval_s=0.0,
+        )
+    assert len(cancel_posted) == 1 and cancel_posted[0].endswith("/v1/images/jobs/aabbccddeeff/cancel")
+
+    # 3. Legacy 404 fallback calls sync /v1/images/generations cleanly
+    fallback_urls: list[str] = []
+
+    def _http_404(method: str, url: str, body=None, timeout_s: int = 30):
+        if url.endswith("/v1/images/jobs"):
+            return 404, b'{"ok":false,"error":"unknown path"}', {}
+        fallback_urls.append(url)
+        return 200, json.dumps({"data": [{"b64_json": "BB==", "seed": 5}], "timing": {"total_s": 0.5}}).encode("utf-8"), {}
+
+    resp_fb = h3_pack._image_post_via_async_jobs(
+        "http://127.0.0.1:8199/v1/images/generations",
+        {"prompt": "legacy", "seed": 5},
+        60,
+        http_fn=_http_404,
+        poll_interval_s=0.0,
+    )
+    assert resp_fb["data"][0]["seed"] == 5
+    assert fallback_urls == ["http://127.0.0.1:8199/v1/images/generations"]
+
+
+
 
 
 

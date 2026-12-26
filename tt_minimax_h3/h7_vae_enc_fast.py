@@ -16,6 +16,7 @@ from __future__ import annotations
 import re
 import sys
 import time
+from typing import Any
 
 import safetensors.torch as st
 import torch
@@ -52,6 +53,7 @@ SPATIAL_DOWNSAMPLE = (2, 2, 2, 2, 1, 1)
 TEMPORAL_DOWNSAMPLE = (1, 2, 2, 1, 1, 1)
 BCTHW_TO_BTHWC = (0, 2, 3, 4, 1)
 BTHWC_TO_BCTHW = (0, 4, 1, 2, 3)
+CTHW_TO_THWC = (1, 2, 3, 0)
 
 _RE_BLOCK = re.compile(r"^encoder\.down\.(\d+)\.block\.(\d+)\.(.+)$")
 _RE_DOWN = re.compile(r"^encoder\.down\.(\d+)\.downsample\.(.+)$")
@@ -103,6 +105,9 @@ class H3FastVAEEncoder:
             if self.ndev >= 2
             else None
         )
+        # Bounded 2-slot pre-faulted host ping-pong buffers per (T_enc, H, W, out_c) shape -> 0 page-faults across waves
+        self._prep_bufs: dict[tuple[int, int, int, int], list[torch.Tensor]] = {}
+        self._d2h_host_bufs: dict[tuple[int, int], ttnn.Tensor] = {}
 
         t0 = time.perf_counter()
         raw_sd = st.load_file(ckpt)
@@ -151,15 +156,33 @@ class H3FastVAEEncoder:
             return self.enc_17f
         raise ValueError(f"H3FastVAEEncoder supports T in ({IMAGE_FRAMES}, {VIDEO_CLIP_FRAMES}), got T={num_frames}")
 
+    def _get_prep_buf(self, shape: tuple[int, int, int, int, int], slot: int) -> torch.Tensor:
+        _, t_dim, h_dim, w_dim, c_dim = shape
+        key = (int(t_dim), int(h_dim), int(w_dim), int(c_dim))
+        bufs = getattr(self, "_prep_bufs", None)
+        if bufs is None:
+            bufs = {}
+            self._prep_bufs = bufs
+        pair = bufs.get(key)
+        if pair is None:
+            pair = [
+                torch.zeros(shape, dtype=torch.bfloat16),
+                torch.zeros(shape, dtype=torch.bfloat16),
+            ]
+            bufs[key] = pair
+        return pair[slot & 1]
+
     def _prep_wave_host(
-        self, tiles_bcthw: list[torch.Tensor], in_c: int, frames_per_card: int
+        self, tiles_bcthw: list[torch.Tensor], in_c: int, frames_per_card: int, slot: int = 0
     ) -> tuple[torch.Tensor, int]:
-        """Prepare channel-padded [ndev, T_enc, H, W, in_c] BF16 wave on CPU (zero device pad op!)."""
+        """Prepare channel-padded [ndev, T_enc, H, W, in_c] BF16 wave in a pre-faulted host buffer (0 page-faults!)."""
         n_real = len(tiles_bcthw)
         _, c_in, t_len, h_len, w_len = tiles_bcthw[0].shape
         out_c = max(c_in, in_c)
         if t_len == IMAGE_FRAMES and frames_per_card > 1:
-            batch = torch.zeros((self.ndev, frames_per_card, h_len, w_len, out_c), dtype=torch.bfloat16)
+            batch = self._get_prep_buf((self.ndev, frames_per_card, h_len, w_len, out_c), slot)
+            if n_real < self.ndev * frames_per_card:
+                batch.zero_()
             for k, t in enumerate(tiles_bcthw):
                 d_idx = k // frames_per_card
                 f_idx = k % frames_per_card
@@ -168,24 +191,72 @@ class H3FastVAEEncoder:
         padded = list(tiles_bcthw)
         while len(padded) < self.ndev:
             padded.append(padded[-1])
-        batch = torch.zeros((self.ndev, t_len, h_len, w_len, out_c), dtype=torch.bfloat16)
-        for d_idx, t in enumerate(padded):
-            batch[d_idx, :, :, :, :c_in] = t[0].permute(1, 2, 3, 0).to(torch.bfloat16)
+        batch = self._get_prep_buf((self.ndev, t_len, h_len, w_len, out_c), slot)
+        pool = getattr(self, "_d2h_pool", None)
+
+        def _copy_one(d_idx: int) -> None:
+            batch[d_idx, :, :, :, :c_in] = padded[d_idx][0].permute(*CTHW_TO_THWC).to(torch.bfloat16)
+
+        if pool is not None and self.ndev > 1 and t_len > 1:
+            list(pool.map(_copy_one, range(self.ndev)))
+        else:
+            for d_idx in range(self.ndev):
+                _copy_one(d_idx)
         return batch, n_real
 
     def _run_wave_host_ready(
-        self, enc: MiniMaxH3Encoder3d, batch: torch.Tensor, n_real: int, frames_per_card: int
+        self,
+        enc: MiniMaxH3Encoder3d,
+        batch: torch.Tensor,
+        n_real: int,
+        frames_per_card: int,
+        *,
+        in_dev: ttnn.Tensor | None = None,
+        in_dev_preloaded: bool = False,
+        mapper: Any = None,
     ) -> list[torch.Tensor]:
-        x_dev = ttnn.from_torch(
-            batch,
-            dtype=self.dtype,
-            device=self.mesh,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
-        )
+        shard_mapper = mapper if mapper is not None else ttnn.ShardTensorToMesh(self.mesh, dim=0)
+        own_x_dev = in_dev is None
+        if in_dev is not None and in_dev_preloaded:
+            x_dev = in_dev
+        elif in_dev is not None and hasattr(ttnn, "copy_host_to_device_tensor"):
+            x_host = ttnn.from_torch(
+                batch,
+                dtype=self.dtype,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=shard_mapper,
+            )
+            ttnn.copy_host_to_device_tensor(x_host, in_dev)
+            x_dev = in_dev
+        else:
+            x_dev = ttnn.from_torch(
+                batch,
+                dtype=self.dtype,
+                device=self.mesh,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=shard_mapper,
+            )
+            own_x_dev = True
         out_dev = enc(x_dev)
-        ttnn.deallocate(x_dev)
-        devs = ttnn.get_device_tensors(out_dev)
+        if own_x_dev:
+            ttnn.deallocate(x_dev)
+
+        d2h_bufs = getattr(self, "_d2h_host_bufs", None)
+        d2h_key = (int(batch.shape[1]), int(frames_per_card))
+        use_fast_d2h = (
+            d2h_bufs is not None
+            and hasattr(ttnn, "copy_device_to_host_tensor")
+        )
+        if use_fast_d2h:
+            host_buf = d2h_bufs.get(d2h_key)
+            if host_buf is None:
+                host_buf = out_dev.cpu()
+                d2h_bufs[d2h_key] = host_buf
+            else:
+                ttnn.copy_device_to_host_tensor(out_dev, host_buf, blocking=True)
+            devs = ttnn.get_device_tensors(host_buf)
+        else:
+            devs = ttnn.get_device_tensors(out_dev)
         results = []
         pool = getattr(self, "_d2h_pool", None)
         if frames_per_card > 1:
@@ -215,7 +286,7 @@ class H3FastVAEEncoder:
         return results
 
     def encode_tiles_batch(self, tiles_bcthw: list[torch.Tensor] | torch.Tensor) -> list[torch.Tensor]:
-        """Encode normalized [1, 3, T, 256, 256] tiles (or packed [N, 3, T, 256, 256]) across Cards 0,1."""
+        """Encode normalized [1, 3, T, 256, 256] tiles (or packed [N, 3, T, 256, 256]) across Cards 0..N-1."""
         if torch.is_tensor(tiles_bcthw):
             if tiles_bcthw.shape[0] == 0:
                 return []
@@ -231,22 +302,50 @@ class H3FastVAEEncoder:
         wave_sz = self.ndev * frames_per_card
         waves = [tiles_list[i : i + wave_sz] for i in range(0, len(tiles_list), wave_sz)]
         if len(waves) == 1:
-            batch, n_real = self._prep_wave_host(waves[0], in_c, frames_per_card)
+            batch, n_real = self._prep_wave_host(waves[0], in_c, frames_per_card, slot=0)
             return self._run_wave_host_ready(enc, batch, n_real, frames_per_card)
         outputs: list[torch.Tensor] = []
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            fut = pool.submit(self._prep_wave_host, waves[0], in_c, frames_per_card)
-            for w_idx in range(len(waves)):
-                batch, n_real = fut.result()
-                if w_idx + 1 < len(waves):
-                    fut = pool.submit(self._prep_wave_host, waves[w_idx + 1], in_c, frames_per_card)
-                outputs.extend(self._run_wave_host_ready(enc, batch, n_real, frames_per_card))
+        mapper = ttnn.ShardTensorToMesh(self.mesh, dim=0)
+        in_dev = None
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                fut = pool.submit(self._prep_wave_host, waves[0], in_c, frames_per_card, 0)
+                for w_idx in range(len(waves)):
+                    batch, n_real = fut.result()
+                    if w_idx + 1 < len(waves):
+                        fut = pool.submit(self._prep_wave_host, waves[w_idx + 1], in_c, frames_per_card, (w_idx + 1) & 1)
+                    if in_dev is None and hasattr(ttnn, "copy_host_to_device_tensor"):
+                        in_dev = ttnn.from_torch(
+                            batch,
+                            dtype=self.dtype,
+                            device=self.mesh,
+                            layout=ttnn.ROW_MAJOR_LAYOUT,
+                            mesh_mapper=mapper,
+                        )
+                        outputs.extend(
+                            self._run_wave_host_ready(
+                                enc, batch, n_real, frames_per_card, in_dev=in_dev, in_dev_preloaded=True, mapper=mapper
+                            )
+                        )
+                    else:
+                        outputs.extend(
+                            self._run_wave_host_ready(
+                                enc, batch, n_real, frames_per_card, in_dev=in_dev, mapper=mapper
+                            )
+                        )
+        finally:
+            if in_dev is not None:
+                ttnn.deallocate(in_dev)
         return outputs
 
     def close(self) -> None:
         # Modules hold device tensors that release cleanly when mesh closes
         self.enc_1f = None
         self.enc_17f = None
+        if getattr(self, "_d2h_host_bufs", None) is not None:
+            self._d2h_host_bufs.clear()
+        if getattr(self, "_prep_bufs", None) is not None:
+            self._prep_bufs.clear()
         if getattr(self, "_d2h_pool", None) is not None:
             self._d2h_pool.shutdown(wait=False)
             self._d2h_pool = None

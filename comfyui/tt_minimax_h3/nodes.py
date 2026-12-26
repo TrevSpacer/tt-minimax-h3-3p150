@@ -1636,7 +1636,10 @@ def resolve_image_size(size_preset: str, custom_width: int, custom_height: int) 
     return str(val)
 
 
-def _default_image_post(endpoint: str, payload: dict[str, Any], timeout_s: int) -> dict[str, Any]:
+IMAGE_ASYNC_POLL_S = 0.2
+
+
+def _sync_image_post(endpoint: str, payload: dict[str, Any], timeout_s: int) -> dict[str, Any]:
     parsed = urllib.parse.urlparse(endpoint)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"MiniMax-H3-Image server_url must use http:// or https://, got {endpoint!r}")
@@ -1653,6 +1656,113 @@ def _default_image_post(endpoint: str, payload: dict[str, Any], timeout_s: int) 
         raise RuntimeError(f"MiniMax-H3-Image HTTP {exc.code} at {endpoint}: {body}") from exc
     except Exception as exc:
         raise RuntimeError(f"MiniMax-H3-Image request failed at {endpoint}: {exc}") from exc
+
+
+def _image_post_via_async_jobs(
+    endpoint: str,
+    payload: dict[str, Any],
+    timeout_s: int,
+    *,
+    http_fn: Callable[[str, str, bytes | None, int], tuple[int, bytes, dict[str, str]]] | None = None,
+    progress_fn: Callable[[int, int], None] | None = None,
+    interrupt_check_fn: Callable[[], None] | None = None,
+    poll_interval_s: float = IMAGE_ASYNC_POLL_S,
+) -> dict[str, Any]:
+    """Submit :8199 image job via /v1/images/jobs with live ProgressBar + interrupt->cancel (404 falls back to sync)."""
+    parsed = urllib.parse.urlparse(endpoint)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"MiniMax-H3-Image server_url must use http:// or https://, got {endpoint!r}")
+    base = f"{parsed.scheme}://{parsed.netloc}"
+    call = http_fn if http_fn is not None else _std_http_call
+    code, raw, _hdrs = call("POST", f"{base}/v1/images/jobs", json.dumps(payload).encode("utf-8"), REMOTE_HTTP_OP_TIMEOUT_S)
+    if code == HTTP_STATUS_NOT_FOUND:
+        if http_fn is not None:
+            sc, sraw, _sh = call("POST", endpoint, json.dumps(payload).encode("utf-8"), int(timeout_s))
+            if sc != HTTP_STATUS_OK:
+                raise RuntimeError(f"MiniMax-H3-Image HTTP {sc} at {endpoint}: {sraw.decode('utf-8', errors='replace')}")
+            return json.loads(sraw.decode("utf-8"))
+        return _sync_image_post(endpoint, payload, timeout_s)
+    if code not in (HTTP_STATUS_OK, HTTP_STATUS_ACCEPTED):
+        raise RuntimeError(f"MiniMax-H3-Image HTTP {code} at {base}/v1/images/jobs: {raw.decode('utf-8', errors='replace')}")
+    job_id = str(json.loads(raw.decode("utf-8")).get("job_id") or "")
+    if not job_id:
+        raise RuntimeError(f"MiniMax-H3-Image /v1/images/jobs missing job_id: {raw.decode('utf-8', errors='replace')}")
+
+    deadline = time.monotonic() + float(timeout_s)
+    last_step = -1
+    last_max = 0
+    try:
+        while time.monotonic() < deadline:
+            if interrupt_check_fn is not None:
+                interrupt_check_fn()
+            sc, sraw, _sh = call("GET", f"{base}/v1/images/jobs/{job_id}", None, REMOTE_HTTP_OP_TIMEOUT_S)
+            if sc != HTTP_STATUS_OK:
+                raise RuntimeError(
+                    f"MiniMax-H3-Image HTTP {sc} polling /v1/images/jobs/{job_id}: {sraw.decode('utf-8', errors='replace')}"
+                )
+            st_obj = json.loads(sraw.decode("utf-8"))
+            status = str(st_obj.get("status") or "")
+            step = int(st_obj.get("overall_step", st_obj.get("step", 0)) or 0)
+            max_steps = max(1, int(st_obj.get("overall_max_steps", st_obj.get("max_steps", 1)) or 1))
+            if progress_fn is not None and (step != last_step or max_steps != last_max):
+                progress_fn(step, max_steps)
+                last_step, last_max = step, max_steps
+            if status == "done":
+                rc, rraw, _rh = call(
+                    "GET", f"{base}/v1/images/jobs/{job_id}/result", None, max(REMOTE_HTTP_OP_TIMEOUT_S, int(timeout_s))
+                )
+                if rc != HTTP_STATUS_OK:
+                    raise RuntimeError(
+                        f"MiniMax-H3-Image HTTP {rc} fetching /v1/images/jobs/{job_id}/result: {rraw.decode('utf-8', errors='replace')}"
+                    )
+                return json.loads(rraw.decode("utf-8"))
+            if status == "cancelled":
+                raise RuntimeError(f"MiniMax-H3-Image job {job_id} was cancelled.")
+            if status == "failed":
+                raise RuntimeError(f"MiniMax-H3-Image job {job_id} failed: {st_obj.get('error')}")
+            if poll_interval_s > 0.0:
+                time.sleep(poll_interval_s)
+        raise RuntimeError(f"MiniMax-H3-Image job {job_id} timed out after {timeout_s}s")
+    except BaseException:
+        try:
+            call("POST", f"{base}/v1/images/jobs/{job_id}/cancel", b"{}", REMOTE_HTTP_CANCEL_TIMEOUT_S)
+        except Exception:
+            pass
+        raise
+
+
+def _default_image_post(endpoint: str, payload: dict[str, Any], timeout_s: int) -> dict[str, Any]:
+    pbar_box: list[Any] = [None]
+    pbar_max: list[int] = [0]
+
+    def _prog(step: int, max_steps: int) -> None:
+        try:
+            import comfy.utils  # type: ignore
+
+            if pbar_box[0] is None or pbar_max[0] != max_steps:
+                pbar_box[0] = comfy.utils.ProgressBar(max_steps)
+                pbar_max[0] = max_steps
+            pbar_box[0].update_absolute(min(step, max_steps), max_steps)
+        except Exception:
+            pass
+
+    def _check_intr() -> None:
+        try:
+            import comfy.model_management as mm  # type: ignore
+
+            fn = getattr(mm, "throw_exception_if_processing_interrupted", None)
+            if callable(fn):
+                fn()
+        except ImportError:
+            pass
+
+    return _image_post_via_async_jobs(
+        endpoint,
+        payload,
+        timeout_s,
+        progress_fn=_prog,
+        interrupt_check_fn=_check_intr,
+    )
 
 
 def _png_b64_to_comfy_image(b64_str: str) -> Any:

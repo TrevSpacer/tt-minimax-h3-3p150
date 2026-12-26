@@ -1296,6 +1296,8 @@ class OnCardMiniMaxQwen3VL:
         self._vit_media_lock = threading.Lock()
         self._vit_cache_hits = 0
         self._vit_cache_misses = 0
+        self._vit_nvme_cache = self._init_vit_nvme_cache()
+        self._vit_nvme_hits = 0
         # 1-slot causal prefix KV + hidden cache (bit-exact Neg LM & repeated-image suffix acceleration)
         self._prefix_kv_cache: dict[str, Any] | None = None
         self._prefix_kv_hits = 0
@@ -2870,10 +2872,52 @@ class OnCardMiniMaxQwen3VL:
                 h = h_ds
         return h
 
+    def _init_vit_nvme_cache(self):
+        try:
+            import h3_weight_cache as wc
+        except Exception:
+            return None
+        if not wc.ref_nvme_cache_enabled():
+            return None
+        return wc.NvmeTensorDiskCache(wc.get_ref_nvme_cache_root(), namespace="qwen_vit")
+
+    def _vit_nvme_key(self, ckey: bytes) -> str:
+        sig = f"qwen_vit_v1|{os.path.basename(str(self.ckpt_path))}|{int(self.vit_fp32)}|".encode("utf-8")
+        return hashlib.blake2b(sig + ckey, digest_size=VIT_CACHE_HASH_BYTES).hexdigest()
+
+    def _vit_nvme_get(self, ckey: bytes) -> tuple[torch.Tensor, list[torch.Tensor]] | None:
+        nc = getattr(self, "_vit_nvme_cache", None)
+        if nc is None:
+            return None
+        hit = nc.get(self._vit_nvme_key(ckey))
+        if hit is None:
+            return None
+        tensors, meta = hit
+        if "merged" not in tensors:
+            return None
+        n_ds = int(meta.get("n_ds", 0))
+        ds_list = [tensors[f"ds_{i}"] for i in range(n_ds) if f"ds_{i}" in tensors]
+        if len(ds_list) != n_ds:
+            return None
+        self._vit_nvme_hits = getattr(self, "_vit_nvme_hits", 0) + 1
+        return tensors["merged"], ds_list
+
+    def _vit_nvme_put(self, ckey: bytes, merged: torch.Tensor, deepstack: list[torch.Tensor]) -> None:
+        nc = getattr(self, "_vit_nvme_cache", None)
+        if nc is None:
+            return
+        try:
+            payload = {"merged": merged}
+            for i, d_t in enumerate(deepstack):
+                payload[f"ds_{i}"] = d_t
+            nc.put(self._vit_nvme_key(ckey), payload, meta={"n_ds": len(deepstack)})
+        except Exception:
+            pass
+
     def encode_vision_blocks_batch(
         self, items: list[tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, bytes]]
     ) -> list[tuple[torch.Tensor, list[torch.Tensor]]]:
-        """Encode multiple vision blocks, reusing _vit_host_cache and micro-batching uncached same-grid blocks."""
+        """Encode multiple vision blocks, reusing _vit_host_cache + optional NVMe cache and micro-batching misses."""
         if not items:
             return []
         cache = getattr(self, "_vit_host_cache", None)
@@ -2892,6 +2936,16 @@ class OnCardMiniMaxQwen3VL:
                 self._vit_cache_hits = getattr(self, "_vit_cache_hits", 0) + 1
                 results[idx] = cache[ckey]
                 continue
+            if cache is not None and ckey is not None:
+                nvme_res = self._vit_nvme_get(ckey)
+                if nvme_res is not None:
+                    cache[ckey] = nvme_res
+                    cache.move_to_end(ckey)
+                    while len(cache) > VIT_HOST_CACHE_MAX:
+                        cache.popitem(last=False)
+                    self._vit_cache_hits = getattr(self, "_vit_cache_hits", 0) + 1
+                    results[idx] = nvme_res
+                    continue
             if cache is not None:
                 self._vit_cache_misses = getattr(self, "_vit_cache_misses", 0) + 1
             if self.vit_device == "cpu" and self.cpu_vit is not None:
@@ -2902,6 +2956,7 @@ class OnCardMiniMaxQwen3VL:
                     cache.move_to_end(ckey)
                     while len(cache) > VIT_HOST_CACHE_MAX:
                         cache.popitem(last=False)
+                    self._vit_nvme_put(ckey, res[0], res[1])
                 continue
             gkey = tuple(tuple(int(v) for v in row) for row in grid.tolist())
             misses_by_grid.setdefault(gkey, []).append((idx, ckey, flat, grid))
@@ -2923,6 +2978,7 @@ class OnCardMiniMaxQwen3VL:
                         cache.move_to_end(ckey)
                         while len(cache) > VIT_HOST_CACHE_MAX:
                             cache.popitem(last=False)
+                        self._vit_nvme_put(ckey, res[0], res[1])
 
         return [r for r in results if r is not None]
 

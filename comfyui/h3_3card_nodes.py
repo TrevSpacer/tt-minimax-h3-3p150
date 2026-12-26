@@ -99,6 +99,8 @@ ROPE_NDIM = 3
 UNPATCHIFY_PERM = (0, 4, 1, 5, 2, 6, 3, 7)
 VAE_ENC_TILE_HW = 256
 VAE_ENC_FRAMES = (1, 17)
+REF_VIDEO_MIN_FRAMES = 5
+REF_VIDEO_FRAME_STEP = 17
 BONG_ITER_STEPS = 100
 BONG_COEFF_EPS = 1e-12
 AUDIO_VAE_CPU_THREADS = 8
@@ -851,6 +853,7 @@ class TTMiniMaxH3Qwen3VLCard2:
     CATEGORY = "MinimaxH3/3Card"
 
     def load(self, url: str, timeout_s: int):
+        arm_all_runtime_fast_paths()
         clean_url = url.strip().rstrip("/")
         try:
             with urllib.request.urlopen(f"{clean_url}/health", timeout=HEALTH_TIMEOUT_S) as resp:
@@ -1967,6 +1970,7 @@ class TTMiniMaxH3FastVAE:
     CATEGORY = "MinimaxH3/3Card"
 
     def run(self, vae, sock: str, tile_size: int = DEFAULT_DECODE_TILE_SIZE):
+        arm_all_runtime_fast_paths()
         v = copy.copy(vae)
         model = v.first_stage_model
         # Keep model.tile_size=256 for both tiled_encode and tiled_decode (55.91 dB PSNR vs CPU;
@@ -2150,9 +2154,19 @@ class TTMiniMaxH3FastVAE:
                     tiles.append(x[..., i_pos : i_pos + i_len, j_pos : j_pos + j_len].detach().cpu().to(torch.bfloat16).contiguous())
 
             t0 = time.perf_counter()
-            raw_enc = {f"t{i}": t for i, t in enumerate(tiles)}
+            same_shape = bool(tiles) and all(t.shape == tiles[0].shape and t.dtype == tiles[0].dtype for t in tiles)
+            if same_shape:
+                raw_enc = {"t_packed": torch.cat(tiles, dim=0).contiguous()}
+            else:
+                raw_enc = {f"t{i}": t for i, t in enumerate(tiles)}
             _, resp = _call_h6_raw(model._h3_fast_sock, "vae_encode_batch", raw_enc, extra_hdr={"n": len(tiles)})
-            moments = [resp[f"m{i}"] for i in range(len(tiles))] if "m0" in resp else resp["moments"]
+            if "m_packed" in resp:
+                mp = resp["m_packed"]
+                moments = [mp[i : i + 1] for i in range(len(tiles))]
+            elif "m0" in resp:
+                moments = [resp[f"m{i}"] for i in range(len(tiles))]
+            else:
+                moments = resp["moments"]
             dt = time.perf_counter() - t0
             print(
                 f"[h3-3card] DP=2 VAE tiled_encode: {len(tiles)}x{x.shape[2]}f tiles in {dt:.2f}s "
@@ -2514,26 +2528,81 @@ def _call_vae_encode_chunks(sock_path: str, tiles: list[torch.Tensor], max_batch
     return out
 
 
+def _get_ref_nvme_cache(namespace: str):
+    """Return optional security-hardened 0o700 O_NOFOLLOW zero-pickle NVMe cache for ref2va clips/images."""
+    for d in (os.path.dirname(os.path.abspath(__file__)), *FAST_MEDIA_FALLBACK_DIRS):
+        if d and os.path.isdir(d) and d not in sys.path:
+            sys.path.append(d)
+    try:
+        import h3_weight_cache as wc
+    except Exception:
+        return None
+    if not wc.ref_nvme_cache_enabled():
+        return None
+    root = wc.get_ref_nvme_cache_root()
+    caches = getattr(_SHARED_RT, "nvme_ref_caches", None)
+    if caches is None:
+        caches = {}
+        _SHARED_RT.nvme_ref_caches = caches
+    key = (namespace, str(root))
+    c = caches.get(key)
+    if c is None:
+        c = wc.NvmeTensorDiskCache(root, namespace=namespace)
+        caches[key] = c
+    return c
+
+
+def _ref_nvme_key(kind: str, content_hash: bytes, vae=None, model=None) -> str:
+    h = hashlib.blake2b(digest_size=CONTENT_HASH_BYTES)
+    h.update(f"h3_ref_v1|{kind}|".encode("ascii"))
+    if vae is not None:
+        out_dt_fn = getattr(vae, "vae_output_dtype", None)
+        out_dt = out_dt_fn() if callable(out_dt_fn) else getattr(vae, "vae_dtype", "")
+        h.update(f"{out_dt}|".encode("ascii"))
+    if model is not None:
+        h.update(f"{getattr(model, 'clip_length', '')}|{getattr(model, 'token_drop', '')}|".encode("ascii"))
+        lm = getattr(model, "latents_mean", None)
+        ls = getattr(model, "latents_std", None)
+        if torch.is_tensor(lm):
+            h.update(lm.detach().cpu().float().contiguous().view(torch.uint8).numpy().tobytes())
+        if torch.is_tensor(ls):
+            h.update(ls.detach().cpu().float().contiguous().view(torch.uint8).numpy().tobytes())
+    h.update(content_hash)
+    return h.hexdigest()
+
+
 def _batch_encode_ref_images(vae, img_list: list[torch.Tensor]) -> list[torch.Tensor]:
-    """Encode 1..N resized [1, H, W, 3] reference images via content-hashed LRU + single batched DP=2 RPC."""
+    """Encode 1..N resized [1, H, W, 3] reference images via content-hashed LRU + optional NVMe cache + single batched DP=4 RPC."""
     if not img_list:
         return []
     use_cache = _ref_cache_enabled()
+    nvme_cache = _get_ref_nvme_cache("ref_img") if use_cache else None
     model = getattr(vae, "first_stage_model", None)
     vae_id = id(model) if model is not None else id(vae)
     results: list[torch.Tensor | None] = [None] * len(img_list)
-    misses: list[tuple[int, torch.Tensor, tuple | None]] = []
+    misses: list[tuple[int, torch.Tensor, tuple | None, str | None]] = []
+    nvme_hits = 0
 
     for idx, img in enumerate(img_list):
-        ckey = ("img", vae_id, _tensor_content_hash(img)) if use_cache else None
+        chash = _tensor_content_hash(img) if use_cache else None
+        ckey = ("img", vae_id, chash) if chash is not None else None
+        nkey = _ref_nvme_key("img", chash, vae, model) if (chash is not None and nvme_cache is not None) else None
         hit = _REF_IMG_LATENT_CACHE.get(ckey) if ckey is not None else None
+        if hit is None and nkey is not None and nvme_cache is not None:
+            disk_hit = nvme_cache.get(nkey)
+            if disk_hit is not None and "z" in disk_hit[0]:
+                hit = disk_hit[0]["z"]
+                if ckey is not None:
+                    _REF_IMG_LATENT_CACHE.put(ckey, hit)
+                nvme_hits += 1
         if hit is not None:
             results[idx] = hit
         else:
-            misses.append((idx, img, ckey))
+            misses.append((idx, img, ckey, nkey))
 
     if not misses:
-        print(f"[h3-3card] Ref image VAE cache HIT ({len(img_list)}/{len(img_list)}, 0.00s)", flush=True)
+        src_tag = f"NVMe={nvme_hits}" if nvme_hits else "RAM"
+        print(f"[h3-3card] Ref image VAE cache HIT ({len(img_list)}/{len(img_list)}, {src_tag}, 0.00s)", flush=True)
         return [r for r in results if r is not None]
 
     can_batch = (
@@ -2544,21 +2613,26 @@ def _batch_encode_ref_images(vae, img_list: list[torch.Tensor]) -> list[torch.Te
     )
 
     if not can_batch:
-        for idx, img, ckey in misses:
+        for idx, img, ckey, nkey in misses:
             z = vae.encode(img)
             results[idx] = z
             if ckey is not None:
                 _REF_IMG_LATENT_CACHE.put(ckey, z)
+            if nkey is not None and nvme_cache is not None:
+                try:
+                    nvme_cache.put(nkey, {"z": z})
+                except Exception:
+                    pass
         return [r for r in results if r is not None]
 
     sock_path = model._h3_fast_sock
     vae_dtype = getattr(vae, "vae_dtype", torch.float32)
     vae_dev = getattr(vae, "device", torch.device("cpu"))
     all_tiles: list[torch.Tensor] = []
-    batch_meta: list[tuple[int, tuple | None, int, int, list, list, list, list, torch.dtype]] = []
-    fallback_misses: list[tuple[int, torch.Tensor, tuple | None]] = []
+    batch_meta: list[tuple[int, tuple | None, str | None, int, int, list, list, list, list, torch.dtype]] = []
+    fallback_misses: list[tuple[int, torch.Tensor, tuple | None, str | None]] = []
 
-    for idx, img, ckey in misses:
+    for idx, img, ckey, nkey in misses:
         pix = img
         crop_fn = getattr(vae, "vae_encode_crop_pixels", None)
         if callable(crop_fn):
@@ -2570,7 +2644,7 @@ def _batch_encode_ref_images(vae, img_list: list[torch.Tensor]) -> list[torch.Te
         y_idx, y_len, y_ov = model.split_tiles(height)
         x_idx, x_len, x_ov = model.split_tiles(width)
         if any(yl != VAE_ENC_TILE_HW for yl in y_len) or any(xl != VAE_ENC_TILE_HW for xl in x_len):
-            fallback_misses.append((idx, img, ckey))
+            fallback_misses.append((idx, img, ckey, nkey))
             continue
         start_off = len(all_tiles)
         for i_pos, i_len in zip(y_idx, y_len):
@@ -2578,11 +2652,11 @@ def _batch_encode_ref_images(vae, img_list: list[torch.Tensor]) -> list[torch.Te
                 all_tiles.append(
                     x[..., i_pos : i_pos + i_len, j_pos : j_pos + j_len].detach().cpu().to(torch.bfloat16).contiguous()
                 )
-        batch_meta.append((idx, ckey, start_off, len(all_tiles) - start_off, y_idx, y_ov, x_idx, x_ov, x.dtype))
+        batch_meta.append((idx, ckey, nkey, start_off, len(all_tiles) - start_off, y_idx, y_ov, x_idx, x_ov, x.dtype))
 
     if all_tiles:
         all_moments = _call_vae_encode_chunks(sock_path, all_tiles, REF_ENC_IMG_MAX_BATCH_TILES)
-        for idx, ckey, start_off, count, y_idx, y_ov, x_idx, x_ov, x_dt in batch_meta:
+        for idx, ckey, nkey, start_off, count, y_idx, y_ov, x_idx, x_ov, x_dt in batch_meta:
             moms = all_moments[start_off : start_off + count]
             stitched = _stitch_encoded_tiles(model, moms, y_idx, y_ov, x_idx, x_ov, x_dt, vae_dev)
             stitched = stitched[:, :, -1:, :, :]
@@ -2590,36 +2664,58 @@ def _batch_encode_ref_images(vae, img_list: list[torch.Tensor]) -> list[torch.Te
             results[idx] = z
             if ckey is not None:
                 _REF_IMG_LATENT_CACHE.put(ckey, z)
+            if nkey is not None and nvme_cache is not None:
+                try:
+                    nvme_cache.put(nkey, {"z": z})
+                except Exception:
+                    pass
 
-    for idx, img, ckey in fallback_misses:
+    for idx, img, ckey, nkey in fallback_misses:
         z = vae.encode(img)
         results[idx] = z
         if ckey is not None:
             _REF_IMG_LATENT_CACHE.put(ckey, z)
+        if nkey is not None and nvme_cache is not None:
+            try:
+                nvme_cache.put(nkey, {"z": z})
+            except Exception:
+                pass
 
     return [r for r in results if r is not None]
 
 
 def _batch_encode_ref_videos(vae, vid_list: list[torch.Tensor]) -> list[torch.Tensor]:
-    """Encode 1..N frame-snapped [N, H, W, 3] reference videos via LRU + single batched 17f DP=2 RPC."""
+    """Encode 1..N frame-snapped [N, H, W, 3] reference videos via LRU + optional NVMe cache + single batched 17f DP=4 RPC."""
     if not vid_list:
         return []
     use_cache = _ref_cache_enabled()
+    nvme_cache = _get_ref_nvme_cache("ref_vid") if use_cache else None
     model = getattr(vae, "first_stage_model", None)
     vae_id = id(model) if model is not None else id(vae)
     results: list[torch.Tensor | None] = [None] * len(vid_list)
-    misses: list[tuple[int, torch.Tensor, tuple | None]] = []
+    misses: list[tuple[int, torch.Tensor, tuple | None, str | None]] = []
+    nvme_hits = 0
 
     for idx, frames in enumerate(vid_list):
-        ckey = ("vid", vae_id, _tensor_content_hash(frames)) if use_cache else None
+        chash = _tensor_content_hash(frames) if use_cache else None
+        ckey = ("vid", vae_id, chash) if chash is not None else None
+        nkey = _ref_nvme_key("vid", chash, vae, model) if (chash is not None and nvme_cache is not None) else None
         hit = _REF_VID_LATENT_CACHE.get(ckey) if ckey is not None else None
+        if hit is None and nkey is not None and nvme_cache is not None:
+            disk_hit = nvme_cache.get(nkey)
+            if disk_hit is not None and "z" in disk_hit[0]:
+                hit = disk_hit[0]["z"]
+                if ckey is not None:
+                    _REF_VID_LATENT_CACHE.put(ckey, hit)
+                nvme_hits += 1
         if hit is not None:
             results[idx] = hit
         else:
-            misses.append((idx, frames, ckey))
+            misses.append((idx, frames, ckey, nkey))
 
     if not misses:
-        print(f"[h3-3card] Ref video VAE cache HIT ({len(vid_list)}/{len(vid_list)}, 0.00s)", flush=True)
+        src_tag = f"NVMe={nvme_hits}" if nvme_hits else "RAM"
+        print(f"[h3-3card] Ref video VAE cache HIT ({len(vid_list)}/{len(vid_list)}, {src_tag}, 0.00s)", flush=True)
         return [r for r in results if r is not None]
 
     clip_len = int(getattr(model, "clip_length", 0)) if model is not None else 0
@@ -2632,21 +2728,26 @@ def _batch_encode_ref_videos(vae, vid_list: list[torch.Tensor]) -> list[torch.Te
     )
 
     if not can_batch:
-        for idx, frames, ckey in misses:
+        for idx, frames, ckey, nkey in misses:
             z = vae.encode(frames)
             results[idx] = z
             if ckey is not None:
                 _REF_VID_LATENT_CACHE.put(ckey, z)
+            if nkey is not None and nvme_cache is not None:
+                try:
+                    nvme_cache.put(nkey, {"z": z})
+                except Exception:
+                    pass
         return [r for r in results if r is not None]
 
     sock_path = model._h3_fast_sock
     vae_dtype = getattr(vae, "vae_dtype", torch.float32)
     vae_dev = getattr(vae, "device", torch.device("cpu"))
     all_tiles: list[torch.Tensor] = []
-    vid_meta: list[tuple[int, tuple | None, list[tuple[int, int]], list, list, list, list, torch.dtype]] = []
-    fallback_misses: list[tuple[int, torch.Tensor, tuple | None]] = []
+    vid_meta: list[tuple[int, tuple | None, str | None, list[tuple[int, int]], list, list, list, list, torch.dtype]] = []
+    fallback_misses: list[tuple[int, torch.Tensor, tuple | None, str | None]] = []
 
-    for idx, frames, ckey in misses:
+    for idx, frames, ckey, nkey in misses:
         pix = frames
         crop_fn = getattr(vae, "vae_encode_crop_pixels", None)
         if callable(crop_fn):
@@ -2657,7 +2758,7 @@ def _batch_encode_ref_videos(vae, vid_list: list[torch.Tensor]) -> list[torch.Te
         y_idx, y_len, y_ov = model.split_tiles(height)
         x_idx, x_len, x_ov = model.split_tiles(width)
         if any(yl != VAE_ENC_TILE_HW for yl in y_len) or any(xl != VAE_ENC_TILE_HW for xl in x_len):
-            fallback_misses.append((idx, frames, ckey))
+            fallback_misses.append((idx, frames, ckey, nkey))
             continue
         clip_spans: list[tuple[int, int]] = []
         n_clips = math.ceil(int(x_full.shape[2]) / clip_len)
@@ -2678,12 +2779,12 @@ def _batch_encode_ref_videos(vae, vid_list: list[torch.Tensor]) -> list[torch.Te
                         .contiguous()
                     )
             clip_spans.append((start_off, len(all_tiles) - start_off))
-        vid_meta.append((idx, ckey, clip_spans, y_idx, y_ov, x_idx, x_ov, x_full.dtype))
+        vid_meta.append((idx, ckey, nkey, clip_spans, y_idx, y_ov, x_idx, x_ov, x_full.dtype))
 
     if all_tiles:
         all_moments = _call_vae_encode_chunks(sock_path, all_tiles, REF_ENC_VID_MAX_BATCH_TILES)
         token_drop = int(getattr(model, "token_drop", 0))
-        for idx, ckey, clip_spans, y_idx, y_ov, x_idx, x_ov, x_dt in vid_meta:
+        for idx, ckey, nkey, clip_spans, y_idx, y_ov, x_idx, x_ov, x_dt in vid_meta:
             z_clips = []
             for start_off, count in clip_spans:
                 moms = all_moments[start_off : start_off + count]
@@ -2695,12 +2796,22 @@ def _batch_encode_ref_videos(vae, vid_list: list[torch.Tensor]) -> list[torch.Te
             results[idx] = z
             if ckey is not None:
                 _REF_VID_LATENT_CACHE.put(ckey, z)
+            if nkey is not None and nvme_cache is not None:
+                try:
+                    nvme_cache.put(nkey, {"z": z})
+                except Exception:
+                    pass
 
-    for idx, frames, ckey in fallback_misses:
+    for idx, frames, ckey, nkey in fallback_misses:
         z = vae.encode(frames)
         results[idx] = z
         if ckey is not None:
             _REF_VID_LATENT_CACHE.put(ckey, z)
+        if nkey is not None and nvme_cache is not None:
+            try:
+                nvme_cache.put(nkey, {"z": z})
+            except Exception:
+                pass
 
     return [r for r in results if r is not None]
 
@@ -2854,158 +2965,196 @@ def _run_ref2va_conditioning_parallel(
 
 
 def _install_parallel_ref_conditioning() -> bool:
-    """Idempotently upgrade MiniMaxH3ReferenceToVideo & MiniMaxH3ImageToVideo with 3-way parallelism + LRU cache."""
+    """Idempotently upgrade MiniMaxH3ReferenceToVideo & MiniMaxH3ImageToVideo (incl. ComfyUI 0.50.0 NODE_CLASS_MAPPINGS)."""
     try:
-        from comfy_extras import nodes_minimax_h3 as nmh3
         import node_helpers
         from comfy_api.latest import io as comfy_io
     except Exception:
         return False
 
+    # Collect EVERY loaded module copy of nodes_minimax_h3: ComfyUI 0.50.0 loads comfy_extras/nodes_minimax_h3.py
+    # under its full path key in sys.modules (used by nodes.NODE_CLASS_MAPPINGS), distinct from comfy_extras.nodes_minimax_h3!
+    target_mods: list = []
+    seen_ids: set[int] = set()
+
+    def _add_mod(m) -> None:
+        if m is not None and id(m) not in seen_ids:
+            seen_ids.add(id(m))
+            target_mods.append(m)
+
+    nodes_mod = sys.modules.get("nodes")
+    if nodes_mod is not None:
+        ncm = getattr(nodes_mod, "NODE_CLASS_MAPPINGS", None)
+        if isinstance(ncm, dict):
+            for cname in ("MiniMaxH3ReferenceToVideo", "MiniMaxH3ImageToVideo"):
+                cls_reg = ncm.get(cname)
+                if cls_reg is not None:
+                    _add_mod(sys.modules.get(getattr(cls_reg, "__module__", "")))
+    try:
+        from comfy_extras import nodes_minimax_h3 as _nmh3_std
+
+        _add_mod(_nmh3_std)
+    except Exception:
+        pass
+    if not target_mods:
+        return False
+
     patched_any = False
-    ref_cls = getattr(nmh3, "MiniMaxH3ReferenceToVideo", None)
-    if ref_cls is not None and not getattr(ref_cls.execute, "_h3_parallel_cond", False):
-        patched_any = True
-        @classmethod
-        def fast_ref_execute(
-            cls,
-            clip,
-            prompt,
-            width,
-            height,
-            length,
-            ref_image_size="match",
-            vae=None,
-            audio_vae=None,
-            ref_images=None,
-            ref_videos=None,
-            ref_video_audios=None,
-            ref_audios=None,
-        ):
-            latent, frame_count = nmh3._empty_av_latent(width, height, length)
-            ref_items: list[dict] = []
-            img_specs: list[tuple[torch.Tensor, int, int]] = []
-            vid_specs: list[tuple[torch.Tensor, int, int, dict | None]] = []
-            aud_specs: list[dict] = []
+    for nmh3 in target_mods:
+        ref_cls = getattr(nmh3, "MiniMaxH3ReferenceToVideo", None)
+        if ref_cls is not None and not getattr(ref_cls.execute, "_h3_parallel_cond", False):
+            patched_any = True
 
-            for img in (ref_images or {}).values():
-                if img is None:
-                    continue
-                h, w = img.shape[1], img.shape[2]
-                if ref_image_size == "match":
-                    scale = min(1.0, math.sqrt((width * height) / (w * h)))
-                else:
-                    scale = min(1.0, nmh3.REF_IMAGE_SHORT_EDGE / min(w, h))
-                tw = max(nmh3.CANVAS_MULTIPLE, round(w * scale / nmh3.CANVAS_MULTIPLE) * nmh3.CANVAS_MULTIPLE)
-                th = max(nmh3.CANVAS_MULTIPLE, round(h * scale / nmh3.CANVAS_MULTIPLE) * nmh3.CANVAS_MULTIPLE)
-                resized = nmh3._resize(img[:1], tw, th, "disabled")
-                ref_items.append({"type": "image", "data": resized})
-                img_specs.append((resized, th, tw))
+            def _make_fast_ref_execute(mod_ref):
+                @classmethod
+                def fast_ref_execute(
+                    cls,
+                    clip,
+                    prompt,
+                    width,
+                    height,
+                    length,
+                    ref_image_size="match",
+                    vae=None,
+                    audio_vae=None,
+                    ref_images=None,
+                    ref_videos=None,
+                    ref_video_audios=None,
+                    ref_audios=None,
+                ):
+                    latent, frame_count = mod_ref._empty_av_latent(width, height, length)
+                    ref_items: list[dict] = []
+                    img_specs: list[tuple[torch.Tensor, int, int]] = []
+                    vid_specs: list[tuple[torch.Tensor, int, int, dict | None]] = []
+                    aud_specs: list[dict] = []
 
-            ref_video_audios = ref_video_audios or {}
-            for name, video_frames in (ref_videos or {}).items():
-                if video_frames is None:
-                    continue
-                soundtrack = ref_video_audios.get("ref_video_audio_" + name.rsplit("_", 1)[-1])
-                vh, vw = video_frames.shape[1], video_frames.shape[2]
-                cw, ch = nmh3.adapt_canvas(vw, vh)
-                if vw * vh < cw * ch:
-                    cw = max(nmh3.CANVAS_MULTIPLE, round(vw / nmh3.CANVAS_MULTIPLE) * nmh3.CANVAS_MULTIPLE)
-                    ch = max(nmh3.CANVAS_MULTIPLE, round(vh / nmh3.CANVAS_MULTIPLE) * nmh3.CANVAS_MULTIPLE)
-                frames = nmh3._resize(video_frames, cw, ch, "disabled")
-                if frames.shape[0] > frame_count:
-                    frames = frames[:frame_count]
-                n = frames.shape[0]
-                if n < 5:
-                    raise ValueError("MiniMax H3 reference videos need at least 5 frames (~0.2s at 24 fps)")
-                while n % 17 != 5:
-                    n -= 1
-                frames = frames[:n]
-                if soundtrack is not None:
-                    ref_items.append({"type": "audio"})
-                sample_idx = list(range(0, frames.shape[0], nmh3.FPS // 2))
-                qwen_frames = frames[sample_idx]
-                ref_items.append(
-                    {
-                        "type": "video",
-                        "data": qwen_frames,
-                        "timestamps": [i / 2.0 for i in range(len(sample_idx))],
-                    }
-                )
-                vid_specs.append((frames, ch, cw, soundtrack))
+                    for img in (ref_images or {}).values():
+                        if img is None:
+                            continue
+                        h, w = img.shape[1], img.shape[2]
+                        if ref_image_size == "match":
+                            scale = min(1.0, math.sqrt((width * height) / (w * h)))
+                        else:
+                            scale = min(1.0, mod_ref.REF_IMAGE_SHORT_EDGE / min(w, h))
+                        tw = max(mod_ref.CANVAS_MULTIPLE, round(w * scale / mod_ref.CANVAS_MULTIPLE) * mod_ref.CANVAS_MULTIPLE)
+                        th = max(mod_ref.CANVAS_MULTIPLE, round(h * scale / mod_ref.CANVAS_MULTIPLE) * mod_ref.CANVAS_MULTIPLE)
+                        resized = mod_ref._resize(img[:1], tw, th, "disabled")
+                        ref_items.append({"type": "image", "data": resized})
+                        img_specs.append((resized, th, tw))
 
-            for audio in (ref_audios or {}).values():
-                if audio is None:
-                    continue
-                ref_items.append({"type": "audio"})
-                aud_specs.append(audio)
+                    ref_video_audios = ref_video_audios or {}
+                    for name, video_frames in (ref_videos or {}).items():
+                        if video_frames is None:
+                            continue
+                        soundtrack = ref_video_audios.get("ref_video_audio_" + name.rsplit("_", 1)[-1])
+                        vh, vw = video_frames.shape[1], video_frames.shape[2]
+                        cw, ch = mod_ref.adapt_canvas(vw, vh)
+                        if vw * vh < cw * ch:
+                            cw = max(mod_ref.CANVAS_MULTIPLE, round(vw / mod_ref.CANVAS_MULTIPLE) * mod_ref.CANVAS_MULTIPLE)
+                            ch = max(mod_ref.CANVAS_MULTIPLE, round(vh / mod_ref.CANVAS_MULTIPLE) * mod_ref.CANVAS_MULTIPLE)
+                        frames = mod_ref._resize(video_frames, cw, ch, "disabled")
+                        if frames.shape[0] > frame_count:
+                            frames = frames[:frame_count]
+                        n = frames.shape[0]
+                        if n < REF_VIDEO_MIN_FRAMES:
+                            raise ValueError("MiniMax H3 reference videos need at least 5 frames (~0.2s at 24 fps)")
+                        while n % REF_VIDEO_FRAME_STEP != REF_VIDEO_MIN_FRAMES:
+                            n -= 1
+                        frames = frames[:n]
+                        if soundtrack is not None:
+                            ref_items.append({"type": "audio"})
+                        sample_idx = list(range(0, frames.shape[0], mod_ref.FPS // 2))
+                        qwen_frames = frames[sample_idx]
+                        ref_items.append(
+                            {
+                                "type": "video",
+                                "data": qwen_frames,
+                                "timestamps": [i / 2.0 for i in range(len(sample_idx))],
+                            }
+                        )
+                        vid_specs.append((frames, ch, cw, soundtrack))
 
-            cond, ref_blocks = _run_ref2va_conditioning_parallel(
-                clip, vae, audio_vae, prompt, ref_items, img_specs, vid_specs, aud_specs
-            )
-            if ref_blocks:
-                cond = node_helpers.conditioning_set_values(cond, {"minimax_refs": ref_blocks})
-            return comfy_io.NodeOutput(cond, latent)
+                    for audio in (ref_audios or {}).values():
+                        if audio is None:
+                            continue
+                        ref_items.append({"type": "audio"})
+                        aud_specs.append(audio)
 
-        fast_ref_execute.__func__._h3_parallel_cond = True
-        ref_cls.execute = fast_ref_execute
+                    cond, ref_blocks = _run_ref2va_conditioning_parallel(
+                        clip, vae, audio_vae, prompt, ref_items, img_specs, vid_specs, aud_specs
+                    )
+                    if ref_blocks:
+                        cond = node_helpers.conditioning_set_values(cond, {"minimax_refs": ref_blocks})
+                    return comfy_io.NodeOutput(cond, latent)
 
-    img_cls = getattr(nmh3, "MiniMaxH3ImageToVideo", None)
-    if img_cls is not None and not getattr(img_cls.execute, "_h3_parallel_cond", False):
-        patched_any = True
-        @classmethod
-        def fast_i2v_execute(cls, clip, vae, prompt, width, height, length, first_frame=None, last_frame=None):
-            latent, frame_count = nmh3._empty_av_latent(width, height, length)
-            images = []
-            keyframes = []
-            if first_frame is not None:
-                img = nmh3._resize(first_frame[:1], width, height, "disabled")
-                images.append(img)
-                keyframes.append({"resolved_frame_index": 0, "image": img})
-            if last_frame is not None:
-                img = nmh3._resize(last_frame[:1], width, height, "center")
-                images.append(img)
-                keyframes.append({"resolved_frame_index": frame_count - 1, "image": img})
+                fast_ref_execute.__func__._h3_parallel_cond = True
+                return fast_ref_execute
 
-            in_inf_mode = torch.is_inference_mode_enabled()
+            ref_cls.execute = _make_fast_ref_execute(nmh3)
 
-            def _run_qwen():
-                with torch.inference_mode(in_inf_mode), torch.no_grad():
-                    tokens = clip.tokenize(prompt, images=images)
-                    return clip.encode_from_tokens_scheduled(tokens)
+        img_cls = getattr(nmh3, "MiniMaxH3ImageToVideo", None)
+        if img_cls is not None and not getattr(img_cls.execute, "_h3_parallel_cond", False):
+            patched_any = True
 
-            def _run_kfs():
-                with torch.inference_mode(in_inf_mode), torch.no_grad():
-                    return _batch_encode_ref_images(vae, [kf["image"] for kf in keyframes])
+            def _make_fast_i2v_execute(mod_ref):
+                @classmethod
+                def fast_i2v_execute(cls, clip, vae, prompt, width, height, length, first_frame=None, last_frame=None):
+                    latent, frame_count = mod_ref._empty_av_latent(width, height, length)
+                    images = []
+                    keyframes = []
+                    if first_frame is not None:
+                        img = mod_ref._resize(first_frame[:1], width, height, "disabled")
+                        images.append(img)
+                        keyframes.append({"resolved_frame_index": 0, "image": img})
+                    if last_frame is not None:
+                        img = mod_ref._resize(last_frame[:1], width, height, "center")
+                        images.append(img)
+                        keyframes.append({"resolved_frame_index": frame_count - 1, "image": img})
 
-            if keyframes and isinstance(clip, _TTCard2CLIP):
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    f_q = pool.submit(_run_qwen)
-                    f_v = pool.submit(_run_kfs)
-                    cond = f_q.result()
-                    kf_zs = f_v.result()
-            else:
-                cond = _run_qwen()
-                kf_zs = _run_kfs() if keyframes else []
+                    in_inf_mode = torch.is_inference_mode_enabled()
 
-            if keyframes:
-                for kf, z in zip(keyframes, kf_zs):
-                    kf.pop("image", None)
-                    kf["latent"] = z
-                cond = node_helpers.conditioning_set_values(
-                    cond,
-                    {
-                        "minimax_keyframes": keyframes,
-                        "minimax_frame_count": frame_count,
-                    },
-                )
-            return comfy_io.NodeOutput(cond, latent)
+                    def _run_qwen():
+                        with torch.inference_mode(in_inf_mode), torch.no_grad():
+                            tokens = clip.tokenize(prompt, images=images)
+                            return clip.encode_from_tokens_scheduled(tokens)
 
-        fast_i2v_execute.__func__._h3_parallel_cond = True
-        img_cls.execute = fast_i2v_execute
+                    def _run_kfs():
+                        with torch.inference_mode(in_inf_mode), torch.no_grad():
+                            return _batch_encode_ref_images(vae, [kf["image"] for kf in keyframes])
+
+                    if keyframes and isinstance(clip, _TTCard2CLIP):
+                        with ThreadPoolExecutor(max_workers=2) as pool:
+                            f_q = pool.submit(_run_qwen)
+                            f_v = pool.submit(_run_kfs)
+                            cond = f_q.result()
+                            kf_zs = f_v.result()
+                    else:
+                        cond = _run_qwen()
+                        kf_zs = _run_kfs() if keyframes else []
+
+                    if keyframes:
+                        for kf, z in zip(keyframes, kf_zs):
+                            kf.pop("image", None)
+                            kf["latent"] = z
+                        cond = node_helpers.conditioning_set_values(
+                            cond,
+                            {
+                                "minimax_keyframes": keyframes,
+                                "minimax_frame_count": frame_count,
+                            },
+                        )
+                    return comfy_io.NodeOutput(cond, latent)
+
+                fast_i2v_execute.__func__._h3_parallel_cond = True
+                return fast_i2v_execute
+
+            img_cls.execute = _make_fast_i2v_execute(nmh3)
 
     if patched_any:
-        print("[h3-3card] Parallel 3-way ref2va/fl2va conditioning + batched VAE + LRU cache ARMED", flush=True)
+        print(
+            f"[h3-3card] Parallel 3-way ref2va/fl2va conditioning + batched VAE + LRU/NVMe cache ARMED ({len(target_mods)} mod(s))",
+            flush=True,
+        )
     return True
 
 

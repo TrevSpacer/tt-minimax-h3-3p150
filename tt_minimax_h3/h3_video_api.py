@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import base64
 from dataclasses import dataclass
+import glob
 import hashlib
 import http.server
 import json
@@ -89,6 +90,8 @@ MAX_QUALITY_GATE_RETRIES = 3
 RETRY_SEED_STRIDE = 1009
 SEED_MODULUS = (1 << 31) - 1
 METRICS_ROUND_DIGITS = 2
+TEMP_ROUND_DIGITS = 1
+MILLICELSIUS_DIV = 1000.0
 GATE_METRIC_ROUND_DIGITS = 3
 DEFAULT_FAIL_P16_SENTINEL = 999.0
 JOB_ID_HEX_CHARS = 12
@@ -1409,6 +1412,30 @@ def execute_generate(
                 pass
 
 
+def _passive_max_bh_temp_c() -> float | None:
+    mx: float | None = None
+    for h in glob.glob("/sys/class/hwmon/hwmon*/name"):
+        try:
+            if Path(h).read_text(encoding="utf-8").strip() == "blackhole":
+                tp = Path(h).parent / "temp1_input"
+                if tp.is_file():
+                    val = int(tp.read_text(encoding="utf-8").strip()) / MILLICELSIUS_DIV
+                    mx = val if mx is None else max(mx, val)
+        except OSError:
+            pass
+    return round(mx, TEMP_ROUND_DIGITS) if mx is not None else None
+
+
+def _passive_edac_ue_total() -> int:
+    total = 0
+    for p in glob.glob("/sys/devices/system/edac/mc/mc*/ue_count"):
+        try:
+            total += int(Path(p).read_text(encoding="utf-8").strip())
+        except OSError:
+            pass
+    return total
+
+
 def get_health_info(cfg: GatewayConfig) -> dict[str, Any]:
     base = cfg.comfy_url.rstrip("/")
     comfy_ok = False
@@ -1439,8 +1466,32 @@ def get_health_info(cfg: GatewayConfig) -> dict[str, Any]:
         "active_profile": ready.get("profile"),
         "hot_swap_ckpt": bool(ready.get("hot_swap_ckpt", False)),
         "dram_free_mib_per_card": ready.get("dram_free_mib_per_card"),
+        "warmed_shapes": list(ready.get("warmed_shapes") or ()),
+        "fabric_pkt_bytes": ready.get("fabric_pkt_bytes"),
+        "alt_ckpt_materialized": bool(ready.get("alt_ckpt_materialized", False)),
         "modes": sorted(VALID_MODES),
         "allow_ckpt_switch": cfg.allow_ckpt_switch,
+    }
+
+
+def get_metrics_info(cfg: GatewayConfig, job_store: _AsyncJobStore) -> dict[str, Any]:
+    h = get_health_info(cfg)
+    jm = job_store.metrics_snapshot()
+    return {
+        "ok": h["ok"],
+        "service": "h3-video-api",
+        "comfy_ok": h["comfy_ok"],
+        "active_ckpt": h["active_ckpt"],
+        "active_profile": h["active_profile"],
+        "warmed_shapes": h["warmed_shapes"],
+        "dram_free_mib_per_card": h["dram_free_mib_per_card"],
+        "fabric_pkt_bytes": h["fabric_pkt_bytes"],
+        "alt_ckpt_materialized": h["alt_ckpt_materialized"],
+        "max_temp_c": _passive_max_bh_temp_c(),
+        "edac_ue": _passive_edac_ue_total(),
+        "queue_running": h["queue_running"],
+        "queue_pending": h["queue_pending"],
+        **jm,
     }
 
 
@@ -1451,6 +1502,28 @@ class _AsyncJobStore:
         self._cfg = cfg
         self._lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
+        self._jobs_submitted = 0
+        self._jobs_completed = 0
+        self._jobs_cancelled = 0
+        self._errors_total = 0
+
+    def record_error(self) -> None:
+        with self._lock:
+            self._errors_total += 1
+
+    def metrics_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            self._prune_locked(time.monotonic())
+            active = [r for r in self._jobs.values() if r["status"] in ("queued", "running", "cancelling")]
+            running = next((r for r in active if r["status"] in ("running", "cancelling")), None)
+            return {
+                "active_jobs": len(active),
+                "active_job_stage": str(running["stage"]) if running is not None else ("Queued" if active else "idle"),
+                "jobs_submitted": int(self._jobs_submitted),
+                "jobs_completed": int(self._jobs_completed),
+                "jobs_cancelled": int(self._jobs_cancelled),
+                "errors_total": int(self._errors_total),
+            }
 
     def _prune_locked(self, now: float) -> None:
         expired = [
@@ -1500,6 +1573,7 @@ class _AsyncJobStore:
                 "cancel_event": cancel_ev,
             }
             self._jobs[job_id] = rec
+            self._jobs_submitted += 1
 
         def _worker() -> None:
             def _on_pid(pid: str) -> None:
@@ -1545,15 +1619,18 @@ class _AsyncJobStore:
                             r["status"] = "cancelled"
                             r["stage"] = "Cancelled"
                             r["mp4_bytes"] = None
+                            self._jobs_cancelled += 1
                         else:
                             r["status"] = "done"
                             r["stage"] = "Complete"
                             r["step"] = max(int(r["step"]), int(r["max_steps"]))
                             r["metrics"] = metrics
                             r["mp4_bytes"] = mp4_bytes
+                            self._jobs_completed += 1
                         r["finished_at"] = time.monotonic()
             except _JobCancelledError:
                 with self._lock:
+                    self._jobs_cancelled += 1
                     r = self._jobs.get(job_id)
                     if r is not None:
                         r["status"] = "cancelled"
@@ -1562,6 +1639,7 @@ class _AsyncJobStore:
                         r["finished_at"] = time.monotonic()
             except QualityGateFailedError as exc:
                 with self._lock:
+                    self._errors_total += 1
                     r = self._jobs.get(job_id)
                     if r is not None:
                         r["status"] = "failed"
@@ -1573,6 +1651,10 @@ class _AsyncJobStore:
             except Exception as exc:
                 print(f"[h3-video-api] async job {job_id} ERROR: {exc}", flush=True)
                 with self._lock:
+                    if cancel_ev.is_set():
+                        self._jobs_cancelled += 1
+                    else:
+                        self._errors_total += 1
                     r = self._jobs.get(job_id)
                     if r is not None:
                         r["status"] = "cancelled" if cancel_ev.is_set() else "failed"
@@ -1694,6 +1776,10 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 info = get_health_info(cfg)
                 self._send_json(HTTP_OK if info["ok"] else HTTP_BAD_GATEWAY, info)
                 return
+            if self.path == "/metrics":
+                info = get_metrics_info(cfg, job_store)
+                self._send_json(HTTP_OK, info)
+                return
             if self.path.startswith("/jobs/"):
                 rest = self.path[len("/jobs/") :]
                 if rest.endswith("/result"):
@@ -1765,12 +1851,15 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
             try:
                 mp4_bytes, metrics = execute_generate(cfg, req)
             except QualityGateFailedError as exc:
+                job_store.record_error()
                 self._send_json(HTTP_UNPROCESSABLE, {"ok": False, "error": str(exc), "metrics": exc.metrics})
                 return
             except TimeoutError as exc:
+                job_store.record_error()
                 self._send_json(HTTP_GATEWAY_TIMEOUT, {"ok": False, "error": str(exc)})
                 return
             except Exception as exc:
+                job_store.record_error()
                 print(f"[h3-video-api] ERROR: {exc}", flush=True)
                 self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": str(exc)})
                 return

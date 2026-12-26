@@ -218,3 +218,30 @@ def test_floor9_h3_family_gate_checks_all_surfaces(tmp_path) -> None:
     assert rep_bad["passed"] is False
     assert "image16" in rep_bad["failed_pillars"]
 
+
+def test_floor11_h3_family_gate_extended_pillars(tmp_path) -> None:
+    """Floor 11 Track 4 red-first: --h3-family-gate adds video_api_cancel and image_batch2 pillars."""
+    import h3_golden_compare as gc
+
+    assert "video_api_cancel" in gc.FAMILY_GATE_PILLARS
+    assert "image_batch2" in gc.FAMILY_GATE_PILLARS
+
+    calls: list[str] = []
+    rc, rep = gc.run_h3_family_gate(
+        out_dir=tmp_path / "gate_f11",
+        hooks=gc.FamilyGateHooks(
+            fl2va=lambda: (calls.append("fl2va"), {"passed": True, "wall_s": 48.0})[1],
+            hotswap=lambda: (calls.append("hotswap"), {"passed": True, "warm_to_ref2va_s": 0.58})[1],
+            ref2va=lambda: (calls.append("ref2va"), {"passed": True, "wall_s": 16.0})[1],
+            image16=lambda: (calls.append("image16"), {"passed": True, "wall_s": 26.0})[1],
+            video_api_cancel=lambda: (calls.append("video_api_cancel"), {"passed": True, "cancel_s": 0.3, "recovery_s": 10.0})[1],
+            image_batch2=lambda: (calls.append("image_batch2"), {"passed": True, "n": 2, "wall_s": 3.6})[1],
+            hw_safety=lambda: (calls.append("hw_safety"), {"passed": True, "max_temp_c": 65.0, "edac_ue": 0})[1],
+        ),
+    )
+    assert rc == 0 and rep["passed"] is True
+    assert calls == ["fl2va", "hotswap", "ref2va", "image16", "video_api_cancel", "image_batch2", "hw_safety"]
+    md = (tmp_path / "gate_f11" / "H3_FAMILY_GATE.md").read_text(encoding="utf-8")
+    assert "`video_api_cancel`" in md and "`image_batch2`" in md
+
+

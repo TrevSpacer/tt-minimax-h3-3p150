@@ -62,6 +62,7 @@ HTTP_TIMEOUT_S = 30
 DEFAULT_JOB_TIMEOUT_S = 900.0
 BEAT_FRACTIONS = (0.0, 0.33, 0.67, 1.0)
 DEFAULT_IMAGE_API_URL = "http://127.0.0.1:8199"
+DEFAULT_VIDEO_API_URL = "http://127.0.0.1:8197"
 DEFAULT_H6_SOCK = os.environ.get("H3_H6_SOCK", "/tmp/tt_minimax_h3_h6.sock")
 DEFAULT_COMFY_INPUT_DIR = os.environ.get("H3_COMFY_INPUT_DIR", "./input")
 DEFAULT_HW_MAX_TEMP_C = 82.0
@@ -72,6 +73,14 @@ DEFAULT_IMAGE16_MAX_P8 = 3.2
 DEFAULT_IMAGE16_SIZE = "2048x2048"
 DEFAULT_IMAGE16_STEPS = 6
 DEFAULT_IMAGE16_REFS = 16
+DEFAULT_IMAGE_BATCH2_N = 2
+DEFAULT_IMAGE_BATCH2_PROMPT = (
+    "A dramatic sunlit bronze astrolabe resting on a dark carved oak library table, 35mm cinema film, crisp detail."
+)
+DEFAULT_CANCEL_POLL_TIMEOUT_S = 15.0
+DEFAULT_CANCEL_DRAIN_MAX_S = 10.0
+DEFAULT_CANCEL_RECOVERY_TIMEOUT_S = 120.0
+DEFAULT_CANCEL_RECOVERY_FRAMES = 5
 DEFAULT_REF2VA_FRAMES = 39
 DEFAULT_REF2VA_PROMPT = (
     "A cinematic continuous medium shot featuring <Picture 1> walking calmly across a sunlit stone terrace "
@@ -82,7 +91,8 @@ DEFAULT_IMAGE16_PROMPT = (
     "Picture 2 through Picture 16, photographed on medium-format 35mm cinema film, crisp natural light."
 )
 DEFAULT_STREAM_TMP_GLOB = "/tmp/h3_stream_*.mp4"
-FAMILY_GATE_PILLARS = ("fl2va", "hotswap", "ref2va", "image16", "hw_safety")
+DEFAULT_VIDEO_API_TEMP_PREFIX = "_h3api_"
+FAMILY_GATE_PILLARS = ("fl2va", "hotswap", "ref2va", "image16", "video_api_cancel", "image_batch2", "hw_safety")
 
 
 @dataclass(frozen=True)
@@ -92,6 +102,8 @@ class FamilyGateHooks:
     ref2va: Callable[[], dict[str, Any]]
     image16: Callable[[], dict[str, Any]]
     hw_safety: Callable[[], dict[str, Any]]
+    video_api_cancel: Callable[[], dict[str, Any]] | None = None
+    image_batch2: Callable[[], dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
@@ -486,6 +498,7 @@ def _default_family_gate_hooks(
     comfy_input_dir: Path,
     comfy_output_dir: Path,
     image_api_url: str,
+    video_api_url: str,
     h6_sock: str,
     tier: str,
     frames: int,
@@ -643,6 +656,157 @@ def _default_family_gate_hooks(
             "failures": list(rep.failures),
         }
 
+    def _video_api_cancel() -> dict[str, Any]:
+        _cool_if_warm()
+        base = video_api_url.rstrip("/")
+        # 1. Start a 39f t2va job via :8197 /jobs and cancel it mid-flight
+        req_c = urllib.request.Request(
+            f"{base}/jobs",
+            data=json.dumps(
+                {
+                    "mode": "t2va",
+                    "profile": "bfp8_sparse",
+                    "tier": tier,
+                    "width": DEFAULT_W,
+                    "height": DEFAULT_H,
+                    "length": DEFAULT_REF2VA_FRAMES,
+                    "seed": int(seed),
+                    "positive_prompt": "Slow dolly across sunlit stone courtyard in golden breeze.",
+                    "quality_gate": False,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        j_sub = json.loads(urllib.request.urlopen(req_c, timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))
+        jid = str(j_sub["job_id"])
+        wait_end = time.perf_counter() + DEFAULT_CANCEL_POLL_TIMEOUT_S
+        while time.perf_counter() < wait_end:
+            st = json.loads(urllib.request.urlopen(f"{base}/jobs/{jid}", timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))
+            if st.get("status") == "running" and (int(st.get("step", 0)) >= 1 or st.get("stage") in ("Denoising DiT", "Encoding Conditioning")):
+                break
+            time.sleep(POLL_SLEEP_S)
+        t_c0 = time.perf_counter()
+        creq = urllib.request.Request(f"{base}/jobs/{jid}/cancel", data=b"{}", headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(creq, timeout=HTTP_TIMEOUT_S).read()
+        drain_end = time.perf_counter() + DEFAULT_CANCEL_DRAIN_MAX_S
+        final_st = "cancelling"
+        while time.perf_counter() < drain_end:
+            st = json.loads(urllib.request.urlopen(f"{base}/jobs/{jid}", timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))
+            final_st = str(st.get("status") or "")
+            if final_st in ("cancelled", "done", "failed"):
+                break
+            time.sleep(POLL_SLEEP_S)
+        cancel_s = time.perf_counter() - t_c0
+
+        # 2. Immediate recovery 5f t2va job via :8197 /jobs -> /result
+        t_r0 = time.perf_counter()
+        req_r = urllib.request.Request(
+            f"{base}/jobs",
+            data=json.dumps(
+                {
+                    "mode": "t2va",
+                    "profile": "bfp8_sparse",
+                    "tier": tier,
+                    "width": DEFAULT_W,
+                    "height": DEFAULT_H,
+                    "length": DEFAULT_CANCEL_RECOVERY_FRAMES,
+                    "seed": int(seed) + 1,
+                    "positive_prompt": "Calm waves at sunrise, 35mm cinema film.",
+                    "quality_gate": False,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        rid = str(json.loads(urllib.request.urlopen(req_r, timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))["job_id"])
+        rec_end = time.perf_counter() + DEFAULT_CANCEL_RECOVERY_TIMEOUT_S
+        rec_st = ""
+        while time.perf_counter() < rec_end:
+            rst = json.loads(urllib.request.urlopen(f"{base}/jobs/{rid}", timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))
+            rec_st = str(rst.get("status") or "")
+            if rec_st in ("done", "failed", "cancelled"):
+                break
+            time.sleep(POLL_SLEEP_S)
+        mp4_bytes = b""
+        if rec_st == "done":
+            mp4_bytes = urllib.request.urlopen(f"{base}/jobs/{rid}/result", timeout=HTTP_TIMEOUT_S).read()
+        recovery_s = time.perf_counter() - t_r0
+        leaked_api = len(list(comfy_input_dir.glob(f"{DEFAULT_VIDEO_API_TEMP_PREFIX}*"))) if comfy_input_dir.is_dir() else 0
+        failures: list[str] = []
+        if final_st != "cancelled":
+            failures.append(f"cancel_status={final_st}")
+        if rec_st != "done" or len(mp4_bytes) < 1024:
+            failures.append(f"recovery_failed(status={rec_st},bytes={len(mp4_bytes)})")
+        if leaked_api > 0:
+            failures.append(f"leaked_h3api_inputs={leaked_api}")
+        return {
+            "passed": not failures,
+            "cancel_s": round(cancel_s, ROUND_DIGITS),
+            "recovery_s": round(recovery_s, ROUND_DIGITS),
+            "recovery_bytes": len(mp4_bytes),
+            "leaked_h3api_inputs": leaked_api,
+            "failures": failures,
+        }
+
+    def _image_batch2() -> dict[str, Any]:
+        _cool_if_warm()
+        base = image_api_url.rstrip("/")
+        payload = {
+            "prompt": DEFAULT_IMAGE_BATCH2_PROMPT,
+            "size": DEFAULT_IMAGE16_SIZE,
+            "seed": int(seed),
+            "num_inference_steps": DEFAULT_IMAGE16_STEPS,
+            "n": DEFAULT_IMAGE_BATCH2_N,
+        }
+        t0 = time.perf_counter()
+        sub = urllib.request.Request(
+            f"{base}/v1/images/jobs",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        jid = str(json.loads(urllib.request.urlopen(sub, timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))["job_id"])
+        deadline = time.perf_counter() + DEFAULT_JOB_TIMEOUT_S
+        st = ""
+        while time.perf_counter() < deadline:
+            cur = json.loads(urllib.request.urlopen(f"{base}/v1/images/jobs/{jid}", timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))
+            st = str(cur.get("status") or "")
+            if st in ("done", "failed", "cancelled"):
+                break
+            time.sleep(POLL_SLEEP_S)
+        if st != "done":
+            return {"passed": False, "wall_s": round(time.perf_counter() - t0, ROUND_DIGITS), "failures": [f"image_batch2_status={st}"]}
+        resp = json.loads(urllib.request.urlopen(f"{base}/v1/images/jobs/{jid}/result", timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))
+        wall = time.perf_counter() - t0
+        items = resp.get("data") or []
+        p16s: list[float] = []
+        p8s: list[float] = []
+        raw_blobs: list[bytes] = []
+        failures: list[str] = []
+        if len(items) != DEFAULT_IMAGE_BATCH2_N:
+            failures.append(f"expected_n={DEFAULT_IMAGE_BATCH2_N}_got={len(items)}")
+        for idx_i, item in enumerate(items):
+            raw_png = base64.b64decode(item["b64_json"])
+            raw_blobs.append(raw_png)
+            with Image.open(io.BytesIO(raw_png)) as im:
+                rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            rep = fg.evaluate_frames(
+                rgb[None, ...],
+                thresholds=fg.GateThresholds(max_p16=DEFAULT_IMAGE16_MAX_P16, max_p8=DEFAULT_IMAGE16_MAX_P8),
+            )
+            p16s.append(round(rep.max_p16, ROUND_DIGITS))
+            p8s.append(round(rep.max_p8, ROUND_DIGITS))
+            if not rep.passed:
+                failures.extend([f"img{idx_i}:{f}" for f in rep.failures])
+        if len(raw_blobs) >= 2 and raw_blobs[0] == raw_blobs[1]:
+            failures.append("batch_images_identical")
+        return {
+            "passed": not failures,
+            "wall_s": round(wall, ROUND_DIGITS),
+            "n": len(items),
+            "max_p16": max(p16s) if p16s else 0.0,
+            "max_p8": max(p8s) if p8s else 0.0,
+            "failures": failures,
+        }
+
     def _hw_safety() -> dict[str, Any]:
         temp_c = _max_bh_temp_c()
         ue = _edac_ue_total()
@@ -666,7 +830,15 @@ def _default_family_gate_hooks(
             "failures": failures,
         }
 
-    return FamilyGateHooks(fl2va=_fl2va, hotswap=_hotswap, ref2va=_ref2va, image16=_image16, hw_safety=_hw_safety)
+    return FamilyGateHooks(
+        fl2va=_fl2va,
+        hotswap=_hotswap,
+        ref2va=_ref2va,
+        image16=_image16,
+        video_api_cancel=_video_api_cancel,
+        image_batch2=_image_batch2,
+        hw_safety=_hw_safety,
+    )
 
 
 def format_family_gate_markdown(report: dict[str, Any]) -> str:
@@ -680,6 +852,8 @@ def format_family_gate_markdown(report: dict[str, Any]) -> str:
     ]
     pillars = report.get("pillars") or {}
     for name in FAMILY_GATE_PILLARS:
+        if name not in pillars:
+            continue
         rec = pillars.get(name) or {}
         st = "PASS" if rec.get("passed") else "FAIL"
         metrics = ", ".join(
@@ -701,13 +875,14 @@ def run_h3_family_gate(
     comfy_input_dir: Path = Path(DEFAULT_COMFY_INPUT_DIR),
     comfy_output_dir: Path = Path(DEFAULT_COMFY_OUTPUT_DIR),
     image_api_url: str = DEFAULT_IMAGE_API_URL,
+    video_api_url: str = DEFAULT_VIDEO_API_URL,
     h6_sock: str = DEFAULT_H6_SOCK,
     tier: str = "fast48_pristine",
     frames: int = DEFAULT_FRAMES,
     ref2va_frames: int = DEFAULT_REF2VA_FRAMES,
     seed: int = DEFAULT_SEED,
 ) -> tuple[int, dict[str, Any]]:
-    """Permanent 1-command H3-Family hardware regression gate (fl2va+audio, hot-swap, ref2va, 16-ref 4MP, HW safety)."""
+    """Permanent 1-command H3-Family hardware regression gate (fl2va+audio, hot-swap, ref2va, 16-ref 4MP, cancel, batch2, HW safety)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     active = hooks or _default_family_gate_hooks(
         out_dir=out_dir,
@@ -715,19 +890,24 @@ def run_h3_family_gate(
         comfy_input_dir=comfy_input_dir,
         comfy_output_dir=comfy_output_dir,
         image_api_url=image_api_url,
+        video_api_url=video_api_url,
         h6_sock=h6_sock,
         tier=tier,
         frames=frames,
         ref2va_frames=ref2va_frames,
         seed=seed,
     )
-    pillar_fns: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
+    pillar_fns: list[tuple[str, Callable[[], dict[str, Any]]]] = [
         ("fl2va", active.fl2va),
         ("hotswap", active.hotswap),
         ("ref2va", active.ref2va),
         ("image16", active.image16),
-        ("hw_safety", active.hw_safety),
-    )
+    ]
+    if active.video_api_cancel is not None:
+        pillar_fns.append(("video_api_cancel", active.video_api_cancel))
+    if active.image_batch2 is not None:
+        pillar_fns.append(("image_batch2", active.image_batch2))
+    pillar_fns.append(("hw_safety", active.hw_safety))
     results: dict[str, dict[str, Any]] = {}
     failed: list[str] = []
     t0 = time.perf_counter()
@@ -764,6 +944,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--comfy-input-dir", default=DEFAULT_COMFY_INPUT_DIR)
     ap.add_argument("--comfy-output-dir", default=DEFAULT_COMFY_OUTPUT_DIR)
     ap.add_argument("--image-api-url", default=DEFAULT_IMAGE_API_URL)
+    ap.add_argument("--video-api-url", default=DEFAULT_VIDEO_API_URL)
     ap.add_argument("--h6-sock", default=DEFAULT_H6_SOCK)
     ap.add_argument("--out", required=True, help="Output report directory")
     args = ap.parse_args(argv)
@@ -780,6 +961,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             comfy_input_dir=Path(args.comfy_input_dir),
             comfy_output_dir=Path(args.comfy_output_dir),
             image_api_url=args.image_api_url,
+            video_api_url=args.video_api_url,
             h6_sock=args.h6_sock,
             tier=args.tier,
             frames=args.frames,

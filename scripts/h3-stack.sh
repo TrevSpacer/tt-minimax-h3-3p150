@@ -39,6 +39,26 @@ show_status() {
       echo ":${port}/health -> down"
     fi
   done
+  if [ "$FORCE" = "--deep" ]; then
+    echo "--- deep passive hwmon & EDAC (zero tt-smi) ---"
+    for d in /sys/class/hwmon/hwmon*; do
+      local hname
+      hname="$(cat "$d/name" 2>/dev/null || true)"
+      if [ "$hname" = "blackhole" ] && [ -f "$d/temp1_input" ]; then
+        echo "  $(basename "$d") blackhole temp1=$(($(cat "$d/temp1_input") / 1000))C"
+      fi
+    done
+    for u in /sys/devices/system/edac/mc/mc*/ue_count; do
+      [ -f "$u" ] && echo "  edac $(basename "$(dirname "$u")") ue_count=$(cat "$u")"
+    done
+    for port in 8197 8199; do
+      if M="$(curl -sf --max-time 2 "http://127.0.0.1:${port}/metrics" 2>/dev/null)"; then
+        echo ":${port}/metrics -> ${M}"
+      else
+        echo ":${port}/metrics -> down"
+      fi
+    done
+  fi
 }
 
 check_comfy_idle() {
@@ -121,7 +141,7 @@ case "$CMD" in
     switch_to "$UNIT_H3IMG" "$UNIT_FLUX3" "h3image (Video + MiniMax-H3-Image)"
     ;;
   -h|--help)
-    echo "Usage: $(basename "$0") {flux3|h3image|status} [--force]"
+    echo "Usage: $(basename "$0") {flux3|h3image|status} [--force|--deep]"
     ;;
   *)
     echo "ERROR: unknown stack '$CMD' (want flux3|h3image|status)" >&2

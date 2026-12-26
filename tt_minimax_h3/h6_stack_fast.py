@@ -87,6 +87,29 @@ NORM_SLOT_SC1, NORM_SLOT_SH1, NORM_SLOT_SC2, NORM_SLOT_SH2 = range(NORM_SLOTS_PE
 L1_SMALL_BYTES = 16384
 FABRIC_PKT_BYTES_BF16 = 8192
 FABRIC_PKT_BYTES_BFP8 = 4352
+VALID_FABRIC_PKT_BYTES = (FABRIC_PKT_BYTES_BFP8, FABRIC_PKT_BYTES_BF16)
+MATERIALIZE_BATCH_BLOCKS = 5
+
+
+class ImageStepCancelledError(RuntimeError):
+    """Raised when an in-flight MiniMax-H3-Image PDD loop is cancelled cleanly between steps."""
+
+
+def resolve_fabric_pkt_bytes(profile: str, override: int | None = None) -> int:
+    """Resolve 4x P150 K4 fabric packet payload bytes (default 4352 B matches 4x1088 B BFP8 tiles; Floor 11 A/B proven)."""
+    if override is not None:
+        val = int(override)
+    else:
+        raw = os.environ.get("H6_FABRIC_PKT_BYTES", "").strip()
+        if not raw:
+            return FABRIC_PKT_BYTES_BFP8
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ValueError(f"Invalid H6_FABRIC_PKT_BYTES={raw!r}; expected one of {VALID_FABRIC_PKT_BYTES}") from exc
+    if val not in VALID_FABRIC_PKT_BYTES:
+        raise ValueError(f"Unsupported fabric_pkt_bytes={val}; expected one of {VALID_FABRIC_PKT_BYTES}")
+    return val
 DEFAULT_RS_NUM_LINKS = 6
 DEFAULT_MAX_MIXED_TILES = 64
 SDPA_Q_CHUNK_MAX = 256
@@ -694,6 +717,7 @@ class H3FastStack:
         oncard: str = "both",
         lora=None,
         mesh: ttnn.MeshDevice | None = None,
+        fabric_pkt_bytes: int | None = None,
         verbose: bool = False,
     ) -> None:
         if profile not in PROFILES:
@@ -731,10 +755,11 @@ class H3FastStack:
         self.hd_c = self.hc * HDIM
         self.ffn_c = FFN // tp
 
+        self.fabric_pkt_bytes = resolve_fabric_pkt_bytes(profile, fabric_pkt_bytes)
         self._own_mesh = mesh is None
         if mesh is None:
             rc = ttnn.FabricRouterConfig()
-            rc.max_packet_payload_size_bytes = FABRIC_PKT_BYTES_BFP8
+            rc.max_packet_payload_size_bytes = self.fabric_pkt_bytes
             fabric_cfg = ttnn.FabricConfig.FABRIC_1D_RING if tp == 4 else ttnn.FabricConfig.FABRIC_1D
             ttnn.set_fabric_config(fabric_cfg, router_config=rc)
             open_kw: dict = {"l1_small_size": l1_small_size}
@@ -1493,7 +1518,7 @@ class H3FastStack:
                 f"in {time.perf_counter() - t0:.2f}s",
                 flush=True,
             )
-            return {"W": w_host, "oc_dev": oc_host, "tr_w": tr_host, **hdata}
+            return {"W": w_host, "oc_dev": oc_host, "tr_w": tr_host, "_materialized": False, **hdata}
         except Exception as exc:
             print(f"[h3-fast] NVMe flatbuffer HOST cache load failed ({exc}); falling back to safetensors", flush=True)
             wc.invalidate_manifest(cdir)
@@ -1681,7 +1706,7 @@ class H3FastStack:
                     "blocks": tr_blocks,
                 }
             ttnn.synchronize_device(self.mesh)
-            return {"W": w_host, "oc_dev": oc_host, "tr_w": tr_host, **hdata}
+            return {"W": w_host, "oc_dev": oc_host, "tr_w": tr_host, "_materialized": True, **hdata}
 
         st_alt = SafetensorsMmap(alt_path)
         try:
@@ -1719,6 +1744,115 @@ class H3FastStack:
         if alt_real != cur_real and alt_real not in self._ckpt_host_bundles:
             self._ckpt_host_bundles[alt_real] = self._build_host_bundle_from_ckpt(alt_real)
         return time.perf_counter() - t0
+
+    def materialize_alt_ckpt_bundles(
+        self,
+        *,
+        dev_lock=None,
+        prio: int = 10,
+        stop_flag: list[bool] | None = None,
+        batch_blocks: int = MATERIALIZE_BATCH_BLOCKS,
+    ) -> dict:
+        """Convert mmap-backed NVMe HOST bundles into owned RAM host buffers (~0.55s symmetric DMA swaps, 0 MiB DRAM loss).
+
+        Materializes one tensor at a time via to(mesh) -> cpu() -> deallocate() in small preemptible lock batches
+        so live Video/Image requests preempt cleanly while eliminating the +0.52s file-mmap DMA tax.
+        """
+        import contextlib
+        import gc
+
+        @contextlib.contextmanager
+        def _acq():
+            if dev_lock is None:
+                yield
+            elif getattr(dev_lock, "is_priority_lock", False) or (
+                hasattr(dev_lock, "acquire") and not hasattr(dev_lock, "__enter__")
+            ):
+                with dev_lock.acquire(prio, run_hooks=False):
+                    yield
+            else:
+                with dev_lock:
+                    yield
+
+        def _stopped() -> bool:
+            return bool(stop_flag and stop_flag[0])
+
+        def _mat_one(t_h):
+            dev_t = t_h.to(self.mesh)
+            try:
+                owned = dev_t.cpu()
+            finally:
+                ttnn.deallocate(dev_t)
+            return owned
+
+        t0 = time.perf_counter()
+        bundles = getattr(self, "_ckpt_host_bundles", None) or {}
+        n_bundles = 0
+        n_tensors = 0
+        step_b = max(1, int(batch_blocks))
+        for ckpt_key, bundle in list(bundles.items()):
+            if _stopped():
+                break
+            if bundle.get("_materialized", True) or ckpt_key == getattr(self, "ckpt", None):
+                continue
+            w_list = bundle.get("W") or []
+            aborted = False
+            for start in range(0, len(w_list), step_b):
+                if _stopped():
+                    aborted = True
+                    break
+                with _acq():
+                    cur_bundles = getattr(self, "_ckpt_host_bundles", None) or {}
+                    if _stopped() or cur_bundles.get(ckpt_key) is not bundle or ckpt_key == getattr(self, "ckpt", None):
+                        aborted = True
+                        break
+                    for blk in w_list[start : start + step_b]:
+                        for k in list(blk.keys()):
+                            blk[k] = _mat_one(blk[k])
+                            n_tensors += 1
+                    ttnn.synchronize_device(self.mesh)
+            if aborted or _stopped():
+                break
+            completed_bundle = False
+            with _acq():
+                cur_bundles = getattr(self, "_ckpt_host_bundles", None) or {}
+                if not _stopped() and cur_bundles.get(ckpt_key) is bundle and ckpt_key != getattr(self, "ckpt", None):
+                    oc = bundle.get("oc_dev") or {}
+                    for k in list(oc.keys()):
+                        if k in ("vw_pdd", "vb_pdd"):
+                            oc[k] = [_mat_one(t) for t in oc[k]]
+                            n_tensors += len(oc[k])
+                        elif k in ("vw", "vb") and "vw_pdd" in oc:
+                            oc[k] = oc["vw_pdd" if k == "vw" else "vb_pdd"][0]
+                        else:
+                            oc[k] = _mat_one(oc[k])
+                            n_tensors += 1
+                    tr = bundle.get("tr_w") or {}
+                    for k in ("cond_w", "cond_b", "final_n"):
+                        if k in tr:
+                            tr[k] = _mat_one(tr[k])
+                            n_tensors += 1
+                    for tb in tr.get("blocks", []):
+                        for k in list(tb.keys()):
+                            tb[k] = _mat_one(tb[k])
+                            n_tensors += 1
+                    ttnn.synchronize_device(self.mesh)
+                    bundle["_materialized"] = True
+                    completed_bundle = True
+            if not completed_bundle:
+                break
+            n_bundles += 1
+            gc.collect()
+            print(
+                f"[h3-fast] materialized alt-ckpt host bundle ({os.path.basename(ckpt_key)}, {n_tensors} tensors) "
+                f"in {time.perf_counter() - t0:.2f}s",
+                flush=True,
+            )
+        return {
+            "materialized_bundles": n_bundles,
+            "materialized_tensors": n_tensors,
+            "elapsed_s": round(time.perf_counter() - t0, SWAP_TIMING_ROUND_DIGITS),
+        }
 
     def switch_ckpt(self, alt_path: str) -> dict:
         """In-place DMA hot-swap between compatible checkpoints (fl2va <-> ref2va) with 0 device reallocations."""
@@ -4099,54 +4233,72 @@ class H3FastStack:
         sigmas: list[float],
         *,
         step_times: list[float] | None = None,
+        on_step=None,
+        cancel_event=None,
     ) -> ttnn.Tensor:
         """Execute all N PDD steps (embed + 50 blocks + FP32 FinalLayer + FP32 Euler) + untilize on device."""
         f32 = ttnn.float32
         k_pad = IMAGE_PDD_K_PAD
         n_steps = len(sigmas) - 1
         v_cur = in_v_init
-        for s_idx in range(n_steps):
-            ts0 = time.perf_counter() if step_times is not None else 0.0
-            sig = float(sigmas[s_idx])
-            dt_pos = float(sig - float(sigmas[s_idx + 1]))
-            e_f32 = ttnn.linear(v_cur, self.oc_dev["wcat"], compute_kernel_config=self.ck_hifi4)
-            e_bf16 = ttnn.typecast(e_f32, ttnn.bfloat16)
-            ttnn.deallocate(e_f32)
-            x_step = ttnn.add(e_bf16, in_prefix)
-            ttnn.deallocate(e_bf16)
+        try:
+            for s_idx in range(n_steps):
+                if cancel_event is not None and cancel_event.is_set():
+                    ttnn.synchronize_device(self.mesh)
+                    raise ImageStepCancelledError(f"Cancelled before PDD step {s_idx + 1}/{n_steps}")
+                ts0 = time.perf_counter() if step_times is not None else 0.0
+                sig = float(sigmas[s_idx])
+                dt_pos = float(sig - float(sigmas[s_idx + 1]))
+                e_f32 = ttnn.linear(v_cur, self.oc_dev["wcat"], compute_kernel_config=self.ck_hifi4)
+                e_bf16 = ttnn.typecast(e_f32, ttnn.bfloat16)
+                ttnn.deallocate(e_f32)
+                x_step = ttnn.add(e_bf16, in_prefix)
+                ttnn.deallocate(e_bf16)
 
-            x_out = self._run_all_blocks(x_step, mod_devs[s_idx], sigma_v=sig)
+                x_out = self._run_all_blocks(x_step, mod_devs[s_idx], sigma_v=sig)
 
-            vw_dev, vb_dev, _, _ = step_heads[s_idx]
-            xs = ttnn.typecast(x_out, f32)
-            ttnn.deallocate(x_out)
-            n_all = ttnn.rms_norm(xs, weight=self.oc_dev["nw"], epsilon=EPS, compute_kernel_config=self.ck_hifi4)
-            ttnn.deallocate(xs)
-            mv = ttnn.mul(n_all, fin_sc_devs[s_idx])
-            ttnn.deallocate(n_all)
-            mv2 = ttnn.add(mv, fin_sh_devs[s_idx])
-            ttnn.deallocate(mv)
-            yv = ttnn.linear(mv2, vw_dev, bias=vb_dev, compute_kernel_config=self.ck_hifi4)
-            ttnn.deallocate(mv2)
+                vw_dev, vb_dev, _, _ = step_heads[s_idx]
+                xs = ttnn.typecast(x_out, f32)
+                ttnn.deallocate(x_out)
+                n_all = ttnn.rms_norm(xs, weight=self.oc_dev["nw"], epsilon=EPS, compute_kernel_config=self.ck_hifi4)
+                ttnn.deallocate(xs)
+                mv = ttnn.mul(n_all, fin_sc_devs[s_idx])
+                ttnn.deallocate(n_all)
+                mv2 = ttnn.add(mv, fin_sh_devs[s_idx])
+                ttnn.deallocate(mv)
+                yv = ttnn.linear(mv2, vw_dev, bias=vb_dev, compute_kernel_config=self.ck_hifi4)
+                ttnn.deallocate(mv2)
 
-            yv_pad = ttnn.pad(yv, padding=[(0, 0), (0, 0), (0, 0), (0, k_pad - VIDEO_PATCH_DIM)], value=0.0)
-            ttnn.deallocate(yv)
-            yv_m = ttnn.mul(yv_pad, in_v_mask)
-            ttnn.deallocate(yv_pad)
-            yv_dt = ttnn.mul(yv_m, dt_pos)
-            ttnn.deallocate(yv_m)
-            v_next = ttnn.add(v_cur, yv_dt)
-            ttnn.deallocate(yv_dt)
-            if s_idx > 0:
+                yv_pad = ttnn.pad(yv, padding=[(0, 0), (0, 0), (0, 0), (0, k_pad - VIDEO_PATCH_DIM)], value=0.0)
+                ttnn.deallocate(yv)
+                yv_m = ttnn.mul(yv_pad, in_v_mask)
+                ttnn.deallocate(yv_pad)
+                yv_dt = ttnn.mul(yv_m, dt_pos)
+                ttnn.deallocate(yv_m)
+                v_next = ttnn.add(v_cur, yv_dt)
+                ttnn.deallocate(yv_dt)
+                if s_idx > 0:
+                    ttnn.deallocate(v_cur)
+                v_cur = v_next
+                if step_times is not None:
+                    step_times.append(round(time.perf_counter() - ts0, STEP_TIME_DECIMALS))
+                if on_step is not None:
+                    on_step(s_idx + 1, n_steps)
+                if cancel_event is not None and cancel_event.is_set():
+                    ttnn.synchronize_device(self.mesh)
+                    raise ImageStepCancelledError(f"Cancelled after PDD step {s_idx + 1}/{n_steps}")
+
+            v_rm = ttnn.untilize(v_cur, use_multicore=True) if hasattr(ttnn, "untilize") else v_cur
+            if v_rm is not v_cur:
                 ttnn.deallocate(v_cur)
-            v_cur = v_next
-            if step_times is not None:
-                step_times.append(round(time.perf_counter() - ts0, STEP_TIME_DECIMALS))
-
-        v_rm = ttnn.untilize(v_cur, use_multicore=True) if hasattr(ttnn, "untilize") else v_cur
-        if v_rm is not v_cur:
-            ttnn.deallocate(v_cur)
-        return v_rm
+            return v_rm
+        except BaseException:
+            if v_cur is not in_v_init:
+                try:
+                    ttnn.deallocate(v_cur)
+                except Exception:
+                    pass
+            raise
 
     def _readback_image_latent_rm(self, v_rm: ttnn.Tensor, va: int, vb: int) -> torch.Tensor:
         S_half = self.S_half
@@ -4173,6 +4325,8 @@ class H3FastStack:
         *,
         cond_rows: torch.Tensor | None = None,
         txt_key: str | None = None,
+        on_step=None,
+        cancel_event=None,
     ) -> tuple[torch.Tensor, list[float]]:
         """On-device 6-step PDD Euler loop for MiniMax-H3-Image (zero per-step CPU roundtrips + 6-step super_tid).
 
@@ -4189,6 +4343,8 @@ class H3FastStack:
         n_steps = len(sigmas) - 1
         if n_steps <= 0 or len(t_embs) != n_steps:
             raise ValueError(f"sigmas/t_embs mismatch: n_steps={n_steps}, len(t_embs)={len(t_embs)}")
+        if cancel_event is not None and cancel_event.is_set():
+            raise ImageStepCancelledError("Cancelled before PDD loop start")
 
         txt_t = txt_refined.to(torch.bfloat16).contiguous()
         t_rows = int(self.oc_kinds[0][1])
@@ -4232,6 +4388,8 @@ class H3FastStack:
                 ttnn.copy_host_to_device_tensor(v_tt, rec["in_v_init"])
                 ttnn.execute_trace(self.mesh, rec["tid"], cq_id=0, blocking=False)
                 v_final = self._readback_image_latent_rm(rec["out_v_rm"], va, vb)
+                if on_step is not None:
+                    on_step(n_steps, n_steps)
                 return v_final, [round(time.perf_counter() - ts0, STEP_TIME_DECIMALS)]
 
         # Any non-cached path allocates device buffers -> ensure active_traces == 0 first (0 allocator.cpp:142!)
@@ -4363,6 +4521,8 @@ class H3FastStack:
                 }
                 ttnn.execute_trace(self.mesh, tid, cq_id=0, blocking=False)
                 v_final = self._readback_image_latent_rm(out_v_rm, va, vb)
+                if on_step is not None:
+                    on_step(n_steps, n_steps)
                 return v_final, [round(time.perf_counter() - ts0, STEP_TIME_DECIMALS)]
             except Exception as exc:
                 if tid is not None:
@@ -4384,6 +4544,8 @@ class H3FastStack:
             v_rm = self._run_image_pdd_body(
                 static_prefix_sp, v_init_sp, v_mask_sp, mod_devs, fin_sc_devs, fin_sh_devs, step_heads, sigmas,
                 step_times=step_times,
+                on_step=on_step,
+                cancel_event=cancel_event,
             )
             v_final = self._readback_image_latent_rm(v_rm, va, vb)
             if can_super_trace:

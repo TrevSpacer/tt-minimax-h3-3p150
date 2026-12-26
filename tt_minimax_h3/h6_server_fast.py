@@ -533,35 +533,35 @@ def main() -> None:
             )
             print(f"[h6-fast] loading 24-block DP={a.tp} Image VAE Decoder from {a.image_vae_ckpt} ...", flush=True)
             img_vae = H3FastVAEDecoder(a.image_vae_ckpt, tp=a.tp, mesh=eng.mesh)
-            on_before_img_dit = None
+            def _on_before_img_dit() -> None:
+                # Evict stale large (>=32k) Video SP CCL buffers before Image DiT runs (zero effect on small Image buffers)
+                if hasattr(eng, "evict_large_ccl_bufs"):
+                    eng.evict_large_ccl_bufs()
+                if a.dit_ram_swap and not img_dit._blocks_on_device:
+                    if eng._blocks_on_device:
+                        eng.offload_blocks_to_host()
+                    img_dit.load_blocks_from_host()
+
             if a.dit_ram_swap:
                 dt_off = img_dit.offload_blocks_to_host()
                 print(f"[h6-fast] Mode B (--dit-ram-swap): offloaded Image DiT to pinned host RAM in {dt_off:.2f}s", flush=True)
 
-                def _ensure_video_dit_resident() -> None:
-                    if not eng._blocks_on_device:
-                        if img_dit._blocks_on_device:
-                            img_dit.offload_blocks_to_host()
-                        eng.load_blocks_from_host()
+            prev_hook = dev_lock._on_acquire.get(PRIO_MINIMAX)
 
-                def _ensure_image_dit_resident() -> None:
-                    if not img_dit._blocks_on_device:
-                        if eng._blocks_on_device:
-                            eng.offload_blocks_to_host()
-                        img_dit.load_blocks_from_host()
+            def _minimax_hook() -> None:
+                if prev_hook is not None:
+                    prev_hook()
+                if hasattr(img_dit, "evict_large_ccl_bufs"):
+                    img_dit.evict_large_ccl_bufs()
+                if a.dit_ram_swap and not eng._blocks_on_device:
+                    if img_dit._blocks_on_device:
+                        img_dit.offload_blocks_to_host()
+                    eng.load_blocks_from_host()
 
-                on_before_img_dit = _ensure_image_dit_resident
-                prev_hook = dev_lock._on_acquire.get(PRIO_MINIMAX)
-
-                def _minimax_hook() -> None:
-                    if prev_hook is not None:
-                        prev_hook()
-                    _ensure_video_dit_resident()
-
-                dev_lock.set_on_acquire(PRIO_MINIMAX, _minimax_hook)
+            dev_lock.set_on_acquire(PRIO_MINIMAX, _minimax_hook)
 
             img_eng = MiniMaxH3ImageEngine(
-                img_dit, img_vae, vae_enc, qwen, on_before_dit=on_before_img_dit
+                img_dit, img_vae, vae_enc, qwen, on_before_dit=_on_before_img_dit
             )
             img_srv, img_th = start_image_http_background(
                 img_eng, a.image_host, image_port, dev_lock, prio=PRIO_IMAGE, dram_mode=dram_mode

@@ -464,3 +464,255 @@ def test_saudit_safe_read_under_rejects_fifo_symlink_subdir_and_oversize(tmp_pat
     finally:
         api.MAX_RESPONSE_MP4_BYTES = orig_cap
     assert api._safe_read_under(root, "real_sub", in_file.name) == b"ftypok"
+
+
+def test_video_api_live_quality_gate_auto_retry_and_honest_failure(tmp_path) -> None:
+    """Track 4 red-first: /generate defaults quality_gate on for >=39f, retries up to 3 seeds on FAIL, and never lies on exhaustion."""
+    # 1. Payload validation: auto-enables quality_gate for >=39f, auto-skips for 5f, validates max_retries [0..3]
+    req_5 = api.validate_generate_payload({"mode": "t2va", "length": FRAMES_5, "positive_prompt": "hi"})
+    assert req_5.quality_gate is False
+    req_141 = api.validate_generate_payload({"mode": "t2va", "length": FRAMES_141, "positive_prompt": "hi"})
+    assert req_141.quality_gate is True
+    assert req_141.max_retries == api.DEFAULT_QUALITY_GATE_RETRIES
+    req_off = api.validate_generate_payload({"mode": "t2va", "length": FRAMES_141, "positive_prompt": "hi", "quality_gate": False})
+    assert req_off.quality_gate is False
+    with pytest.raises(api.BadRequestError, match="max_retries"):
+        api.validate_generate_payload({"mode": "t2va", "positive_prompt": "hi", "max_retries": 9})
+
+    # 2. Mock ComfyUI + injectable gate_eval_fn: fail attempts 1 & 2, pass attempt 3 with deterministic new seed!
+    in_dir = tmp_path / "input"
+    out_dir = tmp_path / "output"
+    (out_dir / "video").mkdir(parents=True)
+    in_dir.mkdir(parents=True)
+    ready_file = tmp_path / "h6.ready"
+    ready_file.write_text(json.dumps({"ckpt": "fl2va.safetensors", "profile": "bfp8_sparse"}), encoding="utf-8")
+
+    seen_seeds: list[int] = []
+    history_map: dict[str, dict] = {}
+
+    class _MockComfy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("/history/"):
+                pid = self.path.split("/history/", 1)[1]
+                raw = json.dumps({pid: history_map[pid]} if pid in history_map else {}).encode()
+                self.send_response(HTTP_OK)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            n = int(self.headers["Content-Length"])
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            pr = body["prompt"]
+            seed_used = int(pr["6"]["inputs"]["seed"])
+            seen_seeds.append(seed_used)
+            prefix = pr["11"]["inputs"]["filename_prefix"]
+            fname = Path(prefix).name + "_00001_.mp4"
+            payload_mp4 = f"MP4_SEED_{seed_used}".encode("ascii")
+            (out_dir / "video" / fname).write_bytes(payload_mp4)
+            pid = f"pid-{len(seen_seeds)}"
+            history_map[pid] = {
+                "status": {"status_str": "success", "completed": True},
+                "outputs": {"11": {"images": [{"filename": fname, "subfolder": "video", "type": "output"}]}},
+            }
+            raw = json.dumps({"prompt_id": pid}).encode()
+            self.send_response(HTTP_OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockComfy)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        eval_calls = [0]
+
+        def _pass_on_3rd(mp4_bytes: bytes) -> dict:
+            eval_calls[0] += 1
+            ok = eval_calls[0] >= 3
+            return {
+                "passed": ok,
+                "max_p16": 1.35 if ok else 3.80,
+                "max_p8": 1.40 if ok else 2.90,
+                "min_detail_3f": 0.90,
+                "max_luma_flicker": 2.0,
+                "failures": [] if ok else ["p16=3.80>2.20"],
+            }
+
+        cfg = api.GatewayConfig(
+            host="127.0.0.1",
+            port=0,
+            comfy_url=f"http://127.0.0.1:{port}",
+            comfy_input_dir=in_dir,
+            comfy_output_dir=out_dir,
+            ready_file=ready_file,
+            poll_interval_s=0.02,
+            job_timeout_s=15.0,
+            allow_ckpt_switch=False,
+            gate_eval_fn=_pass_on_3rd,
+        )
+        req_ok = api.validate_generate_payload({
+            "mode": "fl2va",
+            "length": FRAMES_141,
+            "seed": SEED_DEFAULT,
+            "positive_prompt": "Test retry",
+            "first_frame_b64": base64.b64encode(PNG_1X1).decode("ascii"),
+            "quality_gate": True,
+            "max_retries": 3,
+        })
+        mp4, metrics = api.execute_generate(cfg, req_ok)
+        assert len(seen_seeds) == 3 and len(set(seen_seeds)) == 3 and seen_seeds[0] == SEED_DEFAULT
+        assert mp4 == f"MP4_SEED_{seen_seeds[2]}".encode("ascii")
+        assert metrics["ok"] is True
+        assert metrics["seed"] == seen_seeds[2]
+        assert metrics["quality_gate"]["passed"] is True
+        assert metrics["quality_gate"]["attempts"] == 3
+        assert list(in_dir.glob("_h3api_*")) == []
+        assert list((out_dir / "video").glob("_h3api_*")) == []
+
+        # 3. Exhausting all retries must NEVER report passed=True (and fail_metrics must match best_mp4!)
+        p16_seq = iter([2.35, 4.10, 3.80])
+        cfg_fail = api.GatewayConfig(
+            host="127.0.0.1",
+            port=0,
+            comfy_url=f"http://127.0.0.1:{port}",
+            comfy_input_dir=in_dir,
+            comfy_output_dir=out_dir,
+            ready_file=ready_file,
+            poll_interval_s=0.02,
+            job_timeout_s=15.0,
+            allow_ckpt_switch=False,
+            gate_eval_fn=lambda _b: (
+                (lambda v: {"passed": False, "max_p16": v, "max_p8": round(v - 0.5, 2), "failures": [f"p16={v:.2f}>2.20"]})(
+                    next(p16_seq, 4.2)
+                )
+            ),
+        )
+        seen_seeds.clear()
+        req_fail = api.validate_generate_payload({
+            "mode": "t2va",
+            "length": FRAMES_141,
+            "seed": SEED_DEFAULT,
+            "positive_prompt": "Always bad",
+            "quality_gate": True,
+            "max_retries": 2,
+        })
+        _mp4_f, met_f = api.execute_generate(cfg_fail, req_fail)
+        assert len(seen_seeds) == 3  # initial + 2 retries
+        assert met_f["ok"] is False
+        assert met_f["quality_gate"]["passed"] is False
+        assert met_f["quality_gate"]["chosen_seed"] is None
+        assert met_f["seed"] == SEED_DEFAULT
+        assert met_f["quality_gate"]["max_p16"] == 2.35, "fail_metrics must match returned best_mp4, not last attempt"
+        assert met_f["quality_gate"]["failures"] == ["p16=2.35>2.20"]
+
+        req_strict = api.validate_generate_payload({
+            "mode": "t2va",
+            "length": FRAMES_141,
+            "seed": SEED_DEFAULT,
+            "positive_prompt": "Strict bad",
+            "quality_gate": True,
+            "max_retries": 1,
+            "reject_on_gate_fail": True,
+        })
+        with pytest.raises(api.QualityGateFailedError):
+            api.execute_generate(cfg_fail, req_strict)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_saudit_floor7_bool_flag_parsing_rejects_string_false_and_bool_int() -> None:
+    """Floor 7 /saudit VULN-1 red-first: string 'false'/'0' must NOT coerce to True via bool(); bool max_retries rejected."""
+    req_str_false = api.validate_generate_payload({
+        "mode": "t2va",
+        "length": FRAMES_141,
+        "positive_prompt": "hi",
+        "quality_gate": "false",
+        "reject_on_gate_fail": "0",
+    })
+    assert req_str_false.quality_gate is False
+    assert req_str_false.reject_on_gate_fail is False
+    with pytest.raises(api.BadRequestError, match="max_retries"):
+        api.validate_generate_payload({"mode": "t2va", "positive_prompt": "hi", "max_retries": True})
+
+
+def test_default_gate_eval_mp4_falls_back_to_venv_subprocess_when_numpy_absent(monkeypatch, tmp_path) -> None:
+    """Floor 7 live bugfix red-first: stdlib /usr/bin/python3 h3-video-api must run h3_frame_gate.py via venv subprocess."""
+    import builtins
+    import subprocess
+    import types
+
+    real_import = builtins.__import__
+
+    def _no_gate(name, *args, **kwargs):
+        if name == "h3_frame_gate":
+            raise ModuleNotFoundError("No module named 'numpy'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_gate)
+    fake_py = tmp_path / "venv_python"
+    fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setenv("H3_GATE_PYTHON", str(fake_py))
+
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        # Exit code 1 from h3_frame_gate.py --json means gate FAIL with valid JSON summary on stdout
+        return types.SimpleNamespace(
+            returncode=1,
+            stdout=json.dumps([{"passed": False, "max_p16": 2.95, "max_p8": 1.40, "failures": ["p16=2.95>2.20"]}]),
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    rep = api._default_gate_eval_mp4(b"FAKE_MP4")
+    assert rep["passed"] is False and rep["max_p16"] == 2.95
+    assert calls and calls[0][0] == str(fake_py) and "--json" in calls[0]
+
+
+def test_format_h3_positive_prompt_wraps_plain_fl2va_and_preserves_structured() -> None:
+    """Floor 7 live bugfix red-first: plain fl2va prompts must get H3 <Picture 1> + integrated_multimodal_description schema."""
+    req_plain = api.validate_generate_payload({
+        "mode": "fl2va",
+        "positive_prompt": "A warrior swings a glowing blade in the rain.",
+        "first_frame_b64": base64.b64encode(PNG_1X1).decode("ascii"),
+    })
+    g = api.build_comfy_graph(
+        req_plain,
+        staged={"first_frame": "_h3api_f1.png", "last_frame": None, "ref_images": [], "ref_videos": [], "ref_audios": []},
+        output_prefix="video/_h3api_fmt",
+        allow_ckpt_switch=False,
+    )
+    pos_out = g["4"]["inputs"]["prompt"]
+    assert "<Picture 1> (from [Shot 1]) is fully referenced." in pos_out
+    assert "integrated_multimodal_description:\n[Shot 1] A warrior swings a glowing blade in the rain." in pos_out
+    assert "overall_soundscape:" in pos_out and "non_diegetic_music:\nN/A" in pos_out
+
+    # Already-structured prompts pass through verbatim without double-wrapping
+    structured = "integrated_multimodal_description:\n[Shot 1] Custom structured prompt."
+    req_struct = api.validate_generate_payload({
+        "mode": "fl2va",
+        "positive_prompt": structured,
+        "first_frame_b64": base64.b64encode(PNG_1X1).decode("ascii"),
+    })
+    g2 = api.build_comfy_graph(
+        req_struct,
+        staged={"first_frame": "_h3api_f1.png", "last_frame": None, "ref_images": [], "ref_videos": [], "ref_audios": []},
+        output_prefix="video/_h3api_fmt2",
+        allow_ckpt_switch=False,
+    )
+    assert g2["4"]["inputs"]["prompt"] == structured
+
+
+
+

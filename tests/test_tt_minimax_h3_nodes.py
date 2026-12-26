@@ -699,3 +699,46 @@ def test_saudit_cinema_sampler_rejects_nonfinite_shift_override(monkeypatch) -> 
         node.setup(model="M", positive="P", tier=h3_pack.DEFAULT_TIER_LABEL, shift_video_override=float("nan"))
     assert shifts == []
 
+
+def test_tt_minimax_h3_quality_gate_node_passes_clean_and_flags_dots() -> None:
+    """Track 4 red-first: ComfyUI TTMiniMaxH3QualityGate checks every frame in-memory and flags dot grids."""
+    import numpy as np
+    import torch
+
+    assert "TTMiniMaxH3QualityGate" in h3_pack.NODE_CLASS_MAPPINGS
+    assert "TTMiniMaxH3QualityGate" in h3_pack.REMOTE_NODE_KEYS
+    gate_node = h3_pack.TTMiniMaxH3QualityGate()
+
+    # Clean smooth gradient frames -> PASS
+    clean = torch.zeros((4, 128, 128, 3), dtype=torch.float32)
+    grad = torch.linspace(0.25, 0.75, 128).view(1, 1, 128, 1)
+    clean[:] = grad
+    out_imgs, passed, rep_json, worst = gate_node.check(images=clean)
+    assert passed is True
+    assert out_imgs.shape == clean.shape
+    assert worst.shape == (1, 128, 128, 3)
+    rep = json.loads(rep_json)
+    assert rep["passed"] is True
+
+    # Inject severe 16px dark dot grid on frame 2 -> FAIL (and strict_raise=True raises RuntimeError!)
+    bad = clean.clone()
+    bad[2, ::16, ::16, :] = 0.02
+    _out_b, passed_b, rep_b_json, _worst_b = gate_node.check(images=bad)
+    assert passed_b is False
+    rep_b = json.loads(rep_b_json)
+    assert rep_b["passed"] is False and rep_b["worst_p16_frame"] == 2
+    with pytest.raises(RuntimeError, match="Quality Gate FAILED"):
+        gate_node.check(images=bad, strict_raise=True)
+
+    # Verify TTMiniMaxH3GenerateRemote forwards quality_gate & max_retries without shifting existing optional inputs
+    rem_opt = list(h3_pack.TTMiniMaxH3GenerateRemote.INPUT_TYPES()["optional"].keys())
+    assert rem_opt[-2:] == ["quality_gate", "max_retries"]
+
+    # Floor 7 /saudit VULN-3 red-first: malformed empty / 2D / 1-channel tensors raise clean ValueError
+    with pytest.raises(ValueError, match="images"):
+        gate_node.check(images=torch.zeros((0, 64, 64, 3), dtype=torch.float32))
+    with pytest.raises(ValueError, match="images"):
+        gate_node.check(images=torch.zeros((1, 64, 64, 1), dtype=torch.float32))
+
+
+

@@ -43,6 +43,11 @@ PATCH_SIZE = (1, 2, 2)
 LATENT_CHANNELS = 24
 IMAGE_REF_SHORT_EDGE = 1024
 IMAGE_REF_VAE_MAX_SHORT_EDGE = 2048
+MIN_REF_SHORT_EDGE = 256
+MULTIREF_COMPACT_THRESHOLD = 5
+MAX_QUALITY_GATE_RETRIES = 3
+IMAGE_GATE_MAX_P16 = 2.0
+IMAGE_GATE_MAX_P8 = 3.2
 DEFAULT_IMAGE_SIZE = 2048
 DEFAULT_MIN_GENERATION_AREA = 2048 * 2048
 MIN_ALLOWED_AREA = 1024
@@ -181,6 +186,86 @@ def validate_pdd_steps(steps: int) -> int:
     if val < MIN_PDD_STEPS or val > MAX_PDD_STEPS:
         raise ValueError(f"num_inference_steps must be in [{MIN_PDD_STEPS}..{MAX_PDD_STEPS}], got {val}")
     return val
+
+
+def resolve_ref_vae_max_short_edge(n_refs: int, override: int = 0) -> int:
+    """Adaptive VAE ref short-edge cap: 2048px for 1..4 refs, 1024px for 5..16 refs (override 0 = auto)."""
+    validate_ref_count(n_refs)
+    ov = int(override)
+    if ov == 0:
+        return IMAGE_REF_VAE_MAX_SHORT_EDGE if int(n_refs) < MULTIREF_COMPACT_THRESHOLD else IMAGE_REF_SHORT_EDGE
+    if ov < MIN_REF_SHORT_EDGE or ov > IMAGE_REF_VAE_MAX_SHORT_EDGE:
+        raise ValueError(
+            f"ref_max_short_edge must be 0 or in [{MIN_REF_SHORT_EDGE}, {IMAGE_REF_VAE_MAX_SHORT_EDGE}], got {override!r}"
+        )
+    return ov
+
+
+def validate_quality_gate_retries(max_retries: int) -> int:
+    val = int(max_retries)
+    if val < 0 or val > MAX_QUALITY_GATE_RETRIES:
+        raise ValueError(f"max_retries must be in [0, {MAX_QUALITY_GATE_RETRIES}], got {max_retries!r}")
+    return val
+
+
+def run_image_with_quality_gate(
+    render_fn: Any,
+    *,
+    initial_seed: int,
+    max_retries: int = MAX_QUALITY_GATE_RETRIES,
+) -> tuple[bytes, dict[str, Any]]:
+    """Run MiniMax-H3-Image render with per-frame dot/artifact gate + deterministic seed retries."""
+    import h3_frame_gate as fg
+
+    retries = validate_quality_gate_retries(max_retries)
+    img_thresholds = fg.GateThresholds(max_p16=IMAGE_GATE_MAX_P16, max_p8=IMAGE_GATE_MAX_P8)
+    attempts: list[dict[str, Any]] = []
+    best_png = b""
+    best_timing: dict[str, Any] = {}
+    best_att: dict[str, Any] | None = None
+    best_p16 = float("inf")
+    for idx in range(retries + 1):
+        seed_i = fg.derive_retry_seed(int(initial_seed), idx)
+        png_bytes, rgb_u8, timing = render_fn(seed_i)
+        rep = fg.evaluate_frames(rgb_u8[None, ...], thresholds=img_thresholds)
+        p16_f = float(rep.max_p16)
+        att = {
+            "attempt": idx + 1,
+            "seed": seed_i,
+            "passed": bool(rep.passed),
+            "max_p16": round(p16_f, ROUND_TIMING_DIGITS),
+            "max_p8": round(float(rep.max_p8), ROUND_TIMING_DIGITS),
+            "failures": list(rep.failures),
+        }
+        attempts.append(att)
+        if p16_f < best_p16 or not best_png:
+            best_p16 = p16_f
+            best_png, best_timing, best_att = png_bytes, timing, att
+        if rep.passed:
+            timing["quality_gate"] = {
+                "enabled": True,
+                "passed": True,
+                "attempts": len(attempts),
+                "chosen_seed": seed_i,
+                "max_p16": att["max_p16"],
+                "max_p8": att["max_p8"],
+                "failures": [],
+                "history": attempts,
+            }
+            return png_bytes, timing
+
+    rep_att = best_att if best_att is not None else (attempts[-1] if attempts else None)
+    best_timing["quality_gate"] = {
+        "enabled": True,
+        "passed": False,
+        "attempts": len(attempts),
+        "chosen_seed": None,
+        "max_p16": rep_att["max_p16"] if rep_att is not None else 0.0,
+        "max_p8": rep_att["max_p8"] if rep_att is not None else 0.0,
+        "failures": list(rep_att["failures"]) if rep_att is not None else ["unknown"],
+        "history": attempts,
+    }
+    return best_png, best_timing
 
 
 def pdd_euler_step(
@@ -524,11 +609,17 @@ class MiniMaxH3ImageEngine:
             self._vae_rope_cache[key] = rp
         return rp
 
-    def encode_ref_images_batched(self, pil_images: list[Image.Image]) -> list[torch.Tensor]:
+    def encode_ref_images_batched(
+        self,
+        pil_images: list[Image.Image],
+        *,
+        ref_max_short_edge: int = 0,
+    ) -> list[torch.Tensor]:
         """Encode 1..16 reference images via shared DP=4 H3FastVAEEncoder with host-RAM BLAKE2b LRU."""
         if not pil_images:
             return []
         validate_ref_count(len(pil_images))
+        max_short = resolve_ref_vae_max_short_edge(len(pil_images), ref_max_short_edge)
         results: list[torch.Tensor | None] = [None] * len(pil_images)
         miss_specs: list[dict[str, Any]] = []
         all_tiles: list[torch.Tensor] = []
@@ -538,7 +629,7 @@ class MiniMaxH3ImageEngine:
 
         def _prep_one(item: tuple[int, Image.Image]) -> dict[str, Any]:
             idx_i, img_i = item
-            vae_wh = size_short_edge(img_i.width, img_i.height, IMAGE_REF_SHORT_EDGE, IMAGE_REF_VAE_MAX_SHORT_EDGE)
+            vae_wh = size_short_edge(img_i.width, img_i.height, IMAGE_REF_SHORT_EDGE, max_short)
             resized = _pil_resize_rgb(img_i, vae_wh)
             arr = np.asarray(resized, dtype=np.uint8)
             h_key = (
@@ -681,16 +772,60 @@ class MiniMaxH3ImageEngine:
         steps: int | None = None,
         min_generation_area: int = DEFAULT_MIN_GENERATION_AREA,
         fast_png: bool = True,
+        ref_max_short_edge: int = 0,
+        quality_gate: bool = False,
+        max_retries: int = MAX_QUALITY_GATE_RETRIES,
     ) -> tuple[bytes, dict[str, Any]]:
         """Run full 4x P150 MiniMax-H3-Image generation (T2I or 1..16-ref edit) -> (png_bytes, timing_dict)."""
+        if quality_gate:
+            return run_image_with_quality_gate(
+                lambda s_i: self._generate_once(
+                    prompt,
+                    size=size,
+                    ref_images=ref_images,
+                    seed=s_i,
+                    steps=steps,
+                    min_generation_area=min_generation_area,
+                    fast_png=fast_png,
+                    ref_max_short_edge=ref_max_short_edge,
+                ),
+                initial_seed=int(seed),
+                max_retries=max_retries,
+            )
+        png_bytes, _rgb, timing = self._generate_once(
+            prompt,
+            size=size,
+            ref_images=ref_images,
+            seed=seed,
+            steps=steps,
+            min_generation_area=min_generation_area,
+            fast_png=fast_png,
+            ref_max_short_edge=ref_max_short_edge,
+        )
+        return png_bytes, timing
+
+    def _generate_once(
+        self,
+        prompt: str,
+        *,
+        size: str | None = None,
+        ref_images: list[Image.Image] | None = None,
+        seed: int = DEFAULT_SEED,
+        steps: int | None = None,
+        min_generation_area: int = DEFAULT_MIN_GENERATION_AREA,
+        fast_png: bool = True,
+        ref_max_short_edge: int = 0,
+    ) -> tuple[bytes, np.ndarray, dict[str, Any]]:
+        """Single-seed MiniMax-H3-Image pass returning (png_bytes, rgb_u8, timing_dict)."""
         t_all0 = time.perf_counter()
         self.release_all_traces()
         refs_in = list(ref_images or ())
         validate_ref_count(len(refs_in))
+        eff_ref_max = resolve_ref_vae_max_short_edge(len(refs_in), ref_max_short_edge)
 
         fallback_sz = None
         if refs_in and not size:
-            fallback_sz = size_short_edge(refs_in[0].width, refs_in[0].height, IMAGE_REF_SHORT_EDGE, IMAGE_REF_VAE_MAX_SHORT_EDGE)
+            fallback_sz = size_short_edge(refs_in[0].width, refs_in[0].height, IMAGE_REF_SHORT_EDGE, eff_ref_max)
         gen_w, gen_h, target_w, target_h = resolve_generation_size(
             size, fallback_size=fallback_sz, min_generation_area=min_generation_area
         )
@@ -713,22 +848,20 @@ class MiniMaxH3ImageEngine:
                 q_hasher.update(hashlib.blake2b(arr.tobytes(), digest_size=REF_HASH_BYTES).digest())
         q_key = q_hasher.digest()
         q_cached = self._qwen_encode_lru.get(q_key)
+        txt_refined_cached: torch.Tensor | None = None
         if q_cached is not None:
             self._qwen_encode_lru.move_to_end(q_key)
-            cond_raw, text_tags = q_cached
+            cond_raw, text_tags, txt_refined_cached = q_cached
         else:
             vision_tensors = [torch.from_numpy(a.copy()).unsqueeze(0) for a in vision_arrays] if vision_arrays else None
             q_res = self.qwen.encode(prompt, images=vision_tensors, picture_label=IMAGE_PICTURE_LABEL)
             cond_raw = q_res["cond"].detach().cpu().contiguous()  # [1, L_txt, 5120] bf16
             text_tags = q_res["minimax_token_tags"].detach().cpu().contiguous()  # [L_txt] long
-            self._qwen_encode_lru[q_key] = (cond_raw, text_tags)
-            while len(self._qwen_encode_lru) > QWEN_ENCODE_LRU_MAX:
-                self._qwen_encode_lru.popitem(last=False)
         t_qwen = time.perf_counter() - t_q0
 
-        # 2. DP=4 VAE Encode of 1..16 reference images (with host-RAM BLAKE2b LRU)
+        # 2. DP=4 VAE Encode of 1..16 reference images (with host-RAM BLAKE2b LRU + adaptive multi-ref cap)
         t_enc0 = time.perf_counter()
-        ref_latents = self.encode_ref_images_batched(refs_in)
+        ref_latents = self.encode_ref_images_batched(refs_in, ref_max_short_edge=eff_ref_max)
         t_ref_enc = time.perf_counter() - t_enc0
 
         # Ensure Image DiT weights are resident (Mode B swap hook if active, 0.00s in Mode A)
@@ -737,9 +870,15 @@ class MiniMaxH3ImageEngine:
             self._on_before_dit()
         t_swap = time.perf_counter() - t_swap0
 
-        # 3. Card TP=4 BF16 TokenRefiner (condition_proj + 2L TokenRefiner)
+        # 3. Card TP=4 BF16 TokenRefiner (cached alongside Qwen output in host-RAM LRU -> 0.000s warm!)
         t_tr0 = time.perf_counter()
-        txt_refined = self.dit.refine_text(cond_raw[0])  # [L_txt, 5376] bf16
+        if txt_refined_cached is not None:
+            txt_refined = txt_refined_cached
+        else:
+            txt_refined = self.dit.refine_text(cond_raw[0])  # [L_txt, 5376] bf16
+            self._qwen_encode_lru[q_key] = (cond_raw, text_tags, txt_refined.detach().cpu().contiguous())
+            while len(self._qwen_encode_lru) > QWEN_ENCODE_LRU_MAX:
+                self._qwen_encode_lru.popitem(last=False)
         t_refiner = time.perf_counter() - t_tr0
 
         # 4. Build PackedLayout, condition rows (noise_aug=0.999), and initial Gaussian noise (CPU generator!)
@@ -875,9 +1014,10 @@ class MiniMaxH3ImageEngine:
             "gen_size": f"{gen_w}x{gen_h}",
             "out_size": f"{target_w}x{target_h}",
             "n_refs": len(refs_in),
+            "ref_max_short_edge": eff_ref_max,
             "png_bytes": len(png_bytes),
         }
-        return png_bytes, timing
+        return png_bytes, rgb_u8, timing
 
 
 def _parse_multipart_form(content_type: str, body: bytes) -> tuple[dict[str, str], list[bytes]]:
@@ -997,6 +1137,9 @@ def start_image_http_background(
                     seed = int(fields.get("seed", str(DEFAULT_SEED)))
                     steps = int(fields["num_inference_steps"]) if fields.get("num_inference_steps") else None
                     min_area = int(fields.get("min_generation_area", str(DEFAULT_MIN_GENERATION_AREA)))
+                    ref_max_short = int(fields.get("ref_max_short_edge", "0") or "0")
+                    q_gate = str(fields.get("quality_gate", "false")).strip().lower() in ("1", "true", "yes", "on")
+                    q_retries = int(fields.get("max_retries", str(MAX_QUALITY_GATE_RETRIES)) or str(MAX_QUALITY_GATE_RETRIES))
                 else:
                     req = json.loads(body.decode("utf-8"))
                     if not isinstance(req, dict):
@@ -1007,6 +1150,16 @@ def start_image_http_background(
                     steps_raw = req.get("num_inference_steps", req.get("steps"))
                     steps = validate_pdd_steps(steps_raw) if steps_raw is not None and str(steps_raw).strip() != "" else None
                     min_area = int(req.get("min_generation_area", DEFAULT_MIN_GENERATION_AREA))
+                    ref_max_short = int(req.get("ref_max_short_edge", 0) or 0)
+                    raw_qg = req.get("quality_gate", False)
+                    if isinstance(raw_qg, str):
+                        q_gate = raw_qg.strip().lower() in ("1", "true", "yes", "on")
+                    else:
+                        q_gate = bool(raw_qg)
+                    raw_qr = req.get("max_retries", MAX_QUALITY_GATE_RETRIES)
+                    if isinstance(raw_qr, bool):
+                        raise ValueError(f"Invalid max_retries: {raw_qr!r}")
+                    q_retries = int(raw_qr)
                     raw_imgs = req.get("images") or req.get("images_b64") or req.get("image") or []
                     if isinstance(raw_imgs, str):
                         raw_imgs = [raw_imgs]
@@ -1027,6 +1180,9 @@ def start_image_http_background(
                     return
                 if steps is not None:
                     steps = validate_pdd_steps(steps)
+                resolve_ref_vae_max_short_edge(len(ref_imgs), ref_max_short)
+                if q_gate:
+                    q_retries = validate_quality_gate_retries(q_retries)
                 if self.path == "/v1/images/edits" and not ref_imgs:
                     self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "at least one reference image is required"})
                     return
@@ -1039,6 +1195,9 @@ def start_image_http_background(
                         seed=seed,
                         steps=steps,
                         min_generation_area=min_area,
+                        ref_max_short_edge=ref_max_short,
+                        quality_gate=q_gate,
+                        max_retries=q_retries,
                     )
                 print(
                     f"[h3-image-http] {self.path} {timing['out_size']} refs={timing['n_refs']} "

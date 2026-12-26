@@ -1400,7 +1400,7 @@ def _decode_temporal_pipelined(model, z: torch.Tensor, output_buffer: torch.Tens
                     prev_fut.result()
         if stream_pipe is not None and stream_pipe.active:
             stream_pipe.finish(dec)
-    except Exception:
+    except BaseException:
         if stream_pipe is not None:
             stream_pipe.abort()
         raise
@@ -1651,7 +1651,9 @@ class _StreamH264Pipe:
             dir_use = tmp_dir if (tmp_dir and os.path.isdir(tmp_dir)) else None
             fd, path = tempfile.mkstemp(prefix="h3_stream_v_", suffix=".mp4", dir=dir_use)
             os.close(fd)
+            self.tmp_path = path
             out = av.open(path, mode="w", format="mp4")
+            self._out = out
             vs = out.add_stream("h264", rate=Fraction(STREAM_MP4_FPS, 1))
             vs.width = self.width
             vs.height = self.height
@@ -1663,8 +1665,6 @@ class _StreamH264Pipe:
                 "crf": self.crf_val,
                 "threads": str(STREAM_MP4_THREADS),
             }
-            self.tmp_path = path
-            self._out = out
             self._vstream = vs
             self._fm = fm
             self._av = av
@@ -2941,46 +2941,46 @@ def _install_fast_video_save() -> bool:
 
         t0 = time.perf_counter()
         tmp_stage_path: str | None = None
-        mux_target = path
-        tmp_dir = os.environ.get("H3_FAST_MP4_TMPFS_DIR", FAST_MP4_TMPFS_DIR).strip()
-        if isinstance(path, (str, os.PathLike)) and tmp_dir and os.path.isdir(tmp_dir) and _is_remote_fs(path):
-            fd, tmp_stage_path = tempfile.mkstemp(prefix="h3_mp4_", suffix=".mp4", dir=tmp_dir)
-            os.close(fd)
-            mux_target = tmp_stage_path
-        if hasattr(vt, "mp4_output_open_kwargs"):
-            open_kwargs = vt.mp4_output_open_kwargs(mux_target, format, codec)
-        elif hasattr(vt, "get_open_write_kwargs"):
-            open_kwargs = vt.get_open_write_kwargs(mux_target, "mp4", format)
-        else:
-            open_kwargs = {"mode": "w", "options": {"movflags": "use_metadata_tags+faststart"}}
-
-        n_frames = int(images.shape[0])
-        imgs_cpu = images.detach().cpu()
-        img_h, img_w = int(imgs_cpu.shape[1]), int(imgs_cpu.shape[2])
         pre_path: str | None = None
-        if (
-            os.environ.get("H3_STREAM_MP4", "1").strip() != "0"
-            and frame_rate == Fraction(STREAM_MP4_FPS, 1)
-            and imgs_cpu.dtype == torch.float32
-            and imgs_cpu.ndim == IMGS_NHWC_NDIM
-            and int(imgs_cpu.shape[-1]) == RGB_CHANNELS
-            and hasattr(av.container.OutputContainer, "add_stream_from_template")
-        ):
-            fp_key = (
-                _video_frames_fingerprint(imgs_cpu, layout="nhwc"),
-                n_frames,
-                img_h,
-                img_w,
-                preset,
-                crf_val,
-                STREAM_MP4_FPS,
-            )
-            pre_path = _pop_preencoded_video(fp_key)
-
+        pre_audio_path: str | None = None
         stream_copied = False
         audio_stream_copied = False
-        pre_audio_path: str | None = None
+        mux_target = path
+        tmp_dir = os.environ.get("H3_FAST_MP4_TMPFS_DIR", FAST_MP4_TMPFS_DIR).strip()
         try:
+            if isinstance(path, (str, os.PathLike)) and tmp_dir and os.path.isdir(tmp_dir) and _is_remote_fs(path):
+                fd, tmp_stage_path = tempfile.mkstemp(prefix="h3_mp4_", suffix=".mp4", dir=tmp_dir)
+                os.close(fd)
+                mux_target = tmp_stage_path
+            if hasattr(vt, "mp4_output_open_kwargs"):
+                open_kwargs = vt.mp4_output_open_kwargs(mux_target, format, codec)
+            elif hasattr(vt, "get_open_write_kwargs"):
+                open_kwargs = vt.get_open_write_kwargs(mux_target, "mp4", format)
+            else:
+                open_kwargs = {"mode": "w", "options": {"movflags": "use_metadata_tags+faststart"}}
+
+            n_frames = int(images.shape[0])
+            imgs_cpu = images.detach().cpu()
+            img_h, img_w = int(imgs_cpu.shape[1]), int(imgs_cpu.shape[2])
+            if (
+                os.environ.get("H3_STREAM_MP4", "1").strip() != "0"
+                and frame_rate == Fraction(STREAM_MP4_FPS, 1)
+                and imgs_cpu.dtype == torch.float32
+                and imgs_cpu.ndim == IMGS_NHWC_NDIM
+                and int(imgs_cpu.shape[-1]) == RGB_CHANNELS
+                and hasattr(av.container.OutputContainer, "add_stream_from_template")
+            ):
+                fp_key = (
+                    _video_frames_fingerprint(imgs_cpu, layout="nhwc"),
+                    n_frames,
+                    img_h,
+                    img_w,
+                    preset,
+                    crf_val,
+                    STREAM_MP4_FPS,
+                )
+                pre_path = _pop_preencoded_video(fp_key)
+
             with contextlib.ExitStack() as stack:
                 output = stack.enter_context(av.open(mux_target, **open_kwargs))
                 if metadata is not None:

@@ -1000,6 +1000,9 @@ AUDIO_NDIM_BATCHED = 3
 AUDIO_NDIM_STEREO = 2
 IMAGE_NDIM_BATCHED = 4
 IMAGE_NDIM_SINGLE = 3
+RGB_CHANNELS = 3
+QUALITY_GATE_REMOTE_MIN_FRAMES = 39
+QUALITY_GATE_MAX_RETRIES = 3
 
 REMOTE_MODE_TABLE: tuple[tuple[str, str], ...] = (
     ("fl2va", "fl2va — First / Last Frame to Video (Sub-90s) [Default]"),
@@ -1175,6 +1178,22 @@ class TTMiniMaxH3GenerateRemote:
                         "step": REMOTE_TIMEOUT_STEP_S,
                     },
                 ),
+                "quality_gate": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Per-frame quality gate on >=39f clips: auto-retries bad seeds up to max_retries times.",
+                    },
+                ),
+                "max_retries": (
+                    "INT",
+                    {
+                        "default": QUALITY_GATE_MAX_RETRIES,
+                        "min": 0,
+                        "max": QUALITY_GATE_MAX_RETRIES,
+                        "tooltip": "Maximum new-seed retries when quality_gate detects a defect (0..3).",
+                    },
+                ),
             },
         }
 
@@ -1210,6 +1229,8 @@ class TTMiniMaxH3GenerateRemote:
         eta_override: float = ETA_OVERRIDE_DISABLE,
         server_url: str = DEFAULT_REMOTE_API_URL,
         timeout_s: int = DEFAULT_REMOTE_TIMEOUT_S,
+        quality_gate: bool = True,
+        max_retries: int = QUALITY_GATE_MAX_RETRIES,
     ):
         mode_key = resolve_remote_mode_key(mode)
         profile_key = resolve_profile_key(profile)
@@ -1231,6 +1252,8 @@ class TTMiniMaxH3GenerateRemote:
             "steps_override": int(steps_override),
             "cfg_video_override": float(cfg_video_override),
             "eta_override": float(eta_override),
+            "quality_gate": bool(quality_gate) if length >= QUALITY_GATE_REMOTE_MIN_FRAMES else False,
+            "max_retries": max(0, min(QUALITY_GATE_MAX_RETRIES, int(max_retries))),
         }
 
         if mode_key == "fl2va":
@@ -1376,6 +1399,22 @@ class TTMiniMaxH3ImageGenerate:
                         "step": IMAGE_TIMEOUT_STEP_S,
                     },
                 ),
+                "quality_gate": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Optional per-image dot/artifact gate on :8199 with automatic new-seed retries.",
+                    },
+                ),
+                "max_retries": (
+                    "INT",
+                    {
+                        "default": QUALITY_GATE_MAX_RETRIES,
+                        "min": 0,
+                        "max": QUALITY_GATE_MAX_RETRIES,
+                        "tooltip": "Maximum new-seed retries when quality_gate is enabled (0..3).",
+                    },
+                ),
             }
         )
         return {
@@ -1420,6 +1459,8 @@ class TTMiniMaxH3ImageGenerate:
         min_generation_area: str = DEFAULT_IMAGE_MIN_AREA_LABEL,
         server_url: str = DEFAULT_IMAGE_API_URL,
         timeout_s: int = IMAGE_DEFAULT_TIMEOUT_S,
+        quality_gate: bool = False,
+        max_retries: int = QUALITY_GATE_MAX_RETRIES,
         **ref_slots: Any,
     ):
         ref_b64s: list[str] = []
@@ -1442,6 +1483,9 @@ class TTMiniMaxH3ImageGenerate:
             "num_inference_steps": int(steps),
             "min_generation_area": int(min_area),
         }
+        if quality_gate:
+            payload["quality_gate"] = True
+            payload["max_retries"] = max(0, min(QUALITY_GATE_MAX_RETRIES, int(max_retries)))
         if size_str is not None:
             payload["size"] = size_str
         base_url = server_url.strip().rstrip("/")
@@ -1461,7 +1505,103 @@ class TTMiniMaxH3ImageGenerate:
         return (img_out, metrics_json)
 
 
-REMOTE_NODE_KEYS = ("TTMiniMaxH3PromptBuilder", "TTMiniMaxH3GenerateRemote", "TTMiniMaxH3ImageGenerate")
+DEFAULT_GATE_MAX_P16 = 2.2
+DEFAULT_GATE_MAX_P8 = 1.9
+GATE_THRESHOLD_MIN = 0.5
+GATE_THRESHOLD_MAX = 10.0
+GATE_THRESHOLD_STEP = 0.05
+
+
+class TTMiniMaxH3QualityGate:
+    """In-memory per-frame quality gate (16px/8px dot pattern, detail retention, flicker, jump) for ComfyUI IMAGE batches."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+            },
+            "optional": {
+                "max_p16": (
+                    "FLOAT",
+                    {
+                        "default": DEFAULT_GATE_MAX_P16,
+                        "min": GATE_THRESHOLD_MIN,
+                        "max": GATE_THRESHOLD_MAX,
+                        "step": GATE_THRESHOLD_STEP,
+                    },
+                ),
+                "max_p8": (
+                    "FLOAT",
+                    {
+                        "default": DEFAULT_GATE_MAX_P8,
+                        "min": GATE_THRESHOLD_MIN,
+                        "max": GATE_THRESHOLD_MAX,
+                        "step": GATE_THRESHOLD_STEP,
+                    },
+                ),
+                "strict_raise": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "When true, raises RuntimeError on gate failure instead of passing through.",
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "BOOLEAN", "STRING", "IMAGE")
+    RETURN_NAMES = ("images", "passed", "report_json", "worst_frame")
+    FUNCTION = "check"
+    CATEGORY = "Tenstorrent/MiniMaxH3"
+
+    def check(
+        self,
+        images,
+        max_p16: float = DEFAULT_GATE_MAX_P16,
+        max_p8: float = DEFAULT_GATE_MAX_P8,
+        strict_raise: bool = False,
+    ):
+        import numpy as np
+        import torch
+
+        tools_root = str(Path(__file__).resolve().parent.parent)
+        if tools_root not in sys.path:
+            sys.path.insert(0, tools_root)
+        pkg_dir = str(Path(__file__).resolve().parent.parent.parent / "tt_minimax_h3")
+        extra_dir = os.environ.get("H3_3CARD_DIR", "").strip()
+        for cand_dir in (pkg_dir, extra_dir):
+            if cand_dir and os.path.isdir(cand_dir) and cand_dir not in sys.path:
+                sys.path.append(cand_dir)
+        import h3_frame_gate as fg
+
+        arr = images.detach().cpu().numpy() if hasattr(images, "detach") else np.asarray(images)
+        if arr.ndim == IMAGE_NDIM_SINGLE:
+            arr = arr[None, ...]
+        if arr.ndim != IMAGE_NDIM_BATCHED or int(arr.shape[0]) < 1 or int(arr.shape[-1]) < RGB_CHANNELS:
+            raise ValueError(f"images must have shape [B>=1, H, W, C>=3], got {tuple(arr.shape)}")
+        frames_u8 = np.clip(arr[..., :RGB_CHANNELS] * UINT8_MAX_F, 0.0, UINT8_MAX_F).round().astype(np.uint8)
+        thr = fg.GateThresholds(max_p16=float(max_p16), max_p8=float(max_p8))
+        rep = fg.evaluate_frames(frames_u8, thresholds=thr)
+        summary = rep.to_summary_dict()
+        rep_json = json.dumps(summary)
+        worst_idx = int(rep.worst_frames[0]) if rep.worst_frames else 0
+        worst_idx = max(0, min(int(arr.shape[0]) - 1, worst_idx))
+        if hasattr(images, "ndim") and images.ndim == IMAGE_NDIM_BATCHED:
+            worst_t = images[worst_idx : worst_idx + 1]
+        else:
+            worst_t = torch.from_numpy(arr[worst_idx : worst_idx + 1].copy())
+        if strict_raise and not rep.passed:
+            raise RuntimeError(f"MiniMax H3 Quality Gate FAILED: {'; '.join(rep.failures)}")
+        return (images, bool(rep.passed), rep_json, worst_t)
+
+
+REMOTE_NODE_KEYS = (
+    "TTMiniMaxH3PromptBuilder",
+    "TTMiniMaxH3GenerateRemote",
+    "TTMiniMaxH3ImageGenerate",
+    "TTMiniMaxH3QualityGate",
+)
 
 NODE_CLASS_MAPPINGS = {
     "TTMiniMaxH3StackLoader": TTMiniMaxH3StackLoader,
@@ -1469,6 +1609,7 @@ NODE_CLASS_MAPPINGS = {
     "TTMiniMaxH3CinemaSampler": TTMiniMaxH3CinemaSampler,
     "TTMiniMaxH3GenerateRemote": TTMiniMaxH3GenerateRemote,
     "TTMiniMaxH3ImageGenerate": TTMiniMaxH3ImageGenerate,
+    "TTMiniMaxH3QualityGate": TTMiniMaxH3QualityGate,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -1477,4 +1618,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "TTMiniMaxH3CinemaSampler": "TT MiniMax H3 · 24fps Cinema Sampler Setup",
     "TTMiniMaxH3GenerateRemote": "TT MiniMax H3 · 3-Card Video Generator (Remote API)",
     "TTMiniMaxH3ImageGenerate": "TT MiniMax H3 · 4-Card Image Generator & 16-Ref Editor (16 MP)",
+    "TTMiniMaxH3QualityGate": "TT MiniMax H3 · Per-Frame Quality Gate (Zero-Dot Guard)",
 }

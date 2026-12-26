@@ -1,0 +1,163 @@
+# Copyright 2026 TrevSpacer
+# SPDX-License-Identifier: Apache-2.0
+"""Red-first unit tests for permanent golden regression compare harness (h3_golden_compare.py)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+from PIL import Image
+
+TOOLS_DIR = Path(__file__).resolve().parent.parent / "tt_minimax_h3"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+
+def test_canonical_scenes_and_regression_verdict() -> None:
+    """Golden harness must define all 6 locked scenes and catch p16/p8/detail regressions vs long-gen gold."""
+    import h3_golden_compare as gc
+
+    assert set(gc.CANONICAL_SCENES.keys()) == {
+        "S1_face",
+        "S2_wool_jacket",
+        "S3_anime_fight",
+        "S4_rope_at_sea",
+        "S5_night_torches",
+        "S6_fast_action",
+    }
+
+    gold = {
+        "passed": True,
+        "max_p16": 1.40,
+        "max_p8": 1.35,
+        "min_detail_3f": 0.90,
+        "max_luma_flicker": 2.1,
+        "wall_s": 186.0,
+    }
+    good_cand = {
+        "passed": True,
+        "max_p16": 1.48,
+        "max_p8": 1.40,
+        "min_detail_3f": 0.88,
+        "max_luma_flicker": 2.3,
+        "wall_s": 102.0,
+    }
+    res_ok = gc.compare_against_golden(good_cand, gold)
+    assert res_ok["regressed"] is False
+    assert res_ok["regression_reasons"] == []
+    assert abs(res_ok["speedup_x"] - (186.0 / 102.0)) < 0.02
+
+    # Subtle dot regression (+0.60 p16 even if still under 2.2) OR gate failure must flag regressed=True!
+    bad_p16 = dict(good_cand, max_p16=2.05)
+    res_bad = gc.compare_against_golden(bad_p16, gold)
+    assert res_bad["regressed"] is True
+    assert any("p16" in r for r in res_bad["regression_reasons"])
+
+    bad_det = dict(good_cand, min_detail_3f=0.60)
+    res_det = gc.compare_against_golden(bad_det, gold)
+    assert res_det["regressed"] is True
+    assert any("detail" in r for r in res_det["regression_reasons"])
+
+    bad_gate = dict(good_cand, passed=False, failures=["p16=2.80>2.20"])
+    res_gate = gc.compare_against_golden(bad_gate, gold)
+    assert res_gate["regressed"] is True
+
+    # Scene-intrinsic non-dot failure shared by BOTH golden & candidate (e.g. anime lightning flash luma_flicker) passes
+    flash_gold = dict(gold, passed=False, failures=["luma_flicker: 26.75 > 12.00 at frame 93"])
+    flash_cand = dict(good_cand, max_p16=1.46, max_p8=1.46, passed=False, failures=["luma_flicker: 26.75 > 12.00 at frame 93"])
+    assert gc.compare_against_golden(flash_cand, flash_gold)["regressed"] is False
+    # But a dot failure ALWAYS regresses even if golden had a non-dot failure!
+    flash_dot_cand = dict(flash_cand, passed=False, failures=["p16_dot_pattern: 2.50 > 2.05 at frame 50"])
+    assert gc.compare_against_golden(flash_dot_cand, flash_gold)["regressed"] is True
+
+
+def test_3x_comparison_strip_and_offline_png_compare(tmp_path: Path) -> None:
+    """build_3x_comparison_strip renders stacked Golden-vs-Candidate 3x crops; offline compare writes JSON + MD."""
+    import h3_golden_compare as gc
+
+    gold_dir = tmp_path / "gold"
+    cand_dir = tmp_path / "cand"
+    out_dir = tmp_path / "out"
+    gold_dir.mkdir()
+    cand_dir.mkdir()
+
+    # Create smooth clean golden PNG and matching clean candidate PNG
+    h, w = 256, 256
+    base = np.zeros((h, w, 3), dtype=np.uint8)
+    base[:, :, 0] = np.linspace(60, 200, w, dtype=np.uint8)[None, :]
+    base[:, :, 1] = np.linspace(80, 180, h, dtype=np.uint8)[:, None]
+    base[:, :, 2] = 120
+    Image.fromarray(base).save(gold_dir / "S1_face.png")
+    Image.fromarray(base).save(cand_dir / "S1_face.png")
+
+    strip_p = out_dir / "strip.png"
+    gc.build_3x_comparison_strip(base[None, ...], base[None, ...], [0], strip_p)
+    assert strip_p.is_file()
+    with Image.open(strip_p) as im:
+        assert im.width >= 3 * 128 and im.height >= 2 * 3 * 128
+
+    rc = gc.main(["--offline-compare", str(gold_dir), str(cand_dir), "--out", str(out_dir)])
+    assert rc == 0
+    rep_json = json.loads((out_dir / "golden_compare.json").read_text(encoding="utf-8"))
+    assert len(rep_json["pairs"]) == 1
+    assert rep_json["pairs"][0]["comparison"]["regressed"] is False
+    assert (out_dir / "GOLDEN_COMPARE.md").is_file()
+
+    # Inject severe 16px dark dots into candidate -> must return non-zero exit code 1!
+    bad = base.copy()
+    bad[::16, ::16, :] = 5
+    Image.fromarray(bad).save(cand_dir / "S1_face.png")
+    rc_bad = gc.main(["--offline-compare", str(gold_dir), str(cand_dir), "--out", str(out_dir / "bad")])
+    assert rc_bad == 1
+
+
+def test_live_suite_timeout_guard(tmp_path: Path) -> None:
+    """run_live_suite must raise TimeoutError when ComfyUI never populates /history/<pid>."""
+    import http.server
+    import threading
+    import pytest
+    import h3_golden_compare as gc
+
+    class _HungComfy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers["Content-Length"])
+            self.rfile.read(n)
+            raw = json.dumps({"prompt_id": "hung-1"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            raw = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HungComfy)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(TimeoutError, match="timed out"):
+            gc.run_live_suite(
+                ["S1_face"],
+                tier="fast48_pristine",
+                frames=141,
+                seed=7919,
+                comfy_url=f"http://127.0.0.1:{port}",
+                comfy_output_dir=tmp_path,
+                out_dir=tmp_path / "out",
+                job_timeout_s=0.15,
+            )
+    finally:
+        srv.shutdown()
+        srv.server_close()

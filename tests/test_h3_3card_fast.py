@@ -3647,7 +3647,7 @@ def test_wave2b_floor2_shm_fast_stitch_mod_cache_and_lofi1_48():
     stack_src = (eng_dir / "h6_stack_fast.py").read_text(encoding="utf-8")
     assert "LOFI_MM_BLK_START = 1" in stack_src
     assert "LOFI_MM_BLK_END = 48" in stack_src
-    assert "RS_BUF_CACHE_MAX = 2" in stack_src
+    assert "RS_BUF_CACHE_MAX = 4" in stack_src
     assert "_mod_dev_cache" in stack_src
 
     srv_src = (eng_dir / "h6_server_fast.py").read_text(encoding="utf-8")
@@ -4865,6 +4865,87 @@ def test_saudit_qwen_shm_nofollow_neg_dims_and_untraced_trace_release():
             sys.modules.pop("ttnn", None)
         else:
             sys.modules["ttnn"] = saved
+
+
+def test_floor7_stream_pipe_and_fast_save_cleanup_on_error(tmp_path, monkeypatch):
+    """Floor 7 Track 3 red-first: _StreamH264Pipe and fast_save_to never leak temp MP4s on mid-init errors."""
+    import types
+    import pytest
+    import h3_3card_nodes as nodes
+
+    monkeypatch.setenv("H3_FAST_MP4", "1")
+    monkeypatch.setenv("H3_STREAM_MP4", "1")
+    monkeypatch.setenv("H3_RUST_YUV", "1")
+    monkeypatch.setenv("H3_FAST_MP4_TMPFS_DIR", str(tmp_path))
+
+    # Case 1: _StreamH264Pipe.__init__ fails inside add_stream AFTER mkstemp & av.open -> must close & unlink
+    closed = []
+
+    class _FakeOut:
+        def add_stream(self, *_a, **_kw):
+            raise RuntimeError("boom_add_stream")
+
+        def close(self):
+            closed.append(True)
+
+    fake_av = types.ModuleType("av")
+    fake_av.container = types.SimpleNamespace(
+        OutputContainer=types.SimpleNamespace(add_stream_from_template=lambda *a, **kw: None)
+    )
+    fake_av.open = lambda *_a, **_kw: _FakeOut()
+    monkeypatch.setitem(sys.modules, "av", fake_av)
+    monkeypatch.setattr(nodes, "_try_import_fast_media", lambda: types.SimpleNamespace(frames_f32_to_yuv420p_ptr=lambda *a: b""))
+
+    pipe = nodes._StreamH264Pipe(4, 32, 32)
+    assert not pipe.active
+    assert closed == [True], "open av container must be closed on __init__ failure"
+    assert list(tmp_path.glob("h3_stream_v_*.mp4")) == [], "temp stream file must be unlinked on __init__ failure"
+
+    # Case 2: fast_save_to fails in mp4_output_open_kwargs AFTER mkstemp -> must unlink h3_mp4_*.mp4
+    fake_types = types.SimpleNamespace(
+        VideoContainer=types.SimpleNamespace(AUTO="auto", MP4="mp4"),
+        VideoCodec=types.SimpleNamespace(AUTO="auto", H264="h264"),
+    )
+
+    class _FakeVFC:
+        def get_bit_depth(self):
+            return 8
+
+        def get_components(self):
+            return types.SimpleNamespace(
+                images=torch.zeros((4, 32, 32, 3), dtype=torch.float32),
+                audio=None,
+                frame_rate=24.0,
+            )
+
+        def save_to(self, *args, **kwargs):
+            return None
+
+    def _boom_open_kwargs(*_a, **_kw):
+        raise RuntimeError("boom_open_kwargs")
+
+    fake_vt = types.ModuleType("comfy_api.latest._input_impl.video_types")
+    fake_vt.VideoFromComponents = _FakeVFC
+    fake_vt.mp4_output_open_kwargs = _boom_open_kwargs
+
+    fake_latest = types.ModuleType("comfy_api.latest")
+    fake_latest.Types = fake_types
+    fake_api = types.ModuleType("comfy_api")
+    fake_api.latest = fake_latest
+    fake_input_impl = types.ModuleType("comfy_api.latest._input_impl")
+    fake_input_impl.video_types = fake_vt
+
+    monkeypatch.setitem(sys.modules, "comfy_api", fake_api)
+    monkeypatch.setitem(sys.modules, "comfy_api.latest", fake_latest)
+    monkeypatch.setitem(sys.modules, "comfy_api.latest._input_impl", fake_input_impl)
+    monkeypatch.setitem(sys.modules, "comfy_api.latest._input_impl.video_types", fake_vt)
+    monkeypatch.setattr(nodes, "_is_remote_fs", lambda _p: True)
+
+    assert nodes._install_fast_video_save() is True
+    with pytest.raises(RuntimeError, match="boom_open_kwargs"):
+        _FakeVFC().save_to(str(tmp_path / "remote_out.mp4"))
+    assert list(tmp_path.glob("h3_mp4_*.mp4")) == [], "staged temp mp4 must be unlinked on early failure"
+
 
 
 

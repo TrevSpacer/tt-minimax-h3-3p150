@@ -144,3 +144,12 @@ Measured at stock `150 W` TDP (`80%` active fan, peak `72.3 °C <= 82 °C`, `0 U
 - **Lossless Silicon Micro-Wins & Confirmed Roofline Dead Ends:**
   - Shipped: 36L Video VAE `ff2` uses `mm_cfg (8,8,8,2,4)` (`-2.3 ms/wave`, `PCC=1.000000`); `_detach_active_route_cache()` clears stale untracked `_route_cache` on `set_context` cache hits while keeping `_sig`-keyed `_route_caches` intact.
   - Confirmed dead ends (do not re-enable): `H6_IMAGE_STEP_TRACE=1` on 4× Ring CCLs (`TT_FATAL: Event Synchronization is not supported during trace capture`), Video VAE SDPA `(160, 512)` on `S_pad % 160 != 0` (`41.31 dB` PSNR), Video VAE `qkv_nrs_bfp8` (`1.076 vs 0.798 ms`), wider DiT matmuls overflowing `1,572,864 B` L1, and `late_mode="bfp8_fast"`.
+
+---
+
+## Floor 7 Polish, Co-Residency Stability & Auto-Gate (`v3.9.0`, 2026-12-26)
+
+- **Co-Residency DRAM Stability (`0` OOM, `0` `allocator.cpp:142`):** Replaced fixed-entry SP CCL caches (`~9.3 GiB/card` across 4 large shapes) with row-budgeted LRU (`SP_CCL_CACHE_MAX_TOTAL_ROWS=180_000`) + symmetric cross-engine `evict_large_ccl_bufs(min_rows=32_768)` + atomic mid-loop RS OOM rollback (`_alloc_rs_slots`). Verified live under sequential `ref2va B1 -> B2 (S=85,701) -> 16-Ref 4K Image (S=76,022) -> ref2va B2` with `0` OOM, `0` `allocator.cpp:142`, and `0` drift.
+- **Image `txt_refined` LRU & Ref-VAE Cap:** Caching refined prompt embeddings in `_qwen_encode_lru` drops warm native `2048×1120` (`min_generation_area=1024×1024`) to **`1.032 s` eng (`1.061 s` HTTP, `refiner_s=0.000 s`)**; `resolve_ref_vae_max_short_edge` keeps `2048px` for 1–4 refs and caps at `1024px` for 5–16 refs; opt-in `quality_gate` + `max_retries` added to `:8199`.
+- **Live Auto-Quality-Gate, Prompt Schema & Golden Harness:** Wired every-frame `h3_frame_gate.py` auto-gating (`>=39f`, up to 3 deterministic seed retries, subprocess venv fallback) and automatic `<Picture 1> + integrated_multimodal_description:` `fl2va`/`t2va` formatting into `h3_video_api.py`, added composable ComfyUI `TTMiniMaxH3QualityGate`, closed `_StreamH264Pipe`/`fast_save_to` temp-MP4 leak windows (`0` leaks), and shipped `h3_golden_compare.py` (`6/6` `141f` PASS `47.80–48.98 s`).
+- **Confirmed `243f` Physics Floor:** All 3 APG guidance steps (`0.936, 0.889, 0.819`) must remain Dense on `243f` (`SPARSE_DENSE_EARLY_SIGMA=0.80` locked); earlier sparse switching (`0.92..1.01`) or `H6_SPARSE_BOOKEND_K=96` on `ref2va` fails eye-checks.

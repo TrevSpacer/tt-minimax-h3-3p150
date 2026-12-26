@@ -440,8 +440,21 @@ def test_comfy_image_generate_node_16ref_and_templates(monkeypatch):
     )
     assert calls[-1][0].endswith("/v1/images/generations")
     assert calls[-1][1]["size"] == "4096x4096"
+    assert "quality_gate" not in calls[-1][1]
     assert tuple(img_t.shape) == (1, 32, 32, 3)
     assert json.loads(met_s)["total_s"] == 2.1
+
+    # Opt-in quality_gate forwards quality_gate + max_retries cleanly
+    node.generate(
+        prompt="Gated 4K still",
+        size_preset=h3_pack.IMAGE_SIZE_LABELS[1],
+        seed=7919,
+        steps=6,
+        quality_gate=True,
+        max_retries=2,
+    )
+    assert calls[-1][1]["quality_gate"] is True
+    assert calls[-1][1]["max_retries"] == 2
 
     # 16-ref edit (16 separate ref_image_1..16 slots) routes to /v1/images/edits with 16 images
     ref_kw = {f"ref_image_{k}": np.zeros((1, 16, 16, 3), dtype=np.float32) for k in range(1, 17)}
@@ -898,6 +911,193 @@ def test_saudit_set_profile_rpc_guards_malformed_late_sigma() -> None:
     ls_pos = block.index('float(h.get("late_sigma"')
     assert ls_pos > try_pos, "late_sigma float() parsing sits outside try/except and drops client on bad RPC input!"
     assert "except (ValueError, TypeError)" in block
+
+
+def test_h6_stack_prewarms_sp_ccl_bufs_before_trace_capture() -> None:
+    """Red-first: RS/AG buffers must be pre-warmed OUTSIDE begin_trace_capture so cache eviction never triggers Event Sync TT_FATAL."""
+    h6 = _load_mod_with_stubs("_h6_ccl_prewarm", TOOLS_DIR / "h6_stack_fast.py")
+    assert h6.RS_BUF_CACHE_MAX >= 4
+    assert h6.AG_BUF_CACHE_MAX >= 8
+    assert hasattr(h6.H3FastStack, "_ensure_sp_ccl_bufs")
+    src = (TOOLS_DIR / "h6_stack_fast.py").read_text(encoding="utf-8")
+    cap_idx = src.index("if capture_now:")
+    beg_idx = src.index("tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)", cap_idx)
+    pre_block = src[cap_idx:beg_idx]
+    assert "self._ensure_sp_ccl_bufs(S_pad)" in pre_block, "Must pre-warm AG/RS CCL buffers before begin_trace_capture!"
+
+
+def test_image_engine_multiref_compact_budget_and_quality_gate_retry() -> None:
+    """Red-first: 5..16 refs auto-cap VAE short edge at 1024px (2x faster 16-Ref) + optional image quality_gate retry."""
+    import numpy as np
+
+    imod = _load_mod_with_stubs("_h3_img_f7", TOOLS_DIR / "h3_image_engine.py")
+    assert imod.resolve_ref_vae_max_short_edge(1) == 2048
+    assert imod.resolve_ref_vae_max_short_edge(4) == 2048
+    assert imod.resolve_ref_vae_max_short_edge(5) == 1024
+    assert imod.resolve_ref_vae_max_short_edge(16) == 1024
+    assert imod.resolve_ref_vae_max_short_edge(16, override=2048) == 2048
+    assert imod.resolve_ref_vae_max_short_edge(2, override=1024) == 1024
+    with pytest.raises(ValueError):
+        imod.resolve_ref_vae_max_short_edge(2, override=-1)
+    with pytest.raises(ValueError):
+        imod.resolve_ref_vae_max_short_edge(2, override=4096)
+    with pytest.raises(ValueError):
+        imod.resolve_ref_vae_max_short_edge(2, override=128)
+
+    # Verify validate_quality_gate_retries helper + generate_with_quality_gate retry behavior
+    assert imod.validate_quality_gate_retries(3) == 3
+    assert imod.validate_quality_gate_retries(0) == 0
+    with pytest.raises(ValueError):
+        imod.validate_quality_gate_retries(-1)
+    with pytest.raises(ValueError):
+        imod.validate_quality_gate_retries(10)
+
+    # Verify _run_image_quality_gate retries dot-grid images and accepts clean image on attempt 2
+    bad_rgb = np.full((256, 256, 3), 180, dtype=np.uint8)
+    bad_rgb[::16, ::16, :] = 10  # severe 16px periodic dark dot grid -> fails h3_frame_gate
+    good_rgb = np.full((256, 256, 3), 128, dtype=np.uint8)
+    good_rgb[:, :, 0] = np.linspace(90, 170, 256, dtype=np.uint8)[None, :]
+    seen_seeds: list[int] = []
+
+    def _fake_render(seed_i: int):
+        seen_seeds.append(seed_i)
+        rgb = bad_rgb if len(seen_seeds) == 1 else good_rgb
+        return b"png", rgb, {"seed": seed_i, "total_s": 1.0}
+
+    png_b, timing = imod.run_image_with_quality_gate(_fake_render, initial_seed=7919, max_retries=2)
+    assert png_b == b"png"
+    assert len(seen_seeds) == 2 and seen_seeds[0] == 7919 and seen_seeds[1] != 7919
+    assert timing["quality_gate"]["passed"] is True
+    assert timing["quality_gate"]["attempts"] == 2
+    assert timing["quality_gate"]["chosen_seed"] == seen_seeds[1]
+
+    # When all retries fail, return lowest-p16 attempt and matching fail metrics (never passed=True)
+    mild_bad = np.full((256, 256, 3), 180, dtype=np.uint8)
+    mild_bad[::16, ::16, :] = 120
+    worse_bad = np.full((256, 256, 3), 180, dtype=np.uint8)
+    worse_bad[::16, ::16, :] = 5
+    calls_fail: list[int] = []
+
+    def _always_fail(seed_i: int):
+        calls_fail.append(seed_i)
+        if len(calls_fail) == 1:
+            return b"png_best", mild_bad, {"seed": seed_i}
+        return b"png_worse", worse_bad, {"seed": seed_i}
+
+    f_png, f_timing = imod.run_image_with_quality_gate(_always_fail, initial_seed=100, max_retries=1)
+    assert len(calls_fail) == 2
+    assert f_png == b"png_best"
+    assert f_timing["quality_gate"]["passed"] is False
+    assert f_timing["quality_gate"]["chosen_seed"] is None
+    assert f_timing["quality_gate"]["max_p16"] == f_timing["quality_gate"]["history"][0]["max_p16"]
+
+
+def test_floor7_sp_ccl_row_budget_prevents_b1_to_b2_oom_and_evicts_large_cross_engine():
+    """Floor 7 red-first: row-budgeted SP CCL cache keeps 4 small Image shapes + B2 cond/uncond, evicts stale B1 before B2."""
+    import types
+
+    smod = _load_mod_with_stubs("_h6_st_ccl_budget", TOOLS_DIR / "h6_stack_fast.py")
+    assert hasattr(smod, "SP_CCL_CACHE_MAX_TOTAL_ROWS")
+    assert hasattr(smod, "_evict_sp_ccl_cache")
+    assert hasattr(smod.H3FastStack, "evict_large_ccl_bufs")
+
+    freed: list[str] = []
+
+    def _free_one(val):
+        freed.append(val)
+
+    # 1. Four small Image shapes stay resident simultaneously (sum=44,288 <= 180,000)
+    cache: dict = {}
+    for s_pad in (2560, 4352, 16640, 20736):
+        smod._evict_sp_ccl_cache(cache, smod.RS_BUF_CACHE_MAX, smod.SP_CCL_CACHE_MAX_TOTAL_ROWS, s_pad, _free_one)
+        cache[((1, 1, s_pad, 5376), "bfp8")] = f"rs_{s_pad}"
+    assert len(cache) == 4 and freed == []
+
+    # 2. B1 (62464, 62208) -> B2 (85760, 85504) MUST evict stale B1 buffers so B2 never OOMs, keeping BOTH B2 shapes!
+    vcache: dict = {}
+    for s_pad in (62464, 62208, 85760, 85504):
+        smod._evict_sp_ccl_cache(vcache, smod.RS_BUF_CACHE_MAX, smod.SP_CCL_CACHE_MAX_TOTAL_ROWS, s_pad, _free_one)
+        vcache[((1, 1, s_pad, 5376), "bfp8")] = f"v_{s_pad}"
+    remaining_rows = [k[0][2] for k in vcache.keys()]
+    assert remaining_rows == [85760, 85504], f"expected only B2 cond+uncond, got {remaining_rows}"
+    assert "v_62464" in freed and "v_62208" in freed
+
+    # 3. evict_large_ccl_bufs frees >=32768 entries while preserving small Image shapes (<32768)
+    dealloc_log: list[str] = []
+    smod.ttnn.deallocate = lambda x: dealloc_log.append(str(x))
+    stk = object.__new__(smod.H3FastStack)
+    stk._ag_bufs = {
+        ((1, 1, 2560, 5376), "bfp8"): "ag_2k",
+        ((1, 1, 16640, 5376), "bfp8"): "ag_4k",
+        ((1, 1, 75776, 5376), "bfp8"): "ag_16ref",
+    }
+    stk._rs_bufs = {
+        ((1, 1, 2560, 5376), "bfp8"): [("i2k", "o2k", "p2k")],
+        ((1, 1, 85760, 5376), "bfp8"): [("ib2", "ob2", "pb2")],
+    }
+    stk._route_caches = {"k": {"routes": {0: "rt0"}}}
+    stk._route_cache = {}
+    stk._route_cache_key = None
+    stk.evict_large_ccl_bufs()
+    assert list(stk._ag_bufs.keys()) == [((1, 1, 2560, 5376), "bfp8"), ((1, 1, 16640, 5376), "bfp8")]
+    assert list(stk._rs_bufs.keys()) == [((1, 1, 2560, 5376), "bfp8")]
+    assert "ag_16ref" in dealloc_log and "ob2" in dealloc_log and "rt0" in dealloc_log
+    assert "ag_2k" not in dealloc_log and "o2k" not in dealloc_log
+
+
+def test_saudit_floor7_rs_slot_oom_rollback_deallocates_partial_buffers():
+    """Floor 7 /saudit VULN-2 red-first: mid-loop OOM in RS ping-pong alloc must deallocate slot 0 + dangling ic_pair."""
+    import types
+    import pytest
+
+    smod = _load_mod_with_stubs("_h6_st_rs_oom", TOOLS_DIR / "h6_stack_fast.py")
+    freed: list[str] = []
+    empty_calls = [0]
+    ic_calls = [0]
+
+    def _fake_create_ic(*_a, **_kw):
+        idx = ic_calls[0]
+        ic_calls[0] += 1
+        return (f"ic_{idx}", f"pen_{idx}")
+
+    def _fake_empty(*_a, **_kw):
+        idx = empty_calls[0]
+        empty_calls[0] += 1
+        if idx == 1:
+            raise RuntimeError("TT_FATAL: Out of Memory")
+        return f"out_{idx}"
+
+    smod.ttnn.deallocate = lambda x: freed.append(str(x))
+    smod.ttnn.empty = _fake_empty
+    smod.ttnn.synchronize_device = lambda _m: None
+    smod.ttnn.bfloat8_b = "bfp8"
+    smod.ttnn.TILE_LAYOUT = "TILE"
+    smod.ttnn.DRAM_MEMORY_CONFIG = "DRAM"
+    smod.ttnn.Topology = types.SimpleNamespace(Ring="RING")
+    smod.ttnn.experimental = types.SimpleNamespace(
+        reduce_scatter_minimal_async_create_intermediate_buffer=_fake_create_ic,
+        reduce_scatter_minimal_async=lambda *a, **kw: None,
+    )
+
+    stk = object.__new__(smod.H3FastStack)
+    stk.use_fast_rs = True
+    stk.tp = 4
+    stk.mesh = "mesh"
+    stk._rs_bufs = {}
+    stk._rs_sems = ["s0", "s1"]
+    stk._rs_bar_sems = ["b0", "b1"]
+    stk.rs_bfp8_links = 2
+
+    x_fake = types.SimpleNamespace(shape=(1, 1, 85760, 5376), dtype="bfp8")
+    with pytest.raises(RuntimeError, match="Out of Memory"):
+        stk._reduce_scatter_sp(x_fake, slot=0)
+    assert stk._rs_bufs == {}
+    # Slot 0 (ic_0, out_0, pen_0) AND dangling slot 1 (ic_1, pen_1) MUST all be synchronously deallocated!
+    for tok in ("ic_0", "out_0", "pen_0", "ic_1", "pen_1"):
+        assert tok in freed, f"Leaked DRAM tensor {tok} on mid-loop RS OOM: freed={freed}"
+
+
+
 
 
 

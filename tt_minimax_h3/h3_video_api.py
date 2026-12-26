@@ -22,8 +22,11 @@ import json
 import os
 import stat
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import time
-from typing import Any
+from typing import Any, Callable
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -69,6 +72,18 @@ MAX_STEPS_OVERRIDE = 32
 MAX_CFG_OVERRIDE = 6.0
 MIN_ETA_OVERRIDE = -1.0
 MAX_ETA_OVERRIDE = 1.0
+QUALITY_GATE_MIN_FRAMES = 39
+DEFAULT_QUALITY_GATE_RETRIES = 3
+MAX_QUALITY_GATE_RETRIES = 3
+RETRY_SEED_STRIDE = 1009
+SEED_MODULUS = (1 << 31) - 1
+METRICS_ROUND_DIGITS = 2
+GATE_METRIC_ROUND_DIGITS = 3
+DEFAULT_FAIL_P16_SENTINEL = 999.0
+JOB_ID_HEX_CHARS = 12
+GATE_SUBPROC_TIMEOUT_S = 120.0
+GATE_OUTPUT_PREVIEW_CHARS = 200
+DEFAULT_GATE_PYTHON_CANDIDATES = ()
 
 VALID_MODES = frozenset({"fl2va", "t2va", "ref2va"})
 VALID_PROFILES = frozenset({"bfp8_sparse", "bfp8_sparse_hi", "bfp8_fast", "bfp8_turbo", "pristine", "pristine_bf16"})
@@ -96,6 +111,15 @@ DEFAULT_NEGATIVE_PROMPT = (
     "blurry, distorted face, extra fingers, morphing limbs, flickering, temporal jitter, "
     "static frozen frame, compression artifacts, text, watermark"
 )
+FL2VA_FIRST_FRAME_PREFIX = (
+    "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
+)
+FL2VA_FIRST_LAST_FRAME_PREFIX = (
+    "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced, "
+    "and at the end of the target video, <Picture 2> (from [Shot 1]) is fully referenced."
+)
+DEFAULT_SOUNDSCAPE = "Natural ambient room tone. No voices, no speech."
+STRUCTURED_PROMPT_MARKER = "integrated_multimodal_description:"
 MODE_KEY_TO_LABEL: dict[str, str] = {
     "fl2va": "fl2va — Image / Text / First+Last to Video (Sub-90s) [Default]",
     "ref2va": "ref2va — Multi-Ref (<=9 pics, <=3 vids, <=3 audios) + Blender",
@@ -128,6 +152,7 @@ TEMP_PREFIX = "_h3api_"
 HTTP_OK = 200
 HTTP_BAD_REQUEST = 400
 HTTP_PAYLOAD_TOO_LARGE = 413
+HTTP_UNPROCESSABLE = 422
 HTTP_NOT_FOUND = 404
 HTTP_INTERNAL_ERROR = 500
 HTTP_BAD_GATEWAY = 502
@@ -136,6 +161,17 @@ HTTP_GATEWAY_TIMEOUT = 504
 
 class BadRequestError(ValueError):
     """Raised on client input validation failures (maps to HTTP 400)."""
+
+
+class QualityGateFailedError(RuntimeError):
+    """Raised when reject_on_gate_fail=True and all quality-gate retries fail (maps to HTTP 422)."""
+
+    def __init__(self, metrics: dict[str, Any]) -> None:
+        self.metrics = metrics
+        qg = metrics.get("quality_gate") or {}
+        super().__init__(
+            f"Quality gate FAILED after {qg.get('attempts', 0)} attempt(s): {'; '.join(qg.get('failures') or ())}"
+        )
 
 
 @dataclass(frozen=True)
@@ -149,6 +185,7 @@ class GatewayConfig:
     poll_interval_s: float = POLL_INTERVAL_S
     job_timeout_s: float = DEFAULT_JOB_TIMEOUT_S
     allow_ckpt_switch: bool = True
+    gate_eval_fn: Callable[[bytes], dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
@@ -172,6 +209,9 @@ class GenerateRequest:
     ref_images: tuple[bytes, ...]
     ref_videos: tuple[bytes, ...]
     ref_audios: tuple[bytes, ...]
+    quality_gate: bool = False
+    max_retries: int = DEFAULT_QUALITY_GATE_RETRIES
+    reject_on_gate_fail: bool = False
 
 
 def _snap_dim(raw: Any, default: int) -> int:
@@ -224,6 +264,20 @@ def _image_ext(data: bytes) -> str:
     return ".png"
 
 
+def _parse_bool_flag(raw: Any, label: str) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off", ""):
+            return False
+    raise BadRequestError(f"Invalid boolean flag {label}: {raw!r}")
+
+
 def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
     if not isinstance(payload, dict):
         raise BadRequestError("JSON body must be an object")
@@ -269,6 +323,20 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
     width = _snap_dim(payload.get("width"), DEFAULT_W)
     height = _snap_dim(payload.get("height"), DEFAULT_H)
     length = _snap_frames(payload.get("length"))
+
+    raw_qg = payload.get("quality_gate")
+    quality_gate = (length >= QUALITY_GATE_MIN_FRAMES) if raw_qg is None else _parse_bool_flag(raw_qg, "quality_gate")
+    raw_retries = payload.get("max_retries", DEFAULT_QUALITY_GATE_RETRIES)
+    if isinstance(raw_retries, bool):
+        raise BadRequestError(f"Invalid max_retries: {raw_retries!r}")
+    try:
+        max_retries = int(raw_retries)
+    except (TypeError, ValueError) as exc:
+        raise BadRequestError(f"Invalid max_retries: {exc}") from exc
+    if max_retries < 0 or max_retries > MAX_QUALITY_GATE_RETRIES:
+        raise BadRequestError(f"max_retries must be in [0, {MAX_QUALITY_GATE_RETRIES}], got {max_retries}")
+    raw_rej = payload.get("reject_on_gate_fail")
+    reject_on_gate_fail = False if raw_rej is None else _parse_bool_flag(raw_rej, "reject_on_gate_fail")
 
     first_frame = (
         _check_image_magic(_decode_b64_blob(payload["first_frame_b64"], "first_frame_b64", MAX_IMAGE_BYTES), "first_frame_b64")
@@ -322,7 +390,33 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
         ref_images=ref_images,
         ref_videos=ref_videos,
         ref_audios=ref_audios,
+        quality_gate=quality_gate,
+        max_retries=max_retries,
+        reject_on_gate_fail=reject_on_gate_fail,
     )
+
+
+def format_h3_positive_prompt(
+    prompt: str,
+    *,
+    mode: str,
+    has_first_frame: bool,
+    has_last_frame: bool,
+) -> str:
+    """Wrap plain fl2va/t2va prompts in MiniMax H3's native multimodal schema (preserves structured prompts verbatim)."""
+    body = prompt.strip()
+    if mode == "ref2va" or STRUCTURED_PROMPT_MARKER in body:
+        return body
+    shot_line = body if body.startswith("[Shot") else f"[Shot 1] {body}"
+    sections: list[str] = []
+    if mode == "fl2va" and has_first_frame and has_last_frame and "<Picture 1>" not in body:
+        sections.append(FL2VA_FIRST_LAST_FRAME_PREFIX)
+    elif mode == "fl2va" and has_first_frame and "<Picture 1>" not in body:
+        sections.append(FL2VA_FIRST_FRAME_PREFIX)
+    sections.append(f"{STRUCTURED_PROMPT_MARKER}\n{shot_line}")
+    sections.append(f"overall_soundscape:\n{DEFAULT_SOUNDSCAPE}")
+    sections.append("non_diegetic_music:\nN/A")
+    return "\n\n".join(sections)
 
 
 def build_comfy_graph(
@@ -427,7 +521,13 @@ def build_comfy_graph(
             graph[nid] = {"class_type": "LoadImage", "inputs": {"image": staged["last_frame"]}}
             kf_inputs["last_frame"] = [nid, 0]
 
-        for nid, prompt_txt in (("4", req.positive_prompt), ("5", req.negative_prompt)):
+        pos_prompt_fmt = format_h3_positive_prompt(
+            req.positive_prompt,
+            mode=req.mode,
+            has_first_frame=bool(kf_inputs.get("first_frame")),
+            has_last_frame=bool(kf_inputs.get("last_frame")),
+        )
+        for nid, prompt_txt in (("4", pos_prompt_fmt), ("5", req.negative_prompt)):
             inputs = {
                 "clip": ["1", 1],
                 "vae": ["1", 2],
@@ -531,44 +631,94 @@ def _http_post_json(url: str, payload: dict[str, Any], timeout_s: float) -> dict
         raise RuntimeError(f"ComfyUI HTTP {exc.code} at {url}: {body}") from exc
 
 
-def execute_generate(cfg: GatewayConfig, req: GenerateRequest) -> tuple[bytes, dict[str, Any]]:
-    t0 = time.perf_counter()
-    job_id = uuid.uuid4().hex[:12]
-    staged_paths: list[Path] = []
-    staged_names: dict[str, Any] = {
-        "first_frame": None,
-        "last_frame": None,
-        "ref_images": [],
-        "ref_videos": [],
-        "ref_audios": [],
-    }
+def _resolve_gate_python() -> str:
+    env_py = (os.environ.get("H3_GATE_PYTHON") or "").strip()
+    if env_py and os.path.isfile(env_py):
+        return env_py
+    for cand in DEFAULT_GATE_PYTHON_CANDIDATES:
+        if os.path.isfile(cand):
+            return cand
+    return sys.executable
+
+
+def _default_gate_eval_mp4(mp4_bytes: bytes) -> dict[str, Any]:
+    """Evaluate every decoded frame of MP4 bytes with permanent h3_frame_gate (in-process or venv subprocess)."""
+    with tempfile.TemporaryDirectory(prefix="h3gate_") as td:
+        mp4_path = Path(td) / "clip.mp4"
+        mp4_path.write_bytes(mp4_bytes)
+        try:
+            import h3_frame_gate as fg
+
+            rep, _frames = fg.evaluate_media_file(mp4_path)
+            return rep.to_summary_dict()
+        except ImportError:
+            gate_script = Path(__file__).resolve().parent / "h3_frame_gate.py"
+            if not gate_script.is_file():
+                raise
+            gate_py = _resolve_gate_python()
+            proc = subprocess.run(
+                [gate_py, str(gate_script), str(mp4_path), "--json"],
+                capture_output=True,
+                text=True,
+                timeout=GATE_SUBPROC_TIMEOUT_S,
+            )
+            if proc.returncode not in (0, 1):
+                raise RuntimeError(f"h3_frame_gate subprocess failed (rc={proc.returncode}): {proc.stderr.strip()}")
+            records = json.loads(proc.stdout)
+            if not isinstance(records, list) or not records or not isinstance(records[0], dict):
+                raise RuntimeError(f"Unexpected h3_frame_gate --json output: {proc.stdout[:GATE_OUTPUT_PREVIEW_CHARS]}")
+            return records[0]
+
+
+def _derive_retry_seed(initial_seed: int, attempt_idx: int) -> int:
+    if attempt_idx == 0:
+        return int(initial_seed)
+    return int((int(initial_seed) + attempt_idx * RETRY_SEED_STRIDE) % SEED_MODULUS)
+
+
+def _run_comfy_attempt(
+    cfg: GatewayConfig,
+    req: GenerateRequest,
+    staged_names: dict[str, Any],
+    job_id: str,
+    seed: int,
+    attempt_idx: int,
+) -> bytes:
+    """Dispatch one ComfyUI render attempt, read MP4 bytes safely, and unlink its temp output immediately."""
     out_subfolder = ""
     out_filename = ""
-
     try:
-        if req.first_frame is not None:
-            fn = f"{TEMP_PREFIX}{job_id}_kf1{_image_ext(req.first_frame)}"
-            staged_paths.append(_safe_write_staged(cfg.comfy_input_dir, fn, req.first_frame))
-            staged_names["first_frame"] = fn
-        if req.last_frame is not None:
-            fn = f"{TEMP_PREFIX}{job_id}_kf2{_image_ext(req.last_frame)}"
-            staged_paths.append(_safe_write_staged(cfg.comfy_input_dir, fn, req.last_frame))
-            staged_names["last_frame"] = fn
-        for idx, blob in enumerate(req.ref_images, 1):
-            fn = f"{TEMP_PREFIX}{job_id}_img{idx}{_image_ext(blob)}"
-            staged_paths.append(_safe_write_staged(cfg.comfy_input_dir, fn, blob))
-            staged_names["ref_images"].append(fn)
-        for idx, blob in enumerate(req.ref_videos, 1):
-            fn = f"{TEMP_PREFIX}{job_id}_vid{idx}.mp4"
-            staged_paths.append(_safe_write_staged(cfg.comfy_input_dir, fn, blob))
-            staged_names["ref_videos"].append(fn)
-        for idx, blob in enumerate(req.ref_audios, 1):
-            fn = f"{TEMP_PREFIX}{job_id}_aud{idx}.wav"
-            staged_paths.append(_safe_write_staged(cfg.comfy_input_dir, fn, blob))
-            staged_names["ref_audios"].append(fn)
-
-        output_prefix = f"video/{TEMP_PREFIX}{job_id}"
-        graph = build_comfy_graph(req, staged_names, output_prefix, cfg.allow_ckpt_switch)
+        att_req = (
+            req
+            if int(seed) == int(req.seed)
+            else GenerateRequest(
+                mode=req.mode,
+                stack_mode=req.stack_mode,
+                profile=req.profile,
+                tier=req.tier,
+                width=req.width,
+                height=req.height,
+                length=req.length,
+                seed=int(seed),
+                positive_prompt=req.positive_prompt,
+                negative_prompt=req.negative_prompt,
+                ref_image_size=req.ref_image_size,
+                steps_override=req.steps_override,
+                cfg_video_override=req.cfg_video_override,
+                eta_override=req.eta_override,
+                first_frame=req.first_frame,
+                last_frame=req.last_frame,
+                ref_images=req.ref_images,
+                ref_videos=req.ref_videos,
+                ref_audios=req.ref_audios,
+                quality_gate=req.quality_gate,
+                max_retries=req.max_retries,
+                reject_on_gate_fail=req.reject_on_gate_fail,
+            )
+        )
+        suffix = "" if attempt_idx == 0 else f"_a{attempt_idx}"
+        output_prefix = f"video/{TEMP_PREFIX}{job_id}{suffix}"
+        graph = build_comfy_graph(att_req, staged_names, output_prefix, cfg.allow_ckpt_switch)
         base = cfg.comfy_url.rstrip("/")
         queued = _http_post_json(f"{base}/prompt", {"prompt": graph}, HTTP_CLIENT_TIMEOUT_S)
         prompt_id = queued.get("prompt_id")
@@ -613,10 +763,122 @@ def execute_generate(cfg: GatewayConfig, req: GenerateRequest) -> tuple[bytes, d
             qs = urllib.parse.urlencode({"filename": out_filename, "subfolder": out_subfolder, "type": out_type})
             with urllib.request.urlopen(f"{base}/view?{qs}", timeout=HTTP_CLIENT_TIMEOUT_S) as r:
                 mp4_bytes = r.read()
+        return mp4_bytes
+    finally:
+        if out_filename:
+            _safe_unlink_under(cfg.comfy_output_dir, out_subfolder, out_filename)
 
-        elapsed_s = round(time.perf_counter() - t0, 2)
-        metrics = {
-            "ok": True,
+
+def execute_generate(cfg: GatewayConfig, req: GenerateRequest) -> tuple[bytes, dict[str, Any]]:
+    t0 = time.perf_counter()
+    job_id = uuid.uuid4().hex[:JOB_ID_HEX_CHARS]
+    staged_paths: list[Path] = []
+    staged_names: dict[str, Any] = {
+        "first_frame": None,
+        "last_frame": None,
+        "ref_images": [],
+        "ref_videos": [],
+        "ref_audios": [],
+    }
+
+    try:
+        if req.first_frame is not None:
+            fn = f"{TEMP_PREFIX}{job_id}_kf1{_image_ext(req.first_frame)}"
+            staged_paths.append(_safe_write_staged(cfg.comfy_input_dir, fn, req.first_frame))
+            staged_names["first_frame"] = fn
+        if req.last_frame is not None:
+            fn = f"{TEMP_PREFIX}{job_id}_kf2{_image_ext(req.last_frame)}"
+            staged_paths.append(_safe_write_staged(cfg.comfy_input_dir, fn, req.last_frame))
+            staged_names["last_frame"] = fn
+        for idx, blob in enumerate(req.ref_images, 1):
+            fn = f"{TEMP_PREFIX}{job_id}_img{idx}{_image_ext(blob)}"
+            staged_paths.append(_safe_write_staged(cfg.comfy_input_dir, fn, blob))
+            staged_names["ref_images"].append(fn)
+        for idx, blob in enumerate(req.ref_videos, 1):
+            fn = f"{TEMP_PREFIX}{job_id}_vid{idx}.mp4"
+            staged_paths.append(_safe_write_staged(cfg.comfy_input_dir, fn, blob))
+            staged_names["ref_videos"].append(fn)
+        for idx, blob in enumerate(req.ref_audios, 1):
+            fn = f"{TEMP_PREFIX}{job_id}_aud{idx}.wav"
+            staged_paths.append(_safe_write_staged(cfg.comfy_input_dir, fn, blob))
+            staged_names["ref_audios"].append(fn)
+
+        if not req.quality_gate:
+            mp4_bytes = _run_comfy_attempt(cfg, req, staged_names, job_id, req.seed, 0)
+            elapsed_s = round(time.perf_counter() - t0, METRICS_ROUND_DIGITS)
+            metrics = {
+                "ok": True,
+                "job_id": job_id,
+                "mode": req.mode,
+                "profile": req.profile,
+                "tier": req.tier,
+                "width": req.width,
+                "height": req.height,
+                "length": req.length,
+                "seed": req.seed,
+                "wall_s": elapsed_s,
+                "bytes": len(mp4_bytes),
+                "quality_gate": {"enabled": False},
+            }
+            return mp4_bytes, metrics
+
+        eval_fn = cfg.gate_eval_fn if cfg.gate_eval_fn is not None else _default_gate_eval_mp4
+        attempts_hist: list[dict[str, Any]] = []
+        best_mp4 = b""
+        best_p16 = DEFAULT_FAIL_P16_SENTINEL
+        best_seed = req.seed
+        best_att: dict[str, Any] | None = None
+        for idx in range(req.max_retries + 1):
+            seed_i = _derive_retry_seed(req.seed, idx)
+            mp4_i = _run_comfy_attempt(cfg, req, staged_names, job_id, seed_i, idx)
+            rep = eval_fn(mp4_i)
+            passed = bool(rep.get("passed", False))
+            p16 = float(rep.get("max_p16", DEFAULT_FAIL_P16_SENTINEL))
+            att_rec = {
+                "attempt": idx + 1,
+                "seed": seed_i,
+                "passed": passed,
+                "max_p16": round(p16, GATE_METRIC_ROUND_DIGITS),
+                "max_p8": round(float(rep.get("max_p8", 0.0)), GATE_METRIC_ROUND_DIGITS),
+                "failures": list(rep.get("failures") or []),
+            }
+            attempts_hist.append(att_rec)
+            if p16 < best_p16 or not best_mp4:
+                best_p16 = p16
+                best_mp4 = mp4_i
+                best_seed = seed_i
+                best_att = att_rec
+            if passed:
+                elapsed_s = round(time.perf_counter() - t0, METRICS_ROUND_DIGITS)
+                metrics = {
+                    "ok": True,
+                    "job_id": job_id,
+                    "mode": req.mode,
+                    "profile": req.profile,
+                    "tier": req.tier,
+                    "width": req.width,
+                    "height": req.height,
+                    "length": req.length,
+                    "seed": seed_i,
+                    "wall_s": elapsed_s,
+                    "bytes": len(mp4_i),
+                    "quality_gate": {
+                        "enabled": True,
+                        "passed": True,
+                        "attempts": len(attempts_hist),
+                        "chosen_seed": seed_i,
+                        "max_p16": att_rec["max_p16"],
+                        "max_p8": att_rec["max_p8"],
+                        "failures": [],
+                        "history": attempts_hist,
+                    },
+                }
+                return mp4_i, metrics
+
+        elapsed_s = round(time.perf_counter() - t0, METRICS_ROUND_DIGITS)
+        rep_att = best_att if best_att is not None else (attempts_hist[-1] if attempts_hist else None)
+        fail_metrics = {
+            "ok": False,
             "job_id": job_id,
             "mode": req.mode,
             "profile": req.profile,
@@ -624,19 +886,29 @@ def execute_generate(cfg: GatewayConfig, req: GenerateRequest) -> tuple[bytes, d
             "width": req.width,
             "height": req.height,
             "length": req.length,
-            "seed": req.seed,
+            "seed": best_seed,
             "wall_s": elapsed_s,
-            "bytes": len(mp4_bytes),
+            "bytes": len(best_mp4),
+            "quality_gate": {
+                "enabled": True,
+                "passed": False,
+                "attempts": len(attempts_hist),
+                "chosen_seed": None,
+                "max_p16": rep_att["max_p16"] if rep_att is not None else 0.0,
+                "max_p8": rep_att["max_p8"] if rep_att is not None else 0.0,
+                "failures": list(rep_att["failures"]) if rep_att is not None else ["exhausted"],
+                "history": attempts_hist,
+            },
         }
-        return mp4_bytes, metrics
+        if req.reject_on_gate_fail:
+            raise QualityGateFailedError(fail_metrics)
+        return best_mp4, fail_metrics
     finally:
         for sp in staged_paths:
             try:
                 sp.unlink()
             except OSError:
                 pass
-        if out_filename:
-            _safe_unlink_under(cfg.comfy_output_dir, out_subfolder, out_filename)
 
 
 def get_health_info(cfg: GatewayConfig) -> dict[str, Any]:
@@ -723,6 +995,9 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
 
             try:
                 mp4_bytes, metrics = execute_generate(cfg, req)
+            except QualityGateFailedError as exc:
+                self._send_json(HTTP_UNPROCESSABLE, {"ok": False, "error": str(exc), "metrics": exc.metrics})
+                return
             except TimeoutError as exc:
                 self._send_json(HTTP_GATEWAY_TIMEOUT, {"ok": False, "error": str(exc)})
                 return

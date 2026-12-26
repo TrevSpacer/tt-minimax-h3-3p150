@@ -105,7 +105,7 @@ IMAGE_DENSE_SDPA_MAX_S = 20480
 SWAP_BLOCK_WEIGHT_KEYS = ("qkv", "out", "fc1", "fc2")
 ONCARD_FINAL_CHUNKS = 2
 CTX_CACHE_MAX = 4
-AG_BUF_CACHE_MAX = 6
+AG_BUF_CACHE_MAX = 8
 ROPE_SIG_DIGEST_BYTES = 16
 # Swept TP=4 Blackhole K4 Ring dim=2 contiguous reduce_scatter_minimal_async constants (2.02ms vs 3.22ms, diff=0.0)
 RS_CONTIG_NUM_WORKERS = 8
@@ -113,9 +113,28 @@ RS_CONTIG_CHUNKS_PER_SYNC = 160
 RS_CONTIG_BUFFERS_PER_CHANNEL = 2
 RS_CONTIG_SEM_COUNT = 3
 RS_PINGPONG_DEPTH = 2
-RS_BUF_CACHE_MAX = 2
+RS_BUF_CACHE_MAX = 4
+SP_CCL_CACHE_MAX_TOTAL_ROWS = 180_000
+SP_CCL_LARGE_RELEASE_ROWS = 32_768
 MOD_DEV_CACHE_MAX = 2
 ADALN_IN_DIM = 8
+
+
+def _evict_sp_ccl_cache(
+    cache: dict,
+    max_entries: int,
+    max_total_rows: int,
+    incoming_rows: int,
+    dealloc_fn,
+) -> None:
+    """Evict oldest SP CCL buffer entries by BOTH entry count and total S_pad row budget (prevents B1->B2 DRAM OOM)."""
+    total_rows = sum(int(k[0][2]) for k in cache.keys())
+    inc = int(incoming_rows)
+    while cache and (len(cache) >= int(max_entries) or (total_rows + inc) > int(max_total_rows)):
+        old_k, old_val = next(iter(cache.items()))
+        del cache[old_k]
+        total_rows -= int(old_k[0][2])
+        dealloc_fn(old_val)
 
 
 def rope_sig_from_tensor(tag: str, tensor: torch.Tensor) -> str:
@@ -1585,6 +1604,8 @@ class H3FastStack:
         sig = (int(S), int(n_rows), tuple((int(a), int(b), int(r)) for a, b, r in mod_segments), rhash)
         if sig == self._sig:
             return
+        if getattr(self, "_step_traces", None):
+            self.release_traces()
         if sig in self._ctx_cache:
             entry = self._ctx_cache.pop(sig)
             self._ctx_cache[sig] = entry
@@ -1993,34 +2014,76 @@ class H3FastStack:
                     return
         ttnn.deallocate(t)
 
+    @staticmethod
+    def _dealloc_rs_slots(slot_list) -> None:
+        for ib, ob, pb in slot_list:
+            ttnn.deallocate(ib)
+            ttnn.deallocate(ob)
+            ttnn.deallocate(pb)
+
+    def evict_large_ccl_bufs(self, min_rows: int = SP_CCL_LARGE_RELEASE_ROWS) -> None:
+        """Release large (>=min_rows) persistent SP AG/RS & route buffers on Video<->Image switch (keeps small Image shapes warm)."""
+        thresh = int(min_rows)
+        ag_bufs = getattr(self, "_ag_bufs", None)
+        if ag_bufs:
+            for k in [k for k in list(ag_bufs.keys()) if int(k[0][2]) >= thresh]:
+                ttnn.deallocate(ag_bufs.pop(k))
+        rs_bufs = getattr(self, "_rs_bufs", None)
+        if rs_bufs:
+            for k in [k for k in list(rs_bufs.keys()) if int(k[0][2]) >= thresh]:
+                self._dealloc_rs_slots(rs_bufs.pop(k))
+        route_caches = getattr(self, "_route_caches", None)
+        if route_caches:
+            for slot in route_caches.values():
+                for t in slot.get("routes", {}).values():
+                    ttnn.deallocate(t)
+                slot["routes"].clear()
+            route_caches.clear()
+        self._route_cache = {}
+        self._route_cache_key = None
+
+    def _alloc_rs_slots(self, x_ref: ttnn.Tensor, out_shape: tuple[int, ...], dtype) -> list[tuple]:
+        """Atomically allocate RS ping-pong triplets; synchronously deallocates any partial buffers on mid-loop OOM."""
+        slot_list: list[tuple] = []
+        try:
+            for _ in range(RS_PINGPONG_DEPTH):
+                ic_pair = ttnn.experimental.reduce_scatter_minimal_async_create_intermediate_buffer(
+                    x_ref, 2, cluster_axis=1, topology=ttnn.Topology.Ring
+                )
+                try:
+                    out_b = ttnn.empty(
+                        out_shape,
+                        dtype=dtype,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=self.mesh,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                except BaseException:
+                    ttnn.deallocate(ic_pair[0])
+                    ttnn.deallocate(ic_pair[1])
+                    raise
+                slot_list.append((ic_pair[0], out_b, ic_pair[1]))
+            ttnn.synchronize_device(self.mesh)
+            return slot_list
+        except BaseException:
+            self._dealloc_rs_slots(slot_list)
+            raise
+
     def _reduce_scatter_sp(self, x: ttnn.Tensor, slot: int = 0) -> ttnn.Tensor:
         if getattr(self, "use_fast_rs", False):
             in_shape = tuple(int(v) for v in x.shape)
             out_shape = (in_shape[0], in_shape[1], in_shape[2] // self.tp, in_shape[3])
             key = (in_shape, x.dtype)
             slot_list = self._rs_bufs.get(key)
-            if slot_list is None:
-                while len(self._rs_bufs) >= RS_BUF_CACHE_MAX:
-                    old_k, old_slots = next(iter(self._rs_bufs.items()))
-                    del self._rs_bufs[old_k]
-                    for ib, ob, pb in old_slots:
-                        ttnn.deallocate(ib)
-                        ttnn.deallocate(ob)
-                        ttnn.deallocate(pb)
-                slot_list = []
-                for _ in range(RS_PINGPONG_DEPTH):
-                    ic_pair = ttnn.experimental.reduce_scatter_minimal_async_create_intermediate_buffer(
-                        x, 2, cluster_axis=1, topology=ttnn.Topology.Ring
-                    )
-                    out_b = ttnn.empty(
-                        out_shape,
-                        dtype=x.dtype,
-                        layout=ttnn.TILE_LAYOUT,
-                        device=self.mesh,
-                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    )
-                    slot_list.append((ic_pair[0], out_b, ic_pair[1]))
-                ttnn.synchronize_device(self.mesh)
+            if slot_list is not None:
+                # Refresh LRU insertion order so active shapes are never evicted ahead of stale ones
+                del self._rs_bufs[key]
+                self._rs_bufs[key] = slot_list
+            else:
+                _evict_sp_ccl_cache(
+                    self._rs_bufs, RS_BUF_CACHE_MAX, SP_CCL_CACHE_MAX_TOTAL_ROWS, in_shape[2], self._dealloc_rs_slots
+                )
+                slot_list = self._alloc_rs_slots(x, out_shape, x.dtype)
                 self._rs_bufs[key] = slot_list
             s_idx = slot % RS_PINGPONG_DEPTH
             inter_b, out_b, pen_b = slot_list[s_idx]
@@ -2044,11 +2107,13 @@ class H3FastStack:
             out_shape = (int(x.shape[0]), int(x.shape[1]), int(x.shape[2]) * self.tp, int(x.shape[3]))
             key = (out_shape, x.dtype)
             buf = self._ag_bufs.get(key)
-            if buf is None:
-                while len(self._ag_bufs) >= AG_BUF_CACHE_MAX:
-                    old_k, old_b = next(iter(self._ag_bufs.items()))
-                    del self._ag_bufs[old_k]
-                    ttnn.deallocate(old_b)
+            if buf is not None:
+                del self._ag_bufs[key]
+                self._ag_bufs[key] = buf
+            else:
+                _evict_sp_ccl_cache(
+                    self._ag_bufs, AG_BUF_CACHE_MAX, SP_CCL_CACHE_MAX_TOTAL_ROWS, out_shape[2], ttnn.deallocate
+                )
                 buf = ttnn.empty(
                     out_shape,
                     dtype=x.dtype,
@@ -2064,6 +2129,49 @@ class H3FastStack:
         if self.tp == 4:
             return ttnn.all_gather(x, 2, cluster_axis=1, num_links=self.rs_bfp8_links)
         return ttnn.all_gather(x, 2, cluster_axis=1)
+
+    def _ensure_sp_ccl_bufs(self, s_pad: int) -> None:
+        """Pre-warm persistent AG & RS Ring CCL buffers OUTSIDE begin_trace_capture (prevents Event Sync TT_FATAL)."""
+        full_shape = (1, 1, int(s_pad), HID)
+        dt = ttnn.bfloat8_b
+        key = (full_shape, dt)
+        if self.use_hbw_ag and hasattr(ttnn.experimental, "high_bw_all_gather"):
+            buf = self._ag_bufs.get(key)
+            if buf is not None:
+                del self._ag_bufs[key]
+                self._ag_bufs[key] = buf
+            else:
+                _evict_sp_ccl_cache(
+                    self._ag_bufs, AG_BUF_CACHE_MAX, SP_CCL_CACHE_MAX_TOTAL_ROWS, int(s_pad), ttnn.deallocate
+                )
+                self._ag_bufs[key] = ttnn.empty(
+                    full_shape,
+                    dtype=dt,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.mesh,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+        if getattr(self, "use_fast_rs", False):
+            slot_list = self._rs_bufs.get(key)
+            if slot_list is not None:
+                del self._rs_bufs[key]
+                self._rs_bufs[key] = slot_list
+            else:
+                _evict_sp_ccl_cache(
+                    self._rs_bufs, RS_BUF_CACHE_MAX, SP_CCL_CACHE_MAX_TOTAL_ROWS, int(s_pad), self._dealloc_rs_slots
+                )
+                x_tmp = ttnn.empty(
+                    full_shape,
+                    dtype=dt,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.mesh,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                out_shape = (1, 1, int(s_pad) // self.tp, HID)
+                try:
+                    self._rs_bufs[key] = self._alloc_rs_slots(x_tmp, out_shape, dt)
+                finally:
+                    ttnn.deallocate(x_tmp)
 
     def _sdpa_compute_cfg(self):
         return self.ck_hifi2
@@ -3370,6 +3478,7 @@ class H3FastStack:
         capture_now = can_super_trace and (tkey in self._step_trace_warmed)
         if capture_now:
             ts0 = time.perf_counter()
+            self._ensure_sp_ccl_bufs(S_pad)
             ttnn.synchronize_device(self.mesh)
             tid = None
             out_v_rm = None

@@ -53,18 +53,22 @@ PRIO_IMAGE = 1
 PRIO_WARMUP = 10
 WARMUP_START_DELAY_S = 1.0
 WARMUP_IMG_4MP_SIZE = "2048x2048"
+WARMUP_IMG_16MP_SIZE = "4096x4096"
 WARMUP_IMG_SEED = 7919
 WARMUP_IMG_STEPS = 1
 WARMUP_IMG_16REF_S = 33217
 WARMUP_VID_141F_S = 39488
+WARMUP_VID_REF2VA_141F_S = 54016
+STATS_SNAPSHOT_INTERVAL_S = 60.0
+WARMUP_ROUND_DIGITS = 2
 DEFAULT_QWEN3VL_HOST = "127.0.0.1"
 DEFAULT_QWEN3VL_PORT = 8198
-DEFAULT_QWEN3VL_TOKENIZER_DIR = os.environ.get("H3_QWEN_TOKENIZER_DIR", "models/qwen25_tokenizer")
+DEFAULT_QWEN3VL_TOKENIZER_DIR = "./models/text_encoders/qwen25_tokenizer"
 DEFAULT_FLUX3_HOST = "0.0.0.0"
 DEFAULT_FLUX3_PORT = 8199
 DEFAULT_IMAGE_HOST = "0.0.0.0"
 DEFAULT_IMAGE_PORT = 8199
-DEFAULT_IMAGE_VAE_CKPT = os.environ.get("H3_IMAGE_VAE_CKPT", "models/vae/minimax_h3_image_vae_fp16.safetensors")
+DEFAULT_IMAGE_VAE_CKPT = "./models/vae/minimax_h3_image_vae_fp16.safetensors"
 DEFAULT_IMAGE_TRACE_BYTES = 128_000_000
 DEFAULT_LORA_SCALE = 1.0
 DEFAULT_FLUX3_TRACE_BYTES = 140_000_000
@@ -175,8 +179,8 @@ class _VaeShmPool:
                 continue
             try:
                 entry["mm"].close()
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[h6-fast] WARN: vae_shm mmap close failed ({exc})", flush=True)
             try:
                 os.close(entry["fd"])
             except OSError:
@@ -404,6 +408,7 @@ def _run_h3_background_warmup(
     *,
     run_shape_warmup: bool = True,
     materialize_alt: bool = True,
+    warmup_extended: bool = False,
 ) -> None:
     """Non-blocking lowest-priority post-ready background tasks: alt-ckpt RAM materialization + hero shape ProgramCache warmup."""
     time.sleep(WARMUP_START_DELAY_S)
@@ -416,6 +421,7 @@ def _run_h3_background_warmup(
             mat_res = eng.materialize_alt_ckpt_bundles(dev_lock=dev_lock, prio=PRIO_WARMUP, stop_flag=stop_flag)
             if mat_res.get("materialized_bundles", 0) > 0 and not stop_flag[0]:
                 ready_info["alt_ckpt_materialized"] = True
+                ready_info["alt_ckpt_materialize_s"] = round(float(mat_res.get("elapsed_s", 0.0)), WARMUP_ROUND_DIGITS)
                 ready_dirty = True
                 print(
                     f"[h6-fast] background alt-ckpt materialize complete ({mat_res['materialized_tensors']} tensors) "
@@ -451,6 +457,31 @@ def _run_h3_background_warmup(
         except Exception as exc:
             print(f"[h6-fast] warmup img_2048_4mp skipped ({exc})", flush=True)
 
+    if img_on_dev and warmup_extended and not stop_flag[0]:
+        try:
+            with dev_lock.acquire(PRIO_WARMUP):
+                if not stop_flag[0] and bool(getattr(getattr(img_eng, "dit", None), "_blocks_on_device", True)):
+                    t0 = time.perf_counter()
+                    stats_ref = getattr(img_eng, "_stats", None)
+                    saved_stats = dict(stats_ref) if isinstance(stats_ref, dict) else None
+                    try:
+                        img_eng.generate(
+                            "Warmup benchmark 16MP frame.",
+                            size=WARMUP_IMG_16MP_SIZE,
+                            seed=WARMUP_IMG_SEED,
+                            steps=WARMUP_IMG_STEPS,
+                        )
+                    finally:
+                        if saved_stats is not None and isinstance(stats_ref, dict):
+                            stats_ref.clear()
+                            stats_ref.update(saved_stats)
+                        if hasattr(img_eng.dit, "evict_large_ccl_bufs"):
+                            img_eng.dit.evict_large_ccl_bufs()
+                    warmed.append("img_4096_16mp")
+                    print(f"[h6-fast] warmup img_4096_16mp done in {time.perf_counter() - t0:.2f}s", flush=True)
+        except Exception as exc:
+            print(f"[h6-fast] warmup img_4096_16mp skipped ({exc})", flush=True)
+
     if img_on_dev and not stop_flag[0] and callable(getattr(img_eng.dit, "warmup_synthetic_step", None)):
         try:
             with dev_lock.acquire(PRIO_WARMUP):
@@ -471,17 +502,30 @@ def _run_h3_background_warmup(
         except Exception as exc:
             print(f"[h6-fast] warmup vid_fl2va_141f skipped ({exc})", flush=True)
 
+    if run_shape_warmup and warmup_extended and bool(getattr(eng, "_blocks_on_device", True)) and not stop_flag[0] and callable(getattr(eng, "warmup_synthetic_step", None)):
+        try:
+            with dev_lock.acquire(PRIO_WARMUP):
+                if not stop_flag[0] and bool(getattr(eng, "_blocks_on_device", True)):
+                    dt = eng.warmup_synthetic_step(WARMUP_VID_REF2VA_141F_S, image_mode=False)
+                    if hasattr(eng, "evict_large_ccl_bufs"):
+                        eng.evict_large_ccl_bufs()
+                    warmed.append("vid_ref2va_141f")
+                    print(f"[h6-fast] warmup vid_ref2va_141f (S={WARMUP_VID_REF2VA_141F_S}) done in {dt:.2f}s", flush=True)
+        except Exception as exc:
+            print(f"[h6-fast] warmup vid_ref2va_141f skipped ({exc})", flush=True)
+
     if (warmed or ready_dirty) and not stop_flag[0]:
         try:
             with dev_lock.acquire(PRIO_WARMUP, run_hooks=False):
                 dram_free = round(eng.dram_free_mib(), 1)
             if warmed:
                 ready_info["warmed_shapes"] = warmed
+            ready_info["warmup_elapsed_s"] = round(time.perf_counter() - t_all, WARMUP_ROUND_DIGITS)
             ready_info["dram_free_mib_per_card"] = dram_free
             _atomic_write_json(ready_path, ready_info)
             print(
                 f"[h6-fast] background post-ready complete (warmed={warmed}, alt_mat={ready_info.get('alt_ckpt_materialized', False)}) "
-                f"in {time.perf_counter() - t_all:.2f}s | DRAM free/card={dram_free:.1f} MiB",
+                f"in {ready_info['warmup_elapsed_s']:.2f}s | DRAM free/card={dram_free:.1f} MiB",
                 flush=True,
             )
         except Exception as exc:
@@ -490,16 +534,16 @@ def _run_h3_background_warmup(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="MiniMax H3 native ttnn 0.81.1 Blackhole P150 card server")
-    ap.add_argument("--ckpt", default=os.environ.get("H3_DIT_CKPT", "models/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors"))
+    ap.add_argument("--ckpt", default="./models/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors")
     ap.add_argument(
         "--alt-ckpt",
         default=None,
         help="Optional alternate fl2va/ref2va checkpoint to preload into pinned host RAM for instant ~1s DMA hot-swap",
     )
-    ap.add_argument("--vae-ckpt", default=os.environ.get("H3_VAE_CKPT", "models/vae/minimax_h3_video_vae_fp16.safetensors"))
-    ap.add_argument("--sock", default=os.environ.get("H3_H6_SOCK", "/tmp/tt_minimax_h3_h6.sock"))
-    ap.add_argument("--ready", default=os.environ.get("H3_READY_FILE", "/tmp/tt_minimax_h3_h6.ready"))
-    ap.add_argument("--stats", default=os.environ.get("H3_STATS_FILE", "/tmp/tt_minimax_h3_h6_stats.json"))
+    ap.add_argument("--vae-ckpt", default="./models/vae/minimax_h3_video_vae_fp16.safetensors")
+    ap.add_argument("--sock", default="/tmp/tt_minimax_h3_h6.sock")
+    ap.add_argument("--ready", default="/tmp/tt_minimax_h3_h6.ready")
+    ap.add_argument("--stats", default="/tmp/tt_minimax_h3_h6_stats.json")
     ap.add_argument("--profile", default=os.environ.get("H6_PROFILE", "pristine"), choices=list(PROFILES))
     ap.add_argument("--oncard", default=os.environ.get("H6_ONCARD_SRV", "both"), choices=list(ONCARD_MODES))
     ap.add_argument("--tp", type=int, default=DEFAULT_TP)
@@ -538,6 +582,7 @@ def main() -> None:
     ap.add_argument("--image-port", type=int, default=0, help="MiniMax-H3-Image HTTP port (default 8199 when --image-ckpt is set)")
     ap.add_argument("--dit-ram-swap", action="store_true", help="Mode B: swap inactive Video/Image DiT BFP8 blocks to pinned host RAM")
     ap.add_argument("--warmup-h3-shapes", action="store_true", help="Background post-ready ProgramCache warmup for 4MP, 16-Ref 4MP, and 141f Video")
+    ap.add_argument("--warmup-extended", action="store_true", help="Opt-in extended warmup adding img_4096_16mp and vid_ref2va_141f")
     ap.add_argument("--lora", default=None, help="Optional Turbo LoRA safetensors folded into Video DiT at load time")
     ap.add_argument("--lora-scale", type=float, default=DEFAULT_LORA_SCALE, help="Scale for --lora (default 1.0)")
     ap.add_argument("--trace-region-bytes", type=int, default=0)
@@ -621,12 +666,58 @@ def main() -> None:
     srv = None
     sel = None
     clients: set[socket.socket] = set()
+    stats_lock = threading.Lock()
+    server_start_mono = time.monotonic()
     steps, tot_dit_s = 0, 0.0
     v_tiles, tot_vae_s = 0, 0.0
     e_tiles, tot_enc_s = 0, 0.0
+    ckpt_swaps = 0
     seam = []
     load_s = 0.0
     ready_info: dict[str, Any] = {}
+    last_stats_write = 0.0
+    last_stats_sig: tuple[int, int, int, int] = (-1, -1, -1, -1)
+
+    def _runtime_stats_snapshot(*, dram_free: float | None = None, include_seam: bool = False) -> dict[str, Any]:
+        with stats_lock:
+            cur_steps = steps
+            cur_dit_s = tot_dit_s
+            cur_vt = v_tiles
+            cur_vs = tot_vae_s
+            cur_et = e_tiles
+            cur_es = tot_enc_s
+            cur_sw = ckpt_swaps
+            cur_load_s = load_s
+            seam_copy = list(seam) if include_seam else None
+        mean_step = round(cur_dit_s / cur_steps, ROUND_SUMMARY_DIGITS) if cur_steps else None
+        out: dict[str, Any] = {
+            "ok": True,
+            "engine": "h6_stack_fast_081",
+            "uptime_s": round(time.monotonic() - server_start_mono, WARMUP_ROUND_DIGITS),
+            "profile": eng.profile,
+            "late_sigma": getattr(eng, "late_refine_sigma", 0.0),
+            "late_mode": getattr(eng, "late_refine_mode", "pristine"),
+            "ckpt": eng.ckpt,
+            "hot_swap_ckpt": eng.lora is None,
+            "cached_ckpts": eng.cached_ckpts() if hasattr(eng, "cached_ckpts") else [],
+            "dit_steps": cur_steps,
+            "steps": cur_steps,
+            "total_dit_s": round(cur_dit_s, ROUND_SUMMARY_DIGITS),
+            "total_s": cur_dit_s,
+            "mean_step_s": mean_step,
+            "mean_s": cur_dit_s / cur_steps if cur_steps else None,
+            "vae_tiles": cur_vt,
+            "vae_total_s": round(cur_vs, ROUND_SUMMARY_DIGITS),
+            "vae_enc_tiles": cur_et,
+            "vae_enc_total_s": round(cur_es, ROUND_SUMMARY_DIGITS),
+            "ckpt_swaps": cur_sw,
+            "load_s": round(cur_load_s, WARMUP_ROUND_DIGITS),
+        }
+        if dram_free is not None:
+            out["dram_free_mib_per_card"] = round(dram_free, 1)
+        if seam_copy is not None:
+            out["seam"] = seam_copy
+        return out
     try:
         if not a.no_vae:
             print(f"[h6-fast] loading 36-block DP={a.tp} Video VAE Decoder from {a.vae_ckpt} ...", flush=True)
@@ -730,6 +821,7 @@ def main() -> None:
 
             def _img_metrics_provider() -> dict[str, Any]:
                 ckpt_s = str(ready_info.get("ckpt") or eng.ckpt or "")
+                snap = _runtime_stats_snapshot()
                 return {
                     "active_ckpt": os.path.basename(ckpt_s) if ckpt_s else None,
                     "active_profile": ready_info.get("profile") or eng.profile,
@@ -737,6 +829,13 @@ def main() -> None:
                     "dram_free_mib_per_card": ready_info.get("dram_free_mib_per_card"),
                     "fabric_pkt_bytes": ready_info.get("fabric_pkt_bytes"),
                     "alt_ckpt_materialized": bool(ready_info.get("alt_ckpt_materialized", False)),
+                    "alt_ckpt_materialize_s": ready_info.get("alt_ckpt_materialize_s"),
+                    "warmup_elapsed_s": ready_info.get("warmup_elapsed_s"),
+                    "uptime_s": snap["uptime_s"],
+                    "dit_steps": snap["dit_steps"],
+                    "mean_step_s": snap["mean_step_s"],
+                    "vae_tiles": snap["vae_tiles"],
+                    "ckpt_swaps": snap["ckpt_swaps"],
                 }
 
             img_eng = MiniMaxH3ImageEngine(
@@ -811,13 +910,14 @@ def main() -> None:
         })
         _atomic_write_json(a.ready, ready_info)
         print(f"[h6-fast] listening on {a.sock}", flush=True)
-        if a.warmup_h3_shapes or (a.alt_ckpt and lora_obj is None):
+        if a.warmup_h3_shapes or a.warmup_extended or (a.alt_ckpt and lora_obj is None):
             threading.Thread(
                 target=_run_h3_background_warmup,
                 args=(eng, img_eng, dev_lock, stop_flag, a.ready, ready_info),
                 kwargs={
-                    "run_shape_warmup": bool(a.warmup_h3_shapes),
+                    "run_shape_warmup": bool(a.warmup_h3_shapes or a.warmup_extended),
                     "materialize_alt": bool(a.alt_ckpt and lora_obj is None),
+                    "warmup_extended": bool(a.warmup_extended),
                 },
                 name="h6-bg-warmup",
                 daemon=True,
@@ -896,6 +996,15 @@ def main() -> None:
         while not _poll_control():
             events = sel.select(timeout=SOCKET_TIMEOUT_S)
             if not events:
+                now_mono = time.monotonic()
+                cur_sig = (steps, v_tiles, e_tiles, ckpt_swaps)
+                if cur_sig != last_stats_sig and (now_mono - last_stats_write) >= STATS_SNAPSHOT_INTERVAL_S:
+                    try:
+                        _atomic_write_json(a.stats, _runtime_stats_snapshot(include_seam=False))
+                        last_stats_write = now_mono
+                        last_stats_sig = cur_sig
+                    except OSError as exc:
+                        print(f"[h6-fast] WARN: idle stats snapshot write failed ({exc})", flush=True)
                 continue
             for key, _mask in events:
                 if key.data == "accept":
@@ -1014,8 +1123,9 @@ def main() -> None:
                             _send(conn, {"ok": False, "error": str(exc)})
                             continue
                         dt = time.perf_counter() - t1
-                        steps += 1
-                        tot_dit_s += dt
+                        with stats_lock:
+                            steps += 1
+                            tot_dit_s += dt
                         t3 = time.perf_counter()
                         if raw:
                             n_out = _send_raw(conn, {"ok": True, "s": dt}, out_dict)
@@ -1055,8 +1165,9 @@ def main() -> None:
                         with dev_lock.acquire(PRIO_MINIMAX):
                             out = vae.run(d["x"], d["rope"])
                         dt = time.perf_counter() - t1
-                        v_tiles += 1
-                        tot_vae_s += dt
+                        with stats_lock:
+                            v_tiles += 1
+                            tot_vae_s += dt
                         print(f"[h6-fast] vae tile {v_tiles}: S={d['x'].shape[0]} in {dt*1000:.1f} ms", flush=True)
                         if raw_v1:
                             _send_raw(conn, {"ok": True, "s": dt}, {"x": out})
@@ -1082,8 +1193,9 @@ def main() -> None:
                         with dev_lock.acquire(PRIO_MINIMAX):
                             outs = vae.run_batch(tiles)
                         dt = time.perf_counter() - t1
-                        v_tiles += len(tiles)
-                        tot_vae_s += dt
+                        with stats_lock:
+                            v_tiles += len(tiles)
+                            tot_vae_s += dt
                         print(
                             f"[h6-fast] vae_batch ({len(tiles)} tiles DP={a.tp}, raw={raw_v}): {dt:.2f}s "
                             f"({dt*1000/max(1, len(tiles)):.1f} ms/tile eff!)",
@@ -1110,8 +1222,9 @@ def main() -> None:
                                 z_packed, r_shared, out_packed=shm_acq[1] if shm_acq is not None else None
                             )
                         dt = time.perf_counter() - t1
-                        v_tiles += n_t
-                        tot_vae_s += dt
+                        with stats_lock:
+                            v_tiles += n_t
+                            tot_vae_s += dt
                         print(
                             f"[h6-fast] vae_batch_z ({n_t} tiles DP={a.tp} packed{' shm' if shm_acq else ''}): {dt:.2f}s "
                             f"({dt*1000/max(1, n_t):.1f} ms/tile eff!)",
@@ -1161,8 +1274,9 @@ def main() -> None:
                         with dev_lock.acquire(PRIO_MINIMAX):
                             moments = vae_enc.encode_tiles_batch(tiles)
                         dt = time.perf_counter() - t1
-                        e_tiles += n_t
-                        tot_enc_s += dt
+                        with stats_lock:
+                            e_tiles += n_t
+                            tot_enc_s += dt
                         print(
                             f"[h6-fast] vae_encode_batch ({n_t}x{t_fr}f DP={a.tp}, raw={raw_e}, packed={packed_e}): {dt:.2f}s "
                             f"({dt*1000/max(1, n_t):.1f} ms/tile eff!)",
@@ -1225,6 +1339,9 @@ def main() -> None:
                             target_path = _resolve_switch_ckpt_path(want_target, a.ckpt)
                             with dev_lock.acquire(PRIO_MINIMAX):
                                 ack = eng.switch_ckpt(target_path)
+                            if ack.get("ok") and eng.ckpt != prev_ckpt:
+                                with stats_lock:
+                                    ckpt_swaps += 1
                             ready_info["ckpt"] = eng.ckpt
                             ready_info["dram_free_mib_per_card"] = round(_locked_dram_free(), 1)
                             _atomic_write_json(a.ready, ready_info)
@@ -1232,28 +1349,8 @@ def main() -> None:
                             ack = {"ok": False, "previous": prev_ckpt, "ckpt": eng.ckpt, "error": str(exc)}
                         print(f"[h6-fast] ckpt hot-swap (rpc): {json.dumps(ack)}", flush=True)
                         _send(conn, ack)
-                    elif op == "stat":
-                        _send(
-                            conn,
-                            {
-                                "ok": True,
-                                "profile": eng.profile,
-                                "late_sigma": getattr(eng, "late_refine_sigma", 0.0),
-                                "late_mode": getattr(eng, "late_refine_mode", "pristine"),
-                                "ckpt": eng.ckpt,
-                                "hot_swap_ckpt": eng.lora is None,
-                                "cached_ckpts": eng.cached_ckpts() if hasattr(eng, "cached_ckpts") else [],
-                                "steps": steps,
-                                "total_s": tot_dit_s,
-                                "mean_s": tot_dit_s / steps if steps else None,
-                                "vae_tiles": v_tiles,
-                                "vae_total_s": tot_vae_s,
-                                "vae_enc_tiles": e_tiles,
-                                "vae_enc_total_s": tot_enc_s,
-                                "load_s": load_s,
-                                "dram_free_mib_per_card": round(_locked_dram_free(), 1),
-                            },
-                        )
+                    elif op in ("stat", "stats"):
+                        _send(conn, _runtime_stats_snapshot(dram_free=_locked_dram_free()))
                     elif op == "stop":
                         _send(conn, {"ok": True})
                         stop_flag[0] = True
@@ -1283,19 +1380,7 @@ def main() -> None:
                 pass
         if sel is not None:
             sel.close()
-        summary = {
-            "engine": "h6_stack_fast_081",
-            "profile": eng.profile,
-            "steps": steps,
-            "total_dit_s": round(tot_dit_s, ROUND_SUMMARY_DIGITS),
-            "mean_step_s": round(tot_dit_s / steps, ROUND_SUMMARY_DIGITS) if steps else None,
-            "vae_tiles": v_tiles,
-            "vae_total_s": round(tot_vae_s, ROUND_SUMMARY_DIGITS),
-            "vae_enc_tiles": e_tiles,
-            "vae_enc_total_s": round(tot_enc_s, ROUND_SUMMARY_DIGITS),
-            "load_s": round(load_s, 2),
-            "seam": seam,
-        }
+        summary = _runtime_stats_snapshot(include_seam=True)
         _atomic_write_json(a.stats, summary)
         print(f"[h6-fast] shutdown summary: {json.dumps(summary)}", flush=True)
         if srv is not None:
@@ -1309,6 +1394,9 @@ def main() -> None:
                 os.unlink(p)
         if img_srv is not None:
             img_srv.shutdown()
+            img_js = getattr(img_srv, "job_store", None)
+            if img_js is not None and callable(getattr(img_js, "close", None)):
+                img_js.close()
             img_srv.server_close()
         if img_th is not None:
             img_th.join(timeout=HTTP_JOIN_TIMEOUT_S)

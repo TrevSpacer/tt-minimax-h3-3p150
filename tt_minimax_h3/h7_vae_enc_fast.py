@@ -22,7 +22,7 @@ import safetensors.torch as st
 import torch
 import ttnn
 
-TT_DIT_SRC = os.environ.get("TT_DIT_SRC") or os.environ.get("TT_METAL_HOME") or os.path.expanduser("~/tt-metal")
+TT_DIT_SRC = "./tt_metal_src"
 if TT_DIT_SRC not in sys.path:
     sys.path.insert(0, TT_DIT_SRC)
 
@@ -105,9 +105,12 @@ class H3FastVAEEncoder:
             if self.ndev >= 2
             else None
         )
+        self._prep_pool: ThreadPoolExecutor | None = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="h7-enc-prep"
+        )
         # Bounded 2-slot pre-faulted host ping-pong buffers per (T_enc, H, W, out_c) shape -> 0 page-faults across waves
         self._prep_bufs: dict[tuple[int, int, int, int], list[torch.Tensor]] = {}
-        self._d2h_host_bufs: dict[tuple[int, int], ttnn.Tensor] = {}
+        self._d2h_host_bufs: dict[tuple[int, int, int, int], ttnn.Tensor] = {}
 
         t0 = time.perf_counter()
         raw_sd = st.load_file(ckpt)
@@ -242,7 +245,8 @@ class H3FastVAEEncoder:
             ttnn.deallocate(x_dev)
 
         d2h_bufs = getattr(self, "_d2h_host_bufs", None)
-        d2h_key = (int(batch.shape[1]), int(frames_per_card))
+        _ndev, b_t, b_h, b_w, _b_c = batch.shape
+        d2h_key = (int(b_t), int(b_h), int(b_w), int(frames_per_card))
         use_fast_d2h = (
             d2h_bufs is not None
             and hasattr(ttnn, "copy_device_to_host_tensor")
@@ -307,32 +311,35 @@ class H3FastVAEEncoder:
         outputs: list[torch.Tensor] = []
         mapper = ttnn.ShardTensorToMesh(self.mesh, dim=0)
         in_dev = None
+        pool = getattr(self, "_prep_pool", None)
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h7-enc-prep")
+            self._prep_pool = pool
         try:
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                fut = pool.submit(self._prep_wave_host, waves[0], in_c, frames_per_card, 0)
-                for w_idx in range(len(waves)):
-                    batch, n_real = fut.result()
-                    if w_idx + 1 < len(waves):
-                        fut = pool.submit(self._prep_wave_host, waves[w_idx + 1], in_c, frames_per_card, (w_idx + 1) & 1)
-                    if in_dev is None and hasattr(ttnn, "copy_host_to_device_tensor"):
-                        in_dev = ttnn.from_torch(
-                            batch,
-                            dtype=self.dtype,
-                            device=self.mesh,
-                            layout=ttnn.ROW_MAJOR_LAYOUT,
-                            mesh_mapper=mapper,
+            fut = pool.submit(self._prep_wave_host, waves[0], in_c, frames_per_card, 0)
+            for w_idx in range(len(waves)):
+                batch, n_real = fut.result()
+                if w_idx + 1 < len(waves):
+                    fut = pool.submit(self._prep_wave_host, waves[w_idx + 1], in_c, frames_per_card, (w_idx + 1) & 1)
+                if in_dev is None and hasattr(ttnn, "copy_host_to_device_tensor"):
+                    in_dev = ttnn.from_torch(
+                        batch,
+                        dtype=self.dtype,
+                        device=self.mesh,
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                        mesh_mapper=mapper,
+                    )
+                    outputs.extend(
+                        self._run_wave_host_ready(
+                            enc, batch, n_real, frames_per_card, in_dev=in_dev, in_dev_preloaded=True, mapper=mapper
                         )
-                        outputs.extend(
-                            self._run_wave_host_ready(
-                                enc, batch, n_real, frames_per_card, in_dev=in_dev, in_dev_preloaded=True, mapper=mapper
-                            )
+                    )
+                else:
+                    outputs.extend(
+                        self._run_wave_host_ready(
+                            enc, batch, n_real, frames_per_card, in_dev=in_dev, mapper=mapper
                         )
-                    else:
-                        outputs.extend(
-                            self._run_wave_host_ready(
-                                enc, batch, n_real, frames_per_card, in_dev=in_dev, mapper=mapper
-                            )
-                        )
+                    )
         finally:
             if in_dev is not None:
                 ttnn.deallocate(in_dev)
@@ -346,6 +353,9 @@ class H3FastVAEEncoder:
             self._d2h_host_bufs.clear()
         if getattr(self, "_prep_bufs", None) is not None:
             self._prep_bufs.clear()
+        if getattr(self, "_prep_pool", None) is not None:
+            self._prep_pool.shutdown(wait=False)
+            self._prep_pool = None
         if getattr(self, "_d2h_pool", None) is not None:
             self._d2h_pool.shutdown(wait=False)
             self._d2h_pool = None

@@ -2,8 +2,6 @@
 name = "h3_fast_media"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0"
-authors = ["TrevSpacer"]
 description = "Zero-GIL Rust PyO3 media/stitch acceleration for MiniMax H3 and FLUX 3 on EPYC Zen 3"
 
 [lib]

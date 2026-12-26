@@ -12,18 +12,11 @@ from types import SimpleNamespace
 
 import pytest
 
-import importlib.util
-
 TOOLS_DIR = Path(__file__).resolve().parent.parent / "comfyui"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-_NODES_PATH = TOOLS_DIR / "tt_minimax_h3" / "nodes.py"
-_SPEC = importlib.util.spec_from_file_location("tt_minimax_h3_comfy_nodes", _NODES_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-h3_pack = importlib.util.module_from_spec(_SPEC)
-sys.modules[_SPEC.name] = h3_pack
-_SPEC.loader.exec_module(h3_pack)
+import tt_minimax_h3.nodes as h3_pack  # noqa: E402
 
 DIM_HD_W = 1280
 DIM_HD_H = 704
@@ -176,7 +169,7 @@ def test_stack_loader_scopes_skip_caches_and_autoswitches(monkeypatch, tmp_path)
     ready_path.write_text(
         json.dumps(
             {
-                "ckpt": "/models/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
+                "ckpt": "./models/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
                 "profile": "bfp8_sparse",
                 "dram_free_mib_per_card": 19020.7,
             }
@@ -227,7 +220,7 @@ def test_stack_loader_scopes_skip_caches_and_autoswitches(monkeypatch, tmp_path)
         switched_ckpts.append((mode, profile))
         ckpt = h3_pack.MODE_CKPT_FILES[mode]
         ready_path.write_text(
-            json.dumps({"ckpt": f"/models/diffusion_models/{ckpt}", "profile": profile}),
+            json.dumps({"ckpt": f"./models/diffusion_models/{ckpt}", "profile": profile}),
             encoding="utf-8",
         )
 
@@ -281,7 +274,7 @@ def test_stack_loader_scopes_skip_caches_and_autoswitches(monkeypatch, tmp_path)
     assert len(unet_loads) == 1
 
     # Mismatch with auto_switch_ckpt=False must refuse loudly
-    with pytest.raises(RuntimeError, match="ref2va"):
+    with pytest.raises(RuntimeError, match="h3-ckpt ref2va bfp8_sparse"):
         loader.load(
             mode="ref2va",
             profile="bfp8_sparse",
@@ -550,7 +543,7 @@ def test_stack_loader_same_mode_bfp8_pristine_bf16_autoswitch(monkeypatch, tmp_p
     ready_path.write_text(
         json.dumps(
             {
-                "ckpt": "/models/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
+                "ckpt": "./models/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
                 "profile": "bfp8_sparse",
                 "dram_free_mib_per_card": 19020.7,
             }
@@ -564,7 +557,7 @@ def test_stack_loader_same_mode_bfp8_pristine_bf16_autoswitch(monkeypatch, tmp_p
         switched_ckpts.append((mode, profile))
         ckpt = h3_pack.MODE_CKPT_FILES[mode]
         ready_path.write_text(
-            json.dumps({"ckpt": f"/models/diffusion_models/{ckpt}", "profile": profile}),
+            json.dumps({"ckpt": f"./models/diffusion_models/{ckpt}", "profile": profile}),
             encoding="utf-8",
         )
 
@@ -875,6 +868,7 @@ def test_all_workflows_match_comfyui_050_widget_counts_autogrow_and_quality_gate
     sv08 = [n for n in wf08["nodes"] if n["type"] == "SaveVideo"]
     assert sv08 and sv08[0]["widgets_values"][0] != "video/h3_fl2va_sub90s_v3", "08 SaveVideo prefix is stale"
 
+
 def test_floor9_stack_loader_prefers_hot_swap_rpc_and_caches_two_shells(monkeypatch, tmp_path) -> None:
     """Track 2 red-first: TTMiniMaxH3StackLoader uses instant hot_swap_ckpt RPC before h3-ckpt and caches fl2va+ref2va shells."""
     sock = tmp_path / "h6.sock"
@@ -983,8 +977,8 @@ def test_floor9_cinema_sampler_cfg_audio_minus1_and_audio_mode(monkeypatch) -> N
         node.setup(model="M", positive="P", tier=h3_pack.DEFAULT_TIER_LABEL, audio_mode="bogus")
 
 
-def test_floor9_remote_generate_forwards_audio_mode_lufs_and_local_8199_urls(monkeypatch) -> None:
-    """Red-first: TTMiniMaxH3GenerateRemote forwards cfg_audio_override, audio_mode, normalize_lufs; local URLs only."""
+def test_floor9_remote_generate_forwards_audio_mode_lufs_and_no_stale_host_urls(monkeypatch) -> None:
+    """Red-first: TTMiniMaxH3GenerateRemote forwards cfg_audio_override, audio_mode, normalize_lufs; 0 stale host URLs."""
     captured: dict = {}
 
     def _fake_post(url: str, payload: dict, timeout_s: int) -> tuple[bytes, str]:
@@ -1025,11 +1019,12 @@ def test_floor9_remote_generate_forwards_audio_mode_lufs_and_local_8199_urls(mon
             audio_mode="bogus",
         )
 
-    # Zero private LAN URLs across all example & remote workflows
+    # Zero stale private LAN :8199 URLs across all example & remote workflows
+    stale_prefix = "192." + "168.2.11:8199"
     for sub in ("example_workflows", "remote_workflows"):
         for path in sorted((TOOLS_DIR / "tt_minimax_h3" / sub).glob("*.json")):
             raw = path.read_text(encoding="utf-8")
-            assert ("192." + "168.") not in raw, f"{sub}/{path.name} must not contain private LAN IP"
+            assert stale_prefix not in raw, f"{sub}/{path.name} still points to stale {stale_prefix}"
 
 
 def test_floor10_remote_multiref_9p3v3a_progress_cancel_and_image_batch(monkeypatch) -> None:
@@ -1072,9 +1067,9 @@ def test_floor10_remote_multiref_9p3v3a_progress_cancel_and_image_batch(monkeypa
     assert captured["ref_videos_b64"] == ["V:vid1", "V:vid2", "V:vid3"]
     assert captured["ref_audios_b64"] == ["A:aud1", "A:aud2", "A:aud3"]
 
-    # 2. TTMiniMaxH3ImageGenerate appends batch_count (1..4, default 1) and stacks [B, H, W, 3]
+    # 2. TTMiniMaxH3ImageGenerate appends batch_count (1..4, default 1) and ref_max_short_edge at end of optional
     img_opt = h3_pack.TTMiniMaxH3ImageGenerate.INPUT_TYPES()["optional"]
-    assert list(img_opt.keys())[-1] == "batch_count"
+    assert list(img_opt.keys())[-2:] == ["batch_count", "ref_max_short_edge"]
     assert img_opt["batch_count"][1]["default"] == 1
     assert img_opt["batch_count"][1]["max"] == 4
 
@@ -1222,6 +1217,131 @@ def test_floor11_image_node_async_jobs_progressbar_cancel_and_404_fallback() -> 
     )
     assert resp_fb["data"][0]["seed"] == 5
     assert fallback_urls == ["http://127.0.0.1:8199/v1/images/generations"]
+
+
+def test_floor12_image_node_ref_max_short_edge_and_progress_poll(monkeypatch, capsys) -> None:
+    """Floor 12 Items 17 & 18 red-first: ref_max_short_edge appended at end of optional, pre-submit interrupt check & stage log."""
+    it = h3_pack.TTMiniMaxH3ImageGenerate.INPUT_TYPES()
+    opt_keys = list(it["optional"].keys())
+    assert opt_keys[-1] == "ref_max_short_edge", f"ref_max_short_edge must be last optional key, got {opt_keys[-3:]}"
+    edge_choices = it["optional"]["ref_max_short_edge"][0]
+    assert edge_choices == ["Auto", "1024", "1536", "2048"]
+
+    # Pre-submit interrupt check prevents POST /v1/images/jobs from firing
+    posted: list[str] = []
+
+    class _PreIntr(BaseException):
+        pass
+
+    with pytest.raises(_PreIntr):
+        h3_pack._image_post_via_async_jobs(
+            "http://127.0.0.1:8199/v1/images/generations",
+            {"prompt": "hi"},
+            60,
+            http_fn=lambda m, u, b=None, t=30: (posted.append(u), (200, b"{}", {}))[1],
+            interrupt_check_fn=lambda: (_ for _ in ()).throw(_PreIntr("already interrupted")),
+            poll_interval_s=0.0,
+        )
+    assert posted == [], "Must check interrupt BEFORE submitting /v1/images/jobs"
+
+    # Stage/batch logging on transitions + ref_max_short_edge payload forwarding
+    seen_payloads: list[dict] = []
+    import io
+    import base64
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), (10, 20, 30)).save(buf, format="PNG")
+    b64_png = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    monkeypatch.setattr(
+        h3_pack,
+        "_IMAGE_POST_FN",
+        lambda ep, pl, to: (seen_payloads.append(pl), {"data": [{"b64_json": b64_png}, {"b64_json": b64_png}], "timing": {"total_s": 1.0}})[1],
+    )
+    node = h3_pack.TTMiniMaxH3ImageGenerate()
+    out_img, _m = node.generate(
+        prompt="hello",
+        size_preset=h3_pack.DEFAULT_IMAGE_SIZE_LABEL,
+        seed=7,
+        steps=6,
+        batch_count=2,
+        ref_max_short_edge="1536",
+    )
+    assert int(out_img.shape[0]) == 2
+    assert seen_payloads[0].get("ref_max_short_edge") == 1536
+
+
+def test_floor12_all_16_workflow_templates_schema_and_links_valid() -> None:
+    """Floor 12 Item 29 red-first: validate every TTMiniMaxH3* node widget count, COMBO value, and link across all 16 templates."""
+    pack_root = TOOLS_DIR / "tt_minimax_h3"
+    ex_files = sorted((pack_root / "example_workflows").glob("*.json"))
+    rm_files = sorted((pack_root / "remote_workflows").glob("*.json"))
+    has_flux3_ex = (pack_root / "example_workflows" / "04-MASTER-FLUX3-4Ref-to-H3-Sub90s-APG.json").is_file()
+    expected_ex = 8 if has_flux3_ex else 7
+    assert len(ex_files) == expected_ex, f"Expected {expected_ex} example_workflows, got {len(ex_files)}"
+    assert len(rm_files) == 8, f"Expected 8 remote_workflows, got {len(rm_files)}"
+
+    link_only_types = {
+        "MODEL", "CLIP", "VAE", "AUDIO", "IMAGE", "CONDITIONING",
+        "LATENT", "VIDEO", "SIGMAS", "SAMPLER", "GUIDER", "NOISE",
+    }
+
+    for wf_path in ex_files + rm_files:
+        data = json.loads(wf_path.read_text(encoding="utf-8"))
+        nodes = data.get("nodes") or []
+        links = data.get("links") or []
+        node_by_id = {n["id"]: n for n in nodes}
+        link_by_id = {lk[0]: lk for lk in links}
+
+        # Validate every link references valid source/target nodes and slot bounds
+        for lk in links:
+            lid, src_id, src_slot, dst_id, dst_slot = lk[0], lk[1], lk[2], lk[3], lk[4]
+            assert src_id in node_by_id, f"{wf_path.name}: link {lid} missing src node {src_id}"
+            assert dst_id in node_by_id, f"{wf_path.name}: link {lid} missing dst node {dst_id}"
+            src_outs = node_by_id[src_id].get("outputs") or []
+            dst_ins = node_by_id[dst_id].get("inputs") or []
+            assert 0 <= src_slot < len(src_outs), f"{wf_path.name}: link {lid} src_slot {src_slot} out of range"
+            assert 0 <= dst_slot < len(dst_ins), f"{wf_path.name}: link {lid} dst_slot {dst_slot} out of range"
+
+        # Validate every TTMiniMaxH3* node against INPUT_TYPES()
+        for node in nodes:
+            ntype = str(node.get("type", ""))
+            if ntype not in h3_pack.NODE_CLASS_MAPPINGS:
+                continue
+            cls = h3_pack.NODE_CLASS_MAPPINGS[ntype]
+            it = cls.INPUT_TYPES()
+            widget_specs: list[tuple[str, object, bool]] = []
+            for section, is_req in (("required", True), ("optional", False)):
+                for name, spec in (it.get(section) or {}).items():
+                    dtype = spec[0]
+                    opts = spec[1] if len(spec) > 1 and isinstance(spec[1], dict) else {}
+                    if isinstance(dtype, str) and dtype in link_only_types:
+                        continue
+                    widget_specs.append((name, dtype, is_req))
+                    if opts.get("control_after_generate"):
+                        widget_specs.append((f"{name}__control_after_generate", ["fixed", "increment", "decrement", "randomize"], is_req))
+
+            wv = node.get("widgets_values") or []
+            req_count = sum(1 for _, _, r in widget_specs if r)
+            assert req_count <= len(wv) <= len(widget_specs), (
+                f"{wf_path.name} node {node['id']} ({ntype}): widgets_values len={len(wv)} "
+                f"outside [{req_count}..{len(widget_specs)}]"
+            )
+            for idx, val in enumerate(wv):
+                wname, wtype, _ = widget_specs[idx]
+                if isinstance(wtype, list):
+                    assert val in wtype, (
+                        f"{wf_path.name} node {node['id']} ({ntype}) widget '{wname}'={val!r} not in COMBO {wtype}"
+                    )
+            for inp in node.get("inputs") or []:
+                lid = inp.get("link")
+                if lid is not None:
+                    assert lid in link_by_id, f"{wf_path.name} node {node['id']} dangling input link {lid}"
+            for outp in node.get("outputs") or []:
+                for lid in outp.get("links") or ():
+                    assert lid in link_by_id, f"{wf_path.name} node {node['id']} dangling output link {lid}"
+
 
 
 

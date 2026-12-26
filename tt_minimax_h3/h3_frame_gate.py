@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass, field
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -546,26 +545,65 @@ def render_with_gate_retry(
     )
 
 
+FRAME_GATE_MEDIA_EXTENSIONS = frozenset({".mp4", ".png", ".jpg", ".jpeg", ".webp"})
+
+
+def expand_media_paths(inputs: Sequence[str], *, recursive: bool = False) -> list[Path]:
+    """Expand file/directory arguments into sorted regular media file paths (skipping symlinks & hidden entries)."""
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for raw in inputs:
+        p = Path(raw)
+        if p.is_dir() and not p.is_symlink():
+            base_real = p.resolve()
+            it = p.rglob("*") if recursive else p.iterdir()
+            for child in sorted(it):
+                if child.is_symlink() or not child.is_file() or child.name.startswith("."):
+                    continue
+                if child.suffix.lower() in FRAME_GATE_MEDIA_EXTENSIONS:
+                    rp = child.resolve()
+                    if not rp.is_relative_to(base_real):
+                        continue
+                    if rp not in seen:
+                        seen.add(rp)
+                        out.append(child)
+        else:
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                out.append(p)
+    return out
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Per-frame quality gate for MiniMax H3 Video + Image")
-    ap.add_argument("media", nargs="+", help="MP4 video(s) or PNG image(s) to check")
+    ap.add_argument("media", nargs="+", help="MP4 video(s), PNG image(s), or directory path(s) to scan")
+    ap.add_argument("--recursive", action="store_true", help="Recurse into subdirectories when scanning directories")
     ap.add_argument("--export-worst", default="", help="Optional directory to save 1:1 worst 5 frames")
-    ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
+    ap.add_argument("--json", action="store_true", dest="as_json", help="Emit deterministic JSON report")
     args = ap.parse_args(argv)
+
+    paths = expand_media_paths(args.media, recursive=bool(args.recursive))
+    if not paths:
+        if args.as_json:
+            print("[]")
+        else:
+            print("[FAIL] No matching media files found.")
+        return 1
 
     all_ok = True
     out_records = []
-    for path in args.media:
+    for path in paths:
         rep, frames = evaluate_media_file(path)
         all_ok = all_ok and rep.passed
         if args.export_worst:
-            export_worst_frames(frames, rep, args.export_worst, prefix=Path(path).stem)
-        rec = {"file": os.path.basename(path), **rep.to_summary_dict()}
+            export_worst_frames(frames, rep, args.export_worst, prefix=path.stem)
+        rec = {"file": path.name, "path": str(path), **rep.to_summary_dict()}
         out_records.append(rec)
         if not args.as_json:
             status = "PASS" if rep.passed else "FAIL"
             print(
-                f"[{status}] {os.path.basename(path):38s} "
+                f"[{status}] {path.name:38s} "
                 f"p16={rep.max_p16:5.2f}@f{rep.worst_p16_frame:<3d} "
                 f"p8={rep.max_p8:5.2f}@f{rep.worst_p8_frame:<3d} "
                 f"det3f={rep.min_detail_3f:.3f} lflk={rep.max_luma_flicker:4.1f} "
@@ -574,7 +612,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 + (f" | {'; '.join(rep.failures)}" if rep.failures else "")
             )
     if args.as_json:
-        print(json.dumps(out_records, indent=2))
+        print(json.dumps(out_records, indent=2, sort_keys=True))
     return 0 if all_ok else 1
 
 

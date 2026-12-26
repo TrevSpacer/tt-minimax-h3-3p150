@@ -125,7 +125,7 @@ def test_h6_server_fast_wire_matches_h6_nodes() -> None:
     # Execute just the framing helpers block (everything before `def main`)
     ns: dict = {"__name__": "_srv_wire_test"}
     exec(
-        "import io, json, os, socket, struct, time, torch\n"
+        "import io, json, socket, struct, time, torch\n"
         + src[src.index("HDR_LEN_STRUCT") : src.index("def _atomic_write_json")],
         ns,
     )
@@ -499,7 +499,7 @@ def test_h6_server_recv_rejects_malformed_frame_lengths() -> None:
     src = open(spec.origin, encoding="utf-8").read()
     ns: dict = {"__name__": "_srv_guard_test"}
     exec(
-        "import io, json, os, socket, struct, time, torch\n"
+        "import io, json, socket, struct, time, torch\n"
         + src[src.index("HDR_LEN_STRUCT") : src.index("def _atomic_write_json")],
         ns,
     )
@@ -2175,7 +2175,7 @@ def test_h6_restart_ctx_invalidation_and_server_guard():
     import ast
     from pathlib import Path
 
-    srv_path = Path(ENGINE_DIR) / "h6_server_fast.py" if "ENGINE_DIR" in globals() else Path(TOOLS_DIR) / "h6_server_fast.py"
+    srv_path = Path(ENGINE_DIR) / "h6_server_fast.py" if "ENGINE_DIR" in globals() else Path(ENGINE_DIR) / "h6_server_fast.py"
     nodes_path = Path(TOOLS_DIR) / "h6_nodes.py"
 
     # 1. Server side: eng.set_context(...) must be inside a try/except ValueError handler,
@@ -4525,7 +4525,7 @@ def test_floor5_wave0_qwen3vl_kv_cap_bucket_and_service_flag() -> None:
         assert cap_b2 >= 10336 + q2.PREFIX_KV_RESERVE_SUF
         assert (cap_b2 % q2.PREFIX_KV_CAP_STEP) == 0
 
-        # 2. Server keeps unfused LM add+rmsnorm default False for exact PCC >= 0.99985 (Wave 2 silicon gate)
+        # 2. Service unit keeps unfused LM add+rmsnorm for exact PCC >= 0.99985 (Wave 2 silicon gate)
         srv_src = (Path(ENGINE_DIR) / "h6_server_fast.py").read_text(encoding="utf-8")
         assert '"--qwen3vl-fused-add-rmsnorm", action="store_true"' in srv_src
     finally:
@@ -5370,6 +5370,7 @@ def test_pristine_bf16_coresidency_auto_enables_ram_swap_and_bfp8_image(monkeypa
     assert dmode4 == "all_resident"
     assert img_prof4 == "pristine_bf16"
 
+
 def test_floor9_server_switch_ckpt_path_allowlist_and_cwe22(monkeypatch, tmp_path) -> None:
     """Track 2 red-first: switch_ckpt RPC strictly allow-lists fl2va/ref2va inside base_ckpt dir (CWE-22 safe)."""
     import importlib
@@ -5975,7 +5976,7 @@ def test_floor11_parallel_ref_cond_patches_comfy050_node_mappings(monkeypatch) -
     import h3_3card_nodes as c3
 
     # Simulate ComfyUI 0.50.0 loading comfy_extras/nodes_minimax_h3.py under its full-path module key
-    fake_mod_name = "/opt/comfyui/comfy_extras/nodes_minimax_h3"
+    fake_mod_name = "./comfy/comfy_extras/nodes_minimax_h3"
     fake_mod = types.ModuleType(fake_mod_name)
     fake_mod.CANVAS_MULTIPLE = 32
     fake_mod.REF_IMAGE_SHORT_EDGE = 2048
@@ -6029,7 +6030,7 @@ def test_floor11_alt_ckpt_materialize_and_fabric_pkt_gate(monkeypatch) -> None:
     from pathlib import Path
     import test_h3_image_floor6 as f6
 
-    smod = f6._load_mod_with_stubs("_h6_st_f11_mat", f6.TOOLS_DIR / "h6_stack_fast.py")
+    smod = f6._load_mod_with_stubs("_h6_st_f11_mat", Path(ENGINE_DIR) / "h6_stack_fast.py")
 
     # Fabric packet resolver defaults to 4352 B for BFP8 and allows explicit override (4352 or 8192)
     monkeypatch.delenv("H6_FABRIC_PKT_BYTES", raising=False)
@@ -6124,7 +6125,7 @@ def test_saudit_materialize_alt_ckpt_concurrent_switch_guard(monkeypatch) -> Non
     from pathlib import Path
     import test_h3_image_floor6 as f6
 
-    smod = f6._load_mod_with_stubs("_h6_st_saudit_mat", f6.TOOLS_DIR / "h6_stack_fast.py")
+    smod = f6._load_mod_with_stubs("_h6_st_saudit_mat", Path(ENGINE_DIR) / "h6_stack_fast.py")
 
     class _H:
         def __init__(self, n: str):
@@ -6175,6 +6176,367 @@ def test_saudit_materialize_alt_ckpt_concurrent_switch_guard(monkeypatch) -> Non
     assert res["materialized_bundles"] == 0
     assert stale_bundle["_materialized"] is False
     assert stale_bundle["W"][1]["qkv"].owned is False
+
+
+def test_floor12_passive_pcie_telemetry_nvme_budgets_and_stale_prune(tmp_path: Path, monkeypatch) -> None:
+    """Floor 12 Items 3 & 10 red-first: passive sysfs PCIe/AER/fan parser, per-namespace NVMe caps, and safe stale prune."""
+    import h3_weight_cache as wc
+
+    # 1. Fake sysfs layout: card 0 healthy Gen4 x16, card 1 degraded Gen1 x8 + nonfatal AER
+    cls = tmp_path / "sysfs_tt"
+    for cid, spd, wid, cor, nf, fan in (
+        (0, "16.0 GT/s PCIe", "16", "TOTAL_ERR_COR 1\n", "TOTAL_ERR_NONFATAL 0\n", "4067\n"),
+        (1, "2.5 GT/s PCIe", "8", "TOTAL_ERR_COR 2\n", "TOTAL_ERR_NONFATAL 3\n", None),
+    ):
+        dev = cls / f"tenstorrent!{cid}" / "device"
+        hw = dev / "hwmon" / f"hwmon{cid + 1}"
+        hw.mkdir(parents=True)
+        (dev / "current_link_speed").write_text(spd + "\n", encoding="utf-8")
+        (dev / "current_link_width").write_text(wid + "\n", encoding="utf-8")
+        (dev / "max_link_speed").write_text("32.0 GT/s PCIe\n", encoding="utf-8")
+        (dev / "aer_dev_correctable").write_text(cor, encoding="utf-8")
+        (dev / "aer_dev_nonfatal").write_text(nf, encoding="utf-8")
+        if fan is not None:
+            (hw / "fan1_input").write_text(fan, encoding="utf-8")
+
+    tel = wc.collect_passive_pcie_telemetry(str(cls))
+    assert len(tel["pcie_links"]) == 2
+    assert tel["degraded_links"] == 1
+    assert tel["aer_cor_total"] == 3
+    assert tel["aer_nonfatal_total"] == 3
+    assert tel["fan_rpms"] == {"0": 4067, "1": None}
+
+    # 2. Per-namespace NVMe budget defaults (8 GiB qwen_vit vs 2 GiB compact latents) + env override
+    monkeypatch.delenv("H3_REF_NVME_MAX_GIB", raising=False)
+    monkeypatch.delenv("H3_REF_NVME_MAX_GIB_QWEN_VIT", raising=False)
+    assert wc.get_ref_nvme_max_bytes("qwen_vit") == 8 * 1024**3
+    assert wc.get_ref_nvme_max_bytes("img_ref") == 2 * 1024**3
+    monkeypatch.setenv("H3_REF_NVME_MAX_GIB", "4")
+    assert wc.get_ref_nvme_max_bytes("img_ref") == 4 * 1024**3
+
+    # 3. NvmeTensorDiskCache stats() + summarize_ref_nvme_cache
+    import torch
+
+    ref_root = tmp_path / "ref_nvme"
+    dc = wc.NvmeTensorDiskCache(ref_root, namespace="img_ref")
+    k_hex = "a" * 32
+    t_in = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4)
+    dc.put(k_hex, {"z": t_in})
+    got = dc.get(k_hex)
+    assert got is not None and torch.equal(got[0]["z"], t_in)
+    st = dc.stats()
+    assert st["hits"] == 1 and st["writes"] == 1 and st["entries"] == 1 and st["bytes"] > 0
+    summary = wc.summarize_ref_nvme_cache(ref_root)
+    assert summary["entries"] == 1 and summary["bytes"] > 0
+
+    # 4. Safe stale weight-cache inspection + prune (dry-run vs prune_stale=True)
+    w_root = tmp_path / "weights"
+    w_root.mkdir()
+    src_live = tmp_path / "live.safetensors"
+    src_live.write_bytes(b"live_model_bytes")
+    src_stale = tmp_path / "stale.safetensors"
+    src_stale.write_bytes(b"old_bytes")
+
+    d_live = wc.resolve_cache_dir(w_root, src_live, component="dit", sig={"p": "bfp8"})
+    d_live.mkdir(parents=True)
+    (d_live / "w0.tensorbin").write_bytes(b"1234")
+    wc.write_manifest_atomic(d_live, src_live, files=["w0.tensorbin"], sig={"p": "bfp8"})
+
+    d_stale = wc.resolve_cache_dir(w_root, src_stale, component="dit", sig={"p": "bfp8"})
+    d_stale.mkdir(parents=True)
+    (d_stale / "w0.tensorbin").write_bytes(b"5678")
+    wc.write_manifest_atomic(d_stale, src_stale, files=["w0.tensorbin"], sig={"p": "bfp8"})
+    # Mutate stale source size so manifest no longer matches
+    src_stale.write_bytes(b"new_longer_bytes_xyz")
+
+    rep_dry = wc.inspect_and_prune_weight_caches(w_root, ref_root, prune_stale=False)
+    assert len(rep_dry["stale_weight_dirs"]) == 1
+    assert rep_dry["pruned_weight_dirs"] == []
+    assert d_stale.is_dir() and d_live.is_dir()
+
+    rep_prune = wc.inspect_and_prune_weight_caches(w_root, ref_root, prune_stale=True)
+    assert len(rep_prune["pruned_weight_dirs"]) == 1
+    assert not d_stale.exists() and d_live.is_dir()
+
+
+def test_floor12_ref_audio_nvme_persistence(tmp_path: Path, monkeypatch) -> None:
+    """Floor 12 Item 7 red-first: _encode_ref_audio_cached persists to NVMe ref_aud namespace with max_abs == 0.0."""
+    import torch
+    import h3_3card_nodes as c3
+
+    monkeypatch.setenv("H3_REF_NVME_CACHE", "1")
+    monkeypatch.setenv("H3_REF_NVME_CACHE_DIR", str(tmp_path / "ref_nvme"))
+    monkeypatch.setenv("H3_REF_CACHE", "1")
+    c3._REF_AUD_LATENT_CACHE.clear()
+    if hasattr(c3._SHARED_RT, "nvme_ref_caches"):
+        c3._SHARED_RT.nvme_ref_caches.clear()
+
+    calls = [0]
+
+    class _FakeAudioVae:
+        audio_sample_rate = 32000
+
+        def encode(self, wav):
+            calls[0] += 1
+            return torch.linspace(-1.0, 1.0, 64, dtype=torch.float32).reshape(1, 8, 8)
+
+    vae = _FakeAudioVae()
+    aud = {"waveform": torch.sin(torch.linspace(0.0, 10.0, 640)).reshape(1, 1, 640), "sample_rate": 32000}
+    z1, l1 = c3._encode_ref_audio_cached(vae, aud)
+    assert calls[0] == 1 and l1 == 8
+
+    # Clear RAM cache to simulate restart -> MUST hit NVMe with 0 encode calls and max_abs == 0.0
+    c3._REF_AUD_LATENT_CACHE.clear()
+    z2, l2 = c3._encode_ref_audio_cached(vae, aud)
+    assert calls[0] == 1, "Expected NVMe ref_aud hit after RAM clear"
+    assert l2 == l1 and float((z1 - z2).abs().max().item()) == 0.0
+
+
+def test_floor12_h7_vae_enc_persistent_prep_pool_and_d2h_key_hw() -> None:
+    """Floor 12 Item 9 red-first: H3FastVAEEncoder reuses persistent _prep_pool and includes (h, w) in d2h_key."""
+    from pathlib import Path
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+    src = (eng_dir / "h7_vae_enc_fast.py").read_text(encoding="utf-8")
+    assert "_prep_pool" in src
+    assert "with ThreadPoolExecutor(max_workers=1)" not in src
+    assert "d2h_key = (int(b_t), int(b_h), int(b_w), int(frames_per_card))" in src
+
+
+def test_floor12_h6_server_extended_warmup_and_live_stats_rpc(tmp_path: Path) -> None:
+    """Floor 12 Items 21 & 22: warmup telemetry fields + --warmup-extended + live stats RPC schema."""
+    import contextlib
+    import importlib.util
+    from pathlib import Path
+    import sys
+    import types
+
+    # Load h6_server_fast with lightweight stubs (no ttnn required on CI host)
+    stubs = {
+        "h6_stack_fast": types.SimpleNamespace(
+            CTX_CACHE_MAX=4, DEFAULT_RS_NUM_LINKS=2, ONCARD_MODES=("off", "both"), PROFILES=("bfp8_sparse", "pristine_bf16"), H3FastStack=object
+        ),
+        "h7_vae_enc_fast": types.SimpleNamespace(H3FastVAEEncoder=object),
+        "h7_vae_fast": types.SimpleNamespace(H3FastVAEDecoder=object),
+    }
+    saved = {k: sys.modules.get(k) for k in stubs}
+    sys.modules.update(stubs)
+    try:
+        eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+        spec = importlib.util.spec_from_file_location("_h6_srv_f12_test", eng_dir / "h6_server_fast.py")
+        srv_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(srv_mod)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+    class _FakeLock:
+        @contextlib.contextmanager
+        def acquire(self, _prio, run_hooks=True):
+            yield
+
+    warmed_s: list[int] = []
+    img_sizes: list[str] = []
+
+    class _FakeEng:
+        _blocks_on_device = True
+
+        def materialize_alt_ckpt_bundles(self, **_kw):
+            return {"materialized_bundles": 1, "materialized_tensors": 532, "elapsed_s": 1.234}
+
+        def warmup_synthetic_step(self, s_len, image_mode=False):
+            warmed_s.append(int(s_len))
+            return 0.05
+
+        def evict_large_ccl_bufs(self):
+            pass
+
+        def dram_free_mib(self):
+            return 10400.0
+
+    class _FakeImgDit:
+        _blocks_on_device = True
+
+        def warmup_synthetic_step(self, s_len, image_mode=True):
+            warmed_s.append(int(s_len))
+            return 0.05
+
+        def evict_large_ccl_bufs(self):
+            pass
+
+    class _FakeImgEng:
+        dit = _FakeImgDit()
+        _stats = {"requests": 0, "last_s": 0.0}
+
+        def generate(self, _p, *, size, **_kw):
+            img_sizes.append(size)
+            return b"", {}
+
+    ready_p = tmp_path / "h6.ready"
+    ready_info: dict = {}
+    orig_delay = srv_mod.WARMUP_START_DELAY_S
+    srv_mod.WARMUP_START_DELAY_S = 0.0
+    try:
+        srv_mod._run_h3_background_warmup(
+            _FakeEng(),
+            _FakeImgEng(),
+            _FakeLock(),
+            [False],
+            str(ready_p),
+            ready_info,
+            run_shape_warmup=True,
+            materialize_alt=True,
+            warmup_extended=True,
+        )
+    finally:
+        srv_mod.WARMUP_START_DELAY_S = orig_delay
+
+    assert ready_info["alt_ckpt_materialized"] is True
+    assert ready_info["alt_ckpt_materialize_s"] == 1.23
+    assert "warmup_elapsed_s" in ready_info and ready_info["warmup_elapsed_s"] >= 0.0
+    assert "img_4096_16mp" in ready_info["warmed_shapes"]
+    assert "vid_ref2va_141f" in ready_info["warmed_shapes"]
+    assert "4096x4096" in img_sizes
+
+    eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
+    src_srv = (eng_dir / "h6_server_fast.py").read_text(encoding="utf-8")
+    assert "--warmup-extended" in src_srv
+    assert 'op in ("stat", "stats")' in src_srv
+    assert '"ckpt_swaps"' in src_srv and '"uptime_s"' in src_srv
+
+
+def test_floor12_public_sync_audit_detects_private_drift_and_spdx(tmp_path: Path) -> None:
+    """Floor 12 Item 30: local 3-repo sync/audit helper catches private strings, cross-repo drift, and missing SPDX."""
+    from pathlib import Path
+
+    if not (Path(TOOLS_DIR) / "h3_public_sync_audit.py").is_file():
+        return
+    import h3_public_sync_audit as psa
+
+    r1 = tmp_path / "r1"
+    r2 = tmp_path / "r2"
+    for r in (r1, r2):
+        (r / "tt_minimax_h3").mkdir(parents=True)
+        (r / "tt_minimax_h3" / "mod.py").write_text(
+            "# Copyright 2026 TrevSpacer\n# SPDX-License-Identifier: Apache-2.0\nX = 1\n",
+            encoding="utf-8",
+        )
+    rep_ok = psa.audit_public_repos({"r1": r1, "r2": r2})
+    assert rep_ok["ok"] is True
+
+    # Introduce private IP + cross-repo drift + missing SPDX
+    fake_lan_ip = "192." + "168.1.10"
+    (r2 / "tt_minimax_h3" / "mod.py").write_text(f"HOST = '{fake_lan_ip}'\n", encoding="utf-8")
+    rep_bad = psa.audit_public_repos({"r1": r1, "r2": r2})
+    assert rep_bad["ok"] is False
+    assert len(rep_bad["repos"]["r2"]["private_hits"]) >= 1
+    assert "tt_minimax_h3/mod.py" in rep_bad["repos"]["r2"]["missing_spdx"]
+    assert len(rep_bad["cross_repo_drift"]) == 1
+
+
+def test_floor12_h3_switch_ckpt_rpc_fast_path(tmp_path: Path) -> None:
+    """Floor 12 Item 5: h3_switch_ckpt.sh uses sub-second h6.sock switch_ckpt RPC when hot_swap_ckpt=true & profile matches."""
+    import json
+    import os
+    from pathlib import Path
+    import socket
+    import stat
+    import struct
+    import subprocess
+    import threading
+
+    script_p = Path(TOOLS_DIR) / "h3_switch_ckpt.sh"
+    if not script_p.is_file():
+        return
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    systemctl_log = tmp_path / "systemctl.log"
+    fake_sc = fake_bin / "systemctl"
+    fake_sc.write_text(
+        f"#!/usr/bin/env bash\necho \"$*\" >> {systemctl_log}\n"
+        "if [ \"$1\" = \"--user\" ] && [ \"$2\" = \"is-active\" ]; then exit 0; fi\nexit 0\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_sc, stat.S_IRWXU)
+
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    fl_ckpt = model_dir / "minimax_h3_fl2va_pruned_bf16.safetensors"
+    rf_ckpt = model_dir / "minimax_h3_ref2va_pruned_bf16.safetensors"
+    fl_ckpt.write_bytes(b"fl")
+    rf_ckpt.write_bytes(b"rf")
+
+    ready_p = tmp_path / "h6.ready"
+    ready_p.write_text(
+        json.dumps({"ckpt": str(fl_ckpt), "profile": "bfp8_sparse", "hot_swap_ckpt": True}),
+        encoding="utf-8",
+    )
+    sock_p = tmp_path / "h6.sock"
+    rpc_seen: list[dict] = []
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_p))
+    srv.listen(1)
+
+    def _serve_one() -> None:
+        conn, _ = srv.accept()
+        try:
+            hl = struct.unpack("<I", conn.recv(4))[0]
+            _bl = struct.unpack("<Q", conn.recv(8))[0]
+            req = json.loads(conn.recv(hl).decode("utf-8"))
+            rpc_seen.append(req)
+            ack = json.dumps({"ok": True, "ckpt": str(rf_ckpt), "swapped": True}).encode("utf-8")
+            conn.sendall(struct.pack("<I", len(ack)) + struct.pack("<Q", 0) + ack)
+        finally:
+            conn.close()
+            srv.close()
+
+    th = threading.Thread(target=_serve_one, daemon=True)
+    th.start()
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["H3_READY_FILE"] = str(ready_p)
+    env["H3_SOCK_FILE"] = str(sock_p)
+    env["H3_MODEL_DIR"] = str(model_dir)
+    proc = subprocess.run(
+        ["bash", str(script_p), "ref2va", "bfp8_sparse", "--force"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    th.join(timeout=5.0)
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert "RPC hot-swap OK" in proc.stdout
+    assert rpc_seen == [{"op": "switch_ckpt", "target": "ref2va"}]
+    assert "restart" not in systemctl_log.read_text(encoding="utf-8")
+
+
+def test_saudit_floor12_weight_cache_corrupt_manifest_types_do_not_crash(tmp_path: Path) -> None:
+    """/saudit VULN-2 red-first: manifest.json with source_size=null must not crash inspect_and_prune_weight_caches."""
+    import json
+    import h3_weight_cache as wc
+
+    w_root = tmp_path / "weights"
+    w_root.mkdir()
+    src = tmp_path / "real.safetensors"
+    src.write_bytes(b"abc")
+    bad_dir = w_root / "dit_deadbeef1234567890abcd"
+    bad_dir.mkdir()
+    (bad_dir / "manifest.json").write_text(
+        json.dumps({"source_real": str(src), "source_size": None, "source_mtime_ns": None}),
+        encoding="utf-8",
+    )
+    rep = wc.inspect_and_prune_weight_caches(w_root, tmp_path / "ref", prune_stale=False)
+    assert rep["weight_root"] == str(w_root)
+    assert len(rep["active_weight_dirs"]) + len(rep["stale_weight_dirs"]) == 1
+
+
+
+
 
 
 

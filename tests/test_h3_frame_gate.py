@@ -10,7 +10,7 @@ import sys
 import numpy as np
 from PIL import Image
 
-TOOLS_DIR = Path(__file__).resolve().parent
+TOOLS_DIR = Path(__file__).resolve().parent.parent / "tt_minimax_h3"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
@@ -169,3 +169,34 @@ def test_auto_retry_up_to_3_new_seeds_and_never_marks_failed_as_good(tmp_path: P
     assert len(set(seen_fail)) == 4
     assert res_fail.chosen_path is None
     assert res_fail.failure_summary
+
+
+def test_floor12_frame_gate_directory_batch_scan_and_json(tmp_path: Path, capsys) -> None:
+    """Floor 12 Item 27 red-first: directory batch-scan emits deterministic JSON and non-zero exit on any bad image."""
+    import json
+
+    scan_dir = tmp_path / "batch_frames"
+    scan_dir.mkdir()
+    clean = _make_clean_frames(n_frames=1)[0]
+    Image.fromarray(clean).save(scan_dir / "a_clean.png")
+    Image.fromarray(clean).save(scan_dir / "b_clean.png")
+
+    rc_ok = fg.main([str(scan_dir), "--json"])
+    assert rc_ok == 0
+    recs = json.loads(capsys.readouterr().out)
+    assert [r["file"] for r in recs] == ["a_clean.png", "b_clean.png"]
+    assert all(r["passed"] is True for r in recs)
+
+    bad = clean.copy()
+    yy, xx = np.mgrid[0 : bad.shape[0], 0 : bad.shape[1]]
+    grid16 = ((yy % 16 == 0).astype(np.float32) + (xx % 16 == 0).astype(np.float32)) * 28.0
+    for c in range(3):
+        bad[:, :, c] = np.clip(bad[:, :, c].astype(np.float32) - grid16, 0, 255).astype(np.uint8)
+    Image.fromarray(bad).save(scan_dir / "c_bad.png")
+
+    rc_bad = fg.main([str(scan_dir), "--json"])
+    assert rc_bad == 1
+    recs_bad = json.loads(capsys.readouterr().out)
+    assert [r["file"] for r in recs_bad] == ["a_clean.png", "b_clean.png", "c_bad.png"]
+    assert recs_bad[2]["passed"] is False
+

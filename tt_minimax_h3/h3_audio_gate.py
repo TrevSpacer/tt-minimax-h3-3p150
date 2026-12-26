@@ -23,7 +23,6 @@ import argparse
 from dataclasses import asdict, dataclass
 import json
 import math
-import os
 from pathlib import Path
 import subprocess
 from typing import Any, Sequence
@@ -648,34 +647,73 @@ def evaluate_media_file(
     return rep, wf
 
 
+AUDIO_GATE_MEDIA_EXTENSIONS = frozenset({".mp4", ".wav", ".flac", ".m4a", ".aac"})
+
+
+def expand_audio_media_paths(inputs: Sequence[str], *, recursive: bool = False) -> list[Path]:
+    """Expand file/directory arguments into sorted regular audio/media file paths (skipping symlinks & hidden entries)."""
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for raw in inputs:
+        p = Path(raw)
+        if p.is_dir() and not p.is_symlink():
+            base_real = p.resolve()
+            it = p.rglob("*") if recursive else p.iterdir()
+            for child in sorted(it):
+                if child.is_symlink() or not child.is_file() or child.name.startswith("."):
+                    continue
+                if child.suffix.lower() in AUDIO_GATE_MEDIA_EXTENSIONS:
+                    rp = child.resolve()
+                    if not rp.is_relative_to(base_real):
+                        continue
+                    if rp not in seen:
+                        seen.add(rp)
+                        out.append(child)
+        else:
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                out.append(p)
+    return out
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Permanent Audio Quality Gate for MiniMax H3 Video + Audio")
-    ap.add_argument("media", nargs="+", help="MP4 or WAV/FLAC media file(s) to check")
+    ap.add_argument("media", nargs="+", help="MP4/WAV/FLAC file(s) or directory path(s) to scan")
+    ap.add_argument("--recursive", action="store_true", help="Recurse into subdirectories when scanning directories")
     ap.add_argument("--expected-sr", type=int, default=EXPECTED_SAMPLE_RATE)
     ap.add_argument("--allow-silence", action="store_true")
-    ap.add_argument("--json", action="store_true", dest="as_json")
+    ap.add_argument("--json", action="store_true", dest="as_json", help="Emit deterministic JSON report")
     args = ap.parse_args(argv)
+
+    paths = expand_audio_media_paths(args.media, recursive=bool(args.recursive))
+    if not paths:
+        if args.as_json:
+            print("[]")
+        else:
+            print("[FAIL] No matching audio/media files found.")
+        return 1
 
     thr = AudioGateThresholds(expected_sample_rate=int(args.expected_sr), allow_silence=bool(args.allow_silence))
     all_ok = True
     records = []
-    for mpath in args.media:
+    for mpath in paths:
         rep, _wf = evaluate_media_file(mpath, thresholds=thr)
         all_ok = all_ok and rep.passed
-        rec = {"file": os.path.basename(mpath), **rep.to_summary_dict()}
+        rec = {"file": mpath.name, "path": str(mpath), **rep.to_summary_dict()}
         records.append(rec)
         if not args.as_json:
             st = "PASS" if rep.passed else "FAIL"
             av_s = f" av_diff={rep.av_duration_diff_s:.3f}s" if rep.av_duration_diff_s is not None else ""
             print(
-                f"[{st}] {os.path.basename(mpath):38s} "
+                f"[{st}] {mpath.name:38s} "
                 f"sr={rep.sample_rate}Hz ch={rep.channels} dur={rep.duration_s:.3f}s{av_s} "
                 f"rms={rep.rms_db:6.2f}dB pk={rep.peak_db:6.2f}dB clip={rep.clip_pct:.3f}% "
                 f"dc={rep.dc_offset:.4f} corr={rep.stereo_corr:.3f} hf8k={rep.band_hf8k_pct:.1f}%"
                 + (f" | {'; '.join(rep.failures)}" if rep.failures else "")
             )
     if args.as_json:
-        print(json.dumps(records, indent=2))
+        print(json.dumps(records, indent=2, sort_keys=True))
     return 0 if all_ok else 1
 
 

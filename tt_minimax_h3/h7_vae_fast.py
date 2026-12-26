@@ -29,7 +29,7 @@ import torch
 import torch.nn.functional as F
 import ttnn
 
-TT_DIT_SRC = os.environ.get("TT_DIT_SRC") or os.environ.get("TT_METAL_HOME") or os.path.expanduser("~/tt-metal")
+TT_DIT_SRC = "./tt_metal_src"
 if TT_DIT_SRC not in sys.path:
     sys.path.insert(0, TT_DIT_SRC)
 

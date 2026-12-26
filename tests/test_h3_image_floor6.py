@@ -19,17 +19,6 @@ for _p in (TOOLS_DIR, COMFYUI_DIR):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-
-def _load_comfy_nodes():
-    spec = importlib.util.spec_from_file_location(
-        "tt_minimax_h3_comfy_nodes_f6", COMFYUI_DIR / "tt_minimax_h3" / "nodes.py"
-    )
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
 PDD_SIGMAS_REF = [
     1.0,
     0.9675236940383911,
@@ -414,7 +403,7 @@ def test_comfy_image_generate_node_16ref_and_templates(monkeypatch):
     import json
     import numpy as np
     from PIL import Image
-    h3_pack = _load_comfy_nodes()
+    import tt_minimax_h3.nodes as h3_pack
 
     assert "TTMiniMaxH3ImageGenerate" in h3_pack.NODE_CLASS_MAPPINGS
     assert "TTMiniMaxH3ImageGenerate" in h3_pack.REMOTE_NODE_KEYS
@@ -581,7 +570,7 @@ def test_floor6_phase3_bookend_d2h_dual_import_and_aac_cache():
     assert n1._PREENCODED_VIDEO_CACHE is n2._PREENCODED_VIDEO_CACHE
     assert n1._PREENCODED_AUDIO_CACHE is n2._PREENCODED_AUDIO_CACHE
     assert n1._CONCURRENT_AV_STATE is n2._CONCURRENT_AV_STATE
-    assert len(n1.FAST_MEDIA_FALLBACK_DIRS) >= 1
+    assert "./tt_minimax_h3" in n1.FAST_MEDIA_FALLBACK_DIRS
     wf = torch.randn(2, 20000, dtype=torch.float32)
     afp1 = n1._audio_waveform_fingerprint(wf, 44100, "stereo")
     afp2 = n2._audio_waveform_fingerprint(wf.clone(), 44100, "stereo")
@@ -595,7 +584,7 @@ def test_saudit_floor6_image_http_and_url_hardening():
     """/saudit red-first adversarial repros: step bounds, MIME header injection, pixel bomb cap, URL scheme."""
     import io
     from PIL import Image
-    h3_pack = _load_comfy_nodes()
+    import tt_minimax_h3.nodes as h3_pack
 
     imod = _load_mod_with_stubs("_h3_img_saudit", TOOLS_DIR / "h3_image_engine.py")
 
@@ -905,7 +894,7 @@ def test_saudit_set_profile_rpc_guards_malformed_late_sigma() -> None:
     """/saudit VULN-1: h6_server_fast.py set_profile must parse late_sigma inside try/except (ValueError, TypeError)."""
     srv_src = (TOOLS_DIR / "h6_server_fast.py").read_text(encoding="utf-8")
     idx = srv_src.index('elif op == "set_profile":')
-    end = srv_src.index('elif op == "stat":', idx)
+    end = srv_src.index('elif op in ("stat", "stats"):', idx)
     block = srv_src[idx:end]
     try_pos = block.index("try:")
     ls_pos = block.index('float(h.get("late_sigma"')
@@ -1095,6 +1084,7 @@ def test_saudit_floor7_rs_slot_oom_rollback_deallocates_partial_buffers():
     # Slot 0 (ic_0, out_0, pen_0) AND dangling slot 1 (ic_1, pen_1) MUST all be synchronously deallocated!
     for tok in ("ic_0", "out_0", "pen_0", "ic_1", "pen_1"):
         assert tok in freed, f"Leaked DRAM tensor {tok} on mid-loop RS OOM: freed={freed}"
+
 
 def test_floor9_16ref_4mp_area_sizing_group4_sparse_plan_and_zero_double_resize(monkeypatch) -> None:
     """Track 1 red-first: 5..16 refs use 1MP area cap (no 2.11x upscale), image sparse K is /4-aligned >=64, warm avoids double resize."""
@@ -1540,6 +1530,277 @@ def test_saudit_async_image_cancel_terminal_immutable_and_stage_guard() -> None:
         time.sleep(0.005)
     assert "Denoising DiT 2/2" not in stage_after_prog
     assert store.status(jid2)["status"] == "cancelled"
+
+
+def test_floor12_image_ref_nvme_cache_persistence_max_abs_zero(tmp_path: Path, monkeypatch) -> None:
+    """Floor 12 Item 6 red-first: MiniMax-H3-Image per-ref DP=4 VAE latents persist across restarts via NvmeTensorDiskCache."""
+    import io
+    import numpy as np
+    from PIL import Image
+    import torch
+
+    ieng = _load_mod_with_stubs("_h3_img_f12_nvme", TOOLS_DIR / "h3_image_engine.py")
+    monkeypatch.setenv("H3_REF_NVME_CACHE", "1")
+    monkeypatch.setenv("H3_REF_NVME_CACHE_DIR", str(tmp_path / "nvme_ref"))
+
+    enc_calls = [0]
+
+    class _FakeVaeEnc:
+        ckpt = "/models/minimax_h3_video_vae_fp16.safetensors"
+
+        def encode_tiles_batch(self, tiles):
+            enc_calls[0] += 1
+            return [torch.full((1, 48, 1, 16, 16), 0.25 + 0.01 * i, dtype=torch.float32) for i in range(len(tiles))]
+
+    class _FakeVaeDec:
+        ckpt = "/models/minimax_h3_image_vae_fp16.safetensors"
+        latents_mean = torch.zeros(24)
+        latents_std = torch.ones(24)
+
+    class _FakeDit:
+        pdd_sigmas = list(ieng.PDD_DEFAULT_SIGMAS)
+        adaln_t_table = torch.zeros(10, 4)
+        rope_inv_freq = torch.ones(16)
+
+    raw_png = io.BytesIO()
+    Image.fromarray(np.full((256, 256, 3), 120, dtype=np.uint8)).save(raw_png, format="PNG")
+    raw_b = raw_png.getvalue()
+    im = Image.open(io.BytesIO(raw_b)).convert("RGB")
+
+    eng1 = ieng.MiniMaxH3ImageEngine(_FakeDit(), _FakeVaeDec(), _FakeVaeEnc(), object())
+    z1 = eng1.encode_ref_images_batched([im], raw_ref_bytes=[raw_b])
+    assert enc_calls[0] == 1 and len(z1) == 1
+
+    # Fresh engine simulating restart (empty RAM LRU): MUST hit NVMe with max_abs == 0.0 and 0 VAE encode calls!
+    eng2 = ieng.MiniMaxH3ImageEngine(_FakeDit(), _FakeVaeDec(), _FakeVaeEnc(), object())
+    z2 = eng2.encode_ref_images_batched([im], raw_ref_bytes=[raw_b])
+    assert enc_calls[0] == 1, "Expected NVMe ref cache hit across engine restart"
+    assert float((z1[0] - z2[0]).abs().max().item()) == 0.0
+    assert eng2._stats.get("ref_nvme_hits", 0) >= 1
+
+
+def test_floor12_quality_gate_encodes_png_only_on_winner(monkeypatch) -> None:
+    """Floor 12 Item 8 red-first: generate(..., quality_gate=True) must NOT encode PNG on failed retry seeds."""
+    import numpy as np
+
+    ieng = _load_mod_with_stubs("_h3_img_f12_qgate", TOOLS_DIR / "h3_image_engine.py")
+    png_calls = [0]
+
+    def _spy_encode(rgb, *, fast=True, text_chunks=None):
+        png_calls[0] += 1
+        return b"\x89PNG\r\n\x1a\nOK"
+
+    monkeypatch.setattr(ieng, "encode_png_fast", _spy_encode)
+
+    eng = object.__new__(ieng.MiniMaxH3ImageEngine)
+    eng.pdd_sigmas = list(ieng.PDD_DEFAULT_SIGMAS)
+    attempt_i = [0]
+    encode_flags: list[bool] = []
+
+    def _fake_once(prompt, *, seed=0, encode_png=True, **kw):
+        encode_flags.append(bool(encode_png))
+        attempt_i[0] += 1
+        h, w = 128, 128
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        base = 120.0 + 30.0 * np.sin(xx / 19.0) * np.cos(yy / 23.0)
+        rgb = np.stack([base, base, base], axis=-1).clip(0, 255).astype(np.uint8)
+        if attempt_i[0] == 1:
+            # Force p16 failure on attempt 1
+            grid = (((yy % 16 == 0).astype(np.float32) + (xx % 16 == 0).astype(np.float32)) * 45.0)
+            rgb = np.clip(rgb.astype(np.float32) - grid[..., None], 0, 255).astype(np.uint8)
+        return (b"" if not encode_png else _spy_encode(rgb)), rgb, {"total_s": 0.1, "png_s": 0.0, "png_bytes": 0, "out_size": "128x128", "n_refs": 0}
+
+    eng._generate_once = _fake_once
+    png_b, timing = eng.generate("test prompt", seed=42, quality_gate=True, max_retries=2)
+    assert attempt_i[0] == 2
+    assert encode_flags == [False, False], f"Expected encode_png=False during retries, got {encode_flags}"
+    assert png_calls[0] == 1, f"Expected exactly 1 PNG encode on winner, got {png_calls[0]}"
+    assert png_b.startswith(b"\x89PNG")
+    assert timing["quality_gate"]["passed"] is True and timing["quality_gate"]["attempts"] == 2
+
+
+def test_floor12_serial_async_image_store_and_close() -> None:
+    """Floor 12 Item 14 red-first: _AsyncImageJobStore uses 1 persistent dispatcher thread and close() drains cleanly."""
+    import contextlib
+    import threading
+    import time
+
+    ieng = _load_mod_with_stubs("_h3_img_f12_serial", TOOLS_DIR / "h3_image_engine.py")
+    worker_threads: set[int] = set()
+    ev_block = threading.Event()
+    ev_in = threading.Event()
+
+    class _Eng:
+        pdd_sigmas = [1.0, 0.5, 0.0]
+
+        def generate(self, prompt, *, on_progress=None, cancel_event=None, **kw):
+            worker_threads.add(threading.get_ident())
+            if "block" in prompt:
+                ev_in.set()
+                ev_block.wait(timeout=3.0)
+                if cancel_event and cancel_event.is_set():
+                    raise ieng.ImageJobCancelledError("cancelled")
+            return b"\x89PNG\r\n\x1a\n", {"total_s": 0.01}
+
+    @contextlib.contextmanager
+    def _noop():
+        yield
+
+    store = ieng._AsyncImageJobStore(_Eng(), _noop)
+    req_fast = {
+        "prompt": "fast", "size": "512x512", "ref_imgs": [], "raw_ref_bytes": [],
+        "seed": 1, "steps": 2, "min_area": 1024, "ref_max_short": 0,
+        "q_gate": False, "q_retries": 0, "batch_n": 1, "embed_metadata": True,
+    }
+    try:
+        j1, _ = store.submit(req_fast)
+        j2, _ = store.submit(req_fast)
+        for jid in (j1, j2):
+            for _ in range(100):
+                if store.status(jid)["status"] == "done":
+                    break
+                time.sleep(0.01)
+            assert store.status(jid)["status"] == "done"
+        assert len(worker_threads) == 1, f"Expected single serial dispatcher thread, got {worker_threads}"
+
+        # Queued job cancelled on close()
+        jb, _ = store.submit(dict(req_fast, prompt="block"))
+        assert ev_in.wait(timeout=3.0)
+        jq, _ = store.submit(dict(req_fast, prompt="queued"))
+        ev_block.set()
+        store.close(timeout_s=3.0)
+        assert store.status(jq)["status"] == "cancelled"
+        with pytest.raises(RuntimeError, match="shutting down|closed"):
+            store.submit(req_fast)
+    finally:
+        ev_block.set()
+        if hasattr(store, "close"):
+            store.close(timeout_s=2.0)
+
+
+def test_floor12_image_strict_bool_validation_query_paths_v1_models_and_png_text() -> None:
+    """Floor 12 Items 3/13/15/16/19 red-first: reject bool ints, PNG tEXt metadata, GET /v1/models, query strings, HTTP/1.1."""
+    import io
+    import json
+    import threading
+    import urllib.request
+    import numpy as np
+    from PIL import Image
+
+    ieng = _load_mod_with_stubs("_h3_img_f12_http", TOOLS_DIR / "h3_image_engine.py")
+
+    # Item 15: reject bool values for integer fields
+    for field_name in ("seed", "steps", "num_inference_steps", "min_generation_area", "ref_max_short_edge"):
+        body = json.dumps({"prompt": "hi", field_name: True}).encode("utf-8")
+        with pytest.raises(ValueError):
+            ieng._parse_image_http_request("application/json", body, "/v1/images/generations")
+
+    # Item 16: lossless PNG tEXt metadata round-trip (PIL fallback + Rust path compatible)
+    rgb = np.arange(16 * 16 * 3, dtype=np.uint8).reshape(16, 16, 3)
+    chunks = ieng.build_png_metadata_chunks(
+        prompt="Golden sunset over stone arch", seed=7919, size="2048x2048", steps=6, n_refs=2
+    )
+    png_with_meta = ieng.encode_png_fast(rgb, fast=True, text_chunks=chunks)
+    png_no_meta = ieng.encode_png_fast(rgb, fast=True, text_chunks=None)
+    with Image.open(io.BytesIO(png_with_meta)) as im1, Image.open(io.BytesIO(png_no_meta)) as im2:
+        assert int(np.max(np.abs(np.asarray(im1, dtype=np.int16) - np.asarray(im2, dtype=np.int16)))) == 0
+        assert im1.info.get("model") == "MiniMax-H3-Image"
+        assert im1.info.get("seed") == "7919"
+        assert im1.info.get("size") == "2048x2048"
+        assert im1.info.get("steps") == "6"
+        assert im1.info.get("n_refs") == "2"
+        assert "Golden sunset" in (im1.info.get("prompt") or "")
+        assert "seed" not in im2.info
+
+    # Items 3/13/15/19: HTTP server checks
+    class _FakeEng:
+        pdd_sigmas = list(ieng.PDD_DEFAULT_SIGMAS)
+        _stats = {"requests": 0, "last_s": 0.0, "ref_cache_hits": 0, "ref_cache_misses": 0}
+        _ref_latent_lru = {}
+
+    srv, _th = ieng.start_image_http_background(_FakeEng(), "127.0.0.1", 0, threading.Lock())
+    port = srv.server_address[1]
+    try:
+        assert srv.allow_reuse_address is True
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health?_=99", timeout=5) as r:
+            assert r.status == 200 and json.loads(r.read())["ok"] is True
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics?ts=1", timeout=5) as r:
+            m = json.loads(r.read())
+            for k in ("pcie_links", "degraded_links", "aer_cor_total", "aer_nonfatal_total", "fan_rpms"):
+                assert k in m, f"Missing {k} in :8199/metrics"
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models?_=1", timeout=5) as r:
+            assert r.status == 200
+            models = json.loads(r.read())
+            assert models["object"] == "list"
+            assert any(item["id"] == "MiniMax-H3-Image" for item in models["data"])
+    finally:
+        if hasattr(srv, "job_store"):
+            srv.job_store.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_saudit_floor12_png_text_keyword_sanitization_and_cancelled_queued_req_release() -> None:
+    """/saudit VULN-1 & VULN-3 red-first: unsafe tEXt keywords must sanitize cleanly; cancelled queued job must drop req."""
+    import contextlib
+    import threading
+    import time
+    import numpy as np
+
+    ieng = _load_mod_with_stubs("_h3_img_f12_saudit", TOOLS_DIR / "h3_image_engine.py")
+
+    # VULN-1: control chars, consecutive spaces, and >79 UTF-8 byte keys must sanitize safely without raising
+    rgb = np.zeros((8, 8, 3), dtype=np.uint8)
+    raw_keys = [("bad  key\n\t", "ok\x00val"), ("é" * 60, "val")]
+    san = ieng._sanitize_png_text_chunks(raw_keys)
+    assert len(san) == 2
+    for ks, vs in san:
+        assert "\n" not in ks and "\t" not in ks and "  " not in ks
+        assert len(ks.encode("utf-8")) <= ieng.PNG_META_MAX_KEY_LEN
+        assert "\x00" not in vs
+    png_b = ieng.encode_png_fast(rgb, fast=True, text_chunks=raw_keys)
+    assert png_b.startswith(b"\x89PNG")
+
+    # VULN-3: cancelling a queued job MUST release r['req'] (16-ref payload memory) immediately
+    ev_in = threading.Event()
+    ev_go = threading.Event()
+
+    class _Eng:
+        pdd_sigmas = [1.0, 0.0]
+
+        def generate(self, prompt, **_kw):
+            if "hold" in prompt:
+                ev_in.set()
+                ev_go.wait(timeout=3.0)
+            return b"\x89PNG", {"total_s": 0.01}
+
+    @contextlib.contextmanager
+    def _noop():
+        yield
+
+    store = ieng._AsyncImageJobStore(_Eng(), _noop)
+    try:
+        base_req = {
+            "prompt": "hold", "size": "512x512", "ref_imgs": [], "raw_ref_bytes": [b"X" * 1024],
+            "seed": 1, "steps": 1, "min_area": 1024, "ref_max_short": 0,
+            "q_gate": False, "q_retries": 0, "batch_n": 1, "embed_metadata": True,
+        }
+        _j1, _ = store.submit(base_req)
+        assert ev_in.wait(timeout=3.0)
+        j2, _ = store.submit(dict(base_req, prompt="queued_cancel"))
+        store.cancel(j2)
+        ev_go.set()
+        for _ in range(100):
+            if store.status(j2)["status"] == "cancelled":
+                break
+            time.sleep(0.01)
+        with store._lock:
+            assert store._jobs[j2].get("req") is None, "VULN-3: cancelled queued job retained heavy req payload"
+    finally:
+        ev_go.set()
+        store.close(timeout_s=2.0)
+
+
 
 
 

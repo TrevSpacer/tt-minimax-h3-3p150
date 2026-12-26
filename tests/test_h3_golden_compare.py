@@ -161,6 +161,8 @@ def test_live_suite_timeout_guard(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
 def test_floor9_h3_family_gate_checks_all_surfaces(tmp_path) -> None:
     """Track 4 red-first: unified --h3-family-gate covers fl2va+audio, hot-swap, ref2va, 16-ref 4MP image, and HW safety."""
     import h3_golden_compare as gc
@@ -243,5 +245,54 @@ def test_floor11_h3_family_gate_extended_pillars(tmp_path) -> None:
     assert calls == ["fl2va", "hotswap", "ref2va", "image16", "video_api_cancel", "image_batch2", "hw_safety"]
     md = (tmp_path / "gate_f11" / "H3_FAMILY_GATE.md").read_text(encoding="utf-8")
     assert "`video_api_cancel`" in md and "`image_batch2`" in md
+
+
+def test_floor12_hw_safety_gates_degraded_pcie_and_aer_nonfatal() -> None:
+    """Floor 12 Item 4 red-first: hw_safety fails if any card < 16.0 GT/s or < x16 or aer_nonfatal_total > 0."""
+    import h3_golden_compare as gc
+
+    ok_pcie = {
+        "pcie_links": [{"dev_id": i, "current_gt_s": 16.0, "current_link_width": 16, "degraded": False} for i in range(4)],
+        "degraded_links": 0,
+        "aer_cor_total": 1,
+        "aer_nonfatal_total": 0,
+        "fan_rpms": {"0": 4000, "1": 5000, "2": None, "3": None},
+    }
+    res_ok = gc.evaluate_hw_safety(temp_c=65.0, ue=0, a142=0, leaked=0, pcie=ok_pcie)
+    assert res_ok["passed"] is True and res_ok["degraded_links"] == 0 and res_ok["aer_nonfatal_total"] == 0
+
+    bad_link = dict(ok_pcie, degraded_links=1)
+    res_deg = gc.evaluate_hw_safety(temp_c=65.0, ue=0, a142=0, leaked=0, pcie=bad_link)
+    assert res_deg["passed"] is False and any("degraded_links" in f for f in res_deg["failures"])
+
+    bad_aer = dict(ok_pcie, aer_nonfatal_total=2)
+    res_aer = gc.evaluate_hw_safety(temp_c=65.0, ue=0, a142=0, leaked=0, pcie=bad_aer)
+    assert res_aer["passed"] is False and any("aer_nonfatal" in f for f in res_aer["failures"])
+
+
+def test_floor12_family_gate_image_api_cancel_pillar(tmp_path: Path) -> None:
+    """Floor 12 Item 26 red-first: --h3-family-gate supports image_api_cancel pillar and 16-ref edit2 cache-hit reporting."""
+    import h3_golden_compare as gc
+
+    assert "image_api_cancel" in gc.FAMILY_GATE_PILLARS
+    calls: list[str] = []
+    rc, rep = gc.run_h3_family_gate(
+        out_dir=tmp_path / "gate_f12",
+        hooks=gc.FamilyGateHooks(
+            fl2va=lambda: (calls.append("fl2va"), {"passed": True})[1],
+            hotswap=lambda: (calls.append("hotswap"), {"passed": True})[1],
+            ref2va=lambda: (calls.append("ref2va"), {"passed": True})[1],
+            image16=lambda: (calls.append("image16"), {"passed": True, "edit2_ref_cache_hits": 16, "edit2_ref_cache_misses": 0})[1],
+            video_api_cancel=lambda: (calls.append("video_api_cancel"), {"passed": True})[1],
+            image_api_cancel=lambda: (calls.append("image_api_cancel"), {"passed": True, "cancel_s": 0.4, "dram_loss_mib": 0.0})[1],
+            image_batch2=lambda: (calls.append("image_batch2"), {"passed": True})[1],
+            hw_safety=lambda: (calls.append("hw_safety"), {"passed": True, "degraded_links": 0, "aer_nonfatal_total": 0})[1],
+        ),
+    )
+    assert rc == 0 and rep["passed"] is True
+    assert "image_api_cancel" in calls
+    md = (tmp_path / "gate_f12" / "H3_FAMILY_GATE.md").read_text(encoding="utf-8")
+    assert "`image_api_cancel`" in md
+
 
 

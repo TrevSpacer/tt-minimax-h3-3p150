@@ -7,7 +7,7 @@ Drop into `ComfyUI/custom_nodes/`. Three nodes, and each exists for a measured r
 `MiniMaxH3CondSave` / `MiniMaxH3CondLoad`
     🔴 FORCED BY HOST RAM, NOT BY TASTE. H3's text encoder is **Qwen3-VL-32B** (~64 GiB in bf16)
     and every host in this fleet has 60-62 GiB. The encoder and the DiT CANNOT be co-resident;
-    64 GiB hosts only survive by swapping them through `--cache-none` and risk OOM attempting
+    host only survives by swapping them through `--cache-none`, and host was OOM-killed attempting
     the whole pipeline in one process (2026-08-07, "got prompt" then nothing).
     So conditioning is computed ONCE, on a host with no cards, and cached to disk. The card run
     never loads the text encoder at all.
@@ -67,7 +67,8 @@ import torch
 # 🔴 AND THE RAM AXIS IS WHERE THE PROGRAM IS ACTUALLY WALLED.  `R-H18-5`: the clip's host peak is
 #    `UNETLoader` 48.74 GiB / sampler 41.55 GiB, "of which ~36 GiB is block weights it never
 #    reads", and the box survives only on swap.  `R-HLEN-7` ② makes the pass-2 HOST wall the
-#    binding term for clip length.  Note: hosts with zram only (no NVMe swapfile) have tighter host RAM headroom.
+#    binding term for clip length.  ⚠️ host has **zram only** — no NVMe swapfile — so it has less
+#    slack than host, not more.
 #
 # THREE MODES, SELECTED BY `H3_BLOCK_WEIGHTS`.  Default `skip`.
 #   `load`  the vendor path, byte for byte.  Nothing below runs.  **The kill switch, and the
@@ -1145,7 +1146,7 @@ class MiniMaxH3CondLoad:
 
 
 # ---------------------------------------------------------------------------
-# F2 — pass 1 split into TWO PROCESSES.  `R-H10-2` (2), measured on 2x P150.
+# F2 — pass 1 split into TWO PROCESSES.  `R-H10-2` (2), measured.
 #
 # 🔴 FORCED BY HOST RAM, LIKE EVERYTHING ELSE IN THIS FILE. `cond_graph` wires the vendor's
 #    `MiniMaxH3ImageToVideo`, which takes `clip` AND `vae` -- so pass 1 holds the 47.969 GiB text
@@ -1271,7 +1272,7 @@ class MiniMaxH3AnchorEncode:
 
 # =============================================================================================
 # 🎯 STEP CACHE — skip the whole 50-block stack on a sampler step whose input has barely moved.
-#    `h3-sweetspot`, 2026-10-12. Target: 1280x704x243 f (10 s) on 2x Blackhole P150.
+#    `h3-sweetspot`, 2026-10-12. Target: 1280x704x243 f (10 s) in <= 10 min (brief §8, lever 3).
 #
 # WHAT IT IS. FirstBlockCache / TeaCache family: keep (input, output - input) of the stack from the
 # last COMPUTED step; while the input has drifted less than a threshold from that step's input,

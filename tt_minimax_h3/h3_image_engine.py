@@ -26,16 +26,21 @@ import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
+import queue
 import re
+import socket
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
+import urllib.parse
 import uuid
 
 import numpy as np
-from PIL import Image
+from PIL import Image, PngImagePlugin
 import torch
 
 # --- Model & API Constants (Rule 2a) ---
@@ -132,6 +137,18 @@ PNG_OVERLAP_WORKERS = 1
 MILLICELSIUS_DIV = 1000.0
 TEMP_ROUND_DIGITS = 1
 WH_LE_BYTES = 2
+HTTP_CONN_TIMEOUT_S = 60.0
+IMAGE_DISPATCHER_CLOSE_TIMEOUT_S = 5.0
+PNG_META_MAX_PROMPT_CHARS = 4096
+PNG_META_MAX_VALUE_CHARS = 16384
+PNG_META_MAX_CHUNKS = 16
+PNG_META_MAX_KEY_LEN = 79
+PNG_META_MAX_SIZE_CHARS = 64
+PNG_META_MAX_MODEL_CHARS = 128
+PNG_META_MODEL_NAME = "MiniMax-H3-Image"
+MODEL_CREATED_EPOCH = 1735171200
+_PNG_KW_BAD_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\xa0]+")
+_PNG_KW_MULTI_SPACE_RE = re.compile(r" {2,}")
 
 
 class ImageJobCancelledError(RuntimeError):
@@ -276,7 +293,105 @@ def validate_ref_count(n_refs: int) -> None:
         raise ValueError(f"MiniMax-H3-Image supports 0..{MAX_REF_IMAGES} reference images, got {n_refs}")
 
 
+def _passive_pcie_and_nvme_telemetry() -> tuple[dict[str, Any], dict[str, Any]]:
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    try:
+        import h3_weight_cache as wc
+
+        return wc.collect_passive_pcie_telemetry(), wc.summarize_ref_nvme_cache()
+    except Exception as exc:
+        print(f"[h3-image-http] WARN: passive telemetry helper unavailable ({exc})", flush=True)
+        return (
+            {
+                "pcie_links": [],
+                "degraded_links": 0,
+                "aer_cor_total": 0,
+                "aer_nonfatal_total": 0,
+                "fan_rpms": {},
+            },
+            {"root": "", "entries": 0, "bytes": 0, "by_namespace": {}},
+        )
+
+
+def _sanitize_png_text_value(raw: str, max_chars: int = PNG_META_MAX_VALUE_CHARS) -> str:
+    cleaned = str(raw).replace("\x00", "")[:max_chars]
+    return cleaned.encode("latin-1", errors="replace").decode("latin-1")
+
+
+def _sanitize_png_text_keyword(raw: str) -> str:
+    lat = str(raw).encode("latin-1", errors="replace").decode("latin-1")
+    lat = _PNG_KW_BAD_CHARS_RE.sub(" ", lat)
+    lat = _PNG_KW_MULTI_SPACE_RE.sub(" ", lat).strip()
+    out_chars: list[str] = []
+    utf8_len = 0
+    for ch in lat:
+        cb = len(ch.encode("utf-8"))
+        if utf8_len + cb > PNG_META_MAX_KEY_LEN:
+            break
+        out_chars.append(ch)
+        utf8_len += cb
+    return "".join(out_chars).strip()
+
+
+def _sanitize_png_text_chunks(text_chunks: list[tuple[str, str]] | None) -> list[tuple[str, str]]:
+    if not text_chunks:
+        return []
+    out: list[tuple[str, str]] = []
+    for k, v in list(text_chunks)[:PNG_META_MAX_CHUNKS]:
+        ks = _sanitize_png_text_keyword(k)
+        if ks:
+            out.append((ks, _sanitize_png_text_value(v)))
+    return out
+
+
+def build_png_metadata_chunks(
+    *,
+    prompt: str,
+    seed: int,
+    size: str,
+    steps: int,
+    n_refs: int,
+    model: str = PNG_META_MODEL_NAME,
+) -> list[tuple[str, str]]:
+    """Build PNG tEXt provenance metadata chunks (key/value + compact JSON, strict Latin-1 & length bounds)."""
+    prompt_s = _sanitize_png_text_value(prompt, max_chars=PNG_META_MAX_PROMPT_CHARS)
+    size_s = _sanitize_png_text_value(size, max_chars=PNG_META_MAX_SIZE_CHARS)
+    model_s = _sanitize_png_text_value(model, max_chars=PNG_META_MAX_MODEL_CHARS)
+    meta_obj = {
+        "model": model_s,
+        "prompt": prompt_s,
+        "seed": int(seed),
+        "size": size_s,
+        "steps": int(steps),
+        "n_refs": int(n_refs),
+    }
+    return [
+        ("model", model_s),
+        ("prompt", prompt_s),
+        ("seed", str(int(seed))),
+        ("size", size_s),
+        ("steps", str(int(steps))),
+        ("n_refs", str(int(n_refs))),
+        ("minimax_h3", _sanitize_png_text_value(json.dumps(meta_obj, separators=(",", ":")))),
+    ]
+
+
+def _parse_strict_int(raw: Any, default: int, label: str) -> int:
+    if raw is None or (isinstance(raw, str) and raw.strip() == ""):
+        return int(default)
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid {label}: expected integer, got bool {raw!r}")
+    try:
+        return int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid {label}: {raw!r}") from exc
+
+
 def validate_pdd_steps(steps: int) -> int:
+    if isinstance(steps, bool):
+        raise ValueError(f"num_inference_steps must be an integer, got bool {steps!r}")
     val = int(steps)
     if val < MIN_PDD_STEPS or val > MAX_PDD_STEPS:
         raise ValueError(f"num_inference_steps must be in [{MIN_PDD_STEPS}..{MAX_PDD_STEPS}], got {val}")
@@ -544,15 +659,33 @@ def interpolate_adaln_t(adaln_t_table: torch.Tensor, unique_t: list[float]) -> t
     return torch.lerp(adaln_t_table[i0], adaln_t_table[i0 + 1], (pos - i0).unsqueeze(1))
 
 
-def encode_png_fast(rgb_u8: np.ndarray, *, fast: bool = True) -> bytes:
-    """Encode HxWx3 uint8 RGB via Rust h3_fast_media fdeflate (15x faster) with PIL fallback."""
+def encode_png_fast(
+    rgb_u8: np.ndarray,
+    *,
+    fast: bool = True,
+    text_chunks: list[tuple[str, str]] | None = None,
+) -> bytes:
+    """Encode HxWx3 uint8 RGB via Rust h3_fast_media fdeflate (15x faster) with optional lossless PNG tEXt chunks."""
     arr = np.ascontiguousarray(rgb_u8, dtype=np.uint8)
     h, w, _c = arr.shape
+    sanitized = _sanitize_png_text_chunks(text_chunks) or None
     fm = _try_fast_media()
     if fm is not None and callable(getattr(fm, "encode_png_rgb_ptr", None)):
-        return bytes(fm.encode_png_rgb_ptr(int(arr.ctypes.data), int(arr.nbytes), int(w), int(h), bool(fast)))
+        if sanitized is None:
+            return bytes(fm.encode_png_rgb_ptr(int(arr.ctypes.data), int(arr.nbytes), int(w), int(h), bool(fast)))
+        try:
+            return bytes(
+                fm.encode_png_rgb_ptr(int(arr.ctypes.data), int(arr.nbytes), int(w), int(h), bool(fast), sanitized)
+            )
+        except TypeError:
+            pass
     buf = io.BytesIO()
-    Image.fromarray(arr, mode="RGB").save(buf, format="PNG", compress_level=1 if fast else 6)
+    pnginfo = None
+    if sanitized:
+        pnginfo = PngImagePlugin.PngInfo()
+        for ks, vs in sanitized:
+            pnginfo.add_text(ks, vs)
+    Image.fromarray(arr, mode="RGB").save(buf, format="PNG", compress_level=1 if fast else 6, pnginfo=pnginfo)
     return buf.getvalue()
 
 
@@ -707,8 +840,44 @@ class MiniMaxH3ImageEngine:
         self._qwen_encode_lru: OrderedDict[bytes, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = OrderedDict()
         self._vae_rope_cache: dict[tuple[int, int], torch.Tensor] = {}
         self._dit_rope_cache: OrderedDict[tuple, tuple[torch.Tensor, str]] = OrderedDict()
-        self._stats = {"requests": 0, "last_s": 0.0, "ref_cache_hits": 0, "ref_cache_misses": 0}
+        self._ref_nvme_cache = self._init_ref_nvme_cache()
+        self._vae_ckpt_basename = os.path.basename(
+            str(getattr(vae_enc, "ckpt", "") or getattr(image_vae_dec, "ckpt", "") or "unknown")
+        )
+        self._stats = {
+            "requests": 0,
+            "last_s": 0.0,
+            "ref_cache_hits": 0,
+            "ref_cache_misses": 0,
+            "ref_nvme_hits": 0,
+            "ref_nvme_writes": 0,
+        }
         self._last_ref_cache_stats = {"hits": 0, "misses": 0}
+        self._last_ref_nvme_hits = 0
+
+    @staticmethod
+    def _init_ref_nvme_cache():
+        tools_dir = str(Path(__file__).resolve().parent)
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        try:
+            import h3_weight_cache as wc
+        except Exception:
+            return None
+        if not wc.ref_nvme_cache_enabled():
+            return None
+        return wc.NvmeTensorDiskCache(
+            wc.get_ref_nvme_cache_root(),
+            namespace="img_ref",
+            max_total_bytes=wc.get_ref_nvme_max_bytes("img_ref"),
+        )
+
+    def _img_ref_nvme_key(self, raw_digest: bytes, target_w: int, target_h: int) -> str:
+        vae_base = getattr(self, "_vae_ckpt_basename", "unknown")
+        h = hashlib.blake2b(digest_size=REF_HASH_BYTES)
+        h.update(f"img_ref_v1|{vae_base}|{int(target_w)}|{int(target_h)}|".encode("utf-8"))
+        h.update(raw_digest)
+        return h.hexdigest()
 
     def _get_vae_rope(self, lat_h: int, lat_w: int) -> torch.Tensor:
         key = (int(lat_h), int(lat_w))
@@ -814,7 +983,9 @@ class MiniMaxH3ImageEngine:
         )
 
         hits = 0
+        nvme_hits = 0
         misses = 0
+        nvme_cache = getattr(self, "_ref_nvme_cache", None)
         for entry in prepped:
             idx = entry["idx"]
             h_key = entry["vae_key"]
@@ -825,9 +996,23 @@ class MiniMaxH3ImageEngine:
                 hits += 1
                 results[idx] = cached
                 continue
+            n_key = self._img_ref_nvme_key(h_key[0], h_key[1], h_key[2]) if nvme_cache is not None else None
+            if n_key is not None and nvme_cache is not None:
+                disk_hit = nvme_cache.get(n_key)
+                if disk_hit is not None and "z" in disk_hit[0]:
+                    z_disk = disk_hit[0]["z"]
+                    self._ref_latent_lru[h_key] = z_disk
+                    while len(self._ref_latent_lru) > REF_LATENT_LRU_MAX:
+                        self._ref_latent_lru.popitem(last=False)
+                    self._stats["ref_cache_hits"] = self._stats.get("ref_cache_hits", 0) + 1
+                    self._stats["ref_nvme_hits"] = self._stats.get("ref_nvme_hits", 0) + 1
+                    hits += 1
+                    nvme_hits += 1
+                    results[idx] = z_disk
+                    continue
             misses += 1
             self._stats["ref_cache_misses"] = self._stats.get("ref_cache_misses", 0) + 1
-            pix = torch.from_numpy(entry["vae_arr"].copy()).float().permute(2, 0, 1).unsqueeze(0).unsqueeze(2) / PIXEL_U8_MAX
+            pix = torch.tensor(entry["vae_arr"], dtype=torch.float32).permute(2, 0, 1).unsqueeze(0).unsqueeze(2) / PIXEL_U8_MAX
             x_norm = (pix - mean_5d) / std_5d  # [1, 3, 1, H, W]
             h_px, w_px = int(x_norm.shape[-2]), int(x_norm.shape[-1])
             y_idx, y_len, y_ov = split_vae_tiles(h_px)
@@ -839,6 +1024,7 @@ class MiniMaxH3ImageEngine:
             miss_specs.append({
                 "idx": idx,
                 "h_key": h_key,
+                "n_key": n_key,
                 "t_start": t_start,
                 "t_end": len(all_tiles),
                 "y_idx": y_idx,
@@ -848,6 +1034,7 @@ class MiniMaxH3ImageEngine:
             })
 
         self._last_ref_cache_stats = {"hits": hits, "misses": misses}
+        self._last_ref_nvme_hits = nvme_hits
         if all_tiles:
             moments_all = self.vae_enc.encode_tiles_batch(all_tiles)
             for sp in miss_specs:
@@ -866,6 +1053,12 @@ class MiniMaxH3ImageEngine:
                 self._ref_latent_lru[sp["h_key"]] = z_norm
                 while len(self._ref_latent_lru) > REF_LATENT_LRU_MAX:
                     self._ref_latent_lru.popitem(last=False)
+                if sp["n_key"] is not None and nvme_cache is not None:
+                    try:
+                        nvme_cache.put(sp["n_key"], {"z": z_norm})
+                        self._stats["ref_nvme_writes"] = self._stats.get("ref_nvme_writes", 0) + 1
+                    except Exception as exc:
+                        print(f"[h3-image] WARN: img_ref NVMe cache write failed ({exc})", flush=True)
                 results[sp["idx"]] = z_norm
 
         return [r for r in results if r is not None]
@@ -1051,28 +1244,47 @@ class MiniMaxH3ImageEngine:
         ref_max_short_edge: int = 0,
         quality_gate: bool = False,
         max_retries: int = MAX_QUALITY_GATE_RETRIES,
+        embed_metadata: bool = True,
         on_progress: Callable[[int, int, str], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
         """Run full 4x P150 MiniMax-H3-Image generation (T2I or 1..16-ref edit) -> (png_bytes, timing_dict)."""
         if quality_gate:
-            return run_image_with_quality_gate(
-                lambda s_i: self._generate_once(
-                    prompt,
-                    size=size,
-                    ref_images=ref_images,
-                    raw_ref_bytes=raw_ref_bytes,
-                    seed=s_i,
-                    steps=steps,
-                    min_generation_area=min_generation_area,
-                    fast_png=fast_png,
-                    ref_max_short_edge=ref_max_short_edge,
-                    on_progress=on_progress,
-                    cancel_event=cancel_event,
-                ),
-                initial_seed=int(seed),
+            rgb_u8, timing = self.generate_rgb(
+                prompt,
+                size=size,
+                ref_images=ref_images,
+                raw_ref_bytes=raw_ref_bytes,
+                seed=seed,
+                steps=steps,
+                min_generation_area=min_generation_area,
+                ref_max_short_edge=ref_max_short_edge,
+                quality_gate=True,
                 max_retries=max_retries,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
             )
+            win_seed = (timing.get("quality_gate") or {}).get("chosen_seed")
+            eff_seed = int(seed if win_seed is None else win_seed)
+            eff_steps = int(steps if steps is not None else max(1, len(getattr(self, "pdd_sigmas", PDD_DEFAULT_SIGMAS)) - 1))
+            chunks = (
+                build_png_metadata_chunks(
+                    prompt=prompt,
+                    seed=eff_seed,
+                    size=str(timing.get("out_size") or f"{rgb_u8.shape[1]}x{rgb_u8.shape[0]}"),
+                    steps=eff_steps,
+                    n_refs=int(timing.get("n_refs", len(ref_images or ()))),
+                )
+                if embed_metadata
+                else None
+            )
+            t_png0 = time.perf_counter()
+            png_bytes = encode_png_fast(rgb_u8, fast=fast_png, text_chunks=chunks)
+            t_png = time.perf_counter() - t_png0
+            timing["png_s"] = round(t_png, ROUND_TIMING_DIGITS)
+            timing["png_bytes"] = len(png_bytes)
+            timing["total_s"] = round(float(timing.get("total_s", 0.0)) + t_png, ROUND_TIMING_DIGITS)
+            return png_bytes, timing
         png_bytes, _rgb, timing = self._generate_once(
             prompt,
             size=size,
@@ -1083,6 +1295,7 @@ class MiniMaxH3ImageEngine:
             min_generation_area=min_generation_area,
             fast_png=fast_png,
             ref_max_short_edge=ref_max_short_edge,
+            embed_metadata=embed_metadata,
             on_progress=on_progress,
             cancel_event=cancel_event,
         )
@@ -1101,6 +1314,7 @@ class MiniMaxH3ImageEngine:
         fast_png: bool = True,
         encode_png: bool = True,
         ref_max_short_edge: int = 0,
+        embed_metadata: bool = True,
         on_progress: Callable[[int, int, str], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> tuple[bytes, np.ndarray, dict[str, Any]]:
@@ -1332,7 +1546,21 @@ class MiniMaxH3ImageEngine:
         t_png0 = time.perf_counter()
         if (gen_w, gen_h) != (target_w, target_h):
             rgb_u8 = np.asarray(Image.fromarray(rgb_u8, mode="RGB").resize((target_w, target_h), Image.LANCZOS), dtype=np.uint8)
-        png_bytes = encode_png_fast(rgb_u8, fast=fast_png) if encode_png else b""
+        if encode_png:
+            meta_chunks = (
+                build_png_metadata_chunks(
+                    prompt=prompt,
+                    seed=int(seed),
+                    size=f"{target_w}x{target_h}",
+                    steps=int(n_steps),
+                    n_refs=len(refs_in),
+                )
+                if embed_metadata
+                else None
+            )
+            png_bytes = encode_png_fast(rgb_u8, fast=fast_png, text_chunks=meta_chunks)
+        else:
+            png_bytes = b""
         t_png = time.perf_counter() - t_png0
 
         t_total = time.perf_counter() - t_all0
@@ -1344,6 +1572,7 @@ class MiniMaxH3ImageEngine:
             "ref_enc_s": round(t_ref_enc, ROUND_TIMING_DIGITS),
             "ref_cache_hits": ref_cache_snap["hits"],
             "ref_cache_misses": ref_cache_snap["misses"],
+            "ref_nvme_hits": int(getattr(self, "_last_ref_nvme_hits", 0)),
             "swap_s": round(t_swap, ROUND_TIMING_DIGITS),
             "refiner_s": round(t_refiner, ROUND_TIMING_DIGITS),
             "dit_s": round(t_dit, ROUND_TIMING_DIGITS),
@@ -1411,38 +1640,48 @@ def _parse_image_http_request(ct: str, body: bytes, path: str) -> dict[str, Any]
     if "multipart/form-data" in ct:
         fields, img_blobs = _parse_multipart_form(ct, body)
         validate_ref_count(len(img_blobs))
-        for b in img_blobs:
-            ref_imgs.append(_decode_image_bytes(b))
-            raw_ref_bytes.append(b)
+        if len(img_blobs) > 1:
+            with ThreadPoolExecutor(max_workers=min(REF_PREP_WORKERS, len(img_blobs))) as pool:
+                ref_imgs = list(pool.map(_decode_image_bytes, img_blobs))
+            raw_ref_bytes = list(img_blobs)
+        else:
+            for b in img_blobs:
+                ref_imgs.append(_decode_image_bytes(b))
+                raw_ref_bytes.append(b)
         prompt = fields.get("prompt", "")
         size = fields.get("size") or None
-        seed = int(fields.get("seed", str(DEFAULT_SEED)))
-        steps = int(fields["num_inference_steps"]) if fields.get("num_inference_steps") else None
-        min_area = int(fields.get("min_generation_area", str(DEFAULT_MIN_GENERATION_AREA)))
-        ref_max_short = int(fields.get("ref_max_short_edge", "0") or "0")
+        seed = _parse_strict_int(fields.get("seed"), DEFAULT_SEED, "seed")
+        steps = _parse_strict_int(fields.get("num_inference_steps"), 0, "num_inference_steps") if fields.get("num_inference_steps") else None
+        min_area = _parse_strict_int(fields.get("min_generation_area"), DEFAULT_MIN_GENERATION_AREA, "min_generation_area")
+        ref_max_short = _parse_strict_int(fields.get("ref_max_short_edge"), 0, "ref_max_short_edge")
         q_gate = str(fields.get("quality_gate", "false")).strip().lower() in ("1", "true", "yes", "on")
-        q_retries = int(fields.get("max_retries", str(MAX_QUALITY_GATE_RETRIES)) or str(MAX_QUALITY_GATE_RETRIES))
+        q_retries = _parse_strict_int(fields.get("max_retries"), MAX_QUALITY_GATE_RETRIES, "max_retries")
         batch_n = validate_batch_count(fields.get("n", str(DEFAULT_BATCH_COUNT)) or str(DEFAULT_BATCH_COUNT))
+        embed_meta = str(fields.get("embed_metadata", "true")).strip().lower() not in ("0", "false", "no", "off")
     else:
         req = json.loads(body.decode("utf-8"))
         if not isinstance(req, dict):
             raise ValueError("JSON request body must be an object")
         prompt = str(req.get("prompt", ""))
         size = req.get("size") or None
-        seed = int(req.get("seed", DEFAULT_SEED))
+        seed = _parse_strict_int(req.get("seed"), DEFAULT_SEED, "seed")
         steps_raw = req.get("num_inference_steps", req.get("steps"))
+        if isinstance(steps_raw, bool):
+            raise ValueError(f"Invalid num_inference_steps: {steps_raw!r}")
         steps = validate_pdd_steps(steps_raw) if steps_raw is not None and str(steps_raw).strip() != "" else None
-        min_area = int(req.get("min_generation_area", DEFAULT_MIN_GENERATION_AREA))
-        ref_max_short = int(req.get("ref_max_short_edge", 0) or 0)
+        min_area = _parse_strict_int(req.get("min_generation_area"), DEFAULT_MIN_GENERATION_AREA, "min_generation_area")
+        ref_max_short = _parse_strict_int(req.get("ref_max_short_edge"), 0, "ref_max_short_edge")
         raw_qg = req.get("quality_gate", False)
         if isinstance(raw_qg, str):
             q_gate = raw_qg.strip().lower() in ("1", "true", "yes", "on")
         else:
             q_gate = bool(raw_qg)
-        raw_qr = req.get("max_retries", MAX_QUALITY_GATE_RETRIES)
-        if isinstance(raw_qr, bool):
-            raise ValueError(f"Invalid max_retries: {raw_qr!r}")
-        q_retries = int(raw_qr)
+        raw_em = req.get("embed_metadata", True)
+        if isinstance(raw_em, str):
+            embed_meta = raw_em.strip().lower() not in ("0", "false", "no", "off")
+        else:
+            embed_meta = bool(raw_em)
+        q_retries = _parse_strict_int(req.get("max_retries"), MAX_QUALITY_GATE_RETRIES, "max_retries")
         batch_n = validate_batch_count(req.get("n", DEFAULT_BATCH_COUNT))
         raw_imgs = req.get("images") or req.get("images_b64") or req.get("image") or []
         if isinstance(raw_imgs, str):
@@ -1450,11 +1689,18 @@ def _parse_image_http_request(ct: str, body: bytes, path: str) -> dict[str, Any]
         if not isinstance(raw_imgs, list):
             raise ValueError("images must be a list or base64 string")
         validate_ref_count(len(raw_imgs))
-        for item in raw_imgs:
-            src = str(item["image_url"]) if isinstance(item, dict) and "image_url" in item else str(item)
-            im, rb = _decode_b64_image_with_raw(src)
-            ref_imgs.append(im)
-            raw_ref_bytes.append(rb)
+        srcs = [str(item["image_url"]) if isinstance(item, dict) and "image_url" in item else str(item) for item in raw_imgs]
+        if len(srcs) > 1:
+            with ThreadPoolExecutor(max_workers=min(REF_PREP_WORKERS, len(srcs))) as pool:
+                decoded_pairs = list(pool.map(_decode_b64_image_with_raw, srcs))
+            for im, rb in decoded_pairs:
+                ref_imgs.append(im)
+                raw_ref_bytes.append(rb)
+        else:
+            for src in srcs:
+                im, rb = _decode_b64_image_with_raw(src)
+                ref_imgs.append(im)
+                raw_ref_bytes.append(rb)
 
     if not prompt.strip():
         raise ValueError("prompt is required")
@@ -1480,6 +1726,7 @@ def _parse_image_http_request(ct: str, body: bytes, path: str) -> dict[str, Any]
         "q_gate": q_gate,
         "q_retries": q_retries,
         "batch_n": batch_n,
+        "embed_metadata": embed_meta,
     }
 
 
@@ -1498,10 +1745,28 @@ def _run_image_batch_with_overlapped_png(
     per_image_timings: list[dict[str, Any]] = []
 
     use_overlap = batch_n >= 2 and callable(getattr(engine, "generate_rgb", None))
+    embed_meta = bool(req.get("embed_metadata", True))
+    default_steps = max(1, len(getattr(engine, "pdd_sigmas", PDD_DEFAULT_SIGMAS)) - 1)
+    eff_steps = int(req["steps"] if req.get("steps") is not None else default_steps)
+    n_refs = len(req.get("ref_imgs") or ())
 
-    def _enc_item(rgb_arr: np.ndarray, seed_val: int) -> tuple[dict[str, Any], float, int]:
+    def _enc_item(rgb_arr: np.ndarray, seed_val: int, out_size: str) -> tuple[dict[str, Any], float, int]:
         tp0 = time.perf_counter()
-        pb = encode_png_fast(rgb_arr, fast=True)
+        chunks = (
+            build_png_metadata_chunks(
+                prompt=str(req["prompt"]),
+                seed=seed_val,
+                size=out_size,
+                steps=eff_steps,
+                n_refs=n_refs,
+            )
+            if embed_meta
+            else None
+        )
+        try:
+            pb = encode_png_fast(rgb_arr, fast=True, text_chunks=chunks)
+        except TypeError:
+            pb = encode_png_fast(rgb_arr, fast=True)
         b64 = base64.b64encode(pb).decode("ascii")
         return {"b64_json": b64, "seed": seed_val}, round(time.perf_counter() - tp0, ROUND_TIMING_DIGITS), len(pb)
 
@@ -1533,7 +1798,8 @@ def _run_image_batch_with_overlapped_png(
                     cancel_event=cancel_event,
                 )
                 per_image_timings.append(timing_i)
-                pending_futs.append((b_idx, png_pool.submit(_enc_item, rgb_u8, seed_i)))
+                out_sz = str(timing_i.get("out_size") or f"{rgb_u8.shape[1]}x{rgb_u8.shape[0]}")
+                pending_futs.append((b_idx, png_pool.submit(_enc_item, rgb_u8, seed_i, out_sz)))
             for b_idx, fut in pending_futs:
                 item_d, png_dt, png_nb = fut.result()
                 data_items.append(item_d)
@@ -1562,6 +1828,7 @@ def _run_image_batch_with_overlapped_png(
             }
             if isinstance(engine, MiniMaxH3ImageEngine):
                 gen_kw["raw_ref_bytes"] = req["raw_ref_bytes"]
+                gen_kw["embed_metadata"] = embed_meta
             try:
                 import inspect
 
@@ -1587,7 +1854,7 @@ def _run_image_batch_with_overlapped_png(
 
 
 class _AsyncImageJobStore:
-    """Bounded thread-safe async job registry for :8199 live step ProgressBar & safe mid-step/mid-batch cancel."""
+    """Bounded thread-safe serial-dispatcher async job registry for :8199 live step ProgressBar & safe cancel."""
 
     def __init__(self, engine: Any, dev_ctx_fn: Callable[[], Any]) -> None:
         self._engine = engine
@@ -1595,6 +1862,137 @@ class _AsyncImageJobStore:
         self._lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._errors_total = 0
+        self._closed = False
+        self._queue: queue.Queue[str | None] = queue.Queue()
+        self._worker_th = threading.Thread(
+            target=self._dispatch_loop, name="h3-img-dispatcher", daemon=True
+        )
+        self._worker_th.start()
+
+    def _dispatch_loop(self) -> None:
+        while True:
+            job_id = self._queue.get()
+            if job_id is None:
+                return
+            self._execute_one(job_id)
+
+    def _execute_one(self, job_id: str) -> None:
+        with self._lock:
+            r0 = self._jobs.get(job_id)
+            if r0 is None:
+                return
+            cancel_ev: threading.Event = r0["cancel_event"]
+            req: dict[str, Any] = r0["req"]
+            if self._closed or cancel_ev.is_set() or r0["status"] in ("cancelled", "done", "failed") or req is None:
+                if r0["status"] in ("queued", "running", "cancelling"):
+                    r0["status"] = "cancelled"
+                    r0["stage"] = "Cancelled"
+                    r0["finished_at"] = time.monotonic()
+                r0["req"] = None
+                return
+
+        def _on_prog(st: int, mx: int, stage: str, img_i: int, n_tot: int) -> None:
+            with self._lock:
+                r = self._jobs.get(job_id)
+                if r is None or r["status"] in ("cancelling", "cancelled", "done", "failed"):
+                    return
+                if r["status"] == "queued":
+                    r["status"] = "running"
+                eff_mx = max(1, int(mx))
+                r["step"] = int(st)
+                r["max_steps"] = eff_mx
+                r["image_index"] = int(img_i)
+                r["batch_count"] = int(n_tot)
+                r["overall_max_steps"] = eff_mx * int(n_tot)
+                r["overall_step"] = min(eff_mx * int(n_tot), (int(img_i) - 1) * eff_mx + int(st))
+                r["stage"] = str(stage)
+
+        try:
+            if cancel_ev.is_set():
+                raise ImageJobCancelledError("Cancelled while queued")
+            with self._dev_ctx_fn():
+                if cancel_ev.is_set():
+                    raise ImageJobCancelledError("Cancelled after lock acquisition")
+                with self._lock:
+                    r_run = self._jobs.get(job_id)
+                    if r_run is not None and r_run["status"] == "queued":
+                        r_run["status"] = "running"
+                        r_run["stage"] = "Starting"
+                data_items, timing = _run_image_batch_with_overlapped_png(
+                    self._engine, req, on_progress=_on_prog, cancel_event=cancel_ev
+                )
+            payload_obj = {
+                "created": int(time.time()),
+                "data": data_items,
+                "timing": timing,
+            }
+            approx_bytes = sum(len(d.get("b64_json", "")) for d in data_items)
+            with self._lock:
+                r = self._jobs.get(job_id)
+                if r is not None:
+                    if cancel_ev.is_set():
+                        r["status"] = "cancelled"
+                        r["stage"] = "Cancelled"
+                        r["result_payload"] = None
+                        r["result_bytes"] = 0
+                    else:
+                        r["status"] = "done"
+                        r["stage"] = "Complete"
+                        r["step"] = r["max_steps"]
+                        r["image_index"] = r["batch_count"]
+                        r["overall_step"] = r["overall_max_steps"]
+                        r["timing"] = timing
+                        r["result_payload"] = payload_obj
+                        r["result_bytes"] = approx_bytes
+                    r["req"] = None
+                    r["finished_at"] = time.monotonic()
+                    self._prune_locked(r["finished_at"])
+        except ImageJobCancelledError:
+            with self._lock:
+                r = self._jobs.get(job_id)
+                if r is not None:
+                    r["status"] = "cancelled"
+                    r["stage"] = "Cancelled"
+                    r["result_payload"] = None
+                    r["result_bytes"] = 0
+                    r["req"] = None
+                    r["finished_at"] = time.monotonic()
+        except Exception as exc:
+            print(f"[h3-image-http] async job {job_id} ERROR: {exc}", flush=True)
+            with self._lock:
+                self._errors_total += 1
+                r = self._jobs.get(job_id)
+                if r is not None:
+                    r["status"] = "cancelled" if cancel_ev.is_set() else "failed"
+                    r["stage"] = "Cancelled" if cancel_ev.is_set() else "Failed"
+                    r["error"] = f"{type(exc).__name__}: {exc}"
+                    r["result_payload"] = None
+                    r["result_bytes"] = 0
+                    r["req"] = None
+                    r["finished_at"] = time.monotonic()
+
+    def close(self, timeout_s: float = IMAGE_DISPATCHER_CLOSE_TIMEOUT_S) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            now = time.monotonic()
+            for r in self._jobs.values():
+                if r["status"] not in ("done", "failed", "cancelled"):
+                    r["cancel_event"].set()
+                    if r["status"] == "queued":
+                        r["status"] = "cancelled"
+                        r["stage"] = "Cancelled"
+                        r["finished_at"] = now
+                        r["req"] = None
+                    else:
+                        r["status"] = "cancelling"
+                        r["stage"] = "Cancelling"
+                    r["result_payload"] = None
+                    r["result_bytes"] = 0
+        self._queue.put(None)
+        if self._worker_th.is_alive():
+            self._worker_th.join(timeout=float(timeout_s))
 
     def _prune_locked(self, now: float) -> None:
         expired = [
@@ -1653,6 +2051,8 @@ class _AsyncImageJobStore:
         max_steps = int(req["steps"] or default_steps)
         batch_n = int(req["batch_n"])
         with self._lock:
+            if self._closed:
+                raise RuntimeError("Image job store is closed / shutting down")
             self._prune_locked(now)
             active = sum(1 for rec in self._jobs.values() if rec["status"] in ("queued", "running", "cancelling"))
             if active >= MAX_ACTIVE_IMAGE_JOBS:
@@ -1676,88 +2076,10 @@ class _AsyncImageJobStore:
                 "result_payload": None,
                 "result_bytes": 0,
                 "cancel_event": cancel_ev,
+                "req": req,
             }
             self._jobs[job_id] = rec
-
-        def _worker() -> None:
-            def _on_prog(st: int, mx: int, stage: str, img_i: int, n_tot: int) -> None:
-                with self._lock:
-                    r = self._jobs.get(job_id)
-                    if r is None or r["status"] in ("cancelling", "cancelled", "done", "failed"):
-                        return
-                    if r["status"] == "queued":
-                        r["status"] = "running"
-                    eff_mx = max(1, int(mx))
-                    r["step"] = int(st)
-                    r["max_steps"] = eff_mx
-                    r["image_index"] = int(img_i)
-                    r["batch_count"] = int(n_tot)
-                    r["overall_max_steps"] = eff_mx * int(n_tot)
-                    r["overall_step"] = min(eff_mx * int(n_tot), (int(img_i) - 1) * eff_mx + int(st))
-                    r["stage"] = str(stage)
-
-            try:
-                if cancel_ev.is_set():
-                    raise ImageJobCancelledError("Cancelled while queued")
-                with self._dev_ctx_fn():
-                    if cancel_ev.is_set():
-                        raise ImageJobCancelledError("Cancelled after lock acquisition")
-                    with self._lock:
-                        r0 = self._jobs.get(job_id)
-                        if r0 is not None and r0["status"] == "queued":
-                            r0["status"] = "running"
-                            r0["stage"] = "Starting"
-                    data_items, timing = _run_image_batch_with_overlapped_png(
-                        self._engine, req, on_progress=_on_prog, cancel_event=cancel_ev
-                    )
-                payload_obj = {
-                    "created": int(time.time()),
-                    "data": data_items,
-                    "timing": timing,
-                }
-                approx_bytes = sum(len(d.get("b64_json", "")) for d in data_items)
-                with self._lock:
-                    r = self._jobs.get(job_id)
-                    if r is not None:
-                        if cancel_ev.is_set():
-                            r["status"] = "cancelled"
-                            r["stage"] = "Cancelled"
-                            r["result_payload"] = None
-                            r["result_bytes"] = 0
-                        else:
-                            r["status"] = "done"
-                            r["stage"] = "Complete"
-                            r["step"] = r["max_steps"]
-                            r["image_index"] = r["batch_count"]
-                            r["overall_step"] = r["overall_max_steps"]
-                            r["timing"] = timing
-                            r["result_payload"] = payload_obj
-                            r["result_bytes"] = approx_bytes
-                        r["finished_at"] = time.monotonic()
-                        self._prune_locked(r["finished_at"])
-            except ImageJobCancelledError:
-                with self._lock:
-                    r = self._jobs.get(job_id)
-                    if r is not None:
-                        r["status"] = "cancelled"
-                        r["stage"] = "Cancelled"
-                        r["result_payload"] = None
-                        r["result_bytes"] = 0
-                        r["finished_at"] = time.monotonic()
-            except Exception as exc:
-                print(f"[h3-image-http] async job {job_id} ERROR: {exc}", flush=True)
-                with self._lock:
-                    self._errors_total += 1
-                    r = self._jobs.get(job_id)
-                    if r is not None:
-                        r["status"] = "cancelled" if cancel_ev.is_set() else "failed"
-                        r["stage"] = "Cancelled" if cancel_ev.is_set() else "Failed"
-                        r["error"] = f"{type(exc).__name__}: {exc}"
-                        r["result_payload"] = None
-                        r["result_bytes"] = 0
-                        r["finished_at"] = time.monotonic()
-
-        threading.Thread(target=_worker, name=f"h3-img-job-{job_id}", daemon=True).start()
+            self._queue.put(job_id)
         return job_id, self.status(job_id) or {"ok": True, "job_id": job_id, "status": "queued"}
 
     def status(self, job_id: str) -> dict[str, Any] | None:
@@ -1799,6 +2121,7 @@ class _AsyncImageJobStore:
                     r["status"] = "cancelled"
                     r["stage"] = "Cancelled"
                     r["finished_at"] = time.monotonic()
+                    r["req"] = None
                 elif r["status"] == "running":
                     r["status"] = "cancelling"
                     r["stage"] = "Cancelling"
@@ -1828,6 +2151,11 @@ class _AsyncImageJobStore:
             return HTTP_OK, payload
 
 
+class _ReusableImageHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def start_image_http_background(
     engine: MiniMaxH3ImageEngine,
     host: str,
@@ -1838,7 +2166,7 @@ def start_image_http_background(
     dram_mode: str = "all_resident",
     metrics_provider: Callable[[], dict[str, Any]] | None = None,
 ) -> tuple[ThreadingHTTPServer, threading.Thread]:
-    """Start OpenAI-compatible MiniMax-H3-Image HTTP server with async /v1/images/jobs & /metrics."""
+    """Start OpenAI-compatible MiniMax-H3-Image HTTP server with async /v1/images/jobs, /v1/models & /metrics."""
 
     def _dev_ctx():
         if getattr(device_lock, "is_priority_lock", False):
@@ -1848,6 +2176,9 @@ def start_image_http_background(
     job_store = _AsyncImageJobStore(engine, _dev_ctx)
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        timeout = HTTP_CONN_TIMEOUT_S
+
         def log_message(self, fmt, *args):
             print(f"[h3-image-http] {self.address_string()} - {fmt % args}", flush=True)
 
@@ -1871,16 +2202,20 @@ def start_image_http_background(
             if length <= 0 or length > MAX_HTTP_BODY_BYTES:
                 self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid Content-Length {length}"})
                 return None, ""
-            return self.rfile.read(length), self.headers.get("Content-Type", "")
+            try:
+                return self.rfile.read(length), self.headers.get("Content-Type", "")
+            except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError):
+                return None, ""
 
         def do_GET(self):
-            if self.path == "/health":
+            req_path = urllib.parse.urlsplit(self.path).path
+            if req_path == "/health":
                 self._send_json(
                     HTTP_OK,
                     {
                         "ok": True,
                         "service": "minimax-h3-image-4p150",
-                        "model": "MiniMax-H3-Image",
+                        "model": PNG_META_MODEL_NAME,
                         "dram_mode": dram_mode,
                         "max_refs": MAX_REF_IMAGES,
                         "max_area": MAX_GENERATION_AREA,
@@ -1890,27 +2225,59 @@ def start_image_http_background(
                         "ref_cache_entries": len(engine._ref_latent_lru),
                         "ref_cache_hits": engine._stats.get("ref_cache_hits", 0),
                         "ref_cache_misses": engine._stats.get("ref_cache_misses", 0),
+                        "ref_nvme_hits": engine._stats.get("ref_nvme_hits", 0),
                         "busy": device_lock.locked(),
                     },
                 )
                 return
-            if self.path == "/metrics":
+            if req_path == "/v1/models":
+                self._send_json(
+                    HTTP_OK,
+                    {
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": PNG_META_MODEL_NAME,
+                                "object": "model",
+                                "created": MODEL_CREATED_EPOCH,
+                                "owned_by": "minimax-h3-tt",
+                                "max_refs": MAX_REF_IMAGES,
+                                "max_area": MAX_GENERATION_AREA,
+                                "pdd_steps": len(engine.pdd_sigmas) - 1,
+                                "supports_batch": True,
+                                "max_batch": MAX_BATCH_COUNT,
+                            }
+                        ],
+                    },
+                )
+                return
+            if req_path == "/metrics":
                 extra = metrics_provider() if metrics_provider is not None else {}
                 jm = job_store.metrics_snapshot()
+                pcie, nvme = _passive_pcie_and_nvme_telemetry()
                 self._send_json(
                     HTTP_OK,
                     {
                         "ok": True,
                         "service": "minimax-h3-image-4p150",
-                        "model": "MiniMax-H3-Image",
+                        "model": PNG_META_MODEL_NAME,
                         "dram_mode": dram_mode,
                         "active_ckpt": extra.get("active_ckpt"),
                         "warmed_shapes": list(extra.get("warmed_shapes") or ()),
                         "dram_free_mib_per_card": extra.get("dram_free_mib_per_card"),
                         "fabric_pkt_bytes": extra.get("fabric_pkt_bytes"),
                         "alt_ckpt_materialized": extra.get("alt_ckpt_materialized"),
+                        "alt_ckpt_materialize_s": extra.get("alt_ckpt_materialize_s"),
+                        "warmup_elapsed_s": extra.get("warmup_elapsed_s"),
+                        "uptime_s": extra.get("uptime_s"),
+                        "dit_steps": extra.get("dit_steps"),
+                        "mean_step_s": extra.get("mean_step_s"),
+                        "vae_tiles": extra.get("vae_tiles"),
+                        "ckpt_swaps": extra.get("ckpt_swaps"),
                         "max_temp_c": _passive_max_bh_temp_c(),
                         "edac_ue": _passive_edac_ue_total(),
+                        **pcie,
+                        "nvme_cache": nvme,
                         "busy": device_lock.locked(),
                         "queue_depth": jm["queue_depth"],
                         "active_job_stage": jm["active_job_stage"],
@@ -1919,12 +2286,13 @@ def start_image_http_background(
                         "ref_cache_entries": len(engine._ref_latent_lru),
                         "ref_cache_hits": engine._stats.get("ref_cache_hits", 0),
                         "ref_cache_misses": engine._stats.get("ref_cache_misses", 0),
+                        "ref_nvme_hits": engine._stats.get("ref_nvme_hits", 0),
                         "errors_total": jm["errors_total"],
                     },
                 )
                 return
-            if self.path.startswith("/v1/images/jobs/"):
-                rest = self.path[len("/v1/images/jobs/") :]
+            if req_path.startswith("/v1/images/jobs/"):
+                rest = req_path[len("/v1/images/jobs/") :]
                 if rest.endswith("/result"):
                     jid = rest[: -len("/result")]
                     code, obj = job_store.pop_result(jid)
@@ -1939,11 +2307,12 @@ def start_image_http_background(
                     return
                 self._send_json(HTTP_OK, st)
                 return
-            self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": f"unknown path {self.path}"})
+            self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": f"unknown path {req_path}"})
 
         def do_POST(self):
-            if self.path.startswith("/v1/images/jobs/") and self.path.endswith("/cancel"):
-                jid = self.path[len("/v1/images/jobs/") : -len("/cancel")]
+            req_path = urllib.parse.urlsplit(self.path).path
+            if req_path.startswith("/v1/images/jobs/") and req_path.endswith("/cancel"):
+                jid = req_path[len("/v1/images/jobs/") : -len("/cancel")]
                 if not SAFE_IMAGE_JOB_ID_RE.match(jid):
                     self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"})
                     return
@@ -1953,7 +2322,7 @@ def start_image_http_background(
                         self.rfile.read(clen)
                     elif clen > CANCEL_DRAIN_MAX_BYTES:
                         self.close_connection = True
-                except ValueError:
+                except (ValueError, OSError):
                     self.close_connection = True
                 st = job_store.cancel(jid)
                 if st is None:
@@ -1962,12 +2331,12 @@ def start_image_http_background(
                 self._send_json(HTTP_OK, st)
                 return
 
-            if self.path == "/v1/images/jobs":
+            if req_path == "/v1/images/jobs":
                 body, ct = self._read_request_body()
                 if body is None:
                     return
                 try:
-                    req = _parse_image_http_request(ct, body, self.path)
+                    req = _parse_image_http_request(ct, body, req_path)
                     _jid, st = job_store.submit(req)
                 except ValueError as exc:
                     self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
@@ -1982,18 +2351,18 @@ def start_image_http_background(
                 self._send_json(HTTP_ACCEPTED, st)
                 return
 
-            if self.path not in ("/v1/images/generations", "/v1/images/edits"):
-                self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": f"unknown path {self.path}"})
+            if req_path not in ("/v1/images/generations", "/v1/images/edits"):
+                self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": f"unknown path {req_path}"})
                 return
             body, ct = self._read_request_body()
             if body is None:
                 return
             try:
-                req = _parse_image_http_request(ct, body, self.path)
+                req = _parse_image_http_request(ct, body, req_path)
                 with _dev_ctx():
                     data_items, timing = _run_image_batch_with_overlapped_png(engine, req)
                 print(
-                    f"[h3-image-http] {self.path} {timing['out_size']} n={req['batch_n']} refs={timing['n_refs']} "
+                    f"[h3-image-http] {req_path} {timing['out_size']} n={req['batch_n']} refs={timing['n_refs']} "
                     f"S={timing['S']} total={timing['total_s']:.2f}s "
                     f"(qwen={timing['qwen_s']:.2f} ref_enc={timing['ref_enc_s']:.2f} "
                     f"tr={timing['refiner_s']:.2f} dit={timing['dit_s']:.2f} "
@@ -2014,8 +2383,8 @@ def start_image_http_background(
                 job_store.record_error()
                 self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 
-    srv = ThreadingHTTPServer((host, port), Handler)
-    srv.daemon_threads = True
+    srv = _ReusableImageHTTPServer((host, port), Handler)
+    srv.job_store = job_store  # type: ignore[attr-defined]
     th = threading.Thread(target=srv.serve_forever, name="h3-image-http", daemon=True)
     th.start()
     return srv, th

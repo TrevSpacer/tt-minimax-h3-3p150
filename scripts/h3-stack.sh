@@ -1,20 +1,27 @@
 #!/usr/bin/env bash
 # Copyright 2026 TrevSpacer
 # SPDX-License-Identifier: Apache-2.0
-# h3-stack — Cleanly switch a 4x Blackhole P150 K4 host between:
-#   - flux3   : h6-card-fast.service     (MiniMax H3 Video + FLUX 3 + 9B PUP)
-#   - h3image : h6-card-h3family.service (MiniMax H3 Video + MiniMax H3 Image 16-Ref 4-16MP)
-#   - status  : show active stack, ${H3_READY_FILE:-/tmp/tt_minimax_h3_h6.ready}, and :8198/:8199 health.
+# h3-stack — Cleanly manage & switch host 4x Blackhole P150 K4 H3-Family / FLUX 3 stacks:
+#   - flux3         : h6-card-fast.service     (MiniMax H3 Video + FLUX 3 + 9B PUP)
+#   - h3image       : h6-card-h3family.service (MiniMax H3 Video + MiniMax H3 Image 16-Ref 4-16MP)
+#   - status        : show active stack, h6.ready, :8198/:8199 health (--deep adds passive sysfs PCIe/AER/fan/EDAC, live stats RPC, /metrics)
+#   - cache         : inspect h3_tt_weights/ + h3_ref_nvme/ sizes (pass --prune-stale to remove stale flatbuffer dirs)
+#   - verify-deploy : deterministically check byte parity across local & remote ComfyUI nodes/templates + anchor dimensions
+#   - clean-tmp     : inspect expired /tmp/h3_stream_*.mp4 & _h3api_* temp orphans (dry-run by default; pass --apply when idle)
 #
 # Never touches h6-card-fast.service config; waits for /sys/module/tenstorrent/refcnt == 0
 # between stops and starts so KMD/UMD transitions cleanly without card resets.
 set -euo pipefail
 
 CMD="${1:-status}"
-FORCE="${2:-}"
+FLAG="${2:-}"
 UNIT_FLUX3="h6-card-fast.service"
 UNIT_H3IMG="h6-card-h3family.service"
-READY="${H3_READY_FILE:-/tmp/tt_minimax_h3_h6.ready}"
+H3_DIR="${H3_DIR:-./tt_minimax_h3}"
+COMFY_DIR="${H3_COMFY_DIR:-./comfy}"
+FRIEND_DIR="${H3_COMFYFRIEND_DIR:-./comfy_remote}"
+READY="${H3_READY_FILE:-${H3_DIR}/h6.ready}"
+SOCK="${H3_SOCK_FILE:-${H3_DIR}/h6.sock}"
 REFCNT_FILE="/sys/module/tenstorrent/refcnt"
 
 show_status() {
@@ -39,8 +46,8 @@ show_status() {
       echo ":${port}/health -> down"
     fi
   done
-  if [ "$FORCE" = "--deep" ]; then
-    echo "--- deep passive hwmon & EDAC (zero tt-smi) ---"
+  if [ "$FLAG" = "--deep" ]; then
+    echo "--- deep passive hwmon, PCIe/AER, fan RPM & EDAC (zero tt-smi) ---"
     for d in /sys/class/hwmon/hwmon*; do
       local hname
       hname="$(cat "$d/name" 2>/dev/null || true)"
@@ -48,9 +55,52 @@ show_status() {
         echo "  $(basename "$d") blackhole temp1=$(($(cat "$d/temp1_input") / 1000))C"
       fi
     done
+    python3 - "$H3_DIR" <<'PY' 2>/dev/null || true
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import h3_weight_cache as wc
+tel = wc.collect_passive_pcie_telemetry()
+for lk in tel["pcie_links"]:
+    rpm = tel["fan_rpms"].get(str(lk["dev_id"]))
+    rpm_s = f"{rpm} RPM" if rpm is not None else "n/a"
+    tag = "DEGRADED" if lk["degraded"] else "OK"
+    print(
+        f"  card {lk['dev_id']} [{tag}] link={lk['current_link_speed']} x{lk['current_link_width']} "
+        f"(max={lk['max_link_speed']}) aer_cor={lk['aer_cor']} aer_nf={lk['aer_nonfatal']} fan={rpm_s}"
+    )
+print(
+    f"  pcie_summary degraded_links={tel['degraded_links']} "
+    f"aer_cor_total={tel['aer_cor_total']} aer_nonfatal_total={tel['aer_nonfatal_total']}"
+)
+PY
     for u in /sys/devices/system/edac/mc/mc*/ue_count; do
       [ -f "$u" ] && echo "  edac $(basename "$(dirname "$u")") ue_count=$(cat "$u")"
     done
+    if [ -S "$SOCK" ]; then
+      python3 - "$SOCK" <<'PY' 2>/dev/null || true
+import json, socket, struct, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(2.0)
+try:
+    s.connect(sys.argv[1])
+    hb = json.dumps({"op": "stats"}).encode("utf-8")
+    s.sendall(struct.pack("<I", len(hb)) + struct.pack("<Q", 0) + hb)
+    def _rn(n):
+        b = bytearray(n); mv = memoryview(b); g = 0
+        while g < n:
+            k = s.recv_into(mv[g:], n - g)
+            if not k: raise EOFError
+            g += k
+        return bytes(b)
+    hl = struct.unpack("<I", _rn(4))[0]
+    bl = struct.unpack("<Q", _rn(8))[0]
+    ack = json.loads(_rn(hl).decode("utf-8"))
+    if bl: _rn(bl)
+    print("h6.sock stats ->", json.dumps(ack))
+finally:
+    s.close()
+PY
+    fi
     for port in 8197 8199; do
       if M="$(curl -sf --max-time 2 "http://127.0.0.1:${port}/metrics" 2>/dev/null)"; then
         echo ":${port}/metrics -> ${M}"
@@ -62,7 +112,7 @@ show_status() {
 }
 
 check_comfy_idle() {
-  if [ "$FORCE" = "--force" ]; then
+  if [ "$FLAG" = "--force" ]; then
     return 0
   fi
   local host
@@ -130,6 +180,170 @@ switch_to() {
   exit 1
 }
 
+cmd_cache() {
+  local prune="0"
+  if [ "$FLAG" = "--prune-stale" ]; then
+    prune="1"
+  elif [ -n "$FLAG" ]; then
+    echo "ERROR: unknown cache flag '$FLAG' (want --prune-stale)" >&2
+    exit 2
+  fi
+  python3 - "$H3_DIR" "$prune" <<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import h3_weight_cache as wc
+prune = sys.argv[2] == "1"
+rep = wc.inspect_and_prune_weight_caches(prune_stale=prune)
+gib = 1024 ** 3
+mib = 1024 ** 2
+print(f"Weight cache ({rep['weight_root']}): {rep['weight_bytes'] / gib:.2f} GiB across {len(rep['active_weight_dirs'])} active + {len(rep['stale_weight_dirs'])} stale dir(s)")
+for d in rep["active_weight_dirs"]:
+    print(f"  [ACTIVE] {d['name']} ({d['bytes'] / gib:.2f} GiB) -> {d['source_real']}")
+for d in rep["stale_weight_dirs"]:
+    tag = "PRUNED" if d["name"] in rep["pruned_weight_dirs"] else "STALE(dry-run)"
+    print(f"  [{tag}] {d['name']} ({d['bytes'] / gib:.2f} GiB, {d['reason']}) -> {d['source_real']}")
+rn = rep["ref_nvme"]
+print(f"Ref NVMe cache ({rn['root']}): {rn['bytes'] / mib:.1f} MiB across {rn['entries']} entry(s)")
+for ns, info in sorted(rn["by_namespace"].items()):
+    print(f"  [{ns}] {info['entries']} entries, {info['bytes'] / mib:.1f} MiB")
+PY
+}
+
+cmd_verify_deploy() {
+  local fail=0
+  _cmp_pair() {
+    local a="$1" b="$2" label="$3"
+    if [ ! -f "$a" ]; then
+      echo "[FAIL] ${label}: missing $a"
+      fail=1
+      return
+    fi
+    if cmp -s "$a" "$b" 2>/dev/null; then
+      echo "[OK]   ${label}: byte-identical"
+    elif sudo -n cmp -s "$a" "$b" 2>/dev/null; then
+      echo "[OK]   ${label}: byte-identical (sudo)"
+    else
+      echo "[FAIL] ${label}: MISMATCH or missing ($a vs $b)"
+      fail=1
+    fi
+  }
+
+  _cmp_pair "${H3_DIR}/h3_3card_nodes.py" "${COMFY_DIR}/custom_nodes/h3_3card_nodes.py" "h3_3card_nodes.py"
+  _cmp_pair "${H3_DIR}/h6_nodes.py" "${COMFY_DIR}/custom_nodes/h6_nodes.py" "h6_nodes.py"
+  _cmp_pair "${COMFY_DIR}/custom_nodes/tt_minimax_h3/nodes.py" "${FRIEND_DIR}/custom_nodes/tt_minimax_h3/nodes.py" "tt_minimax_h3/nodes.py"
+  _cmp_pair "${COMFY_DIR}/custom_nodes/tt_minimax_h3/__init__.py" "${FRIEND_DIR}/custom_nodes/tt_minimax_h3/__init__.py" "tt_minimax_h3/__init__.py"
+
+  for sub in example_workflows remote_workflows; do
+    if [ -d "${COMFY_DIR}/custom_nodes/tt_minimax_h3/${sub}" ]; then
+      for f in "${COMFY_DIR}/custom_nodes/tt_minimax_h3/${sub}"/*.json; do
+        [ -f "$f" ] || continue
+        local bn
+        bn="$(basename "$f")"
+        _cmp_pair "$f" "${FRIEND_DIR}/custom_nodes/tt_minimax_h3/${sub}/${bn}" "tt_minimax_h3/${sub}/${bn}"
+      done
+    fi
+  done
+
+  if [ -f "${H3_DIR}/h3_fast_media.abi3.so" ]; then
+    echo "[OK]   h3_fast_media.abi3.so present"
+  else
+    echo "[FAIL] h3_fast_media.abi3.so missing in ${H3_DIR}"
+    fail=1
+  fi
+
+  if ! python3 - "${COMFY_DIR}/input" <<'PY'
+import glob, os, struct, sys
+in_dir = sys.argv[1]
+patterns = ("bakeoff_*.png", "h3anchor_*.png", "c4_flux3_harbour_anchor.png", "c6_cand2_deck_clean_s12712.png", "rope_closeup_cand3_s303.png")
+checked = 0
+bad = []
+for pat in patterns:
+    for p in sorted(glob.glob(os.path.join(in_dir, pat))):
+        with open(p, "rb") as fh:
+            hdr = fh.read(24)
+        if len(hdr) < 24 or hdr[:8] != b"\x89PNG\r\n\x1a\n" or hdr[12:16] != b"IHDR":
+            bad.append((os.path.basename(p), "not-png"))
+            continue
+        w, h = struct.unpack(">II", hdr[16:24])
+        checked += 1
+        if (w, h) != (1280, 704):
+            bad.append((os.path.basename(p), f"{w}x{h}"))
+if bad:
+    for name, dim in bad:
+        print(f"[FAIL] anchor {name}: expected 1280x704, got {dim}")
+    sys.exit(1)
+print(f"[OK]   anchors ({checked} canonical PNGs verified 1280x704)")
+PY
+  then
+    fail=1
+  fi
+
+  if [ "$fail" -ne 0 ]; then
+    echo "[h3-stack] verify-deploy FAILED" >&2
+    exit 1
+  fi
+  echo "[h3-stack] verify-deploy PASSED"
+}
+
+cmd_clean_tmp() {
+  local apply="0"
+  if [ "$FLAG" = "--apply" ]; then
+    apply="1"
+    check_comfy_idle
+  elif [ -n "$FLAG" ]; then
+    echo "ERROR: unknown clean-tmp flag '$FLAG' (want --apply)" >&2
+    exit 2
+  fi
+  python3 - "${COMFY_DIR}/input" "$apply" <<'PY'
+import os, re, stat, sys, time
+comfy_in = sys.argv[1]
+apply = sys.argv[2] == "1"
+min_age_s = 600.0
+now = time.time()
+my_uid = os.getuid()
+targets = [
+    ("/tmp", re.compile(r"^h3_stream_[A-Za-z0-9._-]+\.mp4$")),
+    (comfy_in, re.compile(r"^_h3api_[A-Za-z0-9._-]+$")),
+]
+found = 0
+removed = 0
+for base_dir, pat in targets:
+    if not os.path.isdir(base_dir) or os.path.islink(base_dir):
+        continue
+    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dfd = -1
+    try:
+        dfd = os.open(base_dir, dflags)
+        for name in sorted(os.listdir(dfd)):
+            if not pat.match(name):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=dfd)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid:
+                continue
+            age = now - float(st.st_mtime)
+            if age < min_age_s:
+                continue
+            found += 1
+            if apply:
+                try:
+                    os.unlink(name, dir_fd=dfd)
+                    removed += 1
+                    print(f"  [REMOVED] {base_dir}/{name} (age={age:.0f}s, {st.st_size} B)")
+                except OSError as exc:
+                    print(f"  [ERR] {base_dir}/{name}: {exc}")
+            else:
+                print(f"  [DRY-RUN] {base_dir}/{name} (age={age:.0f}s, {st.st_size} B)")
+    finally:
+        if dfd >= 0:
+            os.close(dfd)
+mode = "applied" if apply else "dry-run"
+print(f"[h3-stack] clean-tmp ({mode}): matched={found}, removed={removed}")
+PY
+}
+
 case "$CMD" in
   status)
     show_status
@@ -140,11 +354,20 @@ case "$CMD" in
   h3image)
     switch_to "$UNIT_H3IMG" "$UNIT_FLUX3" "h3image (Video + MiniMax-H3-Image)"
     ;;
+  cache)
+    cmd_cache
+    ;;
+  verify-deploy)
+    cmd_verify_deploy
+    ;;
+  clean-tmp)
+    cmd_clean_tmp
+    ;;
   -h|--help)
-    echo "Usage: $(basename "$0") {flux3|h3image|status} [--force|--deep]"
+    echo "Usage: $(basename "$0") {flux3|h3image|status|cache|verify-deploy|clean-tmp} [--force|--deep|--prune-stale|--apply]"
     ;;
   *)
-    echo "ERROR: unknown stack '$CMD' (want flux3|h3image|status)" >&2
+    echo "ERROR: unknown command '$CMD' (want flux3|h3image|status|cache|verify-deploy|clean-tmp)" >&2
     exit 2
     ;;
 esac

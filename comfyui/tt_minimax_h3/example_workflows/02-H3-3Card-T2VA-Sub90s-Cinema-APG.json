@@ -25,7 +25,7 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## MiniMax H3 3-Card v3 \u2014 Sub-90s Text-to-Video + Audio (T2VA)\n\n- **Verified speed (2x Blackhole P150 (+ optional Card 2 Qwen3-VL), `bfp8_sparse` v3):** **`~89 s` (`1.5 min`)** for `1280x704x141f` (5.9s @ 24fps + synced audio) \u00b7 **`~166 s`** for `243f` (10.1s).\n- **Prompt tip:** Keep `auto_mid_motion = true` so frame 0 starts in motion, and write concrete foley cues in `soundscape` (or wrap spoken lines in `<d>[English] ...</d>`)."
+        "## MiniMax H3 3-Card v3 \u2014 Sub-90s Text-to-Video + Audio (T2VA)\n\n- **Verified speed (`host` 3x P150, `bfp8_sparse` v3):** **`~89 s` (`1.5 min`)** for `1280x704x141f` (5.9s @ 24fps + synced audio) \u00b7 **`~166 s`** for `243f` (10.1s).\n- **Prompt tip:** Keep `auto_mid_motion = true` so frame 0 starts in motion, and write concrete foley cues in `soundscape` (or wrap spoken lines in `<d>[English] ...</d>`)."
       ],
       "title": "02 \u00b7 H3 3-Card Sub-90s T2VA Guide"
     },

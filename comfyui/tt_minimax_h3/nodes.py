@@ -1,6 +1,6 @@
 # Copyright 2026 TrevSpacer
 # SPDX-License-Identifier: Apache-2.0
-"""Ergonomic ComfyUI custom nodes for the Blackhole P150 MiniMax H3 v3/v4 stack.
+"""Ergonomic ComfyUI custom nodes for the 3-Card Blackhole P150 MiniMax H3 v3 stack.
 
 Provides three composable high-level nodes (zero duplication with h3_3card_nodes.py / h6_nodes.py):
   1. TTMiniMaxH3StackLoader
@@ -37,9 +37,9 @@ import urllib.request
 import wave
 
 # --- Named Constants & Data-Driven Tables (Rule 2) ---
-DEFAULT_H6_SOCK = os.environ.get("H3_H6_SOCK", "/tmp/tt_minimax_h3_h6.sock")
+DEFAULT_H6_SOCK = "/tmp/tt_minimax_h3_h6.sock"
 DEFAULT_CARD2_URL = "http://127.0.0.1:8198"
-DEFAULT_SWITCH_SCRIPT = os.environ.get("H3_CKPT_SWITCH_CMD", "")
+DEFAULT_SWITCH_SCRIPT = "h3-ckpt"
 DEFAULT_VIDEO_VAE = "minimax_h3_video_vae_fp16.safetensors"
 DEFAULT_AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
 DEFAULT_SHIFT_VIDEO = 8.0
@@ -493,10 +493,6 @@ def _default_stack_hooks() -> _StackHooks:
             return False
 
     def _switch_ckpt(mode: str, profile: str) -> None:
-        if not DEFAULT_SWITCH_SCRIPT:
-            raise RuntimeError(
-                f"Checkpoint mismatch ({mode}/{profile}): set H3_CKPT_SWITCH_CMD or restart h6_server_fast.py with the {mode} checkpoint."
-            )
         script = _validate_local_path(DEFAULT_SWITCH_SCRIPT, "h3-ckpt script")
         res = subprocess.run(
             [script, mode, profile, "--force"],
@@ -663,7 +659,7 @@ class TTMiniMaxH3StackLoader:
                         "default": True,
                         "tooltip": (
                             "Automatically switch h6-card-fast.service between fl2va and ref2va "
-                            "via H3_CKPT_SWITCH_CMD when the requested mode differs (fallback when hot-swap RPC is unavailable)."
+                            "via h3-ckpt when the requested mode differs (~45-65s)."
                         ),
                     },
                 ),
@@ -744,7 +740,7 @@ class TTMiniMaxH3StackLoader:
                 raise RuntimeError(
                     f"h6-card-fast.service is currently serving {active_mode!r}/{active_profile!r}, "
                     f"but this workflow requires {mode_key!r}/{profile_key!r} (requires daemon restart). "
-                    f"Enable auto_switch_ckpt (with H3_CKPT_SWITCH_CMD) or restart the daemon with {mode_key}/{profile_key}."
+                    f"Enable auto_switch_ckpt or run `h3-ckpt {mode_key} {profile_key}`."
                 )
             swapped_fast = False
             if needs_mode_restart and not needs_weight_restart and hooks.hot_swap_ckpt is not None:
@@ -1275,8 +1271,8 @@ def _remote_post_via_async_jobs(
     except BaseException:
         try:
             call("POST", f"{base}/jobs/{job_id}/cancel", b"{}", REMOTE_HTTP_CANCEL_TIMEOUT_S)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[h3-remote] WARN: cancel request for job {job_id} failed ({exc})", flush=True)
         raise
 
 
@@ -1311,8 +1307,10 @@ def _default_remote_post(url: str, payload: dict[str, Any], timeout_s: int) -> t
                 pbar_box[0] = comfy.utils.ProgressBar(max_steps)
                 pbar_max[0] = max_steps
             pbar_box[0].update_absolute(min(step, max_steps), max_steps)
-        except Exception:
+        except ImportError:
             pass
+        except Exception as exc:
+            print(f"[h3-remote] WARN: progress bar update failed ({exc})", flush=True)
 
     def _check_intr() -> None:
         try:
@@ -1636,7 +1634,33 @@ def resolve_image_size(size_preset: str, custom_width: int, custom_height: int) 
     return str(val)
 
 
-IMAGE_ASYNC_POLL_S = 0.2
+IMAGE_ASYNC_POLL_INIT_S = 0.15
+IMAGE_ASYNC_POLL_MAX_S = 0.35
+IMAGE_ASYNC_POLL_STEP_S = 0.05
+IMAGE_ASYNC_POLL_S = IMAGE_ASYNC_POLL_INIT_S
+POLL_FLOAT_EPS = 1e-9
+IMAGE_REF_MAX_SHORT_EDGE_TABLE: tuple[tuple[int, str], ...] = (
+    (0, "Auto"),
+    (1024, "1024"),
+    (1536, "1536"),
+    (2048, "2048"),
+)
+IMAGE_REF_MAX_SHORT_EDGE_LABELS = [label for _, label in IMAGE_REF_MAX_SHORT_EDGE_TABLE]
+IMAGE_REF_MAX_SHORT_EDGE_LABEL_TO_VAL = {label: val for val, label in IMAGE_REF_MAX_SHORT_EDGE_TABLE}
+DEFAULT_IMAGE_REF_MAX_SHORT_EDGE_LABEL = IMAGE_REF_MAX_SHORT_EDGE_LABELS[0]
+
+
+def resolve_image_ref_max_short_edge(val: Any) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"Invalid ref_max_short_edge: {val!r}")
+    if val is None:
+        return 0
+    s = str(val).strip()
+    if s in IMAGE_REF_MAX_SHORT_EDGE_LABEL_TO_VAL:
+        return IMAGE_REF_MAX_SHORT_EDGE_LABEL_TO_VAL[s]
+    if s.lower() == "auto" or s == "":
+        return 0
+    return int(s)
 
 
 def _sync_image_post(endpoint: str, payload: dict[str, Any], timeout_s: int) -> dict[str, Any]:
@@ -1674,6 +1698,8 @@ def _image_post_via_async_jobs(
         raise ValueError(f"MiniMax-H3-Image server_url must use http:// or https://, got {endpoint!r}")
     base = f"{parsed.scheme}://{parsed.netloc}"
     call = http_fn if http_fn is not None else _std_http_call
+    if interrupt_check_fn is not None:
+        interrupt_check_fn()
     code, raw, _hdrs = call("POST", f"{base}/v1/images/jobs", json.dumps(payload).encode("utf-8"), REMOTE_HTTP_OP_TIMEOUT_S)
     if code == HTTP_STATUS_NOT_FOUND:
         if http_fn is not None:
@@ -1691,6 +1717,9 @@ def _image_post_via_async_jobs(
     deadline = time.monotonic() + float(timeout_s)
     last_step = -1
     last_max = 0
+    last_log_sig: tuple[str, int, int] | None = None
+    cur_poll_s = float(poll_interval_s)
+    ramp_poll = abs(cur_poll_s - IMAGE_ASYNC_POLL_INIT_S) < POLL_FLOAT_EPS
     try:
         while time.monotonic() < deadline:
             if interrupt_check_fn is not None:
@@ -1704,6 +1733,18 @@ def _image_post_via_async_jobs(
             status = str(st_obj.get("status") or "")
             step = int(st_obj.get("overall_step", st_obj.get("step", 0)) or 0)
             max_steps = max(1, int(st_obj.get("overall_max_steps", st_obj.get("max_steps", 1)) or 1))
+            img_i = int(st_obj.get("image_index", 1) or 1)
+            batch_n = int(st_obj.get("batch_count", 1) or 1)
+            local_step = int(st_obj.get("step", step) or 0)
+            local_max = max(1, int(st_obj.get("max_steps", max_steps) or 1))
+            stage = str(st_obj.get("stage") or status or "Working")
+            log_sig = (stage, img_i, local_step)
+            if log_sig != last_log_sig:
+                print(
+                    f"[h3-image] job={job_id} img {img_i}/{batch_n} step {local_step}/{local_max} ({stage})",
+                    flush=True,
+                )
+                last_log_sig = log_sig
             if progress_fn is not None and (step != last_step or max_steps != last_max):
                 progress_fn(step, max_steps)
                 last_step, last_max = step, max_steps
@@ -1720,14 +1761,16 @@ def _image_post_via_async_jobs(
                 raise RuntimeError(f"MiniMax-H3-Image job {job_id} was cancelled.")
             if status == "failed":
                 raise RuntimeError(f"MiniMax-H3-Image job {job_id} failed: {st_obj.get('error')}")
-            if poll_interval_s > 0.0:
-                time.sleep(poll_interval_s)
+            if cur_poll_s > 0.0:
+                time.sleep(cur_poll_s)
+                if ramp_poll and cur_poll_s < IMAGE_ASYNC_POLL_MAX_S:
+                    cur_poll_s = min(IMAGE_ASYNC_POLL_MAX_S, cur_poll_s + IMAGE_ASYNC_POLL_STEP_S)
         raise RuntimeError(f"MiniMax-H3-Image job {job_id} timed out after {timeout_s}s")
     except BaseException:
         try:
             call("POST", f"{base}/v1/images/jobs/{job_id}/cancel", b"{}", REMOTE_HTTP_CANCEL_TIMEOUT_S)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[h3-image] WARN: cancel request for job {job_id} failed ({exc})", flush=True)
         raise
 
 
@@ -1743,8 +1786,10 @@ def _default_image_post(endpoint: str, payload: dict[str, Any], timeout_s: int) 
                 pbar_box[0] = comfy.utils.ProgressBar(max_steps)
                 pbar_max[0] = max_steps
             pbar_box[0].update_absolute(min(step, max_steps), max_steps)
-        except Exception:
+        except ImportError:
             pass
+        except Exception as exc:
+            print(f"[h3-remote] WARN: progress bar update failed ({exc})", flush=True)
 
     def _check_intr() -> None:
         try:
@@ -1841,6 +1886,13 @@ class TTMiniMaxH3ImageGenerate:
                         "tooltip": "Generate 1..4 sequential seeds (seed..seed+n-1) in one call reusing cached 16-ref encodings.",
                     },
                 ),
+                "ref_max_short_edge": (
+                    IMAGE_REF_MAX_SHORT_EDGE_LABELS,
+                    {
+                        "default": DEFAULT_IMAGE_REF_MAX_SHORT_EDGE_LABEL,
+                        "tooltip": "Optional cap on reference image short edge (Auto=2048px 1-4 refs / 1MP 5-16 refs, or explicit 1024/1536/2048).",
+                    },
+                ),
             }
         )
         return {
@@ -1888,8 +1940,10 @@ class TTMiniMaxH3ImageGenerate:
         quality_gate: bool = False,
         max_retries: int = QUALITY_GATE_MAX_RETRIES,
         batch_count: int = IMAGE_DEFAULT_BATCH_COUNT,
+        ref_max_short_edge: str = DEFAULT_IMAGE_REF_MAX_SHORT_EDGE_LABEL,
         **ref_slots: Any,
     ):
+        from concurrent.futures import ThreadPoolExecutor
         import torch
 
         if isinstance(batch_count, bool):
@@ -1897,6 +1951,7 @@ class TTMiniMaxH3ImageGenerate:
         n_batch = int(batch_count)
         if n_batch < IMAGE_MIN_BATCH_COUNT or n_batch > IMAGE_MAX_BATCH_COUNT:
             raise ValueError(f"batch_count must be in [{IMAGE_MIN_BATCH_COUNT}..{IMAGE_MAX_BATCH_COUNT}], got {batch_count!r}")
+        ref_max_px = resolve_image_ref_max_short_edge(ref_max_short_edge)
         ref_b64s: list[str] = []
         ordered_inputs = [ref_images_batch] + [ref_slots.get(f"ref_image_{i}") for i in range(1, MAX_IMAGE_REFS + 1)]
         for img_t in ordered_inputs:
@@ -1917,6 +1972,8 @@ class TTMiniMaxH3ImageGenerate:
             "num_inference_steps": int(steps),
             "min_generation_area": int(min_area),
         }
+        if ref_max_px > 0:
+            payload["ref_max_short_edge"] = ref_max_px
         if n_batch > 1:
             payload["n"] = n_batch
         if quality_gate:
@@ -1936,7 +1993,12 @@ class TTMiniMaxH3ImageGenerate:
         data = resp.get("data") or []
         if not data or "b64_json" not in data[0]:
             raise RuntimeError(f"MiniMax-H3-Image response missing data[0].b64_json: {resp}")
-        decoded = [_png_b64_to_comfy_image(str(item["b64_json"])) for item in data]
+        b64_items = [str(item["b64_json"]) for item in data]
+        if len(b64_items) > 1:
+            with ThreadPoolExecutor(max_workers=min(IMAGE_MAX_BATCH_COUNT, len(b64_items))) as pool:
+                decoded = list(pool.map(_png_b64_to_comfy_image, b64_items))
+        else:
+            decoded = [_png_b64_to_comfy_image(b64_items[0])]
         img_out = decoded[0] if len(decoded) == 1 else torch.cat(decoded, dim=0)
         metrics_json = json.dumps(resp.get("timing", {}))
         return (img_out, metrics_json)
@@ -2025,11 +2087,9 @@ class TTMiniMaxH3QualityGate:
         for cand in (pack_dir, tools_root):
             if cand not in sys.path:
                 sys.path.insert(0, cand)
-        pkg_dir = str(Path(__file__).resolve().parent.parent.parent / "tt_minimax_h3")
-        extra_dir = os.environ.get("H3_3CARD_DIR", "").strip()
-        for cand_dir in (pkg_dir, extra_dir):
-            if cand_dir and os.path.isdir(cand_dir) and cand_dir not in sys.path:
-                sys.path.append(cand_dir)
+        h3_card_dir = "./tt_minimax_h3"
+        if os.path.isdir(h3_card_dir) and h3_card_dir not in sys.path:
+            sys.path.append(h3_card_dir)
         import h3_frame_gate as fg
 
         arr = images.detach().cpu().numpy() if hasattr(images, "detach") else np.asarray(images)

@@ -11,7 +11,7 @@ import sys
 import numpy as np
 import pytest
 
-TOOLS_DIR = Path(__file__).resolve().parent
+TOOLS_DIR = Path(__file__).resolve().parent.parent / "tt_minimax_h3"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
@@ -192,6 +192,8 @@ def test_saudit_probe_media_audio_rejects_zero_channels_and_zero_sr(tmp_path, mo
     )
     with pytest.raises(ValueError, match="empty PCM"):
         ag.probe_media_audio(dummy)
+
+
 def test_floor9_lufs_measurement_and_normalize_minus16() -> None:
     """Track 4 red-first: ITU-R BS.1770-4 LUFS measurement & -16 LUFS normalization with -1 dBTP ceiling."""
     sr = 32000
@@ -225,6 +227,39 @@ def test_floor9_lufs_measurement_and_normalize_minus16() -> None:
     s_out, s_info = ag.normalize_waveform_lufs(spiky, sr, target_lufs=-16.0, peak_ceiling_db=-1.0)
     assert s_info["peak_limited"] is True
     assert float(np.max(np.abs(s_out))) <= 0.892
+
+
+def test_floor12_audio_gate_directory_batch_scan_and_json(tmp_path: Path, capsys) -> None:
+    """Floor 12 Item 27 red-first: directory batch-scan emits deterministic JSON and non-zero exit on bad WAV."""
+    import json
+    import wave
+
+    scan_dir = tmp_path / "batch_audio"
+    scan_dir.mkdir()
+
+    def _write_wav(path: Path, wf: np.ndarray, sr: int = SR_32K) -> None:
+        pcm = np.clip(wf.T * 32767.0, -32768, 32767).astype("<i2")
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(int(wf.shape[0]))
+            w.setsampwidth(2)
+            w.setframerate(int(sr))
+            w.writeframes(pcm.tobytes())
+
+    _write_wav(scan_dir / "a_ok.wav", _make_clean_stereo(dur_s=1.0))
+    _write_wav(scan_dir / "b_ok.wav", _make_clean_stereo(dur_s=1.0))
+    rc_ok = ag.main([str(scan_dir), "--json"])
+    assert rc_ok == 0
+    recs = json.loads(capsys.readouterr().out)
+    assert [r["file"] for r in recs] == ["a_ok.wav", "b_ok.wav"]
+    assert all(r["passed"] is True for r in recs)
+
+    _write_wav(scan_dir / "c_silent.wav", np.zeros((2, SR_32K), dtype=np.float32))
+    rc_bad = ag.main([str(scan_dir), "--json"])
+    assert rc_bad == 1
+    recs_bad = json.loads(capsys.readouterr().out)
+    assert [r["file"] for r in recs_bad] == ["a_ok.wav", "b_ok.wav", "c_silent.wav"]
+    assert recs_bad[2]["passed"] is False
+
 
 
 

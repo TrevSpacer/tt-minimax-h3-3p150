@@ -1,6 +1,6 @@
+#![forbid(unsafe_op_in_unsafe_fn)]
 // Copyright 2026 TrevSpacer
 // SPDX-License-Identifier: Apache-2.0
-#![forbid(unsafe_op_in_unsafe_fn)]
 
 use std::io::Cursor;
 use std::sync::OnceLock;
@@ -15,6 +15,9 @@ const MEDIA_POOL_THREADS: usize = 4;
 const RGB_CHANNELS: usize = 3;
 const PNG_INIT_BUF_DIV: usize = 2;
 const PIXEL_U8_SCALE: f32 = 255.0;
+const PNG_MAX_TEXT_CHUNKS: usize = 32;
+const PNG_MAX_TEXT_KEYWORD_BYTES: usize = 79;
+const PNG_MAX_TEXT_VALUE_BYTES: usize = 65536;
 
 static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
@@ -58,7 +61,64 @@ fn ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) ->
     a_start < b_end && b_start < a_end
 }
 
-fn encode_png_rgb_impl(rgb: &[u8], width: u32, height: u32, fast: bool) -> Result<Vec<u8>, String> {
+fn validate_png_text_chunks(chunks: &[(String, String)]) -> Result<(), String> {
+    if chunks.len() > PNG_MAX_TEXT_CHUNKS {
+        return Err(format!(
+            "too many PNG tEXt chunks: {} > max {}",
+            chunks.len(),
+            PNG_MAX_TEXT_CHUNKS
+        ));
+    }
+    for (kw, val) in chunks {
+        if kw.is_empty() || kw.len() > PNG_MAX_TEXT_KEYWORD_BYTES {
+            return Err(format!(
+                "invalid PNG tEXt keyword length {} (must be 1..={})",
+                kw.len(),
+                PNG_MAX_TEXT_KEYWORD_BYTES
+            ));
+        }
+        if kw.starts_with(' ') || kw.ends_with(' ') || kw.contains("  ") {
+            return Err(format!(
+                "invalid PNG tEXt keyword whitespace in {:?}",
+                kw
+            ));
+        }
+        for ch in kw.chars() {
+            let cp = ch as u32;
+            let ok = (0x20..=0x7E).contains(&cp) || (0xA1..=0xFF).contains(&cp);
+            if !ok {
+                return Err(format!(
+                    "invalid PNG tEXt keyword character U+{cp:04X} in {:?}",
+                    kw
+                ));
+            }
+        }
+        if val.len() > PNG_MAX_TEXT_VALUE_BYTES {
+            return Err(format!(
+                "PNG tEXt value for {:?} exceeds {} bytes",
+                kw, PNG_MAX_TEXT_VALUE_BYTES
+            ));
+        }
+        if val.contains('\0') {
+            return Err(format!("PNG tEXt value for {:?} contains NUL byte", kw));
+        }
+        if val.chars().any(|c| (c as u32) > 0xFF) {
+            return Err(format!(
+                "PNG tEXt value for {:?} contains non-Latin-1 character",
+                kw
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn encode_png_rgb_impl(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    fast: bool,
+    text_chunks: Option<&[(String, String)]>,
+) -> Result<Vec<u8>, String> {
     let n_px = (width as usize)
         .checked_mul(height as usize)
         .and_then(|v| v.checked_mul(RGB_CHANNELS))
@@ -75,6 +135,9 @@ fn encode_png_rgb_impl(rgb: &[u8], width: u32, height: u32, fast: bool) -> Resul
     if width == 0 || height == 0 {
         return Err("width and height must be non-zero".to_string());
     }
+    if let Some(chunks) = text_chunks {
+        validate_png_text_chunks(chunks)?;
+    }
     let mut out = Vec::with_capacity((n_px / PNG_INIT_BUF_DIV).max(4096));
     {
         let mut enc = Encoder::new(Cursor::new(&mut out), width, height);
@@ -86,6 +149,12 @@ fn encode_png_rgb_impl(rgb: &[u8], width: u32, height: u32, fast: bool) -> Resul
         } else {
             enc.set_compression(Compression::Balanced);
             enc.set_filter(Filter::Adaptive);
+        }
+        if let Some(chunks) = text_chunks {
+            for (kw, val) in chunks {
+                enc.add_text_chunk(kw.clone(), val.clone())
+                    .map_err(|e| format!("png tEXt chunk error: {e}"))?;
+            }
         }
         let mut writer = enc
             .write_header()
@@ -229,7 +298,11 @@ fn unpatchify_and_stitch_impl(
     let mut row_specs = Vec::with_capacity(n_rows);
     let mut out_y = 0usize;
     for i in 0..n_rows {
-        let y_trim = if i + 1 < n_rows { y_overlap[i] } else { 0 };
+        let y_trim = if i + 1 < n_rows {
+            y_overlap.get(i).copied().unwrap_or(0)
+        } else {
+            0
+        };
         if y_trim > th {
             return Err("y_overlap exceeds tile height".to_string());
         }
@@ -243,7 +316,11 @@ fn unpatchify_and_stitch_impl(
     let mut col_specs = Vec::with_capacity(n_cols);
     let mut out_x = 0usize;
     for j in 0..n_cols {
-        let x_trim = if j + 1 < n_cols { x_overlap[j] } else { 0 };
+        let x_trim = if j + 1 < n_cols {
+            x_overlap.get(j).copied().unwrap_or(0)
+        } else {
+            0
+        };
         if x_trim > tw {
             return Err("x_overlap exceeds tile width".to_string());
         }
@@ -445,7 +522,7 @@ fn frames_f32_to_yuv420p_impl(
     layout: u8,
     bt709: bool,
 ) -> Result<Vec<u8>, String> {
-    if h == 0 || w == 0 || (h % 2) != 0 || (w % 2) != 0 {
+    if h == 0 || w == 0 || !h.is_multiple_of(2) || !w.is_multiple_of(2) {
         return Err(format!("YUV420P requires even non-zero H,W, got {h}x{w}"));
     }
     if layout > LAYOUT_NHWC {
@@ -501,12 +578,12 @@ fn frames_f32_to_yuv420p_impl(
 
                 if layout == LAYOUT_NHWC {
                     let base = ti * frame_stride;
-                    for p in 0..hw {
+                    for (p, y_px) in y_dst.iter_mut().enumerate().take(hw) {
                         let o = base + p * 3;
                         let r = src[o].clamp(0.0, 1.0);
                         let g = src[o + 1].clamp(0.0, 1.0);
                         let b = src[o + 2].clamp(0.0, 1.0);
-                        y_dst[p] = clamp_u8(16.0 + 219.0 * (kr * r + kg * g + kb * b));
+                        *y_px = clamp_u8(16.0 + 219.0 * (kr * r + kg * g + kb * b));
                     }
                     for uy in 0..uv_h {
                         let y0 = (2 * uy) * w;
@@ -555,11 +632,11 @@ fn frames_f32_to_yuv420p_impl(
                     )
                 };
 
-                for p in 0..hw {
+                for (p, y_px) in y_dst.iter_mut().enumerate().take(hw) {
                     let r = src[r_off + p].clamp(0.0, 1.0);
                     let g = src[g_off + p].clamp(0.0, 1.0);
                     let b = src[b_off + p].clamp(0.0, 1.0);
-                    y_dst[p] = clamp_u8(16.0 + 219.0 * (kr * r + kg * g + kb * b));
+                    *y_px = clamp_u8(16.0 + 219.0 * (kr * r + kg * g + kb * b));
                 }
                 for uy in 0..uv_h {
                     let y0 = (2 * uy) * w;
@@ -597,22 +674,23 @@ fn frames_f32_to_yuv420p_impl(
 }
 
 #[pyfunction]
-#[pyo3(signature = (rgb, width, height, fast=true))]
+#[pyo3(signature = (rgb, width, height, fast=true, text_chunks=None))]
 fn encode_png_rgb<'py>(
     py: Python<'py>,
     rgb: &[u8],
     width: u32,
     height: u32,
     fast: bool,
+    text_chunks: Option<Vec<(String, String)>>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let encoded = py
-        .allow_threads(|| encode_png_rgb_impl(rgb, width, height, fast))
+        .allow_threads(|| encode_png_rgb_impl(rgb, width, height, fast, text_chunks.as_deref()))
         .map_err(PyValueError::new_err)?;
     Ok(PyBytes::new(py, &encoded))
 }
 
 #[pyfunction]
-#[pyo3(signature = (rgb_ptr, rgb_nbytes, width, height, fast=true))]
+#[pyo3(signature = (rgb_ptr, rgb_nbytes, width, height, fast=true, text_chunks=None))]
 fn encode_png_rgb_ptr<'py>(
     py: Python<'py>,
     rgb_ptr: usize,
@@ -620,6 +698,7 @@ fn encode_png_rgb_ptr<'py>(
     width: u32,
     height: u32,
     fast: bool,
+    text_chunks: Option<Vec<(String, String)>>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     if rgb_ptr == 0 {
         return Err(PyValueError::new_err("rgb_ptr must be non-null"));
@@ -637,7 +716,7 @@ fn encode_png_rgb_ptr<'py>(
         .allow_threads(|| {
             // SAFETY: Caller passes a live C-contiguous uint8 numpy/torch buffer pinned on the calling thread.
             let rgb = unsafe { std::slice::from_raw_parts(rgb_ptr as *const u8, rgb_nbytes) };
-            encode_png_rgb_impl(rgb, width, height, fast)
+            encode_png_rgb_impl(rgb, width, height, fast, text_chunks.as_deref())
         })
         .map_err(PyValueError::new_err)?;
     Ok(PyBytes::new(py, &encoded))
@@ -671,7 +750,7 @@ fn unpatchify_and_stitch_ptr(
     if outs_ptr == 0 || canvas_ptr == 0 {
         return Err(PyValueError::new_err("outs_ptr and canvas_ptr must be non-null"));
     }
-    if (canvas_ptr % std::mem::align_of::<f32>()) != 0 {
+    if !canvas_ptr.is_multiple_of(std::mem::align_of::<f32>()) {
         return Err(PyValueError::new_err("canvas_ptr must be 4-byte aligned f32"));
     }
     let canvas_bytes = canvas_elems
@@ -772,6 +851,7 @@ fn unpatchify_stitch_image_rgb_u8_ptr(
 }
 
 #[pyfunction]
+#[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (src_ptr, src_elems, t, h, w, layout=0, bt709=true))]
 fn frames_f32_to_yuv420p_ptr<'py>(
     py: Python<'py>,
@@ -783,7 +863,7 @@ fn frames_f32_to_yuv420p_ptr<'py>(
     layout: u8,
     bt709: bool,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    if src_ptr == 0 || (src_ptr % std::mem::align_of::<f32>()) != 0 {
+    if src_ptr == 0 || !src_ptr.is_multiple_of(std::mem::align_of::<f32>()) {
         return Err(PyValueError::new_err("src_ptr must be non-null 4-byte aligned f32"));
     }
     let src_bytes = src_elems
@@ -827,7 +907,7 @@ mod tests {
         let rgb: Vec<u8> = (0..(w * h * 3) as usize)
             .map(|i| ((i * 37) % 256) as u8)
             .collect();
-        let encoded = encode_png_rgb_impl(&rgb, w, h, true).expect("encode png");
+        let encoded = encode_png_rgb_impl(&rgb, w, h, true, None).expect("encode png");
         assert_eq!(&encoded[..8], b"\x89PNG\r\n\x1a\n");
         let dec = png::Decoder::new(Cursor::new(&encoded));
         let mut reader = dec.read_info().expect("read png info");
@@ -836,6 +916,33 @@ mod tests {
         assert_eq!(info.width, w);
         assert_eq!(info.height, h);
         assert_eq!(&decoded[..rgb.len()], rgb.as_slice());
+
+        // Lossless tEXt provenance metadata round-trip (exact pixel parity + exact chunks)
+        let chunks = vec![
+            ("model".to_string(), "MiniMax-H3-Image".to_string()),
+            ("seed".to_string(), "7919".to_string()),
+            ("prompt".to_string(), "Golden sunset".to_string()),
+        ];
+        let encoded_meta = encode_png_rgb_impl(&rgb, w, h, true, Some(&chunks)).expect("encode png meta");
+        let dec2 = png::Decoder::new(Cursor::new(&encoded_meta));
+        let mut reader2 = dec2.read_info().expect("read png info meta");
+        let got_text: Vec<(String, String)> = reader2
+            .info()
+            .uncompressed_latin1_text
+            .iter()
+            .map(|c| (c.keyword.clone(), c.text.clone()))
+            .collect();
+        assert_eq!(got_text, chunks);
+        let mut decoded2 = vec![0u8; reader2.output_buffer_size().expect("buf size")];
+        reader2.next_frame(&mut decoded2).expect("decode frame meta");
+        assert_eq!(&decoded2[..rgb.len()], rgb.as_slice());
+
+        // Validation guards against invalid tEXt keywords/values
+        assert!(encode_png_rgb_impl(&rgb, w, h, true, Some(&[("".into(), "x".into())])).is_err());
+        assert!(encode_png_rgb_impl(&rgb, w, h, true, Some(&[("bad key  space".into(), "x".into())])).is_err());
+        assert!(encode_png_rgb_impl(&rgb, w, h, true, Some(&[("ok".into(), "nul\0byte".into())])).is_err());
+        let too_many: Vec<(String, String)> = (0..40).map(|i| (format!("k{i}"), "v".into())).collect();
+        assert!(encode_png_rgb_impl(&rgb, w, h, true, Some(&too_many)).is_err());
     }
 
     #[test]

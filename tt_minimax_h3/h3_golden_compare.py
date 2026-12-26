@@ -16,7 +16,6 @@ from dataclasses import dataclass
 import glob
 import io
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -47,8 +46,8 @@ STRIP_BG_RGB = (16, 16, 16)
 STRIP_FG_RGB = (240, 240, 240)
 ROUND_DIGITS = 3
 MEDIA_EXTENSIONS = frozenset({".mp4", ".png", ".jpg", ".jpeg", ".webp"})
-DEFAULT_COMFY_URL = os.environ.get("H3_COMFY_URL", "http://127.0.0.1:8188")
-DEFAULT_COMFY_OUTPUT_DIR = os.environ.get("H3_COMFY_OUTPUT_DIR", "/tmp/h3_comfy_output")
+DEFAULT_COMFY_URL = "http://127.0.0.1:8188"
+DEFAULT_COMFY_OUTPUT_DIR = "./output"
 DEFAULT_THERMAL_COOL_C = 68.0
 DEFAULT_THERMAL_HYST_C = 4.0
 DEFAULT_THERMAL_POLL_S = 2.0
@@ -63,8 +62,8 @@ DEFAULT_JOB_TIMEOUT_S = 900.0
 BEAT_FRACTIONS = (0.0, 0.33, 0.67, 1.0)
 DEFAULT_IMAGE_API_URL = "http://127.0.0.1:8199"
 DEFAULT_VIDEO_API_URL = "http://127.0.0.1:8197"
-DEFAULT_H6_SOCK = os.environ.get("H3_H6_SOCK", "/tmp/tt_minimax_h3_h6.sock")
-DEFAULT_COMFY_INPUT_DIR = os.environ.get("H3_COMFY_INPUT_DIR", "./input")
+DEFAULT_H6_SOCK = "/tmp/tt_minimax_h3_h6.sock"
+DEFAULT_COMFY_INPUT_DIR = "./input"
 DEFAULT_HW_MAX_TEMP_C = 82.0
 DEFAULT_HOTSWAP_MAX_S = 5.0
 DEFAULT_HOTSWAP_MAX_DRAM_DRIFT_MIB = 64.0
@@ -90,9 +89,24 @@ DEFAULT_IMAGE16_PROMPT = (
     "A grand cinematic museum diorama uniting the traveler from Picture 1 with visual elements from "
     "Picture 2 through Picture 16, photographed on medium-format 35mm cinema film, crisp natural light."
 )
+DEFAULT_IMAGE16_EDIT2_PROMPT = (
+    "A twilight golden-hour museum diorama uniting the traveler from Picture 1 with visual elements from "
+    "Picture 2 through Picture 16, warm lantern reflections on stone, 35mm cinema film."
+)
+DEFAULT_IMAGE_CANCEL_SIZE = "2048x2048"
+DEFAULT_IMAGE_CANCEL_STEPS = 12
 DEFAULT_STREAM_TMP_GLOB = "/tmp/h3_stream_*.mp4"
 DEFAULT_VIDEO_API_TEMP_PREFIX = "_h3api_"
-FAMILY_GATE_PILLARS = ("fl2va", "hotswap", "ref2va", "image16", "video_api_cancel", "image_batch2", "hw_safety")
+FAMILY_GATE_PILLARS = (
+    "fl2va",
+    "hotswap",
+    "ref2va",
+    "image16",
+    "video_api_cancel",
+    "image_api_cancel",
+    "image_batch2",
+    "hw_safety",
+)
 
 
 @dataclass(frozen=True)
@@ -103,6 +117,7 @@ class FamilyGateHooks:
     image16: Callable[[], dict[str, Any]]
     hw_safety: Callable[[], dict[str, Any]]
     video_api_cancel: Callable[[], dict[str, Any]] | None = None
+    image_api_cancel: Callable[[], dict[str, Any]] | None = None
     image_batch2: Callable[[], dict[str, Any]] | None = None
 
 
@@ -491,6 +506,54 @@ def _journal_allocator_142_hits(since: str = "15 minutes ago") -> int:
         return 0
 
 
+def evaluate_hw_safety(
+    *,
+    temp_c: float,
+    ue: int,
+    a142: int,
+    leaked: int,
+    pcie: dict[str, Any] | None = None,
+    max_temp_c: float = DEFAULT_HW_MAX_TEMP_C,
+) -> dict[str, Any]:
+    """Pure-logic hardware safety gate checking thermals, EDAC UE, allocator.cpp:142, temp leaks & PCIe/AER health."""
+    pcie_info = pcie or {
+        "pcie_links": [],
+        "degraded_links": 0,
+        "aer_cor_total": 0,
+        "aer_nonfatal_total": 0,
+        "fan_rpms": {},
+    }
+    degraded = int(pcie_info.get("degraded_links", 0) or 0)
+    aer_cor = int(pcie_info.get("aer_cor_total", 0) or 0)
+    aer_nf = int(pcie_info.get("aer_nonfatal_total", 0) or 0)
+    failures: list[str] = []
+    if float(temp_c) > float(max_temp_c):
+        failures.append(f"temp_c={float(temp_c):.1f}>{float(max_temp_c):.1f}")
+    if int(ue) > 0:
+        failures.append(f"edac_ue={int(ue)}")
+    if int(a142) > 0:
+        failures.append(f"allocator_142_hits={int(a142)}")
+    if int(leaked) > 0:
+        failures.append(f"leaked_stream_tmp={int(leaked)}")
+    if degraded > 0:
+        failures.append(f"degraded_links={degraded}")
+    if aer_nf > 0:
+        failures.append(f"aer_nonfatal_total={aer_nf}")
+    return {
+        "passed": not failures,
+        "max_temp_c": round(float(temp_c), 1),
+        "edac_ue": int(ue),
+        "allocator_142_hits": int(a142),
+        "leaked_stream_tmp": int(leaked),
+        "degraded_links": degraded,
+        "aer_cor_total": aer_cor,
+        "aer_nonfatal_total": aer_nf,
+        "fan_rpms": pcie_info.get("fan_rpms", {}),
+        "pcie_links": pcie_info.get("pcie_links", []),
+        "failures": failures,
+    }
+
+
 def _default_family_gate_hooks(
     *,
     out_dir: Path,
@@ -644,16 +707,97 @@ def _default_family_gate_hooks(
             rgb[None, ...],
             thresholds=fg.GateThresholds(max_p16=DEFAULT_IMAGE16_MAX_P16, max_p8=DEFAULT_IMAGE16_MAX_P8),
         )
+        # Pass 2: prompt-edit reusing the exact same 16 refs -> assert 16/16 ref cache HIT!
+        payload2 = dict(payload, prompt=DEFAULT_IMAGE16_EDIT2_PROMPT, seed=int(seed) + 1)
+        t1 = time.perf_counter()
+        req2 = urllib.request.Request(
+            f"{image_api_url.rstrip('/')}/v1/images/edits",
+            data=json.dumps(payload2).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        resp2 = json.loads(urllib.request.urlopen(req2, timeout=DEFAULT_JOB_TIMEOUT_S).read().decode("utf-8"))
+        wall2 = time.perf_counter() - t1
+        raw_png2 = base64.b64decode(resp2["data"][0]["b64_json"])
+        dst2 = out_dir / "image_16ref_4mp_edit2.png"
+        dst2.write_bytes(raw_png2)
+        with Image.open(io.BytesIO(raw_png2)) as im2:
+            rgb2 = np.asarray(im2.convert("RGB"), dtype=np.uint8)
+        rep2 = fg.evaluate_frames(
+            rgb2[None, ...],
+            thresholds=fg.GateThresholds(max_p16=DEFAULT_IMAGE16_MAX_P16, max_p8=DEFAULT_IMAGE16_MAX_P8),
+        )
+        t2_map = resp2.get("timing") or {}
+        e2_hits = int(t2_map.get("ref_cache_hits", 0) or 0)
+        e2_misses = int(t2_map.get("ref_cache_misses", -1))
+        failures = list(rep.failures) + [f"edit2:{f}" for f in rep2.failures]
+        if e2_hits != DEFAULT_IMAGE16_REFS or e2_misses != 0:
+            failures.append(f"edit2_ref_cache_miss(hits={e2_hits},misses={e2_misses})")
         return {
-            "passed": bool(rep.passed),
+            "passed": not failures,
             "wall_s": round(wall, ROUND_DIGITS),
+            "edit2_wall_s": round(wall2, ROUND_DIGITS),
+            "edit2_ref_cache_hits": e2_hits,
+            "edit2_ref_cache_misses": e2_misses,
             "n_refs": len(b64s),
             "size": f"{rgb.shape[1]}x{rgb.shape[0]}",
-            "max_p16": round(rep.max_p16, ROUND_DIGITS),
-            "max_p8": round(rep.max_p8, ROUND_DIGITS),
+            "max_p16": round(max(rep.max_p16, rep2.max_p16), ROUND_DIGITS),
+            "max_p8": round(max(rep.max_p8, rep2.max_p8), ROUND_DIGITS),
             "path": str(dst),
             "timing": resp.get("timing", {}),
-            "failures": list(rep.failures),
+            "failures": failures,
+        }
+
+    def _image_api_cancel() -> dict[str, Any]:
+        _cool_if_warm()
+        base = image_api_url.rstrip("/")
+        st_before, _ = c3._call_h6_pickle(h6_sock, "stat")
+        dram_before = float(st_before.get("dram_free_mib_per_card") or 0.0)
+        sub = urllib.request.Request(
+            f"{base}/v1/images/jobs",
+            data=json.dumps(
+                {
+                    "prompt": DEFAULT_IMAGE_BATCH2_PROMPT,
+                    "size": DEFAULT_IMAGE_CANCEL_SIZE,
+                    "seed": int(seed) + 2,
+                    "num_inference_steps": DEFAULT_IMAGE_CANCEL_STEPS,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        jid = str(json.loads(urllib.request.urlopen(sub, timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))["job_id"])
+        wait_end = time.perf_counter() + DEFAULT_CANCEL_POLL_TIMEOUT_S
+        while time.perf_counter() < wait_end:
+            cur = json.loads(urllib.request.urlopen(f"{base}/v1/images/jobs/{jid}", timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))
+            if cur.get("status") == "running" and int(cur.get("step", 0)) >= 1:
+                break
+            time.sleep(POLL_SLEEP_S)
+        t_c0 = time.perf_counter()
+        creq = urllib.request.Request(f"{base}/v1/images/jobs/{jid}/cancel", data=b"{}", headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(creq, timeout=HTTP_TIMEOUT_S).read()
+        drain_end = time.perf_counter() + DEFAULT_CANCEL_DRAIN_MAX_S
+        final_st = "cancelling"
+        while time.perf_counter() < drain_end:
+            cur = json.loads(urllib.request.urlopen(f"{base}/v1/images/jobs/{jid}", timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))
+            final_st = str(cur.get("status") or "")
+            if final_st in ("cancelled", "done", "failed"):
+                break
+            time.sleep(POLL_SLEEP_S)
+        cancel_s = time.perf_counter() - t_c0
+        st_after, _ = c3._call_h6_pickle(h6_sock, "stat")
+        dram_after = float(st_after.get("dram_free_mib_per_card") or 0.0)
+        dram_loss = max(0.0, dram_before - dram_after)
+        failures: list[str] = []
+        if final_st != "cancelled":
+            failures.append(f"image_cancel_status={final_st}")
+        if dram_loss > DEFAULT_HOTSWAP_MAX_DRAM_DRIFT_MIB:
+            failures.append(f"image_cancel_dram_loss={dram_loss:.1f}MiB")
+        return {
+            "passed": not failures,
+            "cancel_s": round(cancel_s, ROUND_DIGITS),
+            "dram_before_mib": round(dram_before, 1),
+            "dram_after_mib": round(dram_after, 1),
+            "dram_loss_mib": round(dram_loss, 1),
+            "failures": failures,
         }
 
     def _video_api_cancel() -> dict[str, Any]:
@@ -808,27 +952,15 @@ def _default_family_gate_hooks(
         }
 
     def _hw_safety() -> dict[str, Any]:
-        temp_c = _max_bh_temp_c()
-        ue = _edac_ue_total()
-        a142 = _journal_allocator_142_hits()
-        leaked = len(glob.glob(DEFAULT_STREAM_TMP_GLOB))
-        failures: list[str] = []
-        if temp_c > DEFAULT_HW_MAX_TEMP_C:
-            failures.append(f"temp_c={temp_c:.1f}>{DEFAULT_HW_MAX_TEMP_C:.1f}")
-        if ue > 0:
-            failures.append(f"edac_ue={ue}")
-        if a142 > 0:
-            failures.append(f"allocator_142_hits={a142}")
-        if leaked > 0:
-            failures.append(f"leaked_stream_tmp={leaked}")
-        return {
-            "passed": not failures,
-            "max_temp_c": round(temp_c, 1),
-            "edac_ue": ue,
-            "allocator_142_hits": a142,
-            "leaked_stream_tmp": leaked,
-            "failures": failures,
-        }
+        import h3_weight_cache as wc
+
+        return evaluate_hw_safety(
+            temp_c=_max_bh_temp_c(),
+            ue=_edac_ue_total(),
+            a142=_journal_allocator_142_hits(),
+            leaked=len(glob.glob(DEFAULT_STREAM_TMP_GLOB)),
+            pcie=wc.collect_passive_pcie_telemetry(),
+        )
 
     return FamilyGateHooks(
         fl2va=_fl2va,
@@ -836,6 +968,7 @@ def _default_family_gate_hooks(
         ref2va=_ref2va,
         image16=_image16,
         video_api_cancel=_video_api_cancel,
+        image_api_cancel=_image_api_cancel,
         image_batch2=_image_batch2,
         hw_safety=_hw_safety,
     )
@@ -905,6 +1038,8 @@ def run_h3_family_gate(
     ]
     if active.video_api_cancel is not None:
         pillar_fns.append(("video_api_cancel", active.video_api_cancel))
+    if active.image_api_cancel is not None:
+        pillar_fns.append(("image_api_cancel", active.image_api_cancel))
     if active.image_batch2 is not None:
         pillar_fns.append(("image_batch2", active.image_batch2))
     pillar_fns.append(("hw_safety", active.hw_safety))

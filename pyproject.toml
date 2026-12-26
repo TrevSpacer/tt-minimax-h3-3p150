@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tt-minimax-h3-3p150"
-version = "3.13.0"
+version = "3.14.0"
 description = "Sub-43s (4x P150 K4: 42.93s fl2va 141f, 60.26s B1 / 95.65s B2 9p+3v+3a ref2va + co-resident MiniMax-H3-Image 16-Ref 4-16MP: 1.19s 2.3MP, 1.82s 4MP, 7.66s 16MP, 9.36s 1-Ref 4K, 19.94s 16-Ref 2K, 28.19s 16-Ref 4K) / Sub-90s (2x-3x P150) MiniMax H3 runtime, custom Blackhole C++ generic_op kernels, traced DP=2/4 VAE + Rust PyO3 h3_fast_media, shared TP=4 Qwen3-VL-32B, optional co-resident FLUX 3 + 9B EAGLE-2 MTP PUP, and ComfyUI nodes for Tenstorrent Blackhole P150."
 readme = "README.md"
 license = { file = "LICENSE" }

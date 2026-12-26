@@ -40,8 +40,8 @@ from transformers import Qwen2Tokenizer
 import ttnn
 
 # ---- Model & architecture constants (verified from qwen3vl_32b_minimax_h3_bf16.safetensors & ComfyUI) ----
-DEFAULT_CKPT = os.environ.get("H3_QWEN3VL_CKPT", "models/text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors")
-DEFAULT_TOKENIZER_DIR = os.environ.get("H3_QWEN_TOKENIZER_DIR", "models/qwen25_tokenizer")
+DEFAULT_CKPT = "./models/text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors"
+DEFAULT_TOKENIZER_DIR = "./models/text_encoders/qwen25_tokenizer"
 DEFAULT_HTTP_HOST = "127.0.0.1"
 DEFAULT_HTTP_PORT = 8198
 
@@ -2879,7 +2879,11 @@ class OnCardMiniMaxQwen3VL:
             return None
         if not wc.ref_nvme_cache_enabled():
             return None
-        return wc.NvmeTensorDiskCache(wc.get_ref_nvme_cache_root(), namespace="qwen_vit")
+        return wc.NvmeTensorDiskCache(
+            wc.get_ref_nvme_cache_root(),
+            namespace="qwen_vit",
+            max_total_bytes=wc.get_ref_nvme_max_bytes("qwen_vit"),
+        )
 
     def _vit_nvme_key(self, ckey: bytes) -> str:
         sig = f"qwen_vit_v1|{os.path.basename(str(self.ckpt_path))}|{int(self.vit_fp32)}|".encode("utf-8")
@@ -2911,8 +2915,8 @@ class OnCardMiniMaxQwen3VL:
             for i, d_t in enumerate(deepstack):
                 payload[f"ds_{i}"] = d_t
             nc.put(self._vit_nvme_key(ckey), payload, meta={"n_ds": len(deepstack)})
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[qwen3vl] WARN: ViT NVMe cache write failed ({exc})", flush=True)
 
     def encode_vision_blocks_batch(
         self, items: list[tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, bytes]]
@@ -4010,9 +4014,8 @@ def run_oracle_gate(args) -> int:
     """Validate card 2 Qwen3-VL-32B against real shipped CPU cond_grid banks + Blender 20f ref2va."""
     import sys
 
-    comfy_dir = os.environ.get("COMFYUI_DIR", "")
-    if comfy_dir and comfy_dir not in sys.path:
-        sys.path.insert(0, comfy_dir)
+    if "./comfy" not in sys.path:
+        sys.path.insert(0, "./comfy")
 
     if args.tp == 4:
         rc = ttnn.FabricRouterConfig()
@@ -4043,19 +4046,19 @@ def run_oracle_gate(args) -> int:
         cases = [
             (
                 "anime_action_duel_1280x704",
-                "examples/sample_prompt_or_image",
-                "examples/sample_prompt_or_image",
+                "$HOME/bakeoff_multi/in/h3/anime_action_duel.txt",
+                "$HOME/bakeoff_multi/flux/out/anime_action_duel.png",
                 ORACLE_W,
                 ORACLE_H,
-                "examples/sample_cond.pt",
+                "$HOME/h3_sweetspot/cond_grid/cond_anime_action_duel_1280x704x243.pt",
             ),
             (
                 "bible_face_closeup_1280x704",
-                "examples/sample_prompt_or_image",
-                "examples/sample_prompt_or_image",
+                "$HOME/bakeoff_multi/in/h3/bible_face_closeup.txt",
+                "$HOME/bakeoff_multi/flux/out/bible_face_closeup_v2.png",
                 ORACLE_W,
                 ORACLE_H,
-                "examples/sample_cond.pt",
+                "$HOME/h3_sweetspot/cond_grid/cond_bible_face_closeup_1280x704x243.pt",
             ),
         ]
 
@@ -4124,7 +4127,7 @@ def run_oracle_gate(args) -> int:
             )
 
         # T2V pure-text benchmark (256 tokens)
-        t2v_prompt = open("examples/sample_prompt_or_image", "r", encoding="utf-8").read().strip()
+        t2v_prompt = open("$HOME/bakeoff_multi/in/h3/anime_action_duel.txt", "r", encoding="utf-8").read().strip()
         t2v_cold = enc.encode(t2v_prompt)
         t2v_hot = enc.encode(t2v_prompt)
         print(

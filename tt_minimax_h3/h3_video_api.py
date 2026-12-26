@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Guarded loopback HTTP gateway for MiniMax H3 v3 (127.0.0.1:8197).
 
-Exposes MiniMax H3 v3 (fl2va, t2va, ref2va) to sandboxed local clients
-without exposing h6.sock, Card 2 :8198, or arbitrary ComfyUI graph execution:
+Exposes MiniMax H3 v3 (fl2va, t2va, ref2va) to sandboxed local clients such as sandboxed local clients
+without sharing $HOME, h6.sock, Card 2 :8198, or arbitrary ComfyUI graph execution:
   - Validates every field against strict allow-lists and byte/count caps.
   - Builds a hardcoded ComfyUI API graph using TTMiniMaxH3StackLoader + TTMiniMaxH3CinemaSampler.
   - Dispatches through comfy.service (:8188)'s FIFO queue so friend renders serialize cleanly
@@ -24,6 +24,7 @@ import json
 import math
 import os
 import re
+import signal
 import socket
 import stat
 from pathlib import Path
@@ -41,15 +42,20 @@ import uuid
 
 DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_BIND_PORT = 8197
-DEFAULT_COMFY_URL = os.environ.get("H3_COMFY_URL", "http://127.0.0.1:8188")
-DEFAULT_COMFY_INPUT_DIR = os.environ.get("H3_COMFY_INPUT_DIR", "./input")
-DEFAULT_COMFY_OUTPUT_DIR = os.environ.get("H3_COMFY_OUTPUT_DIR", "./output")
-DEFAULT_READY_FILE = os.environ.get("H3_READY_FILE", "/tmp/tt_minimax_h3_h6.ready")
+DEFAULT_COMFY_URL = "http://127.0.0.1:8188"
+DEFAULT_COMFY_INPUT_DIR = "./input"
+DEFAULT_COMFY_OUTPUT_DIR = "./output"
+DEFAULT_READY_FILE = "/tmp/tt_minimax_h3_h6.ready"
 
 POLL_INTERVAL_S = 0.03
 DEFAULT_JOB_TIMEOUT_S = 900.0
 HTTP_CLIENT_TIMEOUT_S = 30.0
 HEALTH_TIMEOUT_S = 5.0
+HTTP_CONN_TIMEOUT_S = 60.0
+ORPHAN_TEMP_MIN_AGE_S = 600.0
+ORPHAN_LOG_PREVIEW_MAX = 5
+SAFE_ORPHAN_TEMP_RE = re.compile(r"^_h3api_[A-Za-z0-9._-]+$")
+DEFAULT_STATS_FILENAME = "h6_server_stats.json"
 
 MAX_REQUEST_BYTES = 128 * 1024 * 1024
 MAX_RESPONSE_MP4_BYTES = 256 * 1024 * 1024
@@ -142,7 +148,10 @@ COMFY_NODE_STAGES: dict[str, str] = {
 }
 GATE_SUBPROC_TIMEOUT_S = 120.0
 GATE_OUTPUT_PREVIEW_CHARS = 200
-DEFAULT_GATE_PYTHON_CANDIDATES = ()
+DEFAULT_GATE_PYTHON_CANDIDATES = (
+    "python3",
+    "./comfy/.venv/bin/python",
+)
 
 VALID_MODES = frozenset({"fl2va", "t2va", "ref2va"})
 VALID_PROFILES = frozenset({"bfp8_sparse", "bfp8_sparse_hi", "bfp8_fast", "bfp8_turbo", "pristine", "pristine_bf16"})
@@ -794,6 +803,9 @@ def _run_gate_script_json(script_name: str, mp4_path: Path) -> dict[str, Any]:
 
 def _default_gate_eval_mp4(mp4_bytes: bytes) -> dict[str, Any]:
     """Evaluate every decoded frame + audio track of MP4 bytes with h3_frame_gate + h3_audio_gate."""
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
     with tempfile.TemporaryDirectory(prefix="h3gate_") as td:
         mp4_path = Path(td) / "clip.mp4"
         mp4_path.write_bytes(mp4_bytes)
@@ -1094,8 +1106,8 @@ def _cancel_comfy_prompt(base_url: str, prompt_id: str, *, interrupt_if_queue_un
     base = base_url.rstrip("/")
     try:
         _http_post_json(f"{base}/queue", {"delete": [pid]}, HTTP_CLIENT_TIMEOUT_S)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[h3-video-api] WARN: comfy queue delete failed for {pid} ({exc})", flush=True)
     should_interrupt = False
     try:
         q = _http_get_json(f"{base}/queue", HEALTH_TIMEOUT_S)
@@ -1109,8 +1121,8 @@ def _cancel_comfy_prompt(base_url: str, prompt_id: str, *, interrupt_if_queue_un
     if should_interrupt:
         try:
             _http_post_json(f"{base}/interrupt", {}, HTTP_CLIENT_TIMEOUT_S)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[h3-video-api] WARN: comfy interrupt failed for {pid} ({exc})", flush=True)
 
 
 def _run_comfy_attempt(
@@ -1436,6 +1448,118 @@ def _passive_edac_ue_total() -> int:
     return total
 
 
+def _passive_pcie_and_nvme_telemetry() -> tuple[dict[str, Any], dict[str, Any]]:
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    try:
+        import h3_weight_cache as wc
+
+        return wc.collect_passive_pcie_telemetry(), wc.summarize_ref_nvme_cache()
+    except Exception as exc:
+        print(f"[h3-video-api] WARN: passive telemetry helper unavailable ({exc})", flush=True)
+        return (
+            {
+                "pcie_links": [],
+                "degraded_links": 0,
+                "aer_cor_total": 0,
+                "aer_nonfatal_total": 0,
+                "fan_rpms": {},
+            },
+            {"root": "", "entries": 0, "bytes": 0, "by_namespace": {}},
+        )
+
+
+def _read_server_stats_snapshot(ready_file: Path) -> dict[str, Any]:
+    stats_path = ready_file.parent / DEFAULT_STATS_FILENAME
+    if not stats_path.is_file():
+        return {}
+    try:
+        obj = json.loads(stats_path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def sweep_orphan_api_temps(comfy_input_dir: Path, *, min_age_s: float = ORPHAN_TEMP_MIN_AGE_S) -> list[str]:
+    """Safely sweep stale orphaned _h3api_* regular files in comfy_input_dir (basename-validated, O_NOFOLLOW, UID-matched)."""
+    removed: list[str] = []
+    if not comfy_input_dir.is_dir() or comfy_input_dir.is_symlink():
+        return removed
+    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = -1
+    now = time.time()
+    my_uid = os.getuid()
+    try:
+        dir_fd = os.open(str(comfy_input_dir), dflags)
+        dst = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dst.st_mode):
+            return removed
+        for name in sorted(os.listdir(dir_fd)):
+            if not SAFE_ORPHAN_TEMP_RE.match(name):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid:
+                continue
+            if (now - float(st.st_mtime)) <= float(min_age_s):
+                continue
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+                removed.append(name)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                print(f"[h3-video-api] WARN: orphan temp unlink failed for {name} ({exc})", flush=True)
+    except OSError as exc:
+        print(f"[h3-video-api] WARN: orphan temp sweep skipped ({exc})", flush=True)
+    finally:
+        if dir_fd >= 0:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+    return removed
+
+
+def get_capabilities_info(cfg: GatewayConfig) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "service": "h3-video-api",
+        "modes": sorted(VALID_MODES),
+        "profiles": sorted(VALID_PROFILES),
+        "tiers": sorted(VALID_TIERS),
+        "audio_modes": sorted(VALID_AUDIO_MODES),
+        "ref_image_sizes": sorted(VALID_REF_IMAGE_SIZES),
+        "canvas": {
+            "min_px": MIN_DIM_PX,
+            "max_px": MAX_DIM_PX,
+            "multiple": CANVAS_MULTIPLE,
+            "default_w": DEFAULT_W,
+            "default_h": DEFAULT_H,
+        },
+        "length": {
+            "min_frames": MIN_FRAMES,
+            "max_frames": MAX_FRAMES,
+            "default_frames": DEFAULT_FRAMES,
+            "grid_base": FRAME_GRID_BASE,
+            "grid_step": FRAME_GRID_STEP,
+        },
+        "limits": {
+            "max_request_bytes": MAX_REQUEST_BYTES,
+            "max_prompt_chars": MAX_PROMPT_CHARS,
+            "max_ref_images": MAX_REF_IMAGES,
+            "max_ref_videos": MAX_REF_VIDEOS,
+            "max_ref_audios": MAX_REF_AUDIOS,
+            "max_active_jobs": MAX_ACTIVE_JOBS,
+            "max_quality_gate_retries": MAX_QUALITY_GATE_RETRIES,
+        },
+        "allow_ckpt_switch": cfg.allow_ckpt_switch,
+    }
+
+
 def get_health_info(cfg: GatewayConfig) -> dict[str, Any]:
     base = cfg.comfy_url.rstrip("/")
     comfy_ok = False
@@ -1469,6 +1593,8 @@ def get_health_info(cfg: GatewayConfig) -> dict[str, Any]:
         "warmed_shapes": list(ready.get("warmed_shapes") or ()),
         "fabric_pkt_bytes": ready.get("fabric_pkt_bytes"),
         "alt_ckpt_materialized": bool(ready.get("alt_ckpt_materialized", False)),
+        "alt_ckpt_materialize_s": ready.get("alt_ckpt_materialize_s"),
+        "warmup_elapsed_s": ready.get("warmup_elapsed_s"),
         "modes": sorted(VALID_MODES),
         "allow_ckpt_switch": cfg.allow_ckpt_switch,
     }
@@ -1477,6 +1603,8 @@ def get_health_info(cfg: GatewayConfig) -> dict[str, Any]:
 def get_metrics_info(cfg: GatewayConfig, job_store: _AsyncJobStore) -> dict[str, Any]:
     h = get_health_info(cfg)
     jm = job_store.metrics_snapshot()
+    pcie, nvme = _passive_pcie_and_nvme_telemetry()
+    stats = _read_server_stats_snapshot(cfg.ready_file)
     return {
         "ok": h["ok"],
         "service": "h3-video-api",
@@ -1487,8 +1615,17 @@ def get_metrics_info(cfg: GatewayConfig, job_store: _AsyncJobStore) -> dict[str,
         "dram_free_mib_per_card": h["dram_free_mib_per_card"],
         "fabric_pkt_bytes": h["fabric_pkt_bytes"],
         "alt_ckpt_materialized": h["alt_ckpt_materialized"],
+        "alt_ckpt_materialize_s": h["alt_ckpt_materialize_s"],
+        "warmup_elapsed_s": h["warmup_elapsed_s"],
         "max_temp_c": _passive_max_bh_temp_c(),
         "edac_ue": _passive_edac_ue_total(),
+        **pcie,
+        "nvme_cache": nvme,
+        "uptime_s": stats.get("uptime_s"),
+        "dit_steps": stats.get("dit_steps", stats.get("steps")),
+        "mean_step_s": stats.get("mean_step_s"),
+        "vae_tiles": stats.get("vae_tiles"),
+        "ckpt_swaps": stats.get("ckpt_swaps"),
         "queue_running": h["queue_running"],
         "queue_pending": h["queue_pending"],
         **jm,
@@ -1587,7 +1724,7 @@ class _AsyncJobStore:
             def _on_prog(v: int | None, m: int | None, s: str | None, att: int) -> None:
                 with self._lock:
                     r = self._jobs.get(job_id)
-                    if r is None:
+                    if r is None or r["status"] in ("cancelling", "cancelled", "done", "failed"):
                         return
                     if r["status"] == "queued":
                         r["status"] = "running"
@@ -1698,15 +1835,34 @@ class _AsyncJobStore:
             r = self._jobs.get(job_id)
             if r is None:
                 return None
-            r["cancel_event"].set()
-            pid_to_cancel = r.get("prompt_id")
-            if r["status"] in ("queued", "running"):
-                r["status"] = "cancelling"
-                r["stage"] = "Cancelling"
-            r["mp4_bytes"] = None
+            if r["status"] not in ("done", "failed", "cancelled"):
+                r["cancel_event"].set()
+                pid_to_cancel = r.get("prompt_id")
+                if r["status"] in ("queued", "running"):
+                    r["status"] = "cancelling"
+                    r["stage"] = "Cancelling"
+                r["mp4_bytes"] = None
         if pid_to_cancel:
             _cancel_comfy_prompt(self._cfg.comfy_url, pid_to_cancel)
         return self.status(job_id)
+
+    def cancel_all_active(self) -> int:
+        pids: list[str] = []
+        cancelled = 0
+        with self._lock:
+            for r in self._jobs.values():
+                if r["status"] not in ("done", "failed", "cancelled"):
+                    r["cancel_event"].set()
+                    if r.get("prompt_id"):
+                        pids.append(str(r["prompt_id"]))
+                    if r["status"] in ("queued", "running"):
+                        r["status"] = "cancelling"
+                        r["stage"] = "Cancelling"
+                    r["mp4_bytes"] = None
+                    cancelled += 1
+        for pid in pids:
+            _cancel_comfy_prompt(self._cfg.comfy_url, pid)
+        return cancelled
 
     def pop_result(self, job_id: str) -> tuple[int, bytes | None, dict[str, Any]]:
         if not SAFE_JOB_ID_RE.match(job_id):
@@ -1731,22 +1887,42 @@ class _AsyncJobStore:
             return HTTP_OK, mp4, metrics
 
 
+class _ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer:
     job_store = _AsyncJobStore(cfg)
 
     class _Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = HTTP_CONN_TIMEOUT_S
 
         def log_message(self, fmt: str, *args: Any) -> None:
             print(f"[h3-video-api] {self.address_string()} - {fmt % args}", flush=True)
 
         def _send_json(self, code: int, obj: dict[str, Any]) -> None:
             raw = json.dumps(obj).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def _send_mp4(self, mp4_bytes: bytes, meta: dict[str, Any]) -> None:
+            try:
+                self.send_response(HTTP_OK)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(mp4_bytes)))
+                self.send_header("X-H3-Metrics", json.dumps(meta, separators=(",", ":")))
+                self.end_headers()
+                self.wfile.write(mp4_bytes)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def _parse_generate_request(self) -> GenerateRequest | None:
             try:
@@ -1770,18 +1946,24 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid JSON: {exc}"})
                 return None
+            except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError):
+                return None
 
         def do_GET(self) -> None:
-            if self.path == "/health":
+            req_path = urllib.parse.urlsplit(self.path).path
+            if req_path == "/health":
                 info = get_health_info(cfg)
                 self._send_json(HTTP_OK if info["ok"] else HTTP_BAD_GATEWAY, info)
                 return
-            if self.path == "/metrics":
+            if req_path == "/metrics":
                 info = get_metrics_info(cfg, job_store)
                 self._send_json(HTTP_OK, info)
                 return
-            if self.path.startswith("/jobs/"):
-                rest = self.path[len("/jobs/") :]
+            if req_path == "/capabilities":
+                self._send_json(HTTP_OK, get_capabilities_info(cfg))
+                return
+            if req_path.startswith("/jobs/"):
+                rest = req_path[len("/jobs/") :]
                 if rest.endswith("/result"):
                     jid = rest[: -len("/result")]
                     if not SAFE_JOB_ID_RE.match(jid):
@@ -1791,12 +1973,7 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                     if code != HTTP_OK or mp4_bytes is None:
                         self._send_json(code, meta)
                         return
-                    self.send_response(HTTP_OK)
-                    self.send_header("Content-Type", "video/mp4")
-                    self.send_header("Content-Length", str(len(mp4_bytes)))
-                    self.send_header("X-H3-Metrics", json.dumps(meta, separators=(",", ":")))
-                    self.end_headers()
-                    self.wfile.write(mp4_bytes)
+                    self._send_mp4(mp4_bytes, meta)
                     return
                 if not SAFE_JOB_ID_RE.match(rest):
                     self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"})
@@ -1810,7 +1987,8 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
             self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
 
         def do_POST(self) -> None:
-            if self.path == "/jobs":
+            req_path = urllib.parse.urlsplit(self.path).path
+            if req_path == "/jobs":
                 req = self._parse_generate_request()
                 if req is None:
                     return
@@ -1821,8 +1999,8 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                     return
                 self._send_json(HTTP_ACCEPTED, st)
                 return
-            if self.path.startswith("/jobs/") and self.path.endswith("/cancel"):
-                jid = self.path[len("/jobs/") : -len("/cancel")]
+            if req_path.startswith("/jobs/") and req_path.endswith("/cancel"):
+                jid = req_path[len("/jobs/") : -len("/cancel")]
                 if not SAFE_JOB_ID_RE.match(jid):
                     self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"})
                     return
@@ -1833,7 +2011,7 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                         self.rfile.read(clen)
                     elif clen > CANCEL_DRAIN_MAX_BYTES:
                         self.close_connection = True
-                except ValueError:
+                except (ValueError, OSError):
                     self.close_connection = True
                 st = job_store.cancel(jid)
                 if st is None:
@@ -1841,7 +2019,7 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                     return
                 self._send_json(HTTP_OK, st)
                 return
-            if self.path != "/generate":
+            if req_path != "/generate":
                 self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
                 return
             req = self._parse_generate_request()
@@ -1864,15 +2042,10 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": str(exc)})
                 return
 
-            self.send_response(HTTP_OK)
-            self.send_header("Content-Type", "video/mp4")
-            self.send_header("Content-Length", str(len(mp4_bytes)))
-            self.send_header("X-H3-Metrics", json.dumps(metrics, separators=(",", ":")))
-            self.end_headers()
-            self.wfile.write(mp4_bytes)
+            self._send_mp4(mp4_bytes, metrics)
 
-    server = http.server.ThreadingHTTPServer((cfg.host, cfg.port), _Handler)
-    server.daemon_threads = True
+    server = _ReusableThreadingHTTPServer((cfg.host, cfg.port), _Handler)
+    server.job_store = job_store  # type: ignore[attr-defined]
     return server
 
 
@@ -1898,7 +2071,24 @@ def main() -> None:
         job_timeout_s=args.timeout_s,
         allow_ckpt_switch=not args.no_ckpt_switch,
     )
+    swept = sweep_orphan_api_temps(cfg.comfy_input_dir)
+    if swept:
+        print(
+            f"[h3-video-api] startup swept {len(swept)} orphan temp file(s): {swept[:ORPHAN_LOG_PREVIEW_MAX]}",
+            flush=True,
+        )
+
     srv = create_gateway_server(cfg)
+    shutdown_started = threading.Event()
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        if shutdown_started.is_set():
+            return
+        shutdown_started.set()
+        print("[h3-video-api] SIGTERM received; shutting down HTTP server and cancelling active jobs...", flush=True)
+        threading.Thread(target=srv.shutdown, name="h3-video-api-shutdown", daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
     print(
         f"[h3-video-api] listening on http://{cfg.host}:{cfg.port} -> comfy={cfg.comfy_url} "
         f"(allow_ckpt_switch={cfg.allow_ckpt_switch})",
@@ -1909,6 +2099,11 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        js = getattr(srv, "job_store", None)
+        if js is not None:
+            n_can = js.cancel_all_active()
+            if n_can:
+                print(f"[h3-video-api] shutdown cancelled {n_can} active job(s)", flush=True)
         srv.server_close()
 
 

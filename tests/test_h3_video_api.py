@@ -15,7 +15,7 @@ import urllib.request
 
 import pytest
 
-TOOLS_DIR = Path(__file__).resolve().parent
+TOOLS_DIR = Path(__file__).resolve().parent.parent / "tt_minimax_h3"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
@@ -59,14 +59,7 @@ def test_validate_request_sanitizes_and_rejects_bad_inputs() -> None:
     # Default tier is fast48_pristine and every API COMBO label matches tt_minimax_h3.nodes byte-for-byte
     req_def = api.validate_generate_payload({"mode": "t2va", "positive_prompt": "hi"})
     assert req_def.tier == "fast48_pristine"
-    import importlib.util
-    _spec = importlib.util.spec_from_file_location(
-        "tt_minimax_h3_comfy_nodes_vapi", Path(__file__).resolve().parent.parent / "comfyui" / "tt_minimax_h3" / "nodes.py"
-    )
-    assert _spec is not None and _spec.loader is not None
-    h3_pack = importlib.util.module_from_spec(_spec)
-    sys.modules[_spec.name] = h3_pack
-    _spec.loader.exec_module(h3_pack)
+    import tt_minimax_h3.nodes as h3_pack
     assert set(api.TIER_KEY_TO_LABEL.values()).issubset(set(h3_pack.TIER_LABELS))
     assert set(api.PROFILE_KEY_TO_LABEL.values()).issubset(set(h3_pack.PROFILE_LABELS))
     assert set(api.MODE_KEY_TO_LABEL.values()).issubset(set(h3_pack.MODE_LABELS))
@@ -791,6 +784,7 @@ def test_saudit_audio_audit_rejects_nan_inf_and_bool_numeric_overrides() -> None
                 field: bad_val,
             })
 
+
 def test_floor9_video_api_audio_mode_lufs_and_health_hot_swap(tmp_path) -> None:
     """Track 2+4 red-first: audio_mode, cfg_audio_override=-1.0, normalize_lufs, and hot_swap_ckpt health."""
     req = api.validate_generate_payload({
@@ -1113,6 +1107,144 @@ def test_floor11_video_api_metrics_endpoint(tmp_path: Path) -> None:
         gw.server_close()
         comfy_srv.shutdown()
         comfy_srv.server_close()
+
+
+def test_floor12_async_job_cancel_terminal_state_preserves_result_and_no_comfy_cancel(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Floor 12 Item 11 red-first: cancel() on done/failed/cancelled job must NOT wipe mp4_bytes or cancel ComfyUI."""
+    import time
+
+    cancel_calls: list[str] = []
+    monkeypatch.setattr(api, "_cancel_comfy_prompt", lambda url, pid: cancel_calls.append(pid))
+
+    def _fake_exec(_cfg, _req, *, job_id=None, cancel_event=None, on_prompt_id=None, on_progress=None):
+        if on_prompt_id:
+            on_prompt_id("pid-done-1")
+        if on_progress:
+            on_progress(1, 1, "Complete", 1)
+        return b"FAKE_MP4_PAYLOAD_1234", {"ok": True, "job_id": job_id}
+
+    monkeypatch.setattr(api, "execute_generate", _fake_exec)
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url="http://127.0.0.1:8188",
+        comfy_input_dir=tmp_path / "in",
+        comfy_output_dir=tmp_path / "out",
+        ready_file=tmp_path / "h6.ready",
+    )
+    store = api._AsyncJobStore(cfg)
+    req = api.validate_generate_payload(
+        {"mode": "t2va", "positive_prompt": "Calm sunrise over ocean", "length": 5}
+    )
+    jid, _ = store.submit(req)
+    for _ in range(100):
+        st = store.status(jid)
+        if st and st["status"] == "done":
+            break
+        time.sleep(0.01)
+    assert store.status(jid)["status"] == "done"
+
+    # Calling cancel() on an already-done job MUST leave mp4_bytes intact and NOT call _cancel_comfy_prompt
+    cst = store.cancel(jid)
+    assert cst is not None and cst["status"] == "done"
+    assert cancel_calls == [], f"Unexpected ComfyUI cancel on terminal job: {cancel_calls}"
+    code, mp4_b, _meta = store.pop_result(jid)
+    assert code == 200 and mp4_b == b"FAKE_MP4_PAYLOAD_1234"
+
+
+def test_floor12_sweep_orphan_h3api_temps_nofollow_and_age(tmp_path: Path) -> None:
+    """Floor 12 Item 12 red-first: startup sweep removes only old regular _h3api_* files, preserving fresh/normal/symlink files."""
+    import os
+    import time
+
+    in_dir = tmp_path / "comfy_in"
+    in_dir.mkdir()
+    old_api = in_dir / "_h3api_deadbeef_0.png"
+    old_api.write_bytes(b"old")
+    fresh_api = in_dir / "_h3api_fresh123_0.png"
+    fresh_api.write_bytes(b"fresh")
+    normal_anchor = in_dir / "bakeoff_bible_face_closeup.png"
+    normal_anchor.write_bytes(b"anchor")
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_bytes(b"keep")
+    sym_api = in_dir / "_h3api_symlink_0.png"
+    sym_api.symlink_to(outside)
+
+    old_ts = time.time() - 1200.0
+    os.utime(old_api, (old_ts, old_ts))
+    os.utime(normal_anchor, (old_ts, old_ts))
+
+    removed = api.sweep_orphan_api_temps(in_dir, min_age_s=600.0)
+    assert removed == ["_h3api_deadbeef_0.png"]
+    assert not old_api.exists()
+    assert fresh_api.exists()
+    assert normal_anchor.exists()
+    assert sym_api.is_symlink()
+    assert outside.exists()
+
+
+def test_floor12_video_api_capabilities_query_string_and_pcie_metrics(tmp_path: Path) -> None:
+    """Floor 12 Items 3/13/15/19 red-first: GET /capabilities, query-string routing, allow_reuse_address & PCIe metrics."""
+    import http.server
+    import threading
+    import urllib.request
+
+    class _FakeComfy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_GET(self):
+            body = b'{"queue_running": [], "queue_pending": []}' if self.path == "/queue" else b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    comfy_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeComfy)
+    comfy_port = comfy_srv.server_address[1]
+    threading.Thread(target=comfy_srv.serve_forever, daemon=True).start()
+
+    ready_p = tmp_path / "h6.ready"
+    ready_p.write_text(
+        json.dumps({"ckpt": "/m/minimax_h3_fl2va_pruned_bf16.safetensors", "profile": "bfp8_sparse"}),
+        encoding="utf-8",
+    )
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url=f"http://127.0.0.1:{comfy_port}",
+        comfy_input_dir=tmp_path / "in",
+        comfy_output_dir=tmp_path / "out",
+        ready_file=ready_p,
+    )
+    gw = api.create_gateway_server(cfg)
+    assert gw.allow_reuse_address is True
+    gw_port = gw.server_address[1]
+    threading.Thread(target=gw.serve_forever, daemon=True).start()
+    try:
+        # Query-string normalization on /health and /metrics
+        with urllib.request.urlopen(f"http://127.0.0.1:{gw_port}/health?_=12345", timeout=5) as r:
+            assert r.status == 200 and json.loads(r.read())["ok"] is True
+        with urllib.request.urlopen(f"http://127.0.0.1:{gw_port}/metrics?fmt=json", timeout=5) as r:
+            m = json.loads(r.read())
+            for k in ("pcie_links", "degraded_links", "aer_cor_total", "aer_nonfatal_total", "fan_rpms"):
+                assert k in m, f"Missing PCIe telemetry key {k} in /metrics"
+        with urllib.request.urlopen(f"http://127.0.0.1:{gw_port}/capabilities?v=1", timeout=5) as r:
+            assert r.status == 200
+            cap = json.loads(r.read())
+            assert cap["ok"] is True
+            assert "fast48_pristine" in cap["tiers"]
+            assert cap["canvas"]["multiple"] == 32
+            assert cap["limits"]["max_ref_images"] == 9
+    finally:
+        gw.shutdown()
+        gw.server_close()
+        comfy_srv.shutdown()
+        comfy_srv.server_close()
+
 
 
 

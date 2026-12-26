@@ -33,7 +33,7 @@ import torch
 import torch.nn.functional as F
 import ttnn
 
-TT_DIT_SRC = os.environ.get("TT_DIT_SRC") or os.environ.get("TT_METAL_HOME") or os.path.expanduser("~/tt-metal")
+TT_DIT_SRC = "./tt_metal_src"
 if TT_DIT_SRC not in sys.path:
     sys.path.insert(0, TT_DIT_SRC)
 
@@ -964,8 +964,8 @@ class H3FastStack:
                 tf_cfg = json.loads(meta_raw["config"]).get("transformer", {})
                 if "pdd_sigmas" in tf_cfg:
                     self.pdd_sigmas = [float(s) for s in tf_cfg["pdd_sigmas"]]
-            except (ValueError, TypeError):
-                pass
+            except (ValueError, TypeError) as exc:
+                print(f"[h3-fast] WARN: ignored malformed pdd_sigmas metadata ({exc})", flush=True)
         if self.st.has("final_layer.video_out.weight"):
             vo_dim = int(self.st.h["final_layer.video_out.weight"]["shape"][0])
             self.pdd_steps = max(1, vo_dim // VIDEO_PATCH_DIM)
@@ -1364,8 +1364,8 @@ class H3FastStack:
         except Exception as exc:
             try:
                 wc.invalidate_manifest(cdir)
-            except Exception:
-                pass
+            except Exception as inv_exc:
+                print(f"[h3-fast] WARN: NVMe manifest invalidate failed ({inv_exc})", flush=True)
             print(f"[h3-fast] NVMe flatbuffer cache save skipped ({exc})", flush=True)
 
     def cached_ckpts(self) -> list[str]:
@@ -1574,8 +1574,8 @@ class H3FastStack:
             if cdir is not None:
                 try:
                     wc.invalidate_manifest(cdir)
-                except Exception:
-                    pass
+                except Exception as inv_exc:
+                    print(f"[h3-fast] WARN: NVMe HOST manifest invalidate failed ({inv_exc})", flush=True)
             print(f"[h3-fast] NVMe flatbuffer HOST cache save skipped ({exc})", flush=True)
 
     def _build_host_bundle_from_ckpt(self, alt_path: str) -> dict:
@@ -1727,8 +1727,8 @@ class H3FastStack:
         if old_st is not None:
             try:
                 old_st.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[h3-fast] WARN: closing prior safetensors mmap failed ({exc})", flush=True)
 
     def preload_alt_ckpt(self, alt_path: str) -> float:
         """Preload an alternate compatible checkpoint into pinned host RAM for sub-2s in-place DMA hot-swaps."""

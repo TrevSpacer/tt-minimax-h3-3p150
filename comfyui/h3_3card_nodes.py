@@ -1,6 +1,6 @@
 # Copyright 2026 TrevSpacer
 # SPDX-License-Identifier: Apache-2.0
-"""ComfyUI custom nodes for the 2-card / 3-card / 4-card resident MiniMax H3 stack on Blackhole P150.
+"""ComfyUI custom nodes for the 3-card all-resident MiniMax H3 stack.
 
 Provides three drop-in nodes (zero edits to ComfyUI vendor files or h6_nodes.py):
   1. TTMiniMaxH3Qwen3VLCard2
@@ -55,7 +55,7 @@ QWEN_SHM_COND_ELEM_BYTES = 2
 QWEN_SHM_TAG_ELEM_BYTES = 8
 
 DEFAULT_CARD2_URL = "http://127.0.0.1:8198"
-DEFAULT_H6_SOCK = os.environ.get("H3_H6_SOCK", "/tmp/tt_minimax_h3_h6.sock")
+DEFAULT_H6_SOCK = "/tmp/tt_minimax_h3_h6.sock"
 DEFAULT_HTTP_TIMEOUT_S = 180
 MIN_HTTP_TIMEOUT_S = 10
 MAX_HTTP_TIMEOUT_S = 600
@@ -528,7 +528,7 @@ class _BoundedLRU:
 
 
 _SHARED_STATE_MOD_NAME = "_h3_3card_shared_runtime"
-FAST_MEDIA_FALLBACK_DIRS = tuple(p for p in os.environ.get("H3_FAST_MEDIA_DIRS", "").split(os.pathsep) if p) or (os.path.dirname(os.path.abspath(__file__)),)
+FAST_MEDIA_FALLBACK_DIRS = ("./tt_minimax_h3",)
 
 
 def _get_shared_runtime():
@@ -2621,8 +2621,8 @@ def _batch_encode_ref_images(vae, img_list: list[torch.Tensor]) -> list[torch.Te
             if nkey is not None and nvme_cache is not None:
                 try:
                     nvme_cache.put(nkey, {"z": z})
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[h3-3card] WARN: ref_img NVMe cache write failed ({exc})", flush=True)
         return [r for r in results if r is not None]
 
     sock_path = model._h3_fast_sock
@@ -2667,8 +2667,8 @@ def _batch_encode_ref_images(vae, img_list: list[torch.Tensor]) -> list[torch.Te
             if nkey is not None and nvme_cache is not None:
                 try:
                     nvme_cache.put(nkey, {"z": z})
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[h3-3card] WARN: ref_img NVMe cache write failed ({exc})", flush=True)
 
     for idx, img, ckey, nkey in fallback_misses:
         z = vae.encode(img)
@@ -2678,8 +2678,8 @@ def _batch_encode_ref_images(vae, img_list: list[torch.Tensor]) -> list[torch.Te
         if nkey is not None and nvme_cache is not None:
             try:
                 nvme_cache.put(nkey, {"z": z})
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[h3-3card] WARN: ref_img NVMe cache write failed ({exc})", flush=True)
 
     return [r for r in results if r is not None]
 
@@ -2736,8 +2736,8 @@ def _batch_encode_ref_videos(vae, vid_list: list[torch.Tensor]) -> list[torch.Te
             if nkey is not None and nvme_cache is not None:
                 try:
                     nvme_cache.put(nkey, {"z": z})
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[h3-3card] WARN: ref_vid NVMe cache write failed ({exc})", flush=True)
         return [r for r in results if r is not None]
 
     sock_path = model._h3_fast_sock
@@ -2799,8 +2799,8 @@ def _batch_encode_ref_videos(vae, vid_list: list[torch.Tensor]) -> list[torch.Te
             if nkey is not None and nvme_cache is not None:
                 try:
                     nvme_cache.put(nkey, {"z": z})
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[h3-3card] WARN: ref_vid NVMe cache write failed ({exc})", flush=True)
 
     for idx, frames, ckey, nkey in fallback_misses:
         z = vae.encode(frames)
@@ -2810,13 +2810,14 @@ def _batch_encode_ref_videos(vae, vid_list: list[torch.Tensor]) -> list[torch.Te
         if nkey is not None and nvme_cache is not None:
             try:
                 nvme_cache.put(nkey, {"z": z})
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[h3-3card] WARN: ref_vid NVMe cache write failed ({exc})", flush=True)
 
     return [r for r in results if r is not None]
 
 
 REF_AUDIO_BATCH_NDIM = 3
+DEFAULT_REF_AUDIO_SR = 32000
 
 
 def _normalize_ref_audio_stereo(waveform: torch.Tensor) -> torch.Tensor:
@@ -2854,22 +2855,47 @@ def _resample_ref_audio(wav: torch.Tensor, sr: int, target_sr: int) -> torch.Ten
         return torchaudio.functional.resample(wav, sr, target_sr)
 
 
+def _ref_aud_nvme_key(sr: int, vae_sr: int, content_hash: bytes, audio_vae=None) -> str:
+    h = hashlib.blake2b(digest_size=CONTENT_HASH_BYTES)
+    vae_tag = type(audio_vae).__name__ if audio_vae is not None else ""
+    h.update(f"h3_ref_aud_v1|{sr}|{vae_sr}|{vae_tag}|".encode("ascii"))
+    h.update(content_hash)
+    return h.hexdigest()
+
+
 def _encode_ref_audio_cached(audio_vae, audio: dict) -> tuple[torch.Tensor, int]:
     waveform = _normalize_ref_audio_stereo(audio["waveform"])
     sr = int(audio["sample_rate"])
+    vae_sr = int(getattr(audio_vae, "audio_sample_rate", DEFAULT_REF_AUDIO_SR))
     use_cache = _ref_cache_enabled()
-    ckey = ("aud", id(audio_vae), sr, _tensor_content_hash(waveform)) if use_cache else None
+    chash = _tensor_content_hash(waveform) if use_cache else None
+    ckey = ("aud", id(audio_vae), sr, chash) if chash is not None else None
+    nvme_cache = _get_ref_nvme_cache("ref_aud") if use_cache else None
+    nkey = _ref_aud_nvme_key(sr, vae_sr, chash, audio_vae) if (chash is not None and nvme_cache is not None) else None
     if ckey is not None:
         hit = _REF_AUD_LATENT_CACHE.get(ckey)
         if hit is not None:
             return hit
-    vae_sr = int(getattr(audio_vae, "audio_sample_rate", 32000))
+    if nkey is not None and nvme_cache is not None:
+        disk_hit = nvme_cache.get(nkey)
+        if disk_hit is not None and "z" in disk_hit[0]:
+            z = disk_hit[0]["z"]
+            res = (z, int(z.shape[-1]))
+            if ckey is not None:
+                _REF_AUD_LATENT_CACHE.put(ckey, res)
+            print("[h3-3card] Ref audio VAE cache HIT (NVMe, 0.00s)", flush=True)
+            return res
     wav = _resample_ref_audio(waveform, sr, vae_sr)
     with _CpuThreadCap(AUDIO_VAE_CPU_THREADS):
         z = audio_vae.encode(wav.movedim(1, -1))
     res = (z, int(z.shape[-1]))
     if ckey is not None:
         _REF_AUD_LATENT_CACHE.put(ckey, res)
+    if nkey is not None and nvme_cache is not None:
+        try:
+            nvme_cache.put(nkey, {"z": z})
+        except Exception as exc:
+            print(f"[h3-3card] WARN: ref_aud NVMe cache write failed ({exc})", flush=True)
     return res
 
 
@@ -3461,8 +3487,8 @@ def _patch_noise_generator_module(mod) -> bool:
                 if pending is not None:
                     try:
                         pending[1].result()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        print(f"[h3-3card] WARN: noise prefetch drain failed ({exc})", flush=True)
                     self._h3_pf_state = None
                 return orig_gen(self, mean=mean, std=std, **kwargs)
 
@@ -3474,8 +3500,8 @@ def _patch_noise_generator_module(mod) -> bool:
                 if pending is not None:
                     try:
                         pending[1].result()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        print(f"[h3-3card] WARN: stale noise prefetch drain failed ({exc})", flush=True)
                 self._h3_pf_state = None
                 out = orig_gen(self, mean=mean, std=std, **kwargs)
 
@@ -3636,11 +3662,9 @@ def _apply_optional_lufs_normalization(audio: dict, target_lufs: float) -> dict:
     tools_root = os.path.dirname(os.path.abspath(__file__))
     if tools_root not in sys.path:
         sys.path.insert(0, tools_root)
-    pkg_dir = os.path.join(os.path.dirname(tools_root), "tt_minimax_h3")
-    extra_dir = os.environ.get("H3_3CARD_DIR", "").strip()
-    for cand_dir in (pkg_dir, extra_dir):
-        if cand_dir and os.path.isdir(cand_dir) and cand_dir not in sys.path:
-            sys.path.append(cand_dir)
+    h3_card_dir = "./tt_minimax_h3"
+    if os.path.isdir(h3_card_dir) and h3_card_dir not in sys.path:
+        sys.path.append(h3_card_dir)
     import h3_audio_gate as ag
 
     wf = audio["waveform"]

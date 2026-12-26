@@ -46,6 +46,16 @@ DISK_CACHE_HDR_MAX_BYTES = 1 * 1024 * 1024
 DISK_CACHE_DEFAULT_MAX_ENTRY_BYTES = 256 * 1024 * 1024
 DISK_CACHE_DEFAULT_MAX_ENTRIES = 128
 DISK_CACHE_DEFAULT_MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+DISK_CACHE_QWEN_VIT_DEFAULT_MAX_BYTES = 8 * 1024 * 1024 * 1024
+GIB_BYTES = 1024 * 1024 * 1024
+DISK_CACHE_NAMESPACE_DEFAULT_BYTES: dict[str, int] = {
+    "qwen_vit": DISK_CACHE_QWEN_VIT_DEFAULT_MAX_BYTES,
+}
+DEFAULT_SYSFS_TT_DIR = "/sys/class/tenstorrent"
+MIN_HEALTHY_PCIE_GT_S = 16.0
+MIN_HEALTHY_PCIE_WIDTH = 16
+_TT_NODE_RE = re.compile(r"^tenstorrent!([0-9]+)$")
+_PCIE_GT_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*GT/s")
 DISK_CACHE_SUFFIX = ".h3bin"
 DISK_CACHE_SCHEMA_VERSION = 1
 DISK_CACHE_MAX_NDIM = 8
@@ -68,6 +78,125 @@ def get_ref_nvme_cache_root() -> Path:
     if raw:
         return Path(os.path.expanduser(raw))
     return Path(DEFAULT_REF_NVME_CACHE_DIR)
+
+
+def get_ref_nvme_max_bytes(namespace: str) -> int:
+    """Return configured byte cap for an NVMe tensor cache namespace (8 GiB default for qwen_vit, 2 GiB others)."""
+    ns_norm = re.sub(r"[^A-Za-z0-9]", "_", str(namespace or "")).upper()
+    for env_key in (f"H3_REF_NVME_MAX_GIB_{ns_norm}", "H3_REF_NVME_MAX_GIB"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            try:
+                val = float(raw)
+                if val > 0.0:
+                    return max(1024 * 1024, int(round(val * GIB_BYTES)))
+            except ValueError:
+                pass
+    return int(DISK_CACHE_NAMESPACE_DEFAULT_BYTES.get(namespace, DISK_CACHE_DEFAULT_MAX_TOTAL_BYTES))
+
+
+def _read_sysfs_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def _parse_aer_total(raw: str | None, key: str) -> int:
+    if not raw:
+        return 0
+    for line in raw.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[0] == key:
+            try:
+                return max(0, int(parts[1]))
+            except ValueError:
+                return 0
+    return 0
+
+
+def collect_passive_pcie_telemetry(sysfs_class_dir: str = DEFAULT_SYSFS_TT_DIR) -> dict[str, Any]:
+    """100% passive sysfs PCIe link speed/width, AER counters, and fan RPMs across Tenstorrent cards (zero tt-smi)."""
+    cls_path = Path(sysfs_class_dir)
+    pcie_links: list[dict[str, Any]] = []
+    fan_rpms: dict[str, int | None] = {}
+    degraded_links = 0
+    aer_cor_total = 0
+    aer_nonfatal_total = 0
+
+    if not cls_path.is_dir():
+        return {
+            "pcie_links": pcie_links,
+            "degraded_links": degraded_links,
+            "aer_cor_total": aer_cor_total,
+            "aer_nonfatal_total": aer_nonfatal_total,
+            "fan_rpms": fan_rpms,
+        }
+
+    nodes: list[tuple[int, Path]] = []
+    try:
+        for entry in cls_path.iterdir():
+            m = _TT_NODE_RE.match(entry.name)
+            if m:
+                nodes.append((int(m.group(1)), entry))
+    except OSError:
+        nodes = []
+    nodes.sort(key=lambda item: item[0])
+
+    for dev_id, node_path in nodes:
+        dev_dir = node_path / "device"
+        cur_spd = _read_sysfs_text(dev_dir / "current_link_speed")
+        max_spd = _read_sysfs_text(dev_dir / "max_link_speed")
+        cur_wid_raw = _read_sysfs_text(dev_dir / "current_link_width")
+        cur_wid = int(cur_wid_raw) if (cur_wid_raw and cur_wid_raw.isdigit()) else None
+        gt_m = _PCIE_GT_RE.search(cur_spd or "")
+        cur_gt = float(gt_m.group(1)) if gt_m else None
+        degraded = (
+            cur_gt is None
+            or cur_gt < MIN_HEALTHY_PCIE_GT_S
+            or cur_wid is None
+            or cur_wid < MIN_HEALTHY_PCIE_WIDTH
+        )
+        if degraded:
+            degraded_links += 1
+
+        cor = _parse_aer_total(_read_sysfs_text(dev_dir / "aer_dev_correctable"), "TOTAL_ERR_COR")
+        nf = _parse_aer_total(_read_sysfs_text(dev_dir / "aer_dev_nonfatal"), "TOTAL_ERR_NONFATAL")
+        aer_cor_total += cor
+        aer_nonfatal_total += nf
+
+        rpm_val: int | None = None
+        hwmon_root = dev_dir / "hwmon"
+        if hwmon_root.is_dir():
+            try:
+                for hm in sorted(hwmon_root.iterdir()):
+                    raw_rpm = _read_sysfs_text(hm / "fan1_input")
+                    if raw_rpm is not None and raw_rpm.isdigit():
+                        rpm_val = int(raw_rpm)
+                        break
+            except OSError:
+                rpm_val = None
+        fan_rpms[str(dev_id)] = rpm_val
+        pcie_links.append(
+            {
+                "dev_id": dev_id,
+                "current_link_speed": cur_spd,
+                "current_gt_s": cur_gt,
+                "current_link_width": cur_wid,
+                "max_link_speed": max_spd,
+                "aer_cor": cor,
+                "aer_nonfatal": nf,
+                "degraded": degraded,
+            }
+        )
+
+    return {
+        "pcie_links": pcie_links,
+        "degraded_links": degraded_links,
+        "aer_cor_total": aer_cor_total,
+        "aer_nonfatal_total": aer_nonfatal_total,
+        "fan_rpms": fan_rpms,
+    }
 
 
 def weight_cache_enabled() -> bool:
@@ -263,7 +392,7 @@ class NvmeTensorDiskCache:
         *,
         namespace: str,
         max_entries: int = DISK_CACHE_DEFAULT_MAX_ENTRIES,
-        max_total_bytes: int = DISK_CACHE_DEFAULT_MAX_TOTAL_BYTES,
+        max_total_bytes: int | None = None,
         max_entry_bytes: int = DISK_CACHE_DEFAULT_MAX_ENTRY_BYTES,
     ) -> None:
         if not SAFE_COMPONENT_RE.match(namespace):
@@ -271,9 +400,43 @@ class NvmeTensorDiskCache:
         self.namespace = namespace
         self.cache_dir = Path(os.path.expanduser(str(cache_dir)))
         self.max_entries = max(1, int(max_entries))
-        self.max_total_bytes = max(1024, int(max_total_bytes))
+        eff_max_bytes = get_ref_nvme_max_bytes(namespace) if max_total_bytes is None else int(max_total_bytes)
+        self.max_total_bytes = max(1024, eff_max_bytes)
         self.max_entry_bytes = max(1024, int(max_entry_bytes))
         self._lock = threading.Lock()
+        self._hits = 0
+        self._misses = 0
+        self._writes = 0
+
+    def stats(self) -> dict[str, Any]:
+        entries = 0
+        total_bytes = 0
+        prefix = f"{self.namespace}_"
+        with self._lock:
+            my_uid = os.getuid()
+            if self.cache_dir.is_dir() and not self.cache_dir.is_symlink():
+                try:
+                    for p in self.cache_dir.iterdir():
+                        if not (p.name.startswith(prefix) and p.name.endswith(DISK_CACHE_SUFFIX)):
+                            continue
+                        try:
+                            st = os.lstat(p)
+                        except OSError:
+                            continue
+                        if stat.S_ISREG(st.st_mode) and st.st_uid == my_uid:
+                            entries += 1
+                            total_bytes += int(st.st_size)
+                except OSError:
+                    pass
+            return {
+                "namespace": self.namespace,
+                "entries": entries,
+                "bytes": total_bytes,
+                "max_bytes": self.max_total_bytes,
+                "hits": int(self._hits),
+                "misses": int(self._misses),
+                "writes": int(self._writes),
+            }
 
     def _open_dir_fd(self, *, create: bool) -> tuple[int, Path]:
         raw = self.cache_dir
@@ -417,12 +580,15 @@ class NvmeTensorDiskCache:
                         t_out = torch.empty(shape, dtype=dt)
                     else:
                         buf = bytearray(payload[off : off + nb])
-                        t_out = torch.frombuffer(buf, dtype=dt).reshape(shape).clone()
+                        t_out = torch.frombuffer(buf, dtype=dt).reshape(shape)
                     tensors[name] = t_out
+                self._hits += 1
                 return tensors, dict(meta)
             except (OSError, ValueError):
+                self._misses += 1
                 return None
             except Exception:
+                self._misses += 1
                 return None
             finally:
                 if fd >= 0:
@@ -503,5 +669,201 @@ class NvmeTensorDiskCache:
                 except OSError:
                     pass
                 raise
+            self._writes += 1
             self._prune_locked(cdir)
             return dst
+
+
+def summarize_ref_nvme_cache(cache_root: str | Path | None = None) -> dict[str, Any]:
+    """Passive O_NOFOLLOW summary of ~/.cache/h3_ref_nvme entries & bytes grouped by namespace."""
+    root = Path(os.path.expanduser(str(cache_root))) if cache_root is not None else get_ref_nvme_cache_root()
+    by_ns: dict[str, dict[str, int]] = {}
+    total_entries = 0
+    total_bytes = 0
+    if not root.is_dir() or root.is_symlink():
+        return {"root": str(root), "entries": 0, "bytes": 0, "by_namespace": by_ns}
+    my_uid = os.getuid()
+    try:
+        for p in root.iterdir():
+            if not p.name.endswith(DISK_CACHE_SUFFIX):
+                continue
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid:
+                continue
+            stem = p.name[: -len(DISK_CACHE_SUFFIX)]
+            parts = stem.rsplit("_", 1)
+            ns = parts[0] if len(parts) == 2 and SAFE_COMPONENT_RE.match(parts[0]) else "other"
+            rec = by_ns.setdefault(ns, {"entries": 0, "bytes": 0})
+            rec["entries"] += 1
+            rec["bytes"] += int(st.st_size)
+            total_entries += 1
+            total_bytes += int(st.st_size)
+    except OSError:
+        pass
+    return {
+        "root": str(root),
+        "entries": total_entries,
+        "bytes": total_bytes,
+        "by_namespace": by_ns,
+    }
+
+
+def _safe_dir_bytes(dir_path: Path, my_uid: int) -> int:
+    total = 0
+    try:
+        for entry in dir_path.iterdir():
+            try:
+                st = os.lstat(entry)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_uid == my_uid:
+                total += int(st.st_size)
+    except OSError:
+        pass
+    return total
+
+
+def _safe_rmtree_flat_cache_dir(root_real: Path, cand_dir: Path, my_uid: int) -> bool:
+    """Safely remove one validated flatbuffer cache dir under root_real (strict CWE-22 + dir_fd O_NOFOLLOW + UID)."""
+    if cand_dir.is_symlink():
+        return False
+    cname = cand_dir.name
+    if not cname or "/" in cname or cname in (".", ".."):
+        return False
+    resolved = cand_dir.resolve()
+    if resolved.parent != root_real or resolved.name != cname:
+        return False
+    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    root_fd = -1
+    dir_fd = -1
+    try:
+        root_fd = os.open(str(root_real), dflags)
+        rst = os.fstat(root_fd)
+        if not stat.S_ISDIR(rst.st_mode) or rst.st_uid != my_uid:
+            return False
+        dir_fd = os.open(cname, dflags, dir_fd=root_fd)
+        dst = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != my_uid:
+            return False
+        for fname in os.listdir(dir_fd):
+            if "/" in fname or fname in (".", ".."):
+                continue
+            fst = os.lstat(fname, dir_fd=dir_fd)
+            if stat.S_ISREG(fst.st_mode) and fst.st_uid == my_uid:
+                os.unlink(fname, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = -1
+        os.rmdir(cname, dir_fd=root_fd)
+        return True
+    except OSError:
+        return False
+    finally:
+        if dir_fd >= 0:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+        if root_fd >= 0:
+            try:
+                os.close(root_fd)
+            except OSError:
+                pass
+
+
+def inspect_and_prune_weight_caches(
+    weight_root: str | Path | None = None,
+    ref_root: str | Path | None = None,
+    *,
+    prune_stale: bool = False,
+) -> dict[str, Any]:
+    """Inspect h3_tt_weights/ + h3_ref_nvme/ and optionally remove stale flatbuffer dirs whose source ckpt changed."""
+    w_root = Path(os.path.expanduser(str(weight_root))) if weight_root is not None else get_weight_cache_root()
+    ref_summary = summarize_ref_nvme_cache(ref_root)
+    active_dirs: list[dict[str, Any]] = []
+    stale_dirs: list[dict[str, Any]] = []
+    pruned_dirs: list[str] = []
+    weight_total_bytes = 0
+    my_uid = os.getuid()
+
+    if w_root.is_dir() and not w_root.is_symlink():
+        w_real = Path(os.path.realpath(str(w_root)))
+        for child in sorted(w_real.iterdir()):
+            if child.is_symlink():
+                continue
+            try:
+                cst = os.lstat(child)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(cst.st_mode) or cst.st_uid != my_uid:
+                continue
+            sz = _safe_dir_bytes(child, my_uid)
+            weight_total_bytes += sz
+            mpath = child / MANIFEST_FILENAME
+            is_stale = False
+            reason = "active"
+            source_real = None
+            fd = -1
+            try:
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(str(mpath), flags)
+                mst = os.fstat(fd)
+                if not stat.S_ISREG(mst.st_mode) or mst.st_uid != my_uid or mst.st_size > MANIFEST_MAX_BYTES:
+                    reason = "invalid_manifest"
+                else:
+                    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                        fd = -1
+                        manifest = json.load(fh)
+                    if not isinstance(manifest, dict):
+                        reason = "invalid_manifest"
+                    else:
+                        source_real = manifest.get("source_real")
+                        exp_sz = manifest.get("source_size")
+                        exp_mt = manifest.get("source_mtime_ns")
+                        if not isinstance(source_real, str) or not source_real:
+                            is_stale = True
+                            reason = "missing_source_field"
+                        elif (
+                            isinstance(exp_sz, bool)
+                            or not isinstance(exp_sz, int)
+                            or isinstance(exp_mt, bool)
+                            or not isinstance(exp_mt, int)
+                        ):
+                            reason = "invalid_manifest"
+                        elif not os.path.isfile(source_real):
+                            is_stale = True
+                            reason = "source_missing"
+                        else:
+                            sst = os.stat(source_real)
+                            if int(sst.st_size) != exp_sz or int(sst.st_mtime_ns) != exp_mt:
+                                is_stale = True
+                                reason = "source_stat_mismatch"
+            except FileNotFoundError:
+                reason = "no_manifest"
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                reason = "unreadable_manifest"
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+            info = {"name": child.name, "bytes": sz, "source_real": source_real, "reason": reason}
+            if is_stale:
+                stale_dirs.append(info)
+                if prune_stale and _safe_rmtree_flat_cache_dir(w_real, child, my_uid):
+                    pruned_dirs.append(child.name)
+            else:
+                active_dirs.append(info)
+
+    return {
+        "weight_root": str(w_root),
+        "weight_bytes": weight_total_bytes,
+        "active_weight_dirs": active_dirs,
+        "stale_weight_dirs": stale_dirs,
+        "pruned_weight_dirs": pruned_dirs,
+        "ref_nvme": ref_summary,
+    }

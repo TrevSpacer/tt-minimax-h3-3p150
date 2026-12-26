@@ -100,7 +100,7 @@ VIDEO_PATCH_DIM = 96
 TOKEN_REFINER_NUM_LAYERS = 2
 TOKEN_REFINER_TEXT_DIM = 5120
 TOKEN_REFINER_SDPA_CHUNK = 256
-TOKEN_REFINER_BUCKETS = (1024, 2048, 4096, 8192, 12288, 16384, 20480, 24576)
+TOKEN_REFINER_BUCKETS = (1024, 2048, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768, 36864)
 IMAGE_DENSE_SDPA_MAX_S = 20480
 SWAP_BLOCK_WEIGHT_KEYS = ("qkv", "out", "fc1", "fc2")
 ONCARD_FINAL_CHUNKS = 2
@@ -118,6 +118,7 @@ SP_CCL_CACHE_MAX_TOTAL_ROWS = 180_000
 SP_CCL_LARGE_RELEASE_ROWS = 32_768
 MOD_DEV_CACHE_MAX = 2
 ADALN_IN_DIM = 8
+SWAP_TIMING_ROUND_DIGITS = 3
 
 
 def _evict_sp_ccl_cache(
@@ -914,6 +915,7 @@ class H3FastStack:
         # Resident block weights + host-side AdaLN & static norm vectors (for folding into dynamic norm tables)
         self.W: list[dict[str, ttnn.Tensor]] = []
         self._host_swap_w: list[dict[str, ttnn.Tensor]] = []
+        self._ckpt_host_bundles: dict[str, dict] = {}
         self._blocks_on_device = True
         self.adaln: list[tuple[torch.Tensor, torch.Tensor]] = []
         self.norm1_host: list[torch.Tensor] = []
@@ -955,22 +957,25 @@ class H3FastStack:
         )
         if self.image_lofi_mid_sdpa and not (os.environ.get("H6_LOFI_SDPA_RANGE") or "").strip():
             self.lofi_sdpa_start, self.lofi_sdpa_end = IMAGE_LOFI_SDPA_START, IMAGE_LOFI_SDPA_END
-        self._load_blocks()
         self.oc_kinds: list[tuple[int, int, str]] | None = None
         self.oc_ref_meta: list[dict] | None = None
         self.oc_vseg: tuple[int, int, int] | None = None
         self.oc_aseg: tuple[int, int, int] | None = None
         self.oc_w: dict[str, torch.Tensor] = {}
         self.oc_dev: dict[str, object] = {}
-        if self.oc_level != "off":
-            self._load_oncard_weights()
         self.tr_w: dict[str, object] = {}
-        if (
+        want_tr = (
             os.environ.get("H6_CARD_TOKEN_REFINER", "1").strip() != "0"
             and "condition_proj.weight" in self.st.h
             and "token_refiner.final_norm.weight" in self.st.h
-        ):
-            self._load_token_refiner()
+        )
+        if not self._try_load_from_weight_cache(want_tr=want_tr):
+            self._load_blocks()
+            if self.oc_level != "off":
+                self._load_oncard_weights()
+            if want_tr:
+                self._load_token_refiner()
+            self._save_to_weight_cache(want_tr=want_tr)
 
     def _load_oncard_weights(self) -> None:
         """Load FP32 patch_proj + final_layer (incl. 6-head PDD) weights onto cards."""
@@ -1091,6 +1096,599 @@ class H3FastStack:
         ttnn.synchronize_device(self.mesh)
         self._blocks_on_device = True
         return time.perf_counter() - t0
+
+    def _load_host_side_weights_from_st(self, st: SafetensorsMmap) -> dict:
+        """Read tiny host-side FP32 AdaLN, static norms, and patch/final weights from safetensors mmap (~0.04s)."""
+        adaln: list[tuple[torch.Tensor, torch.Tensor]] = []
+        norm1_host: list[torch.Tensor] = []
+        norm2_host: list[torch.Tensor] = []
+        for i in range(self.nblocks):
+            p = f"blocks.{i}."
+            norm1_host.append(st.get(p + "norm1.weight").float().clone())
+            norm2_host.append(st.get(p + "norm2.weight").float().clone())
+            adaln.append((st.get(p + "adaln_proj.linear.weight").float().clone(), st.get(p + "adaln_proj.linear.bias").float().clone()))
+        adaln_w_all = torch.cat([w for w, _ in adaln], dim=0).contiguous() if adaln else None
+        adaln_b_all = torch.cat([b for _, b in adaln], dim=0).contiguous() if adaln else None
+        norm1_stack = torch.stack(norm1_host, dim=0).unsqueeze(1).contiguous() if norm1_host else None
+        norm2_stack = torch.stack(norm2_host, dim=0).unsqueeze(1).contiguous() if norm2_host else None
+        adaln_wb_fold_t = (
+            build_adaln_prefolded_cpu_weight(adaln, norm1_host, norm2_host, hid=HID)
+            if (adaln and len(adaln) == self.nblocks and int(adaln[0][0].shape[-1]) == ADALN_IN_DIM)
+            else None
+        )
+        oc_w: dict[str, torch.Tensor] = {}
+        if self.oc_level != "off":
+            g = lambda k: st.get(k).float().clone()
+            oc_w = {
+                "norm_w": g("final_layer.norm.weight"),
+                "ad_w": g("final_layer.adaln_proj.linear.weight"),
+                "ad_b": g("final_layer.adaln_proj.linear.bias"),
+                "vw": g("final_layer.video_out.weight"),
+                "vb": g("final_layer.video_out.bias"),
+                "pv_w": g("video_patch_proj.weight"),
+                "pv_b": g("video_patch_proj.bias"),
+            }
+            if self.audio_enabled:
+                oc_w["aw"] = g("final_layer.audio_out.weight")
+                oc_w["ab"] = g("final_layer.audio_out.bias")
+                oc_w["pa_w"] = g("audio_patch_proj.weight")
+                oc_w["pa_b"] = g("audio_patch_proj.bias")
+            if self.pdd_steps > 1:
+                oc_w["vw_rows"] = oc_w["vw"].reshape(self.pdd_steps, VIDEO_PATCH_DIM, HID)
+                oc_w["vb_rows"] = oc_w["vb"].reshape(self.pdd_steps, VIDEO_PATCH_DIM)
+        return {
+            "adaln": adaln,
+            "norm1_host": norm1_host,
+            "norm2_host": norm2_host,
+            "_adaln_w_all": adaln_w_all,
+            "_adaln_b_all": adaln_b_all,
+            "_norm1_stack": norm1_stack,
+            "_norm2_stack": norm2_stack,
+            "_adaln_wb_fold_t": adaln_wb_fold_t,
+            "oc_w": oc_w,
+            "adaln_t_table": st.get("adaln_t_table").float().clone() if st.has("adaln_t_table") else None,
+            "rope_inv_freq": st.get("rope.inv_freq").float().clone() if st.has("rope.inv_freq") else None,
+        }
+
+    def _apply_host_side_weights(self, hdata: dict) -> None:
+        self.adaln = hdata["adaln"]
+        self.norm1_host = hdata["norm1_host"]
+        self.norm2_host = hdata["norm2_host"]
+        self._adaln_w_all = hdata["_adaln_w_all"]
+        self._adaln_b_all = hdata["_adaln_b_all"]
+        self._norm1_stack = hdata["_norm1_stack"]
+        self._norm2_stack = hdata["_norm2_stack"]
+        self._adaln_wb_fold_t = hdata["_adaln_wb_fold_t"]
+        self.oc_w = hdata["oc_w"]
+        self.adaln_t_table = hdata["adaln_t_table"]
+        self.rope_inv_freq = hdata["rope_inv_freq"]
+
+    def _dit_weight_cache_spec(self, *, want_tr: bool, ckpt_path: str | None = None) -> tuple[dict, list[str]]:
+        include_lofi = bool(self.is_bfp8 and (self.profile == "bfp8_turbo" or getattr(self, "image_lofi_mid_sdpa", False) or getattr(self, "_out_lofi_loaded", False)))
+        sig = {
+            "tp": int(self.tp),
+            "nblocks": int(self.nblocks),
+            "w_dt": str(self.w_dt),
+            "halfsplit_rope": bool(getattr(self, "use_halfsplit_rope", False)),
+            "oc_level": str(self.oc_level),
+            "audio_enabled": bool(self.audio_enabled),
+            "pdd_steps": int(self.pdd_steps),
+            "want_tr": bool(want_tr),
+            "include_lofi": include_lofi,
+            "lofi_range": [int(self.lofi_sdpa_start), int(self.lofi_sdpa_end)] if include_lofi else [],
+            "ttnn_ver": str(getattr(ttnn, "__version__", "unknown")),
+        }
+        files: list[str] = []
+        for i in range(self.nblocks):
+            for k in ("n1", "n2", "qn", "kn", "qn32", "kn32", "qkv", "out", "fc1", "fc2"):
+                files.append(f"b{i}_{k}.tensorbin")
+            if include_lofi and self.lofi_sdpa_start <= i <= self.lofi_sdpa_end:
+                files.append(f"b{i}_out_lofi.tensorbin")
+        if self.oc_level != "off":
+            files.extend(["oc_nw.tensorbin", "oc_wcat.tensorbin"])
+            if self.pdd_steps > 1:
+                for k in range(self.pdd_steps):
+                    files.extend([f"oc_vw_pdd_{k}.tensorbin", f"oc_vb_pdd_{k}.tensorbin"])
+            else:
+                files.extend(["oc_vw.tensorbin", "oc_vb.tensorbin"])
+            if self.audio_enabled:
+                files.extend(["oc_aw.tensorbin", "oc_ab.tensorbin"])
+        if want_tr:
+            files.extend(["tr_cond_w.tensorbin", "tr_cond_b.tensorbin", "tr_final_n.tensorbin"])
+            for bi in range(TOKEN_REFINER_NUM_LAYERS):
+                for k in ("n1", "n2", "qn", "kn", "qkv", "out", "fc1", "fc2"):
+                    files.append(f"tr_b{bi}_{k}.tensorbin")
+        return sig, files
+
+    def _try_load_from_weight_cache(self, *, want_tr: bool) -> bool:
+        if self.lora is not None or not hasattr(ttnn, "load_tensor"):
+            return False
+        try:
+            import h3_weight_cache as wc
+        except Exception:
+            return False
+        if not wc.weight_cache_enabled():
+            return False
+        t0 = time.perf_counter()
+        sig, files = self._dit_weight_cache_spec(want_tr=want_tr)
+        try:
+            cdir = wc.resolve_cache_dir(wc.get_weight_cache_root(), self.ckpt, component="dit", sig=sig)
+        except Exception:
+            return False
+        if not wc.validate_cache_dir(cdir, self.ckpt, expected_files=files, sig=sig):
+            return False
+        loaded: list = []
+
+        def _ld(fname: str):
+            t = ttnn.load_tensor(str(wc.safe_tensor_path(cdir, fname)), device=self.mesh)
+            loaded.append(t)
+            return t
+
+        try:
+            self._apply_host_side_weights(self._load_host_side_weights_from_st(self.st))
+            include_lofi = bool(sig["include_lofi"])
+            for i in range(self.nblocks):
+                blk = {k: _ld(f"b{i}_{k}.tensorbin") for k in ("n1", "n2", "qn", "kn", "qn32", "kn32", "qkv", "out", "fc1", "fc2")}
+                if include_lofi and self.lofi_sdpa_start <= i <= self.lofi_sdpa_end:
+                    blk["out_lofi"] = _ld(f"b{i}_out_lofi.tensorbin")
+                self.W.append(blk)
+            self._out_lofi_loaded = include_lofi
+            if self.oc_level != "off":
+                self.oc_dev = {"nw": _ld("oc_nw.tensorbin"), "wcat": _ld("oc_wcat.tensorbin")}
+                if self.pdd_steps > 1:
+                    vw_pdd = [_ld(f"oc_vw_pdd_{k}.tensorbin") for k in range(self.pdd_steps)]
+                    vb_pdd = [_ld(f"oc_vb_pdd_{k}.tensorbin") for k in range(self.pdd_steps)]
+                    self.oc_dev["vw_pdd"] = vw_pdd
+                    self.oc_dev["vb_pdd"] = vb_pdd
+                    self.oc_dev["vw"] = vw_pdd[0]
+                    self.oc_dev["vb"] = vb_pdd[0]
+                else:
+                    self.oc_dev["vw"] = _ld("oc_vw.tensorbin")
+                    self.oc_dev["vb"] = _ld("oc_vb.tensorbin")
+                if self.audio_enabled:
+                    self.oc_dev["aw"] = _ld("oc_aw.tensorbin")
+                    self.oc_dev["ab"] = _ld("oc_ab.tensorbin")
+            if want_tr:
+                tr_blocks = [
+                    {k: _ld(f"tr_b{bi}_{k}.tensorbin") for k in ("n1", "n2", "qn", "kn", "qkv", "out", "fc1", "fc2")}
+                    for bi in range(TOKEN_REFINER_NUM_LAYERS)
+                ]
+                self.tr_w = {
+                    "cond_w": _ld("tr_cond_w.tensorbin"),
+                    "cond_b": _ld("tr_cond_b.tensorbin"),
+                    "final_n": _ld("tr_final_n.tensorbin"),
+                    "blocks": tr_blocks,
+                }
+            ttnn.synchronize_device(self.mesh)
+            print(
+                f"[h3-fast] NVMe flatbuffer cache HIT ({os.path.basename(self.ckpt)}, {len(files)} tensors) "
+                f"in {time.perf_counter() - t0:.2f}s",
+                flush=True,
+            )
+            return True
+        except Exception as exc:
+            print(f"[h3-fast] NVMe flatbuffer cache load failed ({exc}); invalidating and rebuilding", flush=True)
+            wc.invalidate_manifest(cdir)
+            for t in loaded:
+                try:
+                    ttnn.deallocate(t)
+                except Exception:
+                    pass
+            self.W.clear()
+            self.oc_dev.clear()
+            self.tr_w.clear()
+            self.adaln.clear()
+            self.norm1_host.clear()
+            self.norm2_host.clear()
+            self._out_lofi_loaded = False
+            return False
+
+    def _save_to_weight_cache(self, *, want_tr: bool) -> None:
+        if self.lora is not None or not hasattr(ttnn, "dump_tensor"):
+            return
+        try:
+            import h3_weight_cache as wc
+        except Exception:
+            return
+        if not wc.weight_cache_enabled():
+            return
+        t0 = time.perf_counter()
+        sig, files = self._dit_weight_cache_spec(want_tr=want_tr)
+        try:
+            cdir = wc.resolve_cache_dir(wc.get_weight_cache_root(), self.ckpt, component="dit", sig=sig)
+            cdir.mkdir(parents=True, exist_ok=True)
+            for i, blk in enumerate(self.W):
+                for k, t in blk.items():
+                    ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, f"b{i}_{k}.tensorbin")), t)
+            if self.oc_level != "off":
+                ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, "oc_nw.tensorbin")), self.oc_dev["nw"])
+                ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, "oc_wcat.tensorbin")), self.oc_dev["wcat"])
+                if self.pdd_steps > 1:
+                    for k in range(self.pdd_steps):
+                        ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, f"oc_vw_pdd_{k}.tensorbin")), self.oc_dev["vw_pdd"][k])
+                        ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, f"oc_vb_pdd_{k}.tensorbin")), self.oc_dev["vb_pdd"][k])
+                else:
+                    ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, "oc_vw.tensorbin")), self.oc_dev["vw"])
+                    ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, "oc_vb.tensorbin")), self.oc_dev["vb"])
+                if self.audio_enabled:
+                    ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, "oc_aw.tensorbin")), self.oc_dev["aw"])
+                    ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, "oc_ab.tensorbin")), self.oc_dev["ab"])
+            if want_tr and self.tr_w:
+                ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, "tr_cond_w.tensorbin")), self.tr_w["cond_w"])
+                ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, "tr_cond_b.tensorbin")), self.tr_w["cond_b"])
+                ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, "tr_final_n.tensorbin")), self.tr_w["final_n"])
+                for bi, tb in enumerate(self.tr_w["blocks"]):
+                    for k, t in tb.items():
+                        ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, f"tr_b{bi}_{k}.tensorbin")), t)
+            wc.write_manifest_atomic(cdir, self.ckpt, files=files, sig=sig)
+            print(
+                f"[h3-fast] saved NVMe flatbuffer cache ({os.path.basename(self.ckpt)}, {len(files)} tensors) "
+                f"in {time.perf_counter() - t0:.2f}s",
+                flush=True,
+            )
+        except Exception as exc:
+            try:
+                wc.invalidate_manifest(cdir)
+            except Exception:
+                pass
+            print(f"[h3-fast] NVMe flatbuffer cache save skipped ({exc})", flush=True)
+
+    def cached_ckpts(self) -> list[str]:
+        cur = os.path.realpath(self.ckpt)
+        keys = set(getattr(self, "_ckpt_host_bundles", {}).keys())
+        keys.add(cur)
+        return sorted(keys)
+
+    def _snapshot_active_bundle(self) -> dict:
+        """Snapshot active device + host weights into a pinned host bundle for instant sub-2s DMA return swaps."""
+        ttnn.synchronize_device(self.mesh)
+        w_host: list[dict] = []
+        for i, blk in enumerate(self.W):
+            entry = {k: t.cpu() for k, t in blk.items()}
+            if not getattr(self, "_blocks_on_device", True) and i < len(self._host_swap_w):
+                for k, ht in self._host_swap_w[i].items():
+                    entry[k] = ht
+            w_host.append(entry)
+        oc_host: dict = {}
+        for k, v in self.oc_dev.items():
+            if k in ("vw_pdd", "vb_pdd"):
+                oc_host[k] = [t.cpu() for t in v]
+            elif k in ("vw", "vb") and "vw_pdd" in self.oc_dev:
+                continue
+            else:
+                oc_host[k] = v.cpu()
+        if "vw_pdd" in oc_host:
+            oc_host["vw"] = oc_host["vw_pdd"][0]
+            oc_host["vb"] = oc_host["vb_pdd"][0]
+        tr_host: dict = {}
+        if self.tr_w:
+            tr_host = {
+                "cond_w": self.tr_w["cond_w"].cpu(),
+                "cond_b": self.tr_w["cond_b"].cpu(),
+                "final_n": self.tr_w["final_n"].cpu(),
+                "blocks": [{k: t.cpu() for k, t in tb.items()} for tb in self.tr_w["blocks"]],
+            }
+        return {
+            "W": w_host,
+            "oc_dev": oc_host,
+            "tr_w": tr_host,
+            "adaln": list(self.adaln),
+            "norm1_host": list(self.norm1_host),
+            "norm2_host": list(self.norm2_host),
+            "_adaln_w_all": self._adaln_w_all,
+            "_adaln_b_all": self._adaln_b_all,
+            "_norm1_stack": self._norm1_stack,
+            "_norm2_stack": self._norm2_stack,
+            "_adaln_wb_fold_t": self._adaln_wb_fold_t,
+            "oc_w": dict(self.oc_w),
+            "adaln_t_table": self.adaln_t_table,
+            "rope_inv_freq": self.rope_inv_freq,
+        }
+
+    def _validate_alt_ckpt_compat(self, st_alt: SafetensorsMmap) -> None:
+        alt_audio = st_alt.has("audio_patch_proj.weight") and st_alt.has("final_layer.audio_out.weight")
+        if alt_audio != self.audio_enabled:
+            raise ValueError(f"Incompatible checkpoint audio_enabled={alt_audio} != {self.audio_enabled}")
+        alt_vo = int(st_alt.h["final_layer.video_out.weight"]["shape"][0]) if st_alt.has("final_layer.video_out.weight") else VIDEO_PATCH_DIM
+        alt_pdd = max(1, alt_vo // VIDEO_PATCH_DIM)
+        if alt_pdd != self.pdd_steps:
+            raise ValueError(f"Incompatible checkpoint pdd_steps={alt_pdd} != {self.pdd_steps}")
+        if self.st is not None:
+            for k, ref_meta in self.st.h.items():
+                if k == "__metadata__":
+                    continue
+                if k not in st_alt.h:
+                    raise ValueError(f"Alternate checkpoint missing tensor key {k!r}")
+                alt_meta = st_alt.h[k]
+                if alt_meta.get("shape") != ref_meta.get("shape") or alt_meta.get("dtype") != ref_meta.get("dtype"):
+                    raise ValueError(
+                        f"Alternate checkpoint tensor {k!r} mismatch: {alt_meta.get('shape')}/{alt_meta.get('dtype')} "
+                        f"!= {ref_meta.get('shape')}/{ref_meta.get('dtype')}"
+                    )
+
+    def _to_host_rep(self, t: torch.Tensor, dt: ttnn.DataType):
+        dev_t = self._rep(t, dt)
+        ht = dev_t.cpu()
+        ttnn.deallocate(dev_t)
+        return ht
+
+    def _to_host_shard(self, parts: list[torch.Tensor], dt: ttnn.DataType):
+        dev_t = self._shard(parts, dt)
+        ht = dev_t.cpu()
+        ttnn.deallocate(dev_t)
+        return ht
+
+    def _build_host_bundle_from_ckpt(self, alt_path: str) -> dict:
+        """Validate and convert an alternate checkpoint into a pinned host bundle (~20 MiB peak transient DRAM)."""
+        import gc
+
+        def _extract(st_alt: SafetensorsMmap) -> dict:
+            self._validate_alt_ckpt_compat(st_alt)
+            hdata = self._load_host_side_weights_from_st(st_alt)
+            perm = rope_channel_permutation(HDIM, ROT)
+            if getattr(self, "use_halfsplit_rope", False):
+                perm = perm[halfsplit_head_perm(HDIM)]
+            tp, hd_c, ffn_c = self.tp, self.hd_c, self.ffn_c
+            include_lofi = bool(getattr(self, "_out_lofi_loaded", False))
+            w_host: list[dict] = []
+            for i in range(self.nblocks):
+                pref = f"blocks.{i}."
+                wq, wk, wv = st_alt.get(pref + "attn.qkv_proj.weight").split(INNER, dim=0)
+                wq_p = wq.view(HEADS, HDIM, HID).index_select(1, perm).reshape(INNER, HID)
+                wk_p = wk.view(HEADS, HDIM, HID).index_select(1, perm).reshape(INNER, HID)
+                qkv_parts = [
+                    torch.cat([wq_p[c * hd_c : (c + 1) * hd_c], wk_p[c * hd_c : (c + 1) * hd_c], wv[c * hd_c : (c + 1) * hd_c]], dim=0).t().contiguous()
+                    for c in range(tp)
+                ]
+                wo = st_alt.get(pref + "attn.out_proj.weight")
+                out_parts = [wo[:, c * hd_c : (c + 1) * hd_c].t().contiguous() for c in range(tp)]
+                wg, wu = st_alt.get(pref + "mlp.fc1.weight").split(FFN, dim=0)
+                fc1_parts = [
+                    prepare_for_fused_swiglu(
+                        torch.cat([wg[c * ffn_c : (c + 1) * ffn_c], wu[c * ffn_c : (c + 1) * ffn_c]], dim=0).t().contiguous(),
+                        ndev=1,
+                        gate_is_first=True,
+                    )
+                    for c in range(tp)
+                ]
+                wf2 = st_alt.get(pref + "mlp.fc2.weight")
+                fc2_parts = [wf2[:, c * ffn_c : (c + 1) * ffn_c].t().contiguous() for c in range(tp)]
+                n1 = hdata["norm1_host"][i]
+                n2 = hdata["norm2_host"][i]
+                qn_vec = st_alt.get(pref + "attn.q_norm.weight").float()[perm]
+                kn_vec = st_alt.get(pref + "attn.k_norm.weight").float()[perm]
+                blk_h = {
+                    "n1": self._to_host_rep(n1.reshape(1, 1, 1, HID), ttnn.bfloat16),
+                    "n2": self._to_host_rep(n2.reshape(1, 1, 1, HID), ttnn.bfloat16),
+                    "qn": self._to_host_rep(qn_vec.repeat(self.hc).reshape(1, 1, 1, hd_c), ttnn.bfloat16),
+                    "kn": self._to_host_rep(kn_vec.repeat(self.hc).reshape(1, 1, 1, hd_c), ttnn.bfloat16),
+                    "qn32": self._to_host_rep(qn_vec.reshape(1, 1, 1, HDIM).expand(1, 1, TILE, HDIM).contiguous(), ttnn.bfloat16),
+                    "kn32": self._to_host_rep(kn_vec.reshape(1, 1, 1, HDIM).expand(1, 1, TILE, HDIM).contiguous(), ttnn.bfloat16),
+                    "qkv": self._to_host_shard(qkv_parts, self.w_dt),
+                    "out": self._to_host_shard(out_parts, self.w_dt),
+                    "fc1": self._to_host_shard(fc1_parts, self.w_dt),
+                    "fc2": self._to_host_shard(fc2_parts, self.w_dt),
+                }
+                if include_lofi and self.lofi_sdpa_start <= i <= self.lofi_sdpa_end:
+                    wo_l = wo.float() * LOFI_SDPA_SCALE_COMP
+                    l_parts = [wo_l[:, c * hd_c : (c + 1) * hd_c].t().contiguous() for c in range(tp)]
+                    blk_h["out_lofi"] = self._to_host_shard(l_parts, self.w_dt)
+                w_host.append(blk_h)
+
+            oc_host: dict = {}
+            if self.oc_level != "off":
+                f32 = ttnn.float32
+                oc_w = hdata["oc_w"]
+                dv = int(oc_w["pv_w"].shape[1])
+                if self.audio_enabled:
+                    da = int(oc_w["pa_w"].shape[1])
+                    k_pad = _align_up(dv + da + ONCARD_BIAS_COLS, TILE)
+                    wcat = torch.zeros(k_pad, HID, dtype=torch.float32)
+                    wcat[:dv] = oc_w["pv_w"].t()
+                    wcat[dv : dv + da] = oc_w["pa_w"].t()
+                    wcat[dv + da] = oc_w["pv_b"]
+                    wcat[dv + da + 1] = oc_w["pa_b"]
+                else:
+                    k_pad = _align_up(dv + ONCARD_IMAGE_BIAS_COLS, TILE)
+                    wcat = torch.zeros(k_pad, HID, dtype=torch.float32)
+                    wcat[:dv] = oc_w["pv_w"].t()
+                    wcat[dv] = oc_w["pv_b"]
+                oc_host["nw"] = self._to_host_rep(oc_w["norm_w"].reshape(1, 1, 1, HID), f32)
+                oc_host["wcat"] = self._to_host_rep(wcat.reshape(1, 1, k_pad, HID), f32)
+                if self.pdd_steps > 1:
+                    rows, brows = oc_w["vw_rows"], oc_w["vb_rows"]
+                    vw_pdd, vb_pdd = [], []
+                    for k in range(self.pdd_steps):
+                        wk = rows[0] if k == 0 else (rows[0] + rows[k])
+                        bk = brows[0] if k == 0 else (brows[0] + brows[k])
+                        vw_pdd.append(self._to_host_rep(wk.t().contiguous().reshape(1, 1, HID, VIDEO_PATCH_DIM), f32))
+                        vb_pdd.append(self._to_host_rep(bk.reshape(1, 1, 1, VIDEO_PATCH_DIM), f32))
+                    oc_host["vw_pdd"] = vw_pdd
+                    oc_host["vb_pdd"] = vb_pdd
+                    oc_host["vw"] = vw_pdd[0]
+                    oc_host["vb"] = vb_pdd[0]
+                else:
+                    oc_host["vw"] = self._to_host_rep(oc_w["vw"].t().contiguous().reshape(1, 1, HID, -1), f32)
+                    oc_host["vb"] = self._to_host_rep(oc_w["vb"].reshape(1, 1, 1, -1), f32)
+                if self.audio_enabled:
+                    oc_host["aw"] = self._to_host_rep(oc_w["aw"].t().contiguous().reshape(1, 1, HID, -1), f32)
+                    oc_host["ab"] = self._to_host_rep(oc_w["ab"].reshape(1, 1, 1, -1), f32)
+
+            tr_host: dict = {}
+            if self.tr_w:
+                cw = st_alt.get("condition_proj.weight").t().contiguous().reshape(1, 1, TOKEN_REFINER_TEXT_DIM, HID)
+                cb = st_alt.get("condition_proj.bias").reshape(1, 1, 1, HID)
+                fn = st_alt.get("token_refiner.final_norm.weight").reshape(1, 1, 1, HID)
+                tr_blocks = []
+                for bi in range(TOKEN_REFINER_NUM_LAYERS):
+                    pref = f"token_refiner.blocks.{bi}."
+                    wq, wk, wv = st_alt.get(pref + "attn.qkv_proj.weight").split(INNER, dim=0)
+                    qkv_p = [torch.cat([wq[c * hd_c : (c + 1) * hd_c], wk[c * hd_c : (c + 1) * hd_c], wv[c * hd_c : (c + 1) * hd_c]], dim=0).t().contiguous() for c in range(tp)]
+                    wo = st_alt.get(pref + "attn.out_proj.weight")
+                    out_p = [wo[:, c * hd_c : (c + 1) * hd_c].t().contiguous() for c in range(tp)]
+                    wg, wu = st_alt.get(pref + "mlp.fc1.weight").split(FFN, dim=0)
+                    fc1_p = [prepare_for_fused_swiglu(torch.cat([wg[c * ffn_c : (c + 1) * ffn_c], wu[c * ffn_c : (c + 1) * ffn_c]], dim=0).t().contiguous(), ndev=1, gate_is_first=True) for c in range(tp)]
+                    wf2 = st_alt.get(pref + "mlp.fc2.weight")
+                    fc2_p = [wf2[:, c * ffn_c : (c + 1) * ffn_c].t().contiguous() for c in range(tp)]
+                    tr_blocks.append({
+                        "n1": self._to_host_rep(st_alt.get(pref + "norm1.weight").reshape(1, 1, 1, HID), ttnn.bfloat16),
+                        "n2": self._to_host_rep(st_alt.get(pref + "norm2.weight").reshape(1, 1, 1, HID), ttnn.bfloat16),
+                        "qn": self._to_host_rep(st_alt.get(pref + "attn.q_norm.weight").reshape(1, 1, 1, HDIM), ttnn.bfloat16),
+                        "kn": self._to_host_rep(st_alt.get(pref + "attn.k_norm.weight").reshape(1, 1, 1, HDIM), ttnn.bfloat16),
+                        "qkv": self._to_host_shard(qkv_p, ttnn.bfloat16),
+                        "out": self._to_host_shard(out_p, ttnn.bfloat16),
+                        "fc1": self._to_host_shard(fc1_p, ttnn.bfloat16),
+                        "fc2": self._to_host_shard(fc2_p, ttnn.bfloat16),
+                    })
+                tr_host = {
+                    "cond_w": self._to_host_rep(cw, ttnn.bfloat16),
+                    "cond_b": self._to_host_rep(cb, ttnn.bfloat16),
+                    "final_n": self._to_host_rep(fn, ttnn.bfloat16),
+                    "blocks": tr_blocks,
+                }
+            ttnn.synchronize_device(self.mesh)
+            return {"W": w_host, "oc_dev": oc_host, "tr_w": tr_host, **hdata}
+
+        st_alt = SafetensorsMmap(alt_path)
+        try:
+            return _extract(st_alt)
+        finally:
+            gc.collect()
+            st_alt.close()
+
+    def _reopen_st(self, alt_path: str) -> None:
+        old_st = getattr(self, "st", None)
+        self.st = SafetensorsMmap(alt_path)
+        if old_st is not None:
+            try:
+                old_st.close()
+            except Exception:
+                pass
+
+    def preload_alt_ckpt(self, alt_path: str) -> float:
+        """Preload an alternate compatible checkpoint into pinned host RAM for sub-2s in-place DMA hot-swaps."""
+        if self.lora is not None:
+            raise ValueError("Cannot preload alternate checkpoint while --lora is active")
+        t0 = time.perf_counter()
+        cur_real = os.path.realpath(self.ckpt)
+        alt_real = os.path.realpath(alt_path)
+        if not os.path.isfile(alt_real):
+            raise FileNotFoundError(f"Alternate checkpoint not found: {alt_path}")
+        if cur_real not in self._ckpt_host_bundles:
+            self._ckpt_host_bundles[cur_real] = self._snapshot_active_bundle()
+        if alt_real != cur_real and alt_real not in self._ckpt_host_bundles:
+            self._ckpt_host_bundles[alt_real] = self._build_host_bundle_from_ckpt(alt_real)
+        return time.perf_counter() - t0
+
+    def switch_ckpt(self, alt_path: str) -> dict:
+        """In-place DMA hot-swap between compatible checkpoints (fl2va <-> ref2va) with 0 device reallocations."""
+        if self.lora is not None:
+            raise ValueError("Cannot hot-swap checkpoint while --lora is active")
+        cur_real = os.path.realpath(self.ckpt)
+        alt_real = os.path.realpath(alt_path)
+        if not os.path.isfile(alt_real):
+            raise FileNotFoundError(f"Target checkpoint not found: {alt_path}")
+        if alt_real == cur_real:
+            return {
+                "ok": True,
+                "previous": cur_real,
+                "ckpt": alt_real,
+                "cached_bundle": True,
+                "cold_bundle_load_s": 0.0,
+                "swap_s": 0.0,
+            }
+
+        bundles = self._ckpt_host_bundles
+        if cur_real not in bundles:
+            bundles[cur_real] = self._snapshot_active_bundle()
+
+        cached_hit = alt_real in bundles
+        if cached_hit:
+            # Verify cached bundle covers EVERY live device key (e.g. out_lofi loaded after earlier snapshot!)
+            cand_b = bundles[alt_real]
+            missing_k = any(
+                k not in cand_b["W"][i]
+                for i, blk_dev in enumerate(self.W)
+                for k in blk_dev
+            )
+            if missing_k:
+                cached_hit = False
+                bundles.pop(alt_real, None)
+        t_cold = 0.0
+        if not cached_hit:
+            t_b0 = time.perf_counter()
+            bundles[alt_real] = self._build_host_bundle_from_ckpt(alt_real)
+            t_cold = time.perf_counter() - t_b0
+
+        target = bundles[alt_real]
+        # Pre-flight completeness check BEFORE touching live device memory (never silently skip a key!)
+        for i, blk_dev in enumerate(self.W):
+            for k in blk_dev:
+                if k not in target["W"][i]:
+                    raise RuntimeError(f"Hot-swap bundle missing block {i} key {k!r}")
+        t_sw0 = time.perf_counter()
+        self.release_traces()
+        ttnn.synchronize_device(self.mesh)
+
+        # In-place host -> device DMA across all resident tensors (0 device allocations, 0 DRAM fragmentation)
+        for i, blk_dev in enumerate(self.W):
+            blk_h = target["W"][i]
+            for k, dev_t in blk_dev.items():
+                ttnn.copy_host_to_device_tensor(blk_h[k], dev_t)
+        if (not getattr(self, "_blocks_on_device", True)) or bool(getattr(self, "_host_swap_w", None)):
+            self._host_swap_w = [
+                {k: blk_h[k] for k in SWAP_BLOCK_WEIGHT_KEYS if k in blk_h}
+                for blk_h in target["W"]
+            ]
+
+        if self.oc_level != "off" and self.oc_dev:
+            oc_h = target["oc_dev"]
+            for k, dev_v in self.oc_dev.items():
+                if k in ("vw_pdd", "vb_pdd"):
+                    for j, dev_t in enumerate(dev_v):
+                        ttnn.copy_host_to_device_tensor(oc_h[k][j], dev_t)
+                elif k in ("vw", "vb") and "vw_pdd" in self.oc_dev:
+                    continue
+                elif k in oc_h:
+                    ttnn.copy_host_to_device_tensor(oc_h[k], dev_v)
+
+        if self.tr_w and target.get("tr_w"):
+            tr_h = target["tr_w"]
+            for k in ("cond_w", "cond_b", "final_n"):
+                if k in self.tr_w and k in tr_h:
+                    ttnn.copy_host_to_device_tensor(tr_h[k], self.tr_w[k])
+            for bi, tb_dev in enumerate(self.tr_w.get("blocks", [])):
+                tb_h = tr_h["blocks"][bi]
+                for k, dev_t in tb_dev.items():
+                    if k in tb_h:
+                        ttnn.copy_host_to_device_tensor(tb_h[k], dev_t)
+
+        ttnn.synchronize_device(self.mesh)
+
+        # Atomic host-side swap + invalidate weight-dependent device caches (keep _ctx_cache, CCL bufs, ProgramCache!)
+        self._apply_host_side_weights(target)
+        self.ckpt = alt_real
+        self._reopen_st(alt_real)
+        self._free_route_cache()
+        for cache_attr in ("_mod_dev_cache", "_mod_rm_dev_cache", "_txt_sp_cache"):
+            cd = getattr(self, cache_attr, None)
+            if cd:
+                for t in list(cd.values()):
+                    if t is not None:
+                        ttnn.deallocate(t)
+                cd.clear()
+        if hasattr(self, "_magcache_slots"):
+            self._magcache_slots.clear()
+
+        t_swap = time.perf_counter() - t_sw0
+        return {
+            "ok": True,
+            "previous": cur_real,
+            "ckpt": alt_real,
+            "cached_bundle": cached_hit,
+            "cold_bundle_load_s": round(t_cold, SWAP_TIMING_ROUND_DIGITS),
+            "swap_s": round(t_swap, SWAP_TIMING_ROUND_DIGITS),
+        }
 
     def _load_token_refiner(self) -> None:
         """Load condition_proj + 2-layer TokenRefiner in pure BF16 (TP=2, ~788 MiB/card; 80-200x faster than Zen3 CPU)."""
@@ -1373,6 +1971,8 @@ class H3FastStack:
                 self.W[i]["out_lofi"] = self._shard(out_parts, self.w_dt)
                 n_loaded += 1
         self._out_lofi_loaded = True
+        if hasattr(self, "_ckpt_host_bundles"):
+            self._ckpt_host_bundles.clear()
         if self.verbose:
             print(
                 f"  [h3-fast] loaded {n_loaded} scale-compensated ({LOFI_SDPA_SCALE_COMP}x) out_lofi weights "
@@ -3630,6 +4230,8 @@ class H3FastStack:
                     ttnn.deallocate(item)
         self.oc_dev.clear()
         self._host_swap_w.clear()
+        if hasattr(self, "_ckpt_host_bundles"):
+            self._ckpt_host_bundles.clear()
         if self.tr_w:
             for k in ("cond_w", "cond_b", "final_n"):
                 if k in self.tr_w:

@@ -82,6 +82,34 @@ VAE_SHM_PREFIX = "h3_vae_z_shm_"
 VAE_SHM_SLOTS = 2
 VAE_SHM_PERMS = 0o600
 BF16_BYTES = 2
+SWITCH_CKPT_ALLOWLIST: dict[str, str] = {
+    "fl2va": "minimax_h3_fl2va_pruned_bf16.safetensors",
+    "ref2va": "minimax_h3_ref2va_pruned_bf16.safetensors",
+}
+
+
+def _resolve_switch_ckpt_path(target: str, base_ckpt: str) -> str:
+    """Strict CWE-22 allow-list for switch_ckpt RPC: accepts 'fl2va', 'ref2va', or canonical matching path in base_ckpt dir."""
+    raw = str(target or "").strip()
+    if not raw or "\x00" in raw:
+        raise ValueError(f"Invalid switch_ckpt target: {target!r}")
+    base_dir = os.path.realpath(os.path.dirname(os.path.realpath(base_ckpt)))
+    allowed_paths = {
+        mode: os.path.realpath(os.path.join(base_dir, fname))
+        for mode, fname in SWITCH_CKPT_ALLOWLIST.items()
+    }
+    low = raw.lower()
+    if low in allowed_paths:
+        cand = allowed_paths[low]
+    else:
+        cand = os.path.realpath(raw)
+        if cand not in allowed_paths.values():
+            raise ValueError(
+                f"Rejected switch_ckpt target {target!r}; allowed modes={sorted(allowed_paths.keys())}"
+            )
+    if os.path.dirname(cand) != base_dir or not os.path.isfile(cand):
+        raise ValueError(f"switch_ckpt target missing or outside model dir: {cand}")
+    return cand
 
 
 class _VaeShmPool:
@@ -362,6 +390,11 @@ def _resolve_image_coresidency(
 def main() -> None:
     ap = argparse.ArgumentParser(description="MiniMax H3 native ttnn 0.81.1 Blackhole P150 card server")
     ap.add_argument("--ckpt", default=os.environ.get("H3_DIT_CKPT", "models/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors"))
+    ap.add_argument(
+        "--alt-ckpt",
+        default=None,
+        help="Optional alternate fl2va/ref2va checkpoint to preload into pinned host RAM for instant ~1s DMA hot-swap",
+    )
     ap.add_argument("--vae-ckpt", default=os.environ.get("H3_VAE_CKPT", "models/vae/minimax_h3_video_vae_fp16.safetensors"))
     ap.add_argument("--sock", default=os.environ.get("H3_H6_SOCK", "/tmp/tt_minimax_h3_h6.sock"))
     ap.add_argument("--ready", default=os.environ.get("H3_READY_FILE", "/tmp/tt_minimax_h3_h6.ready"))
@@ -459,6 +492,10 @@ def main() -> None:
         lora=lora_obj,
         trace_region_size=trace_bytes,
     )
+    if a.alt_ckpt and lora_obj is None:
+        alt_resolved = _resolve_switch_ckpt_path(a.alt_ckpt, a.ckpt)
+        dt_alt = eng.preload_alt_ckpt(alt_resolved)
+        print(f"[h6-fast] preloaded alt ckpt {os.path.basename(alt_resolved)} into host RAM in {dt_alt:.2f}s", flush=True)
     dev_lock = PriorityDeviceLock()
     vae = None
     vae_enc = None
@@ -633,7 +670,8 @@ def main() -> None:
             "tp": a.tp,
             "blocks": a.blocks,
             "profile": eng.profile,
-            "ckpt": a.ckpt,
+            "ckpt": eng.ckpt,
+            "hot_swap_ckpt": lora_obj is None,
             "lora": a.lora,
             "vae": f"dp{a.tp}_bf16" if vae else None,
             "image_vae": f"dp{a.tp}_24l" if img_vae else None,
@@ -1047,6 +1085,20 @@ def main() -> None:
                             ack = {"ok": False, "previous": prev, "applied": eng.profile, "error": str(exc)}
                         print(f"[h6-fast] profile switch (rpc): {json.dumps(ack)}", flush=True)
                         _send(conn, ack)
+                    elif op == "switch_ckpt":
+                        want_target = str(h.get("target") or h.get("mode") or h.get("ckpt") or "").strip()
+                        prev_ckpt = eng.ckpt
+                        try:
+                            target_path = _resolve_switch_ckpt_path(want_target, a.ckpt)
+                            with dev_lock.acquire(PRIO_MINIMAX):
+                                ack = eng.switch_ckpt(target_path)
+                            ready_info["ckpt"] = eng.ckpt
+                            ready_info["dram_free_mib_per_card"] = round(_locked_dram_free(), 1)
+                            _atomic_write_json(a.ready, ready_info)
+                        except (ValueError, RuntimeError, FileNotFoundError) as exc:
+                            ack = {"ok": False, "previous": prev_ckpt, "ckpt": eng.ckpt, "error": str(exc)}
+                        print(f"[h6-fast] ckpt hot-swap (rpc): {json.dumps(ack)}", flush=True)
+                        _send(conn, ack)
                     elif op == "stat":
                         _send(
                             conn,
@@ -1055,7 +1107,9 @@ def main() -> None:
                                 "profile": eng.profile,
                                 "late_sigma": getattr(eng, "late_refine_sigma", 0.0),
                                 "late_mode": getattr(eng, "late_refine_mode", "pristine"),
-                                "ckpt": a.ckpt,
+                                "ckpt": eng.ckpt,
+                                "hot_swap_ckpt": eng.lora is None,
+                                "cached_ckpts": eng.cached_ckpts() if hasattr(eng, "cached_ckpts") else [],
                                 "steps": steps,
                                 "total_s": tot_dit_s,
                                 "mean_s": tot_dit_s / steps if steps else None,

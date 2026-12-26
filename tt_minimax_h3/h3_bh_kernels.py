@@ -8032,8 +8032,9 @@ def sparse_sdpa_geometry(
     }
 
 
-SPARSE_IMAGE_MIN_K_EARLY = 96
-SPARSE_IMAGE_MIN_K_MID = 80
+SPARSE_IMAGE_MIN_K_EARLY = 80
+SPARSE_IMAGE_MIN_K_MID = 64
+SPARSE_IMAGE_K_ALIGN = 4
 SPARSE_IMAGE_FRAC_EARLY = 0.50
 SPARSE_IMAGE_FRAC_MID = 0.42
 SPARSE_IMAGE_TEXT_HEAD_FORCE = 8
@@ -8175,10 +8176,19 @@ def build_multiref_route_plan(
             if st_s == SEG_TEXT:
                 segs[si] = (c0_s, c1_s, st_s, SPARSE_IMAGE_TEXT_HEAD_FORCE)
                 break
-        k_early = min(max_k, max(SPARSE_IMAGE_MIN_K_EARLY, int(round(n_k * SPARSE_IMAGE_FRAC_EARLY))))
-        k_mid = min(max_k, max(SPARSE_IMAGE_MIN_K_MID, int(round(n_k * SPARSE_IMAGE_FRAC_MID))))
-        k_early = min(k_early, TOPK_MAX_K_ACTIVE, SPARSE_MAX_CHUNKS - 1)
-        k_mid = min(k_mid, k_early)
+        k_cap = min(max_k, TOPK_MAX_K_ACTIVE, SPARSE_MAX_CHUNKS - 1)
+        if k_cap >= SPARSE_IMAGE_K_ALIGN:
+            k_cap_aligned = (k_cap // SPARSE_IMAGE_K_ALIGN) * SPARSE_IMAGE_K_ALIGN
+        else:
+            k_cap_aligned = k_cap
+        k_e_raw = max(SPARSE_IMAGE_MIN_K_EARLY, int(round(n_k * SPARSE_IMAGE_FRAC_EARLY)))
+        k_m_raw = max(SPARSE_IMAGE_MIN_K_MID, int(round(n_k * SPARSE_IMAGE_FRAC_MID)))
+        if k_cap_aligned >= SPARSE_IMAGE_K_ALIGN:
+            k_early = min(k_cap_aligned, ((k_e_raw + SPARSE_IMAGE_K_ALIGN - 1) // SPARSE_IMAGE_K_ALIGN) * SPARSE_IMAGE_K_ALIGN)
+            k_mid = min(k_early, ((k_m_raw + SPARSE_IMAGE_K_ALIGN - 1) // SPARSE_IMAGE_K_ALIGN) * SPARSE_IMAGE_K_ALIGN)
+        else:
+            k_early = min(k_cap, k_e_raw)
+            k_mid = min(k_early, k_m_raw)
     elif k_override is None and n_img_segs >= REF_IMG_MANY_THRESH:
         k_early = max(k_early, SPARSE_K_HI_MAX if is_hi else SPARSE_K_EARLY_MAX)
         k_mid = max(k_mid, SPARSE_K_HI_MAX if is_hi else SPARSE_K_MID_MAX)

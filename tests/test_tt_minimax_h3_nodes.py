@@ -811,8 +811,8 @@ def test_all_workflows_match_comfyui_050_widget_counts_autogrow_and_quality_gate
     expected_wlen = {
         "TTMiniMaxH3StackLoader": 14,
         "TTMiniMaxH3PromptBuilder": 9,
-        "TTMiniMaxH3CinemaSampler": 8,
-        "TTMiniMaxH3DecodeAV": 1,
+        "TTMiniMaxH3CinemaSampler": 9,
+        "TTMiniMaxH3DecodeAV": 2,
         "TTMiniMaxH3QualityGate": 4,
         "TTMiniMaxH3ImageGenerate": 12,
         "TTMiniMaxH3GenerateRemote": 20,
@@ -860,7 +860,109 @@ def test_all_workflows_match_comfyui_050_widget_counts_autogrow_and_quality_gate
     sv08 = [n for n in wf08["nodes"] if n["type"] == "SaveVideo"]
     assert sv08 and sv08[0]["widgets_values"][0] != "video/h3_fl2va_sub90s_v3", "08 SaveVideo prefix is stale"
 
+def test_floor9_stack_loader_prefers_hot_swap_rpc_and_caches_two_shells(monkeypatch, tmp_path) -> None:
+    """Track 2 red-first: TTMiniMaxH3StackLoader uses instant hot_swap_ckpt RPC before h3-ckpt and caches fl2va+ref2va shells."""
+    sock = tmp_path / "h6.sock"
+    sock.write_text("", encoding="utf-8")
+    state = {"mode": "fl2va", "profile": "bfp8_sparse"}
+    events: list[str] = []
+
+    def _stat(_s: str) -> dict:
+        return {
+            "ok": True,
+            "ckpt": f"/m/minimax_h3_{state['mode']}_pruned_bf16.safetensors",
+            "profile": state["profile"],
+            "dram_free_mib_per_card": 10800.0,
+        }
+
+    def _hot_swap(_s: str, mode: str) -> bool:
+        events.append(f"hot_swap:{mode}")
+        state["mode"] = mode
+        return True
+
+    def _subproc_switch(mode: str, profile: str) -> None:
+        events.append(f"subproc:{mode}:{profile}")
+        state["mode"] = mode
+        state["profile"] = profile
+
+    h3_pack.clear_stack_cache()
+    monkeypatch.setattr(
+        h3_pack,
+        "_RUNTIME_HOOKS",
+        h3_pack._StackHooks(
+            load_unet=lambda ck: (events.append(f"unet:{ck}"), f"U:{ck}")[1],
+            load_vae=lambda v: (events.append(f"vae:{v}"), f"V:{v}")[1],
+            wrap_dit=lambda m, _s: m,
+            switch_profile=lambda m, _s, _p: m,
+            sigma_shift=lambda m, _sv, _sa: m,
+            wrap_vae=lambda v, _s, _ts: v,
+            load_clip=lambda _u, _t: "CLIP",
+            server_stat=_stat,
+            switch_ckpt=_subproc_switch,
+            reset_sock_pool=lambda _s: events.append("reset_pool"),
+            hot_swap_ckpt=_hot_swap,
+        ),
+    )
+
+    loader = h3_pack.TTMiniMaxH3StackLoader()
+    # 1. fl2va -> loads fl2va shell + VAEs
+    loader.load(h3_pack.MODE_LABELS[0], h3_pack.DEFAULT_PROFILE_LABEL, h3_pack.DEFAULT_CANVAS_LABEL, h3_pack.DEFAULT_DURATION_LABEL, h6_sock=str(sock))
+    # 2. Switch to ref2va -> MUST use hot_swap_ckpt RPC (never subproc h3-ckpt!), loads ref2va shell only (VAEs cached!)
+    loader.load(h3_pack.MODE_LABELS[1], h3_pack.DEFAULT_PROFILE_LABEL, h3_pack.DEFAULT_CANVAS_LABEL, h3_pack.DEFAULT_DURATION_LABEL, h6_sock=str(sock))
+    # 3. Switch back to fl2va -> hot_swap_ckpt RPC + ZERO load_unet / ZERO load_vae calls (2-shell cache hit!)
+    loader.load(h3_pack.MODE_LABELS[0], h3_pack.DEFAULT_PROFILE_LABEL, h3_pack.DEFAULT_CANVAS_LABEL, h3_pack.DEFAULT_DURATION_LABEL, h6_sock=str(sock))
+
+    assert "hot_swap:ref2va" in events
+    assert "hot_swap:fl2va" in events
+    assert not any(e.startswith("subproc:") for e in events), f"Unexpected daemon restart fallback: {events}"
+    assert events.count("unet:minimax_h3_fl2va_pruned_bf16.safetensors") == 1
+    assert events.count("unet:minimax_h3_ref2va_pruned_bf16.safetensors") == 1
+    assert sum(1 for e in events if e.startswith("vae:")) == 2  # 1 video VAE + 1 audio VAE total!
 
 
+def test_floor9_cinema_sampler_cfg_audio_minus1_and_audio_mode(monkeypatch) -> None:
+    """Track 4 red-first: cfg_audio_override defaults to -1.0 (=tier 2.5), audio_mode appended without breaking widget order."""
+    opt = h3_pack.TTMiniMaxH3CinemaSampler.INPUT_TYPES()["optional"]
+    opt_keys = list(opt.keys())
+    assert opt_keys[:6] == [
+        "negative",
+        "steps_override",
+        "cfg_video_override",
+        "cfg_audio_override",
+        "eta_override",
+        "shift_video_override",
+    ], f"Widget order shifted: {opt_keys}"
+    assert opt_keys[6] == "audio_mode"
+    assert opt["cfg_audio_override"][1]["default"] == -1.0
+    assert opt["cfg_audio_override"][1]["min"] == -1.0
+    assert opt["audio_mode"][0] == ["inherit", "apg", "cfg"]
 
+    seen_calls: list[tuple] = []
 
+    def _fake_av(model, pos, neg, mode, cfg_v, cfg_a, smin, smax, apg_eta, apg_norm, stride, audio_mode="inherit"):
+        seen_calls.append((cfg_v, cfg_a, audio_mode))
+        return "G"
+
+    monkeypatch.setattr(
+        h3_pack,
+        "_SAMPLER_HOOKS",
+        h3_pack._SamplerHooks(
+            build_noise=lambda s: f"N:{s}",
+            build_sigmas=lambda m, sc, st: f"S:{st}",
+            build_sampler=lambda e, n, s: f"SM:{e}",
+            build_av_guider=_fake_av,
+            build_basic_guider=lambda m, p: "BG",
+            zero_out_cond=lambda p: "Z",
+            sigma_shift=lambda m, sv, sa: m,
+        ),
+    )
+
+    node = h3_pack.TTMiniMaxH3CinemaSampler()
+    # -1.0 and 0.0 both resolve to tier default cfg_audio=2.5
+    node.setup(model="M", positive="P", tier=h3_pack.DEFAULT_TIER_LABEL, cfg_audio_override=-1.0, audio_mode="inherit")
+    node.setup(model="M", positive="P", tier=h3_pack.DEFAULT_TIER_LABEL, cfg_audio_override=0.0, audio_mode="cfg")
+    node.setup(model="M", positive="P", tier=h3_pack.DEFAULT_TIER_LABEL, cfg_audio_override=3.5, audio_mode="apg")
+    assert seen_calls == [(1.6, 2.5, "inherit"), (1.6, 2.5, "cfg"), (1.6, 3.5, "apg")]
+
+    with pytest.raises(ValueError, match="audio_mode"):
+        node.setup(model="M", positive="P", tier=h3_pack.DEFAULT_TIER_LABEL, audio_mode="bogus")

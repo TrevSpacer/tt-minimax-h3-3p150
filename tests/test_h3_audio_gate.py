@@ -192,5 +192,39 @@ def test_saudit_probe_media_audio_rejects_zero_channels_and_zero_sr(tmp_path, mo
     )
     with pytest.raises(ValueError, match="empty PCM"):
         ag.probe_media_audio(dummy)
+def test_floor9_lufs_measurement_and_normalize_minus16() -> None:
+    """Track 4 red-first: ITU-R BS.1770-4 LUFS measurement & -16 LUFS normalization with -1 dBTP ceiling."""
+    sr = 32000
+    t = np.arange(sr * 2, dtype=np.float64) / float(sr)
+    # Quiet stereo 1 kHz sine (~-32 LUFS) -> should boost to ~-16 LUFS without clipping
+    quiet = np.stack([0.025 * np.sin(2.0 * np.pi * 1000.0 * t), 0.025 * np.sin(2.0 * np.pi * 1001.0 * t)], axis=0)
+    in_lufs = ag.measure_integrated_lufs(quiet, sr)
+    assert -34.0 <= in_lufs <= -30.0, f"Unexpected input LUFS: {in_lufs}"
+
+    norm, info = ag.normalize_waveform_lufs(quiet, sr, target_lufs=-16.0)
+    assert norm.shape == quiet.shape
+    assert abs(info["output_lufs"] - (-16.0)) <= 0.35, f"LUFS miss: {info}"
+    assert float(np.max(np.abs(norm))) <= 0.892, f"Exceeded -1 dBTP ceiling: {np.max(np.abs(norm))}"
+    rep = ag.evaluate_waveform(norm, sample_rate=sr)
+    assert rep.passed, f"Normalized audio failed audio gate: {rep.failures}"
+
+    # target_lufs == 0.0 -> exact no-op
+    noop, noop_info = ag.normalize_waveform_lufs(quiet, sr, target_lufs=0.0)
+    assert np.array_equal(noop, quiet)
+    assert noop_info["applied_gain_db"] == 0.0
+
+    # Dead silence must NEVER be amplified
+    zeros = np.zeros((2, sr), dtype=np.float32)
+    z_out, z_info = ag.normalize_waveform_lufs(zeros, sr, target_lufs=-16.0)
+    assert float(np.max(np.abs(z_out))) == 0.0
+    assert z_info["applied_gain_db"] == 0.0
+
+    # High-crest-factor pulse: peak ceiling -1.0 dBTP must clamp gain to prevent clipping
+    spiky = quiet.copy()
+    spiky[:, sr // 2] = 0.7
+    s_out, s_info = ag.normalize_waveform_lufs(spiky, sr, target_lufs=-16.0, peak_ceiling_db=-1.0)
+    assert s_info["peak_limited"] is True
+    assert float(np.max(np.abs(s_out))) <= 0.892
+
 
 

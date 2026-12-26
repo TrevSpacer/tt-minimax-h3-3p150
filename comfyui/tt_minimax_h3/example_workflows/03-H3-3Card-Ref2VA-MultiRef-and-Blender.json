@@ -708,9 +708,10 @@
         "fixed",
         0,
         0.0,
-        0.0,
         -1.0,
-        0.0
+        -1.0,
+        0.0,
+        "inherit"
       ],
       "title": "3. 24fps Cinema Sampler (Sub-90s v3)"
     },
@@ -837,7 +838,8 @@
         "Node name for S&R": "TTMiniMaxH3DecodeAV"
       },
       "widgets_values": [
-        24.0
+        24.0,
+        0.0
       ],
       "title": "5. Parallel Video+Audio VAE Decode (4x P150)"
     },

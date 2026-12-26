@@ -161,3 +161,60 @@ def test_live_suite_timeout_guard(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+def test_floor9_h3_family_gate_checks_all_surfaces(tmp_path) -> None:
+    """Track 4 red-first: unified --h3-family-gate covers fl2va+audio, hot-swap, ref2va, 16-ref 4MP image, and HW safety."""
+    import h3_golden_compare as gc
+
+    calls: list[str] = []
+
+    def _run_fl2va():
+        calls.append("fl2va")
+        return {"passed": True, "max_p16": 1.1, "audio_passed": True, "wall_s": 48.0}
+
+    def _run_hotswap():
+        calls.append("hotswap")
+        return {"passed": True, "fl2va_to_ref2va_s": 1.1, "ref2va_to_fl2va_s": 0.9, "dram_drift_mib": 0.0}
+
+    def _run_ref2va():
+        calls.append("ref2va")
+        return {"passed": True, "max_p16": 1.2, "audio_passed": True, "wall_s": 122.0}
+
+    def _run_image16():
+        calls.append("image16")
+        return {"passed": True, "max_p16": 1.1, "max_p8": 1.07, "n_refs": 16, "size": "2048x2048", "wall_s": 18.0}
+
+    def _run_hw():
+        calls.append("hw")
+        return {"passed": True, "max_temp_c": 61.0, "edac_ue": 0, "allocator_142_hits": 0, "leaked_stream_tmp": 0}
+
+    rc, rep = gc.run_h3_family_gate(
+        out_dir=tmp_path / "gate_ok",
+        hooks=gc.FamilyGateHooks(
+            fl2va=_run_fl2va,
+            hotswap=_run_hotswap,
+            ref2va=_run_ref2va,
+            image16=_run_image16,
+            hw_safety=_run_hw,
+        ),
+    )
+    assert rc == 0
+    assert rep["passed"] is True
+    assert calls == ["fl2va", "hotswap", "ref2va", "image16", "hw"]
+    assert (tmp_path / "gate_ok" / "h3_family_gate.json").is_file()
+    assert (tmp_path / "gate_ok" / "H3_FAMILY_GATE.md").is_file()
+
+    # Any single failing pillar MUST fail the unified gate (rc == 1)
+    rc_bad, rep_bad = gc.run_h3_family_gate(
+        out_dir=tmp_path / "gate_fail",
+        hooks=gc.FamilyGateHooks(
+            fl2va=_run_fl2va,
+            hotswap=_run_hotswap,
+            ref2va=_run_ref2va,
+            image16=lambda: {"passed": False, "failures": ["p16_spike"]},
+            hw_safety=_run_hw,
+        ),
+    )
+    assert rc_bad == 1
+    assert rep_bad["passed"] is False
+    assert "image16" in rep_bad["failed_pillars"]
+

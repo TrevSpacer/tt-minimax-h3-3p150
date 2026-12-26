@@ -791,8 +791,43 @@ def test_saudit_audio_audit_rejects_nan_inf_and_bool_numeric_overrides() -> None
                 field: bad_val,
             })
 
+def test_floor9_video_api_audio_mode_lufs_and_health_hot_swap(tmp_path) -> None:
+    """Track 2+4 red-first: audio_mode, cfg_audio_override=-1.0, normalize_lufs, and hot_swap_ckpt health."""
+    req = api.validate_generate_payload({
+        "mode": "fl2va",
+        "positive_prompt": "A calm river at sunrise.",
+        "cfg_audio_override": -1.0,
+        "audio_mode": "cfg",
+        "normalize_lufs": -16.0,
+    })
+    assert req.cfg_audio_override == -1.0
+    assert req.audio_mode == "cfg"
+    assert req.normalize_lufs == -16.0
 
+    g = api.build_comfy_graph(req, {}, "video/_h3api_t", True)
+    assert g["6"]["inputs"]["cfg_audio_override"] == -1.0
+    assert g["6"]["inputs"]["audio_mode"] == "cfg"
+    assert g["8"]["inputs"]["normalize_lufs"] == -16.0
 
+    # Validation rejects invalid audio_mode and out-of-range / NaN normalize_lufs
+    with pytest.raises(api.BadRequestError, match="audio_mode"):
+        api.validate_generate_payload({"mode": "t2va", "positive_prompt": "hi", "audio_mode": "invalid"})
+    for bad_lufs in (1.0, -45.0, float("nan"), True):
+        with pytest.raises(api.BadRequestError):
+            api.validate_generate_payload({"mode": "t2va", "positive_prompt": "hi", "normalize_lufs": bad_lufs})
 
-
-
+    ready_p = tmp_path / "h6.ready"
+    ready_p.write_text(
+        json.dumps({"ckpt": "/m/minimax_h3_fl2va_pruned_bf16.safetensors", "profile": "bfp8_sparse", "hot_swap_ckpt": True}),
+        encoding="utf-8",
+    )
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=8197,
+        comfy_url="http://127.0.0.1:1",
+        comfy_input_dir=tmp_path,
+        comfy_output_dir=tmp_path,
+        ready_file=ready_p,
+    )
+    h = api.get_health_info(cfg)
+    assert h["hot_swap_ckpt"] is True

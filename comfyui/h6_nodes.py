@@ -391,6 +391,17 @@ _REFINER_LRU_MAX = 4
 _OC = {"ok": False, "cap": {}, "res": None, "okinds": None, "ofin": None, "known_kinds": [], "sock": None}
 
 
+def _check_comfy_interrupted():
+    try:
+        import comfy.model_management as mm  # type: ignore[import-not-found]
+
+        fn = getattr(mm, "throw_exception_if_processing_interrupted", None)
+        if callable(fn):
+            fn()
+    except ImportError:
+        pass
+
+
 class _Card:
     """Client for `h6_server.py`. One connection per process, reopened if the server restarts."""
 
@@ -610,6 +621,23 @@ class _Card:
     T = {}          # H8-B1: timings of the most recent call. Instrument only.
 
     @classmethod
+    def reset(cls):
+        """Drop socket & per-connection LRU state cleanly (prevents framed desync after mid-render cancel)."""
+        if cls.sock is not None:
+            try:
+                cls.sock.close()
+            except Exception:
+                pass
+        cls.sock = None
+        cls.path = None
+        cls.ident = None
+        cls.ctx_lru = []
+        cls.txt_key_lru = []
+        _OC["res"] = None
+        _OC["okinds"] = None
+        _OC["ofin"] = None
+
+    @classmethod
     def call(cls, path, op, payload=None, hdr=None):
         s = cls.connect(path)
         t0 = time.perf_counter()
@@ -622,22 +650,30 @@ class _Card:
             torch.save(payload, buf)
             blob = buf.getvalue()
         t1 = time.perf_counter()
-        if raw:
-            n_out = cls._send_raw(s, dict(hdr or {}, op=op), payload)
-        elif ctx_raw:
-            rope_t = payload.get("rope")
-            t_map = {"rope": rope_t} if rope_t is not None else {}
-            chdr = dict(hdr or {}, op="ctx", segs=payload["segs"], n_rows=payload["n_rows"], S=payload["S"], rope_hash=payload.get("rope_hash", ""))
-            n_out = cls._send_raw(s, chdr, t_map)
-        elif octx_json:
-            ohdr = dict(hdr or {}, op="octx", info=payload)
-            cls._send(s, ohdr, b"")
-            n_out = 0
-        else:
-            cls._send(s, dict(hdr or {}, op=op), blob)
-            n_out = len(blob)
-        t2 = time.perf_counter()
-        h, b, t_wait, t_wire = cls._recv(s)
+        try:
+            if raw:
+                n_out = cls._send_raw(s, dict(hdr or {}, op=op), payload)
+            elif ctx_raw:
+                rope_t = payload.get("rope")
+                t_map = {"rope": rope_t} if rope_t is not None else {}
+                chdr = dict(hdr or {}, op="ctx", segs=payload["segs"], n_rows=payload["n_rows"], S=payload["S"], rope_hash=payload.get("rope_hash", ""))
+                n_out = cls._send_raw(s, chdr, t_map)
+            elif octx_json:
+                ohdr = dict(hdr or {}, op="octx", info=payload)
+                cls._send(s, ohdr, b"")
+                n_out = 0
+            else:
+                cls._send(s, dict(hdr or {}, op=op), blob)
+                n_out = len(blob)
+            t2 = time.perf_counter()
+            h, b, t_wait, t_wire = cls._recv(s)
+        except RuntimeError as exc:
+            if "h6 server error:" not in str(exc):
+                cls.reset()
+            raise
+        except BaseException:
+            cls.reset()
+            raise
         t3 = time.perf_counter()
         if not len(b):
             out = None
@@ -1474,6 +1510,7 @@ class MiniMaxH3TTCard:
             def patch(args, extra):
                 if i != 0:
                     return {"img": args["img"]}          # fused at block 0 -- see module docstring
+                _check_comfy_interrupted()
                 t_enter = time.perf_counter()
                 host_gap = None if clk["prev_exit"] is None else t_enter - clk["prev_exit"]
                 h = args["img"]
@@ -1601,6 +1638,7 @@ class MiniMaxH3TTCard:
                         if len(_Card.txt_key_lru) > _Card.TXT_KEY_LRU_MAX:
                             _Card.txt_key_lru.pop(0)
                 t_c = time.perf_counter()
+                _check_comfy_interrupted()
                 if mode is None:
                     r = out["x"].to(h.dtype).to(h.device)
                 else:

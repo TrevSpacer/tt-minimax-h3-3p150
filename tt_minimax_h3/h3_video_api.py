@@ -72,8 +72,13 @@ MAX_SEED = (1 << 63) - 1
 DEFAULT_FPS = 24.0
 MAX_STEPS_OVERRIDE = 32
 MAX_CFG_OVERRIDE = 6.0
+MIN_CFG_AUDIO_OVERRIDE = -1.0
 MIN_ETA_OVERRIDE = -1.0
 MAX_ETA_OVERRIDE = 1.0
+MIN_NORMALIZE_LUFS = -30.0
+MAX_NORMALIZE_LUFS = 0.0
+VALID_AUDIO_MODES = frozenset({"inherit", "apg", "cfg"})
+DEFAULT_AUDIO_MODE = "inherit"
 QUALITY_GATE_MIN_FRAMES = 39
 DEFAULT_QUALITY_GATE_RETRIES = 3
 MAX_QUALITY_GATE_RETRIES = 3
@@ -221,7 +226,9 @@ class GenerateRequest:
     ref_images: tuple[bytes, ...]
     ref_videos: tuple[bytes, ...]
     ref_audios: tuple[bytes, ...]
-    cfg_audio_override: float = 0.0
+    cfg_audio_override: float = -1.0
+    audio_mode: str = DEFAULT_AUDIO_MODE
+    normalize_lufs: float = 0.0
     quality_gate: bool = False
     max_retries: int = DEFAULT_QUALITY_GATE_RETRIES
     reject_on_gate_fail: bool = False
@@ -358,7 +365,26 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
     seed = _parse_int_bounded(payload.get("seed"), DEFAULT_SEED, 0, MAX_SEED, "seed")
     steps_ov = _parse_int_bounded(payload.get("steps_override"), 0, 0, MAX_STEPS_OVERRIDE, "steps_override")
     cfg_ov = _parse_float_bounded(payload.get("cfg_video_override"), 0.0, 0.0, MAX_CFG_OVERRIDE, "cfg_video_override")
-    cfg_a_ov = _parse_float_bounded(payload.get("cfg_audio_override"), 0.0, 0.0, MAX_CFG_OVERRIDE, "cfg_audio_override")
+    cfg_a_ov = _parse_float_bounded(
+        payload.get("cfg_audio_override"), MIN_CFG_AUDIO_OVERRIDE, MIN_CFG_AUDIO_OVERRIDE, MAX_CFG_OVERRIDE, "cfg_audio_override"
+    )
+    audio_mode = str(payload.get("audio_mode", DEFAULT_AUDIO_MODE)).strip().lower()
+    if audio_mode not in VALID_AUDIO_MODES:
+        raise BadRequestError(f"Unsupported audio_mode {audio_mode!r}; expected one of {sorted(VALID_AUDIO_MODES)}")
+    raw_lufs = payload.get("normalize_lufs")
+    if raw_lufs is None:
+        norm_lufs = 0.0
+    else:
+        if isinstance(raw_lufs, bool):
+            raise BadRequestError(f"Invalid numeric parameter normalize_lufs: {raw_lufs!r}")
+        try:
+            norm_lufs = float(raw_lufs)
+        except (TypeError, ValueError) as exc:
+            raise BadRequestError(f"Invalid numeric parameter normalize_lufs: {exc}") from exc
+        if not math.isfinite(norm_lufs) or norm_lufs < MIN_NORMALIZE_LUFS or norm_lufs > MAX_NORMALIZE_LUFS:
+            raise BadRequestError(
+                f"normalize_lufs must be finite in [{MIN_NORMALIZE_LUFS}, {MAX_NORMALIZE_LUFS}], got {raw_lufs!r}"
+            )
     eta_ov = _parse_float_bounded(payload.get("eta_override"), -1.0, MIN_ETA_OVERRIDE, MAX_ETA_OVERRIDE, "eta_override")
 
     width = _snap_dim(payload.get("width"), DEFAULT_W)
@@ -426,6 +452,8 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
         steps_override=steps_ov,
         cfg_video_override=cfg_ov,
         cfg_audio_override=cfg_a_ov,
+        audio_mode=audio_mode,
+        normalize_lufs=norm_lufs,
         eta_override=eta_ov,
         first_frame=first_frame,
         last_frame=last_frame,
@@ -496,6 +524,7 @@ def build_comfy_graph(
                 "cfg_video_override": req.cfg_video_override,
                 "cfg_audio_override": req.cfg_audio_override,
                 "eta_override": req.eta_override,
+                "audio_mode": req.audio_mode,
             },
         },
         "7": {
@@ -510,7 +539,13 @@ def build_comfy_graph(
         },
         "8": {
             "class_type": "TTMiniMaxH3DecodeAV",
-            "inputs": {"samples": ["7", 0], "video_vae": ["1", 2], "audio_vae": ["1", 3], "fps": DEFAULT_FPS},
+            "inputs": {
+                "samples": ["7", 0],
+                "video_vae": ["1", 2],
+                "audio_vae": ["1", 3],
+                "fps": DEFAULT_FPS,
+                "normalize_lufs": req.normalize_lufs,
+            },
         },
         "11": {
             "class_type": "SaveVideo",
@@ -780,6 +815,8 @@ def _run_comfy_attempt(
                 steps_override=req.steps_override,
                 cfg_video_override=req.cfg_video_override,
                 cfg_audio_override=req.cfg_audio_override,
+                audio_mode=req.audio_mode,
+                normalize_lufs=req.normalize_lufs,
                 eta_override=req.eta_override,
                 first_frame=req.first_frame,
                 last_frame=req.last_frame,
@@ -1014,6 +1051,7 @@ def get_health_info(cfg: GatewayConfig) -> dict[str, Any]:
         "queue_pending": q_pend,
         "active_ckpt": Path(str(ready.get("ckpt", ""))).name if ready.get("ckpt") else None,
         "active_profile": ready.get("profile"),
+        "hot_swap_ckpt": bool(ready.get("hot_swap_ckpt", False)),
         "dram_free_mib_per_card": ready.get("dram_free_mib_per_card"),
         "modes": sorted(VALID_MODES),
         "allow_ckpt_switch": cfg.allow_ckpt_switch,

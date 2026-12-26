@@ -11,15 +11,18 @@ every-frame `h3_frame_gate.py` metrics + pixel-exact 3x nearest-neighbor visual 
 from __future__ import annotations
 
 import argparse
+import base64
 from dataclasses import dataclass
 import glob
+import io
 import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 import urllib.parse
 import urllib.request
 
@@ -58,6 +61,37 @@ POLL_SLEEP_S = 0.1
 HTTP_TIMEOUT_S = 30
 DEFAULT_JOB_TIMEOUT_S = 900.0
 BEAT_FRACTIONS = (0.0, 0.33, 0.67, 1.0)
+DEFAULT_IMAGE_API_URL = "http://127.0.0.1:8199"
+DEFAULT_H6_SOCK = os.environ.get("H3_H6_SOCK", "/tmp/tt_minimax_h3_h6.sock")
+DEFAULT_COMFY_INPUT_DIR = os.environ.get("H3_COMFY_INPUT_DIR", "./input")
+DEFAULT_HW_MAX_TEMP_C = 82.0
+DEFAULT_HOTSWAP_MAX_S = 5.0
+DEFAULT_HOTSWAP_MAX_DRAM_DRIFT_MIB = 64.0
+DEFAULT_IMAGE16_MAX_P16 = 2.0
+DEFAULT_IMAGE16_MAX_P8 = 3.2
+DEFAULT_IMAGE16_SIZE = "2048x2048"
+DEFAULT_IMAGE16_STEPS = 6
+DEFAULT_IMAGE16_REFS = 16
+DEFAULT_REF2VA_FRAMES = 39
+DEFAULT_REF2VA_PROMPT = (
+    "A cinematic continuous medium shot featuring <Picture 1> walking calmly across a sunlit stone terrace "
+    "at golden hour, natural breeze in clothing, photographed on 35mm cinema film with soft ambient wind."
+)
+DEFAULT_IMAGE16_PROMPT = (
+    "A grand cinematic museum diorama uniting the traveler from Picture 1 with visual elements from "
+    "Picture 2 through Picture 16, photographed on medium-format 35mm cinema film, crisp natural light."
+)
+DEFAULT_STREAM_TMP_GLOB = "/tmp/h3_stream_*.mp4"
+FAMILY_GATE_PILLARS = ("fl2va", "hotswap", "ref2va", "image16", "hw_safety")
+
+
+@dataclass(frozen=True)
+class FamilyGateHooks:
+    fl2va: Callable[[], dict[str, Any]]
+    hotswap: Callable[[], dict[str, Any]]
+    ref2va: Callable[[], dict[str, Any]]
+    image16: Callable[[], dict[str, Any]]
+    hw_safety: Callable[[], dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -422,16 +456,315 @@ def run_live_suite(
     return rendered
 
 
+def _edac_ue_total() -> int:
+    total = 0
+    for p in glob.glob("/sys/devices/system/edac/mc/mc*/ue_count"):
+        try:
+            total += int(Path(p).read_text(encoding="utf-8").strip())
+        except OSError:
+            pass
+    return total
+
+
+def _journal_allocator_142_hits(since: str = "15 minutes ago") -> int:
+    try:
+        out = subprocess.check_output(
+            ["journalctl", "--user", "-u", "h6-card-h3family.service", "--since", since, "--no-pager"],
+            text=True,
+            timeout=HTTP_TIMEOUT_S,
+            stderr=subprocess.DEVNULL,
+        )
+        return out.count("allocator.cpp:142")
+    except Exception:
+        return 0
+
+
+def _default_family_gate_hooks(
+    *,
+    out_dir: Path,
+    comfy_url: str,
+    comfy_input_dir: Path,
+    comfy_output_dir: Path,
+    image_api_url: str,
+    h6_sock: str,
+    tier: str,
+    frames: int,
+    ref2va_frames: int,
+    seed: int,
+) -> FamilyGateHooks:
+    import h3_audio_gate as ag
+    import h3_video_api as api
+    import h3_3card_nodes as c3
+
+    def _run_comfy_clip(mode: str, scene_tag: str, prompt: str, staged: dict[str, Any], length: int) -> dict[str, Any]:
+        _cool_if_warm()
+        req = api.validate_generate_payload({
+            "mode": mode,
+            "profile": "bfp8_sparse",
+            "tier": tier,
+            "width": DEFAULT_W,
+            "height": DEFAULT_H,
+            "length": int(length),
+            "seed": int(seed),
+            "positive_prompt": prompt,
+            "quality_gate": False,
+        })
+        prefix = f"video/_h3fg_{scene_tag}_{length}f"
+        graph = api.build_comfy_graph(req, staged, prefix, True)
+        base = comfy_url.rstrip("/")
+        t0 = time.perf_counter()
+        post = urllib.request.Request(
+            f"{base}/prompt",
+            data=json.dumps({"prompt": graph}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        pid = json.loads(urllib.request.urlopen(post, timeout=HTTP_TIMEOUT_S).read())["prompt_id"]
+        deadline = time.perf_counter() + DEFAULT_JOB_TIMEOUT_S
+        entry = None
+        while time.perf_counter() < deadline:
+            hist = json.loads(
+                urllib.request.urlopen(f"{base}/history/{urllib.parse.quote(str(pid))}", timeout=HTTP_TIMEOUT_S).read()
+            )
+            if pid in hist:
+                entry = hist[pid]
+                break
+            time.sleep(POLL_SLEEP_S)
+        if entry is None:
+            raise TimeoutError(f"Family gate ComfyUI render timed out ({scene_tag}, pid={pid})")
+        wall = time.perf_counter() - t0
+        if entry.get("status", {}).get("status_str") != "success":
+            raise RuntimeError(f"Family gate ComfyUI render failed ({scene_tag}): {entry.get('status')}")
+        meta = (entry["outputs"]["11"].get("images") or entry["outputs"]["11"].get("videos"))[0]
+        base_out = comfy_output_dir.resolve()
+        src = (base_out / str(meta.get("subfolder") or "") / str(meta["filename"])).resolve()
+        if not src.is_relative_to(base_out):
+            raise ValueError(f"ComfyUI output path escapes base output dir: {src}")
+        dst = out_dir / f"{scene_tag}_{length}f.mp4"
+        shutil.copy2(src, dst)
+        try:
+            src.unlink()
+        except OSError:
+            pass
+        v_rep, _ = fg.evaluate_media_file(dst)
+        a_rep, _ = ag.evaluate_media_file(dst)
+        passed = bool(v_rep.passed and a_rep.passed)
+        failures = list(v_rep.failures) + [f"audio:{f}" for f in a_rep.failures]
+        return {
+            "passed": passed,
+            "wall_s": round(wall, ROUND_DIGITS),
+            "path": str(dst),
+            "max_p16": round(v_rep.max_p16, ROUND_DIGITS),
+            "max_p8": round(v_rep.max_p8, ROUND_DIGITS),
+            "audio_passed": bool(a_rep.passed),
+            "audio_rms_db": a_rep.rms_db,
+            "av_duration_diff_s": a_rep.av_duration_diff_s,
+            "failures": failures,
+        }
+
+    def _fl2va() -> dict[str, Any]:
+        spec = CANONICAL_SCENES["S1_face"]
+        return _run_comfy_clip("fl2va", "fl2va_S1_face", spec.prompt, {"first_frame": spec.anchor}, frames)
+
+    def _hotswap() -> dict[str, Any]:
+        t0 = time.perf_counter()
+        sw1, _ = c3._call_h6_pickle(h6_sock, "switch_ckpt", extra_hdr={"target": "ref2va"})
+        dt1 = time.perf_counter() - t0
+        st1, _ = c3._call_h6_pickle(h6_sock, "stat")
+        dram1 = float(st1.get("dram_free_mib_per_card") or 0.0)
+        t1 = time.perf_counter()
+        sw2, _ = c3._call_h6_pickle(h6_sock, "switch_ckpt", extra_hdr={"target": "fl2va"})
+        dt2 = time.perf_counter() - t1
+        # Warm repeat swap timing & DRAM leak check
+        t2 = time.perf_counter()
+        sw3, _ = c3._call_h6_pickle(h6_sock, "switch_ckpt", extra_hdr={"target": "ref2va"})
+        dt3 = time.perf_counter() - t2
+        st3, _ = c3._call_h6_pickle(h6_sock, "stat")
+        dram3 = float(st3.get("dram_free_mib_per_card") or 0.0)
+        dram_loss = max(0.0, dram1 - dram3)
+        ok = bool(sw1.get("ok") and sw2.get("ok") and sw3.get("ok"))
+        passed = ok and dt2 <= DEFAULT_HOTSWAP_MAX_S and dt3 <= DEFAULT_HOTSWAP_MAX_S and dram_loss <= DEFAULT_HOTSWAP_MAX_DRAM_DRIFT_MIB
+        return {
+            "passed": passed,
+            "first_to_ref2va_s": round(dt1, ROUND_DIGITS),
+            "warm_to_fl2va_s": round(dt2, ROUND_DIGITS),
+            "warm_to_ref2va_s": round(dt3, ROUND_DIGITS),
+            "dram_after_sw1_mib": round(dram1, 1),
+            "dram_after_sw3_mib": round(dram3, 1),
+            "dram_loss_mib": round(dram_loss, 1),
+            "failures": [] if passed else [f"hotswap_check_failed(dt2={dt2:.2f}s,dt3={dt3:.2f}s,loss={dram_loss:.1f}MiB)"],
+        }
+
+    def _ref2va() -> dict[str, Any]:
+        spec = CANONICAL_SCENES["S1_face"]
+        return _run_comfy_clip(
+            "ref2va", "ref2va_S1_face", DEFAULT_REF2VA_PROMPT, {"ref_images": [spec.anchor]}, ref2va_frames
+        )
+
+    def _image16() -> dict[str, Any]:
+        _cool_if_warm()
+        cand_pngs = sorted(p for p in comfy_input_dir.glob("*.png") if p.is_file() and not p.name.startswith("_h3api_"))
+        if not cand_pngs:
+            raise FileNotFoundError(f"No anchor PNGs found in {comfy_input_dir}")
+        chosen = [cand_pngs[i % len(cand_pngs)] for i in range(DEFAULT_IMAGE16_REFS)]
+        b64s = [base64.b64encode(p.read_bytes()).decode("ascii") for p in chosen]
+        payload = {
+            "prompt": DEFAULT_IMAGE16_PROMPT,
+            "images": b64s,
+            "size": DEFAULT_IMAGE16_SIZE,
+            "seed": int(seed),
+            "num_inference_steps": DEFAULT_IMAGE16_STEPS,
+        }
+        t0 = time.perf_counter()
+        req = urllib.request.Request(
+            f"{image_api_url.rstrip('/')}/v1/images/edits",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        resp = json.loads(urllib.request.urlopen(req, timeout=DEFAULT_JOB_TIMEOUT_S).read().decode("utf-8"))
+        wall = time.perf_counter() - t0
+        raw_png = base64.b64decode(resp["data"][0]["b64_json"])
+        dst = out_dir / "image_16ref_4mp.png"
+        dst.write_bytes(raw_png)
+        with Image.open(io.BytesIO(raw_png)) as im:
+            rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+        rep = fg.evaluate_frames(
+            rgb[None, ...],
+            thresholds=fg.GateThresholds(max_p16=DEFAULT_IMAGE16_MAX_P16, max_p8=DEFAULT_IMAGE16_MAX_P8),
+        )
+        return {
+            "passed": bool(rep.passed),
+            "wall_s": round(wall, ROUND_DIGITS),
+            "n_refs": len(b64s),
+            "size": f"{rgb.shape[1]}x{rgb.shape[0]}",
+            "max_p16": round(rep.max_p16, ROUND_DIGITS),
+            "max_p8": round(rep.max_p8, ROUND_DIGITS),
+            "path": str(dst),
+            "timing": resp.get("timing", {}),
+            "failures": list(rep.failures),
+        }
+
+    def _hw_safety() -> dict[str, Any]:
+        temp_c = _max_bh_temp_c()
+        ue = _edac_ue_total()
+        a142 = _journal_allocator_142_hits()
+        leaked = len(glob.glob(DEFAULT_STREAM_TMP_GLOB))
+        failures: list[str] = []
+        if temp_c > DEFAULT_HW_MAX_TEMP_C:
+            failures.append(f"temp_c={temp_c:.1f}>{DEFAULT_HW_MAX_TEMP_C:.1f}")
+        if ue > 0:
+            failures.append(f"edac_ue={ue}")
+        if a142 > 0:
+            failures.append(f"allocator_142_hits={a142}")
+        if leaked > 0:
+            failures.append(f"leaked_stream_tmp={leaked}")
+        return {
+            "passed": not failures,
+            "max_temp_c": round(temp_c, 1),
+            "edac_ue": ue,
+            "allocator_142_hits": a142,
+            "leaked_stream_tmp": leaked,
+            "failures": failures,
+        }
+
+    return FamilyGateHooks(fl2va=_fl2va, hotswap=_hotswap, ref2va=_ref2va, image16=_image16, hw_safety=_hw_safety)
+
+
+def format_family_gate_markdown(report: dict[str, Any]) -> str:
+    lines = [
+        "# MiniMax H3-Family Hardware Regression Gate",
+        "",
+        f"**Overall:** {'PASS' if report.get('passed') else 'FAIL'}",
+        "",
+        "| Pillar | Status | Key Metrics | Failures |",
+        "|---|---|---|---|",
+    ]
+    pillars = report.get("pillars") or {}
+    for name in FAMILY_GATE_PILLARS:
+        rec = pillars.get(name) or {}
+        st = "PASS" if rec.get("passed") else "FAIL"
+        metrics = ", ".join(
+            f"{k}={v}"
+            for k, v in rec.items()
+            if k not in ("passed", "failures", "path", "timing")
+        )
+        fails = "; ".join(rec.get("failures") or ()) or "-"
+        lines.append(f"| `{name}` | **{st}** | {metrics} | {fails} |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def run_h3_family_gate(
+    *,
+    out_dir: Path,
+    hooks: FamilyGateHooks | None = None,
+    comfy_url: str = DEFAULT_COMFY_URL,
+    comfy_input_dir: Path = Path(DEFAULT_COMFY_INPUT_DIR),
+    comfy_output_dir: Path = Path(DEFAULT_COMFY_OUTPUT_DIR),
+    image_api_url: str = DEFAULT_IMAGE_API_URL,
+    h6_sock: str = DEFAULT_H6_SOCK,
+    tier: str = "fast48_pristine",
+    frames: int = DEFAULT_FRAMES,
+    ref2va_frames: int = DEFAULT_REF2VA_FRAMES,
+    seed: int = DEFAULT_SEED,
+) -> tuple[int, dict[str, Any]]:
+    """Permanent 1-command H3-Family hardware regression gate (fl2va+audio, hot-swap, ref2va, 16-ref 4MP, HW safety)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    active = hooks or _default_family_gate_hooks(
+        out_dir=out_dir,
+        comfy_url=comfy_url,
+        comfy_input_dir=comfy_input_dir,
+        comfy_output_dir=comfy_output_dir,
+        image_api_url=image_api_url,
+        h6_sock=h6_sock,
+        tier=tier,
+        frames=frames,
+        ref2va_frames=ref2va_frames,
+        seed=seed,
+    )
+    pillar_fns: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
+        ("fl2va", active.fl2va),
+        ("hotswap", active.hotswap),
+        ("ref2va", active.ref2va),
+        ("image16", active.image16),
+        ("hw_safety", active.hw_safety),
+    )
+    results: dict[str, dict[str, Any]] = {}
+    failed: list[str] = []
+    t0 = time.perf_counter()
+    for pname, fn in pillar_fns:
+        try:
+            rec = dict(fn())
+        except Exception as exc:
+            rec = {"passed": False, "failures": [f"exception:{exc}"]}
+        results[pname] = rec
+        if not rec.get("passed"):
+            failed.append(pname)
+    report = {
+        "passed": not failed,
+        "failed_pillars": failed,
+        "total_wall_s": round(time.perf_counter() - t0, ROUND_DIGITS),
+        "pillars": results,
+    }
+    (out_dir / "h3_family_gate.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    (out_dir / "H3_FAMILY_GATE.md").write_text(format_family_gate_markdown(report), encoding="utf-8")
+    return (0 if not failed else 1), report
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Permanent golden regression harness for MiniMax H3 Video + Image")
     ap.add_argument("--offline-compare", nargs=2, metavar=("GOLDEN_DIR", "CAND_DIR"), help="Compare matching files offline")
     ap.add_argument("--live", action="store_true", help="Render canonical scenes live on ComfyUI")
+    ap.add_argument("--h3-family-gate", action="store_true", help="Run 1-command H3-Family hardware regression gate")
     ap.add_argument("--scenes", default="S1_face,S2_wool_jacket,S3_anime_fight,S4_rope_at_sea,S5_night_torches,S6_fast_action")
     ap.add_argument("--tier", default="fast48_pristine")
     ap.add_argument("--frames", type=int, default=DEFAULT_FRAMES)
+    ap.add_argument("--ref2va-frames", type=int, default=DEFAULT_REF2VA_FRAMES)
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
     ap.add_argument("--comfy-url", default=DEFAULT_COMFY_URL)
+    ap.add_argument("--comfy-input-dir", default=DEFAULT_COMFY_INPUT_DIR)
     ap.add_argument("--comfy-output-dir", default=DEFAULT_COMFY_OUTPUT_DIR)
+    ap.add_argument("--image-api-url", default=DEFAULT_IMAGE_API_URL)
+    ap.add_argument("--h6-sock", default=DEFAULT_H6_SOCK)
     ap.add_argument("--out", required=True, help="Output report directory")
     args = ap.parse_args(argv)
 
@@ -439,6 +772,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.offline_compare:
         rc, rep = run_offline_compare(Path(args.offline_compare[0]), Path(args.offline_compare[1]), out_dir)
         print(format_markdown_report(rep["pairs"]))
+        return rc
+    if args.h3_family_gate:
+        rc, rep = run_h3_family_gate(
+            out_dir=out_dir,
+            comfy_url=args.comfy_url,
+            comfy_input_dir=Path(args.comfy_input_dir),
+            comfy_output_dir=Path(args.comfy_output_dir),
+            image_api_url=args.image_api_url,
+            h6_sock=args.h6_sock,
+            tier=args.tier,
+            frames=args.frames,
+            ref2va_frames=args.ref2va_frames,
+            seed=args.seed,
+        )
+        print(format_family_gate_markdown(rep))
         return rc
     if args.live:
         scene_list = [s.strip() for s in args.scenes.split(",") if s.strip()]
@@ -453,7 +801,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(json.dumps(res, indent=2))
         return 0 if all(v.get("passed") for v in res.values()) else 1
-    ap.error("Pass either --offline-compare GOLDEN_DIR CAND_DIR or --live")
+    ap.error("Pass --offline-compare GOLDEN_DIR CAND_DIR, --live, or --h3-family-gate")
     return 2
 
 

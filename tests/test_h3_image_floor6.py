@@ -1096,10 +1096,68 @@ def test_saudit_floor7_rs_slot_oom_rollback_deallocates_partial_buffers():
     for tok in ("ic_0", "out_0", "pen_0", "ic_1", "pen_1"):
         assert tok in freed, f"Leaked DRAM tensor {tok} on mid-loop RS OOM: freed={freed}"
 
+def test_floor9_16ref_4mp_area_sizing_group4_sparse_plan_and_zero_double_resize(monkeypatch) -> None:
+    """Track 1 red-first: 5..16 refs use 1MP area cap (no 2.11x upscale), image sparse K is /4-aligned >=64, warm avoids double resize."""
+    import h3_image_engine as ieng
+    import h3_bh_kernels as bk
+    from PIL import Image
 
+    # 1. size_within_area: 1280x704 (0.90 MP) stays native 1280x704; 2048x1120 scales down to <= ~1.05 MP (/32)
+    assert ieng.size_within_area(1280, 704) == (1280, 704)
+    assert ieng.size_within_area(704, 1280) == (704, 1280)
+    assert ieng.size_within_area(1024, 1024) == (1024, 1024)
+    w_big, h_big = ieng.size_within_area(2048, 1120)
+    assert w_big % 32 == 0 and h_big % 32 == 0 and w_big * h_big <= 1150000
+    assert ieng.resolve_ref_target_wh(1280, 704, 16) == (1280, 704)
+    # 1..4 refs preserve legacy short-edge behavior; explicit override still honored
+    assert ieng.resolve_ref_target_wh(1280, 704, 1) == ieng.size_short_edge(1280, 704, 1024, 2048)
+    assert ieng.resolve_ref_target_wh(1280, 704, 16, ref_max_short_edge=1024) == (1856, 1024)
 
+    # 2. Image-mode 16-ref sparse plan: k_early & k_mid MUST be /4 aligned (unlocking group=4) and >= 64 (0 dropped refs!)
+    segs = [(0, 14717, "text")]
+    pos = 14717
+    for _ in range(16):
+        segs.append((pos, pos + 900, "ref_img"))
+        pos += 900
+    segs.append((pos, pos + 4096, "video"))
+    s_tot = pos + 4096
+    s_pad = ((s_tot + 127) // 128) * 128
+    plan = bk.build_multiref_route_plan(s_tot, s_pad, kinds=segs, tp4_fast=True, image_mode=True)
+    assert plan["k_early"] % 4 == 0 and plan["k_early"] >= 80, f"Unaligned/low k_early: {plan}"
+    assert plan["k_mid"] % 4 == 0 and plan["k_mid"] >= 64, f"Unaligned/low k_mid: {plan}"
+    assert plan["k_mid"] <= plan["k_early"]
 
+    # Also verify large S (62,265) stays /4 aligned!
+    segs_lg = [(0, 29241, "text")]
+    pos2 = 29241
+    for _ in range(16):
+        segs_lg.append((pos2, pos2 + 1808, "ref_img"))
+        pos2 += 1808
+    segs_lg.append((pos2, pos2 + 4096, "video"))
+    s2 = pos2 + 4096
+    plan_lg = bk.build_multiref_route_plan(s2, ((s2 + 127) // 128) * 128, kinds=segs_lg, tp4_fast=True, image_mode=True)
+    assert plan_lg["k_early"] % 4 == 0 and plan_lg["k_mid"] % 4 == 0
 
+    # 3. Single-pass ref prep: _prepare_ref_images caches by raw bytes so warm repeat does 0 PIL resizes!
+    resize_calls = [0]
+    orig_resize = ieng._pil_resize_rgb
 
+    def _counting_resize(im, wh):
+        resize_calls[0] += 1
+        return orig_resize(im, wh)
 
-
+    monkeypatch.setattr(ieng, "_pil_resize_rgb", _counting_resize)
+    eng = object.__new__(ieng.MiniMaxH3ImageEngine)
+    eng._ref_prep_lru = ieng.OrderedDict()
+    imgs5 = [
+        Image.new("RGB", (1280, 704), (10, 20, 30)),
+        Image.new("RGB", (2048, 1120), (40, 50, 60)),
+        Image.new("RGB", (704, 1280), (70, 80, 90)),
+        Image.new("RGB", (1024, 1024), (100, 110, 120)),
+        Image.new("RGB", (2048, 2048), (130, 140, 150)),
+    ]
+    p1 = eng._prepare_ref_images(imgs5, ref_max_short_edge=0)
+    assert resize_calls[0] == 5  # Single-pass: vis_wh == vae_wh on 5..16 refs (no double PIL resize!)
+    p2 = eng._prepare_ref_images(imgs5, ref_max_short_edge=0)
+    assert resize_calls[0] == 5, f"Warm repeat re-ran PIL resize ({resize_calls[0]} calls)"
+    assert p1[0]["vae_key"] == p2[0]["vae_key"]

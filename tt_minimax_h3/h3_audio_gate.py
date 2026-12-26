@@ -81,6 +81,160 @@ ROUND_PCT_DIGITS = 1
 ROUND_DC_DIGITS = 6
 SUBPROC_TIMEOUT_S = 60.0
 
+# ITU-R BS.1770-4 / EBU R128 K-weighting & integrated loudness constants (pure NumPy, any sample rate)
+LUFS_OFFSET_DB = -0.691
+LUFS_ABS_GATE_DB = -70.0
+LUFS_REL_GATE_OFFSET_DB = -10.0
+LUFS_BLOCK_S = 0.400
+LUFS_HOP_S = 0.100
+LUFS_SILENCE_FLOOR_DB = -120.0
+LUFS_DEFAULT_TARGET_DB = -16.0
+LUFS_DEFAULT_PEAK_CEILING_DB = -1.0
+LUFS_DEFAULT_MAX_GAIN_DB = 18.0
+LUFS_MIN_VALID_TARGET_DB = -30.0
+LUFS_IR_PAD_SAMPLES = 4096
+# Exact ITU-R BS.1770-4 Stage 1 (pre-filter high-shelf) & Stage 2 (RLB high-pass) analog prototypes
+KWEIGHT_S1_F0_HZ = 1681.974450955533
+KWEIGHT_S1_GAIN_DB = 3.999843853973347
+KWEIGHT_S1_Q = 0.7071752369554196
+KWEIGHT_S1_VB_EXP = 0.4996667741545416
+KWEIGHT_S2_F0_HZ = 38.13547087602444
+KWEIGHT_S2_Q = 0.5003270373238773
+LUFS_SILENCE_PEAK_EPS = 1e-6
+
+
+def _kweight_biquads(sample_rate: int) -> tuple[tuple[float, float, float, float, float], tuple[float, float, float, float, float]]:
+    """Compute exact bilinear-transformed ITU-R BS.1770-4 Stage 1 + Stage 2 biquad coeffs for any fs."""
+    fs = float(sample_rate)
+    if fs <= 0.0:
+        raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+    # Stage 1: pre-filter high-shelf
+    vh = 10.0 ** (KWEIGHT_S1_GAIN_DB / DB_AMPLITUDE_FACTOR)
+    vb = vh ** KWEIGHT_S1_VB_EXP
+    k1 = math.tan(math.pi * KWEIGHT_S1_F0_HZ / fs)
+    a0_1 = 1.0 + k1 / KWEIGHT_S1_Q + k1 * k1
+    b0_1 = (vh + vb * k1 / KWEIGHT_S1_Q + k1 * k1) / a0_1
+    b1_1 = 2.0 * (k1 * k1 - vh) / a0_1
+    b2_1 = (vh - vb * k1 / KWEIGHT_S1_Q + k1 * k1) / a0_1
+    a1_1 = 2.0 * (k1 * k1 - 1.0) / a0_1
+    a2_1 = (1.0 - k1 / KWEIGHT_S1_Q + k1 * k1) / a0_1
+
+    # Stage 2: RLB 2nd-order high-pass
+    k2 = math.tan(math.pi * KWEIGHT_S2_F0_HZ / fs)
+    a0_2 = 1.0 + k2 / KWEIGHT_S2_Q + k2 * k2
+    b0_2 = 1.0 / a0_2
+    b1_2 = -2.0 / a0_2
+    b2_2 = 1.0 / a0_2
+    a1_2 = 2.0 * (k2 * k2 - 1.0) / a0_2
+    a2_2 = (1.0 - k2 / KWEIGHT_S2_Q + k2 * k2) / a0_2
+    return (b0_1, b1_1, b2_1, a1_1, a2_1), (b0_2, b1_2, b2_2, a1_2, a2_2)
+
+
+def _apply_kweight_fft(arr_2d: np.ndarray, sample_rate: int) -> np.ndarray:
+    """Apply cascaded ITU-R BS.1770-4 K-weighting via analytical FFT response (~2 ms, zero scipy dep)."""
+    n = int(arr_2d.shape[1])
+    n_fft = 1 << (n + LUFS_IR_PAD_SAMPLES - 1).bit_length()
+    (b0_1, b1_1, b2_1, a1_1, a2_1), (b0_2, b1_2, b2_2, a1_2, a2_2) = _kweight_biquads(sample_rate)
+    omega = 2.0 * np.pi * np.fft.rfftfreq(n_fft, d=1.0)
+    z1 = np.exp(-1j * omega)
+    z2 = z1 * z1
+    h1 = (b0_1 + b1_1 * z1 + b2_1 * z2) / (1.0 + a1_1 * z1 + a2_1 * z2)
+    h2 = (b0_2 + b1_2 * z1 + b2_2 * z2) / (1.0 + a1_2 * z1 + a2_2 * z2)
+    h_tot = h1 * h2
+    spec = np.fft.rfft(arr_2d, n=n_fft, axis=1)
+    return np.fft.irfft(spec * h_tot[None, :], n=n_fft, axis=1)[:, :n]
+
+
+def measure_integrated_lufs(waveform: np.ndarray, sample_rate: int = EXPECTED_SAMPLE_RATE) -> float:
+    """Measure ITU-R BS.1770-4 integrated loudness (LUFS / LKFS) of a [C, L] or [B, C, L] waveform."""
+    arr = _normalize_waveform_2d(waveform)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Cannot measure LUFS on non-finite waveform")
+    if float(np.max(np.abs(arr))) <= LUFS_SILENCE_PEAK_EPS:
+        return LUFS_SILENCE_FLOOR_DB
+    kw = _apply_kweight_fft(arr, int(sample_rate))
+    ch_energy = kw * kw  # [C, L], channel weights G_c = 1.0 for L/R/C
+    summed = np.sum(ch_energy, axis=0)  # [L]
+    n = int(summed.shape[0])
+    blk = max(1, int(round(LUFS_BLOCK_S * float(sample_rate))))
+    hop = max(1, int(round(LUFS_HOP_S * float(sample_rate))))
+    if n < blk:
+        mean_pow = float(np.mean(summed))
+        return LUFS_SILENCE_FLOOR_DB if mean_pow <= EPS else float(LUFS_OFFSET_DB + DB_POWER_FACTOR * math.log10(mean_pow))
+    csum = np.concatenate(([0.0], np.cumsum(summed, dtype=np.float64)))
+    starts = np.arange(0, n - blk + 1, hop)
+    blk_pow = (csum[starts + blk] - csum[starts]) / float(blk)
+    blk_lufs = np.where(blk_pow > EPS, LUFS_OFFSET_DB + DB_POWER_FACTOR * np.log10(np.maximum(blk_pow, EPS)), LUFS_SILENCE_FLOOR_DB)
+    abs_mask = blk_lufs > LUFS_ABS_GATE_DB
+    if not np.any(abs_mask):
+        return LUFS_SILENCE_FLOOR_DB
+    mean_abs = float(np.mean(blk_pow[abs_mask]))
+    rel_thresh = LUFS_OFFSET_DB + DB_POWER_FACTOR * math.log10(max(mean_abs, EPS)) + LUFS_REL_GATE_OFFSET_DB
+    rel_mask = abs_mask & (blk_lufs > rel_thresh)
+    final_pow = float(np.mean(blk_pow[rel_mask])) if np.any(rel_mask) else mean_abs
+    if final_pow <= EPS:
+        return LUFS_SILENCE_FLOOR_DB
+    return float(LUFS_OFFSET_DB + DB_POWER_FACTOR * math.log10(final_pow))
+
+
+def normalize_waveform_lufs(
+    waveform: np.ndarray,
+    sample_rate: int = EXPECTED_SAMPLE_RATE,
+    *,
+    target_lufs: float = LUFS_DEFAULT_TARGET_DB,
+    peak_ceiling_db: float = LUFS_DEFAULT_PEAK_CEILING_DB,
+    max_gain_db: float = LUFS_DEFAULT_MAX_GAIN_DB,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Normalize audio loudness to target_lufs (e.g. -16.0) with peak ceiling (-1 dBTP) and silence guard."""
+    orig = np.asarray(waveform)
+    tgt = float(target_lufs)
+    if not math.isfinite(tgt):
+        raise ValueError(f"target_lufs must be finite, got {target_lufs!r}")
+    if tgt >= 0.0:
+        in_lufs = measure_integrated_lufs(orig, sample_rate)
+        pk = float(np.max(np.abs(orig))) if orig.size else 0.0
+        return orig.copy(), {
+            "enabled": False,
+            "target_lufs": tgt,
+            "input_lufs": round(in_lufs, ROUND_DB_DIGITS),
+            "output_lufs": round(in_lufs, ROUND_DB_DIGITS),
+            "applied_gain_db": 0.0,
+            "peak_limited": False,
+            "peak_db": round(DB_AMPLITUDE_FACTOR * math.log10(max(pk, EPS)), ROUND_DB_DIGITS),
+        }
+    if tgt < LUFS_MIN_VALID_TARGET_DB:
+        raise ValueError(f"target_lufs must be in [{LUFS_MIN_VALID_TARGET_DB}, 0.0], got {target_lufs!r}")
+    in_lufs = measure_integrated_lufs(orig, sample_rate)
+    pk = float(np.max(np.abs(orig))) if orig.size else 0.0
+    if in_lufs <= LUFS_ABS_GATE_DB or pk <= LUFS_SILENCE_PEAK_EPS:
+        return orig.copy(), {
+            "enabled": True,
+            "target_lufs": tgt,
+            "input_lufs": round(in_lufs, ROUND_DB_DIGITS),
+            "output_lufs": round(in_lufs, ROUND_DB_DIGITS),
+            "applied_gain_db": 0.0,
+            "peak_limited": False,
+            "peak_db": round(DB_AMPLITUDE_FACTOR * math.log10(max(pk, EPS)), ROUND_DB_DIGITS),
+        }
+    want_gain_db = min(float(max_gain_db), tgt - in_lufs)
+    ceiling_lin = 10.0 ** (float(peak_ceiling_db) / DB_AMPLITUDE_FACTOR)
+    max_safe_gain_db = DB_AMPLITUDE_FACTOR * math.log10(max(ceiling_lin / pk, EPS))
+    peak_limited = want_gain_db > max_safe_gain_db
+    eff_gain_db = min(want_gain_db, max_safe_gain_db)
+    scale = 10.0 ** (eff_gain_db / DB_AMPLITUDE_FACTOR)
+    out = (orig.astype(np.float64) * scale).astype(orig.dtype, copy=False)
+    out_lufs = in_lufs + eff_gain_db
+    out_pk = float(np.max(np.abs(out))) if out.size else 0.0
+    return out, {
+        "enabled": True,
+        "target_lufs": tgt,
+        "input_lufs": round(in_lufs, ROUND_DB_DIGITS),
+        "output_lufs": round(out_lufs, ROUND_DB_DIGITS),
+        "applied_gain_db": round(eff_gain_db, ROUND_DB_DIGITS),
+        "peak_limited": bool(peak_limited),
+        "peak_db": round(DB_AMPLITUDE_FACTOR * math.log10(max(out_pk, EPS)), ROUND_DB_DIGITS),
+    }
+
 
 @dataclass(frozen=True)
 class AudioGateThresholds:

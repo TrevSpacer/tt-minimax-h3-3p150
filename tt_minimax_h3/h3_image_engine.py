@@ -96,9 +96,11 @@ DEFAULT_IMAGE_PORT = 8199
 DEFAULT_SEED = 1234
 MAX_HTTP_BODY_BYTES = 256 * 1024 * 1024
 REF_LATENT_LRU_MAX = 64
+REF_PREP_LRU_MAX = 64
 QWEN_ENCODE_LRU_MAX = 8
 REF_HASH_BYTES = 16
 REF_PREP_WORKERS = 4
+IMAGE_MULTIREF_MAX_AREA = 1024 * 1024
 HTTP_OK = 200
 HTTP_BAD_REQUEST = 400
 HTTP_NOT_FOUND = 404
@@ -132,6 +134,35 @@ def size_short_edge(width: int, height: int, low: int, high: int) -> tuple[int, 
     out_w = max(CANVAS_MULTIPLE, round(width * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
     out_h = max(CANVAS_MULTIPLE, round(height * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
     return int(out_w), int(out_h)
+
+
+def size_within_area(width: int, height: int, max_pixels: int = IMAGE_MULTIREF_MAX_AREA) -> tuple[int, int]:
+    """Cap reference area to <= max_pixels (/32 snapped) without upscaling smaller images (matches upstream 1 MP vision budget)."""
+    w_i, h_i = int(width), int(height)
+    if w_i <= 0 or h_i <= 0:
+        raise ValueError(f"image dimensions must be positive, got {width}x{height}")
+    scale = min(1.0, math.sqrt(float(max_pixels) / float(w_i * h_i)))
+    out_w = max(CANVAS_MULTIPLE, round(w_i * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+    out_h = max(CANVAS_MULTIPLE, round(h_i * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+    return int(out_w), int(out_h)
+
+
+def resolve_ref_target_wh(
+    width: int,
+    height: int,
+    n_refs: int,
+    *,
+    ref_max_short_edge: int = 0,
+) -> tuple[int, int]:
+    """Choose target (W, H) for a reference image: 1..4 refs keep short-edge up to 2048; 5..16 refs cap area to 1 MP unless overridden."""
+    validate_ref_count(n_refs)
+    ov = int(ref_max_short_edge)
+    if ov > 0:
+        eff_max = resolve_ref_vae_max_short_edge(n_refs, ov)
+        return size_short_edge(width, height, IMAGE_REF_SHORT_EDGE, eff_max)
+    if int(n_refs) >= MULTIREF_COMPACT_THRESHOLD:
+        return size_within_area(width, height, IMAGE_MULTIREF_MAX_AREA)
+    return size_short_edge(width, height, IMAGE_REF_SHORT_EDGE, IMAGE_REF_VAE_MAX_SHORT_EDGE)
 
 
 def resolve_generation_size(
@@ -596,6 +627,7 @@ class MiniMaxH3ImageEngine:
         self.pixel_mean = torch.tensor(IMAGENET_MEAN, dtype=torch.float32).view(RGB_CHANNELS, 1, 1)
         self.pixel_std = torch.tensor(IMAGENET_STD, dtype=torch.float32).view(RGB_CHANNELS, 1, 1)
         self._ref_latent_lru: OrderedDict[bytes, torch.Tensor] = OrderedDict()
+        self._ref_prep_lru: OrderedDict[tuple[bytes, tuple[int, int], tuple[int, int]], dict[str, Any]] = OrderedDict()
         self._qwen_encode_lru: OrderedDict[bytes, tuple[torch.Tensor, torch.Tensor]] = OrderedDict()
         self._vae_rope_cache: dict[tuple[int, int], torch.Tensor] = {}
         self._dit_rope_cache: OrderedDict[tuple, tuple[torch.Tensor, str]] = OrderedDict()
@@ -609,17 +641,90 @@ class MiniMaxH3ImageEngine:
             self._vae_rope_cache[key] = rp
         return rp
 
+    def _prepare_ref_images(
+        self,
+        pil_images: list[Image.Image],
+        *,
+        ref_max_short_edge: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Single-pass parallel ref prep with raw-bytes LRU: 0 warm PIL resizes & shared vision/VAE arrays when shapes match."""
+        n_refs = len(pil_images)
+        if not n_refs:
+            return []
+        validate_ref_count(n_refs)
+        ov = int(ref_max_short_edge)
+        compact_area = (ov == 0) and (n_refs >= MULTIREF_COMPACT_THRESHOLD)
+        prep_lru = getattr(self, "_ref_prep_lru", None)
+        if prep_lru is None:
+            prep_lru = OrderedDict()
+            self._ref_prep_lru = prep_lru
+
+        def _prep_one(item: tuple[int, Image.Image]) -> tuple[tuple[bytes, tuple[int, int], tuple[int, int]], dict[str, Any], bool]:
+            idx_i, img_i = item
+            rgb_src = img_i if img_i.mode == "RGB" else img_i.convert("RGB")
+            w_s, h_s = rgb_src.size
+            vae_wh = resolve_ref_target_wh(w_s, h_s, n_refs, ref_max_short_edge=ov)
+            vis_wh = vae_wh if compact_area else size_short_edge(w_s, h_s, IMAGE_REF_SHORT_EDGE, IMAGE_REF_SHORT_EDGE)
+            raw_h = hashlib.blake2b(digest_size=REF_HASH_BYTES)
+            raw_h.update(w_s.to_bytes(2, "little") + h_s.to_bytes(2, "little"))
+            raw_h.update(rgb_src.tobytes())
+            cache_k = (raw_h.digest(), vis_wh, vae_wh)
+            hit = prep_lru.get(cache_k)
+            if hit is not None:
+                return cache_k, {"idx": idx_i, **hit}, True
+            vis_arr = np.asarray(_pil_resize_rgb(rgb_src, vis_wh), dtype=np.uint8)
+            vis_key = (
+                hashlib.blake2b(vis_arr.tobytes(), digest_size=REF_HASH_BYTES).digest()
+                + vis_wh[0].to_bytes(2, "little")
+                + vis_wh[1].to_bytes(2, "little")
+            )
+            if vae_wh == vis_wh:
+                vae_arr, vae_key = vis_arr, vis_key
+            else:
+                vae_arr = np.asarray(_pil_resize_rgb(rgb_src, vae_wh), dtype=np.uint8)
+                vae_key = (
+                    hashlib.blake2b(vae_arr.tobytes(), digest_size=REF_HASH_BYTES).digest()
+                    + vae_wh[0].to_bytes(2, "little")
+                    + vae_wh[1].to_bytes(2, "little")
+                )
+            payload = {
+                "vis_wh": vis_wh,
+                "vae_wh": vae_wh,
+                "vis_arr": vis_arr,
+                "vae_arr": vae_arr,
+                "vis_key": vis_key,
+                "vae_key": vae_key,
+            }
+            return cache_k, {"idx": idx_i, **payload}, False
+
+        if n_refs > 1:
+            with ThreadPoolExecutor(max_workers=min(REF_PREP_WORKERS, n_refs)) as pool:
+                raw_results = list(pool.map(_prep_one, enumerate(pil_images)))
+        else:
+            raw_results = [_prep_one((0, pil_images[0]))]
+
+        out: list[dict[str, Any]] = []
+        for cache_k, entry, was_hit in raw_results:
+            if was_hit and cache_k in prep_lru:
+                prep_lru.move_to_end(cache_k)
+            else:
+                prep_lru[cache_k] = {k: v for k, v in entry.items() if k != "idx"}
+                while len(prep_lru) > REF_PREP_LRU_MAX:
+                    prep_lru.popitem(last=False)
+            out.append(entry)
+        return out
+
     def encode_ref_images_batched(
         self,
         pil_images: list[Image.Image],
         *,
         ref_max_short_edge: int = 0,
+        _prepped: list[dict[str, Any]] | None = None,
     ) -> list[torch.Tensor]:
         """Encode 1..16 reference images via shared DP=4 H3FastVAEEncoder with host-RAM BLAKE2b LRU."""
         if not pil_images:
             return []
         validate_ref_count(len(pil_images))
-        max_short = resolve_ref_vae_max_short_edge(len(pil_images), ref_max_short_edge)
         results: list[torch.Tensor | None] = [None] * len(pil_images)
         miss_specs: list[dict[str, Any]] = []
         all_tiles: list[torch.Tensor] = []
@@ -627,34 +732,22 @@ class MiniMaxH3ImageEngine:
         mean_5d = self.pixel_mean.view(1, RGB_CHANNELS, 1, 1, 1)
         std_5d = self.pixel_std.view(1, RGB_CHANNELS, 1, 1, 1)
 
-        def _prep_one(item: tuple[int, Image.Image]) -> dict[str, Any]:
-            idx_i, img_i = item
-            vae_wh = size_short_edge(img_i.width, img_i.height, IMAGE_REF_SHORT_EDGE, max_short)
-            resized = _pil_resize_rgb(img_i, vae_wh)
-            arr = np.asarray(resized, dtype=np.uint8)
-            h_key = (
-                hashlib.blake2b(arr.tobytes(), digest_size=REF_HASH_BYTES).digest()
-                + vae_wh[0].to_bytes(2, "little")
-                + vae_wh[1].to_bytes(2, "little")
-            )
-            return {"idx": idx_i, "arr": arr, "h_key": h_key}
-
-        if len(pil_images) > 1:
-            with ThreadPoolExecutor(max_workers=min(REF_PREP_WORKERS, len(pil_images))) as pool:
-                prepped = list(pool.map(_prep_one, enumerate(pil_images)))
-        else:
-            prepped = [_prep_one((0, pil_images[0]))]
+        prepped = (
+            _prepped
+            if _prepped is not None
+            else self._prepare_ref_images(pil_images, ref_max_short_edge=ref_max_short_edge)
+        )
 
         for entry in prepped:
             idx = entry["idx"]
-            h_key = entry["h_key"]
+            h_key = entry["vae_key"]
             cached = self._ref_latent_lru.get(h_key)
             if cached is not None:
                 self._ref_latent_lru.move_to_end(h_key)
                 self._stats["ref_cache_hits"] += 1
                 results[idx] = cached
                 continue
-            pix = torch.from_numpy(entry["arr"].copy()).float().permute(2, 0, 1).unsqueeze(0).unsqueeze(2) / PIXEL_U8_MAX
+            pix = torch.from_numpy(entry["vae_arr"].copy()).float().permute(2, 0, 1).unsqueeze(0).unsqueeze(2) / PIXEL_U8_MAX
             x_norm = (pix - mean_5d) / std_5d  # [1, 3, 1, H, W]
             h_px, w_px = int(x_norm.shape[-2]), int(x_norm.shape[-1])
             y_idx, y_len, y_ov = split_vae_tiles(h_px)
@@ -830,22 +923,15 @@ class MiniMaxH3ImageEngine:
             size, fallback_size=fallback_sz, min_generation_area=min_generation_area
         )
 
-        # 1. Qwen3-VL-32B conditioning (picture_label="Picture %d: ", vision images at 1024 short edge + host-RAM LRU)
+        # 1. Single-pass parallel ref prep + Qwen3-VL-32B conditioning (0 warm PIL resizes!)
         t_q0 = time.perf_counter()
         q_hasher = hashlib.blake2b(digest_size=REF_HASH_BYTES)
         q_hasher.update(IMAGE_PICTURE_LABEL.encode("utf-8"))
         q_hasher.update(b"\x00")
         q_hasher.update(prompt.encode("utf-8"))
-        vision_arrays: list[np.ndarray] | None = None
-        if refs_in:
-            vision_arrays = []
-            for img in refs_in:
-                v_wh = size_short_edge(img.width, img.height, IMAGE_REF_SHORT_EDGE, IMAGE_REF_SHORT_EDGE)
-                v_img = _pil_resize_rgb(img, v_wh)
-                arr = np.asarray(v_img, dtype=np.uint8)
-                vision_arrays.append(arr)
-                q_hasher.update(v_wh[0].to_bytes(2, "little") + v_wh[1].to_bytes(2, "little"))
-                q_hasher.update(hashlib.blake2b(arr.tobytes(), digest_size=REF_HASH_BYTES).digest())
+        prepped_refs = self._prepare_ref_images(refs_in, ref_max_short_edge=ref_max_short_edge) if refs_in else []
+        for entry in prepped_refs:
+            q_hasher.update(entry["vis_key"])
         q_key = q_hasher.digest()
         q_cached = self._qwen_encode_lru.get(q_key)
         txt_refined_cached: torch.Tensor | None = None
@@ -853,15 +939,21 @@ class MiniMaxH3ImageEngine:
             self._qwen_encode_lru.move_to_end(q_key)
             cond_raw, text_tags, txt_refined_cached = q_cached
         else:
-            vision_tensors = [torch.from_numpy(a.copy()).unsqueeze(0) for a in vision_arrays] if vision_arrays else None
+            vision_tensors = (
+                [torch.from_numpy(entry["vis_arr"].copy()).unsqueeze(0) for entry in prepped_refs]
+                if prepped_refs
+                else None
+            )
             q_res = self.qwen.encode(prompt, images=vision_tensors, picture_label=IMAGE_PICTURE_LABEL)
             cond_raw = q_res["cond"].detach().cpu().contiguous()  # [1, L_txt, 5120] bf16
             text_tags = q_res["minimax_token_tags"].detach().cpu().contiguous()  # [L_txt] long
         t_qwen = time.perf_counter() - t_q0
 
-        # 2. DP=4 VAE Encode of 1..16 reference images (with host-RAM BLAKE2b LRU + adaptive multi-ref cap)
+        # 2. DP=4 VAE Encode of 1..16 reference images (reuses prepped arrays -> 0 duplicate PIL resize!)
         t_enc0 = time.perf_counter()
-        ref_latents = self.encode_ref_images_batched(refs_in, ref_max_short_edge=eff_ref_max)
+        ref_latents = self.encode_ref_images_batched(
+            refs_in, ref_max_short_edge=ref_max_short_edge, _prepped=prepped_refs
+        )
         t_ref_enc = time.perf_counter() - t_enc0
 
         # Ensure Image DiT weights are resident (Mode B swap hook if active, 0.00s in Mode A)

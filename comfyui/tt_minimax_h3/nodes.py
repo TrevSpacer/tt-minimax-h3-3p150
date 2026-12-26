@@ -435,6 +435,7 @@ class _StackHooks:
     switch_ckpt: Callable[[str, str], None]
     reset_sock_pool: Callable[[str], None]
     arm_fast_paths: Callable[[], None] = lambda: None
+    hot_swap_ckpt: Callable[[str, str], bool] | None = None
 
 
 @dataclass
@@ -482,6 +483,14 @@ def _default_stack_hooks() -> _StackHooks:
         hdr, _ = h3_3card_nodes._call_h6_pickle(sock, "stat")
         return hdr
 
+    def _hot_swap_ckpt(sock: str, mode: str) -> bool:
+        try:
+            hdr, _ = h3_3card_nodes._call_h6_pickle(sock, "switch_ckpt", extra_hdr={"target": mode})
+            return bool(hdr.get("ok"))
+        except Exception as exc:
+            print(f"[tt-h3] In-process switch_ckpt RPC unavailable ({exc}); falling back to h3-ckpt", flush=True)
+            return False
+
     def _switch_ckpt(mode: str, profile: str) -> None:
         if not DEFAULT_SWITCH_SCRIPT:
             raise RuntimeError(
@@ -528,6 +537,7 @@ def _default_stack_hooks() -> _StackHooks:
         switch_ckpt=_switch_ckpt,
         reset_sock_pool=_reset_sock_pool,
         arm_fast_paths=lambda: h3_3card_nodes.arm_all_runtime_fast_paths(),
+        hot_swap_ckpt=_hot_swap_ckpt,
     )
 
 
@@ -560,10 +570,16 @@ def _default_sampler_hooks() -> _SamplerHooks:
         fn = getattr(csb(), csb.FUNCTION)
         return unwrap_node_output(fn(eta=eta, sampler_name=sampler_name, seed=seed, bongmath=True))[0]
 
-    def _build_av_guider(model, pos, neg, mode, cfg_v, cfg_a, smin, smax, apg_eta, apg_norm, stride):
-        a_mode = os.environ.get("H3_AUDIO_GUIDANCE_MODE", "inherit").strip().lower()
-        if a_mode not in ("inherit", "apg", "cfg"):
-            a_mode = "inherit"
+    def _build_av_guider(
+        model, pos, neg, mode, cfg_v, cfg_a, smin, smax, apg_eta, apg_norm, stride, audio_mode: str = "inherit"
+    ):
+        am_req = str(audio_mode or "inherit").strip().lower()
+        if am_req in ("apg", "cfg"):
+            a_mode = am_req
+        else:
+            a_mode = os.environ.get("H3_AUDIO_GUIDANCE_MODE", "inherit").strip().lower()
+            if a_mode not in ("inherit", "apg", "cfg"):
+                a_mode = "inherit"
         return unwrap_node_output(
             h3_3card_nodes.TTMiniMaxH3AVGuider().get_guider(
                 model, pos, neg, mode, cfg_v, cfg_a, smin, smax, apg_eta, apg_norm, stride, audio_mode=a_mode
@@ -590,6 +606,12 @@ def _default_sampler_hooks() -> _SamplerHooks:
 _RUNTIME_HOOKS: _StackHooks | None = None
 _SAMPLER_HOOKS: _SamplerHooks | None = None
 _STACK_SHELL_CACHE: dict[str, Any] = {"key": None, "base_model": None, "video_vae": None, "audio_vae": None}
+_STACK_SHELL_CACHE_BY_KEY: dict[tuple[str, str, str], Any] = {}
+STACK_SHELL_CACHE_MAX = 2
+CFG_AUDIO_OVERRIDE_DISABLE = -1.0
+AUDIO_MODE_OPTIONS = ["inherit", "apg", "cfg"]
+VALID_AUDIO_MODES = frozenset(AUDIO_MODE_OPTIONS)
+PNG_B64_WORKERS = 8
 
 
 def clear_stack_cache() -> None:
@@ -597,6 +619,7 @@ def clear_stack_cache() -> None:
     _STACK_SHELL_CACHE["base_model"] = None
     _STACK_SHELL_CACHE["video_vae"] = None
     _STACK_SHELL_CACHE["audio_vae"] = None
+    _STACK_SHELL_CACHE_BY_KEY.clear()
 
 
 def _get_stack_hooks() -> _StackHooks:
@@ -624,7 +647,7 @@ class TTMiniMaxH3StackLoader:
                         "default": True,
                         "tooltip": (
                             "Automatically switch h6-card-fast.service between fl2va and ref2va "
-                            "via H3_CKPT_SWITCH_CMD when the requested mode differs."
+                            "via H3_CKPT_SWITCH_CMD when the requested mode differs (fallback when hot-swap RPC is unavailable)."
                         ),
                     },
                 ),
@@ -707,28 +730,45 @@ class TTMiniMaxH3StackLoader:
                     f"but this workflow requires {mode_key!r}/{profile_key!r} (requires daemon restart). "
                     f"Enable auto_switch_ckpt (with H3_CKPT_SWITCH_CMD) or restart the daemon with {mode_key}/{profile_key}."
                 )
-            print(
-                f"[tt-h3] Auto-switching Cards 0+1 daemon: {active_mode}/{active_profile} -> {mode_key}/{profile_key}...",
-                flush=True,
-            )
-            hooks.switch_ckpt(mode_key, profile_key)
+            swapped_fast = False
+            if needs_mode_restart and not needs_weight_restart and hooks.hot_swap_ckpt is not None:
+                print(
+                    f"[tt-h3] Instant DMA hot-swapping DiT checkpoint: {active_mode} -> {mode_key}...",
+                    flush=True,
+                )
+                swapped_fast = bool(hooks.hot_swap_ckpt(sock_clean, mode_key))
+            if not swapped_fast:
+                print(
+                    f"[tt-h3] Auto-switching Cards 0+1 daemon: {active_mode}/{active_profile} -> {mode_key}/{profile_key}...",
+                    flush=True,
+                )
+                hooks.switch_ckpt(mode_key, profile_key)
             hooks.reset_sock_pool(sock_clean)
             stat_info = hooks.server_stat(sock_clean)
 
         ckpt_file = MODE_CKPT_FILES[mode_key]
         cache_key = (ckpt_file, DEFAULT_VIDEO_VAE, DEFAULT_AUDIO_VAE)
         if _STACK_SHELL_CACHE["key"] != cache_key:
-            prev_bw = os.environ.get("H3_BLOCK_WEIGHTS")
-            os.environ["H3_BLOCK_WEIGHTS"] = "skip"
-            try:
-                base_model = hooks.load_unet(ckpt_file)
-            finally:
-                if prev_bw is None:
-                    os.environ.pop("H3_BLOCK_WEIGHTS", None)
-                else:
-                    os.environ["H3_BLOCK_WEIGHTS"] = prev_bw
-            video_vae = hooks.load_vae(DEFAULT_VIDEO_VAE)
-            audio_vae = hooks.load_vae(DEFAULT_AUDIO_VAE)
+            base_model = _STACK_SHELL_CACHE_BY_KEY.get(cache_key)
+            if base_model is None:
+                prev_bw = os.environ.get("H3_BLOCK_WEIGHTS")
+                os.environ["H3_BLOCK_WEIGHTS"] = "skip"
+                try:
+                    base_model = hooks.load_unet(ckpt_file)
+                finally:
+                    if prev_bw is None:
+                        os.environ.pop("H3_BLOCK_WEIGHTS", None)
+                    else:
+                        os.environ["H3_BLOCK_WEIGHTS"] = prev_bw
+                if len(_STACK_SHELL_CACHE_BY_KEY) >= STACK_SHELL_CACHE_MAX:
+                    _STACK_SHELL_CACHE_BY_KEY.pop(next(iter(_STACK_SHELL_CACHE_BY_KEY)))
+                _STACK_SHELL_CACHE_BY_KEY[cache_key] = base_model
+            video_vae = _STACK_SHELL_CACHE["video_vae"]
+            if video_vae is None:
+                video_vae = hooks.load_vae(DEFAULT_VIDEO_VAE)
+            audio_vae = _STACK_SHELL_CACHE["audio_vae"]
+            if audio_vae is None:
+                audio_vae = hooks.load_vae(DEFAULT_AUDIO_VAE)
             _STACK_SHELL_CACHE["key"] = cache_key
             _STACK_SHELL_CACHE["base_model"] = base_model
             _STACK_SHELL_CACHE["video_vae"] = video_vae
@@ -931,11 +971,11 @@ class TTMiniMaxH3CinemaSampler:
                 "cfg_audio_override": (
                     "FLOAT",
                     {
-                        "default": MIN_OVERRIDE_DISABLE,
-                        "min": MIN_OVERRIDE_DISABLE,
+                        "default": CFG_AUDIO_OVERRIDE_DISABLE,
+                        "min": CFG_AUDIO_OVERRIDE_DISABLE,
                         "max": MAX_CFG,
                         "step": CFG_STEP,
-                        "tooltip": "0.0 = use locked tier cfg_audio (2.5 APG).",
+                        "tooltip": "-1.0 (or 0.0) = use locked tier cfg_audio (2.5 APG).",
                     },
                 ),
                 "eta_override": (
@@ -958,6 +998,13 @@ class TTMiniMaxH3CinemaSampler:
                         "tooltip": "0.0 = use locked tier shift_video (8.0 for Fast-48s 10st; 12.0 for 12st/16st).",
                     },
                 ),
+                "audio_mode": (
+                    AUDIO_MODE_OPTIONS,
+                    {
+                        "default": "inherit",
+                        "tooltip": "Audio guidance mode: inherit (follows video guider), apg, or cfg.",
+                    },
+                ),
             },
         }
 
@@ -975,16 +1022,25 @@ class TTMiniMaxH3CinemaSampler:
         negative=None,
         steps_override: int = 0,
         cfg_video_override: float = MIN_OVERRIDE_DISABLE,
-        cfg_audio_override: float = MIN_OVERRIDE_DISABLE,
+        cfg_audio_override: float = CFG_AUDIO_OVERRIDE_DISABLE,
         eta_override: float = ETA_OVERRIDE_DISABLE,
         shift_video_override: float = MIN_OVERRIDE_DISABLE,
+        audio_mode: str = "inherit",
     ):
         spec = resolve_tier(tier)
         hooks = _get_sampler_hooks()
         steps = int(steps_override) if int(steps_override) > 0 else spec.steps
         eta = float(eta_override) if float(eta_override) >= 0.0 else spec.eta
         cfg_v = float(cfg_video_override) if float(cfg_video_override) > 0.0 else spec.cfg_video
-        cfg_a = float(cfg_audio_override) if float(cfg_audio_override) > 0.0 else spec.cfg_audio
+        ca_raw = float(cfg_audio_override)
+        if not math.isfinite(ca_raw) or ca_raw < CFG_AUDIO_OVERRIDE_DISABLE or ca_raw > MAX_CFG:
+            raise ValueError(
+                f"cfg_audio_override must be finite and in [{CFG_AUDIO_OVERRIDE_DISABLE}, {MAX_CFG}], got {cfg_audio_override!r}"
+            )
+        cfg_a = ca_raw if ca_raw > 0.0 else spec.cfg_audio
+        am = str(audio_mode or "inherit").strip().lower()
+        if am not in VALID_AUDIO_MODES:
+            raise ValueError(f"audio_mode must be one of {sorted(VALID_AUDIO_MODES)}, got {audio_mode!r}")
         sv_raw = float(shift_video_override)
         if not math.isfinite(sv_raw) or sv_raw < 0.0 or sv_raw > MAX_SHIFT:
             raise ValueError(f"shift_video_override must be finite and in [0.0, {MAX_SHIFT}], got {shift_video_override!r}")
@@ -999,7 +1055,7 @@ class TTMiniMaxH3CinemaSampler:
             guider = hooks.build_basic_guider(model_s, positive)
         else:
             neg_cond = negative if negative is not None else hooks.zero_out_cond(positive)
-            guider = hooks.build_av_guider(
+            av_args = (
                 model_s,
                 positive,
                 neg_cond,
@@ -1012,6 +1068,10 @@ class TTMiniMaxH3CinemaSampler:
                 DEFAULT_APG_NORM_THRESH,
                 spec.uncond_reuse_stride,
             )
+            if am != "inherit":
+                guider = hooks.build_av_guider(*av_args, audio_mode=am)
+            else:
+                guider = hooks.build_av_guider(*av_args)
         return (noise, guider, sampler, sigmas)
 
 
@@ -1053,6 +1113,7 @@ def resolve_remote_mode_key(mode: str) -> str:
 
 
 def _tensor_frames_to_png_b64_list(img_tensor: Any, max_items: int = 1) -> list[str]:
+    from concurrent.futures import ThreadPoolExecutor
     import numpy as np
     from PIL import Image
 
@@ -1061,13 +1122,33 @@ def _tensor_frames_to_png_b64_list(img_tensor: Any, max_items: int = 1) -> list[
         arr = arr[None, ...]
     if arr.ndim != IMAGE_NDIM_BATCHED:
         raise ValueError(f"Expected IMAGE tensor with 3 or 4 dims, got shape {arr.shape}")
-    out: list[str] = []
-    for i in range(min(arr.shape[0], max_items)):
-        frame = np.clip(arr[i][..., :3] * UINT8_MAX_F, 0.0, UINT8_MAX_F).astype(np.uint8)
-        buf = io.BytesIO()
-        Image.fromarray(frame).save(buf, format="PNG")
-        out.append(base64.b64encode(buf.getvalue()).decode("ascii"))
-    return out
+    n_items = min(int(arr.shape[0]), int(max_items))
+    if n_items <= 0:
+        return []
+    fast_enc = None
+    try:
+        import h3_fast_media as _fm  # type: ignore[import-not-found]
+
+        fn = getattr(_fm, "encode_png_rgb_ptr", None)
+        if callable(fn):
+            fast_enc = fn
+    except Exception:
+        fast_enc = None
+
+    def _encode_one(idx: int) -> str:
+        frame = np.ascontiguousarray(np.clip(arr[idx][..., :RGB_CHANNELS] * UINT8_MAX_F, 0.0, UINT8_MAX_F), dtype=np.uint8)
+        if fast_enc is not None:
+            raw_png = bytes(fast_enc(int(frame.ctypes.data), int(frame.nbytes), int(frame.shape[1]), int(frame.shape[0]), True))
+        else:
+            buf = io.BytesIO()
+            Image.fromarray(frame, mode="RGB").save(buf, format="PNG", compress_level=1)
+            raw_png = buf.getvalue()
+        return base64.b64encode(raw_png).decode("ascii")
+
+    if n_items > 1:
+        with ThreadPoolExecutor(max_workers=min(PNG_B64_WORKERS, n_items)) as pool:
+            return list(pool.map(_encode_one, range(n_items)))
+    return [_encode_one(0)]
 
 
 def _video_input_to_b64(video_obj: Any) -> str:

@@ -109,7 +109,7 @@ VIT_SMALL_SEQ_THRESH = 2048
 VIT_MERGE_FACTOR = VIT_MERGE_SIZE ** 2
 VIT_GRID_DEV_CACHE_MAX = 16
 VIT_SEQ_BUCKETS = (1600, 2560, 2880, 3200, 3520, 4096, 5120, 6400)
-VIT_MERGED_BUCKETS = (320, 640, 960, 1024, 1280, 1600)
+VIT_MERGED_BUCKETS = (320, 640, 960, 1024, 1280, 1600, 1920, 2048)
 VIT_GRID_ROW_ALIGN = 320
 VIT_HALFSPLIT_HALF = VIT_HEAD_DIM // 2
 VIT_HALFSPLIT_T0_END = TILE_SIZE
@@ -122,7 +122,7 @@ VIT_QK_PARTS = 2
 QWEN_LM_SEQ_BUCKETS = (
     128, 256, 512, 768, 1024, 1280, 1536, 2048, 3072, 4096,
     5120, 6144, 7168, 8192, 9216, 10240, 11264, 12288, 14336, 16384,
-    18432, 20480, 22528, 24576,
+    18432, 20480, 22528, 24576, 28672, 32768, 36864,
 )
 QWEN_LM_SMALL_M_THRESH = 1536
 QWEN_LM_SMALL_M_BLK = 4
@@ -1789,10 +1789,175 @@ class OnCardMiniMaxQwen3VL:
             a, b, config=cfg, compute_kernel_config=kc, fuse_swiglu=fuse_swiglu
         )
 
+    def _weight_cache_spec(self) -> tuple[dict[str, Any], list[str]]:
+        sig = {
+            "tp": int(self.tp),
+            "vit_device": str(self.vit_device),
+            "vit_fp32": bool(self.vit_fp32),
+            "vit_fused_fp32": bool(self._vit_use_fused_fp32),
+            "attn_bf16": bool(self.attn_bf16),
+            "fuse_swiglu": bool(self.fuse_swiglu),
+            "use_fused_gqa_qkv_nrs": bool(self.use_fused_gqa_qkv_nrs),
+            "lm_weight_dtype": str(self.lm_weight_dtype),
+            "bf16_layers": sorted(int(x) for x in self.bf16_layers),
+            "ttnn_ver": str(getattr(ttnn, "__version__", "unknown")),
+        }
+        files: list[str] = []
+        if self.vit_device != "cpu":
+            files.extend(["vit_patch_w.tensorbin", "vit_patch_b.tensorbin"])
+            for i in range(VIT_LAYERS):
+                for k in ("n1_w", "n1_b", "n2_w", "n2_b", "qkv_w", "qkv_b", "proj_w", "proj_b", "fc1_w", "fc1_b", "fc2_w", "fc2_b"):
+                    files.append(f"vb{i}_{k}.tensorbin")
+            for k in ("n_w", "n_b", "fc1_w", "fc1_b", "fc2_w", "fc2_b"):
+                files.append(f"vm_{k}.tensorbin")
+            for k_idx in range(len(VIT_DEEPSTACK_LAYERS)):
+                for k in ("n_w", "n_b", "fc1_w", "fc1_b", "fc2_w", "fc2_b"):
+                    files.append(f"vd{k_idx}_{k}.tensorbin")
+        for i in range(LM_LAYERS):
+            for k in ("in_norm", "post_norm", "q_norm", "k_norm", "w_qkv", "w_o", "w_down"):
+                files.append(f"lm{i}_{k}.tensorbin")
+            if self.use_fused_gqa_qkv_nrs:
+                files.extend([f"lm{i}_q_norm32.tensorbin", f"lm{i}_k_norm32.tensorbin"])
+            if self.fuse_swiglu:
+                files.append(f"lm{i}_w_gu.tensorbin")
+            else:
+                files.extend([f"lm{i}_w_gate.tensorbin", f"lm{i}_w_up.tensorbin"])
+        return sig, files
+
+    def _try_load_from_weight_cache(self, st: MmapSafetensors, cache_dir: Path, sig: dict[str, Any], files: list[str]) -> bool:
+        import h3_weight_cache as wc
+
+        if not wc.validate_cache_dir(cache_dir, self.ckpt_path, expected_files=files, sig=sig):
+            return False
+        loaded_all: list[Any] = []
+
+        def _ld(fname: str):
+            t = ttnn.load_tensor(str(wc.safe_tensor_path(cache_dir, fname)), device=self.device)
+            loaded_all.append(t)
+            return t
+
+        try:
+            if self.vit_device != "cpu":
+                self.vit_pos_embed = st.get("visual.pos_embed.weight")
+                self.vit_jrot = self._put(
+                    make_rotate_half_matrix(VIT_HEAD_DIM_PAD, VIT_HEAD_DIM).reshape(
+                        1, 1, VIT_HEAD_DIM_PAD, VIT_HEAD_DIM_PAD
+                    ),
+                    ttnn.bfloat16,
+                )
+                self.vit_patch_w = _ld("vit_patch_w.tensorbin")
+                self.vit_patch_b = _ld("vit_patch_b.tensorbin")
+                for i in range(VIT_LAYERS):
+                    self.vit_blocks.append({
+                        k: _ld(f"vb{i}_{k}.tensorbin")
+                        for k in ("n1_w", "n1_b", "n2_w", "n2_b", "qkv_w", "qkv_b", "proj_w", "proj_b", "fc1_w", "fc1_b", "fc2_w", "fc2_b")
+                    })
+                self.vit_merger = {
+                    k: _ld(f"vm_{k}.tensorbin")
+                    for k in ("n_w", "n_b", "fc1_w", "fc1_b", "fc2_w", "fc2_b")
+                }
+                for k_idx in range(len(VIT_DEEPSTACK_LAYERS)):
+                    self.vit_deepstack.append({
+                        k: _ld(f"vd{k_idx}_{k}.tensorbin")
+                        for k in ("n_w", "n_b", "fc1_w", "fc1_b", "fc2_w", "fc2_b")
+                    })
+            for i in range(LM_LAYERS):
+                is_exact = i in self.bf16_layers
+                attn_dt = ttnn.bfloat16 if (is_exact or self.attn_bf16) else self.lm_weight_dtype
+                mlp_dt = ttnn.bfloat16 if is_exact else self.lm_weight_dtype
+                entry: dict[str, Any] = {
+                    k: _ld(f"lm{i}_{k}.tensorbin")
+                    for k in ("in_norm", "post_norm", "q_norm", "k_norm", "w_qkv", "w_o", "w_down")
+                }
+                entry["kc"] = self.kc_exact if (is_exact or attn_dt == ttnn.bfloat16) else self.kc_mm
+                entry["kc_mlp"] = self.kc_exact if (is_exact or mlp_dt != ttnn.bfloat8_b) else self.kc_mlp_hifi2
+                entry["cfg"] = self.mm_cfg_exact if is_exact else self.mm_cfg
+                entry["is_exact"] = is_exact
+                if self.use_fused_gqa_qkv_nrs:
+                    entry["q_norm32"] = _ld(f"lm{i}_q_norm32.tensorbin")
+                    entry["k_norm32"] = _ld(f"lm{i}_k_norm32.tensorbin")
+                if self.fuse_swiglu:
+                    entry["w_gu"] = _ld(f"lm{i}_w_gu.tensorbin")
+                else:
+                    entry["w_gate"] = _ld(f"lm{i}_w_gate.tensorbin")
+                    entry["w_up"] = _ld(f"lm{i}_w_up.tensorbin")
+                self.lm_layers.append(entry)
+            ttnn.synchronize_device(self.device)
+            return True
+        except Exception as exc:
+            print(f"[h3-qwen3vl] NVMe weight cache load failed ({exc}); invalidating and rebuilding from safetensors", flush=True)
+            wc.invalidate_manifest(cache_dir)
+            for t in loaded_all:
+                try:
+                    ttnn.deallocate(t)
+                except Exception:
+                    pass
+            if self.vit_jrot is not None:
+                try:
+                    ttnn.deallocate(self.vit_jrot)
+                except Exception:
+                    pass
+                self.vit_jrot = None
+            self.vit_patch_w = None
+            self.vit_patch_b = None
+            self.vit_blocks.clear()
+            self.vit_merger = {}
+            self.vit_deepstack.clear()
+            self.lm_layers.clear()
+            return False
+
+    def _save_to_weight_cache(self, cache_dir: Path, sig: dict[str, Any], files: list[str]) -> None:
+        import h3_weight_cache as wc
+
+        t_s0 = time.perf_counter()
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            if self.vit_device != "cpu":
+                ttnn.dump_tensor(str(wc.safe_tensor_path(cache_dir, "vit_patch_w.tensorbin")), self.vit_patch_w)
+                ttnn.dump_tensor(str(wc.safe_tensor_path(cache_dir, "vit_patch_b.tensorbin")), self.vit_patch_b)
+                for i, blk in enumerate(self.vit_blocks):
+                    for k, val in blk.items():
+                        ttnn.dump_tensor(str(wc.safe_tensor_path(cache_dir, f"vb{i}_{k}.tensorbin")), val)
+                for k, val in self.vit_merger.items():
+                    ttnn.dump_tensor(str(wc.safe_tensor_path(cache_dir, f"vm_{k}.tensorbin")), val)
+                for k_idx, dm in enumerate(self.vit_deepstack):
+                    for k, val in dm.items():
+                        ttnn.dump_tensor(str(wc.safe_tensor_path(cache_dir, f"vd{k_idx}_{k}.tensorbin")), val)
+            for i, ent in enumerate(self.lm_layers):
+                for k in ("in_norm", "post_norm", "q_norm", "k_norm", "w_qkv", "w_o", "w_down"):
+                    ttnn.dump_tensor(str(wc.safe_tensor_path(cache_dir, f"lm{i}_{k}.tensorbin")), ent[k])
+                if self.use_fused_gqa_qkv_nrs:
+                    ttnn.dump_tensor(str(wc.safe_tensor_path(cache_dir, f"lm{i}_q_norm32.tensorbin")), ent["q_norm32"])
+                    ttnn.dump_tensor(str(wc.safe_tensor_path(cache_dir, f"lm{i}_k_norm32.tensorbin")), ent["k_norm32"])
+                if self.fuse_swiglu:
+                    ttnn.dump_tensor(str(wc.safe_tensor_path(cache_dir, f"lm{i}_w_gu.tensorbin")), ent["w_gu"])
+                else:
+                    ttnn.dump_tensor(str(wc.safe_tensor_path(cache_dir, f"lm{i}_w_gate.tensorbin")), ent["w_gate"])
+                    ttnn.dump_tensor(str(wc.safe_tensor_path(cache_dir, f"lm{i}_w_up.tensorbin")), ent["w_up"])
+            wc.write_manifest_atomic(cache_dir, self.ckpt_path, files=files, sig=sig)
+            print(f"[h3-qwen3vl] saved NVMe flatbuffer weight cache ({len(files)} tensors) in {time.perf_counter() - t_s0:.2f} s", flush=True)
+        except Exception as exc:
+            wc.invalidate_manifest(cache_dir)
+            print(f"[h3-qwen3vl] NVMe weight cache save skipped ({exc})", flush=True)
+
     def _load(self) -> None:
         t0 = time.perf_counter()
         vdt = self.vit_dtype
         st = MmapSafetensors(self.ckpt_path)
+        cache_dir: Path | None = None
+        cache_sig: dict[str, Any] = {}
+        cache_files: list[str] = []
+        use_cache = hasattr(ttnn, "load_tensor") and hasattr(ttnn, "dump_tensor")
+        if use_cache:
+            try:
+                import h3_weight_cache as wc
+
+                use_cache = wc.weight_cache_enabled()
+                if use_cache:
+                    cache_sig, cache_files = self._weight_cache_spec()
+                    cache_dir = wc.resolve_cache_dir(wc.get_weight_cache_root(), self.ckpt_path, component="qwen3vl", sig=cache_sig)
+            except Exception:
+                use_cache = False
         try:
             self.embed_tokens = st.get("model.embed_tokens.weight").to(torch.bfloat16)
             self.lm_jrot = self._put(
@@ -1804,139 +1969,148 @@ class OnCardMiniMaxQwen3VL:
                 self.cpu_vit = _CpuQwen3VLVision(st)
                 if self.verbose:
                     print(f"[h3-qwen3vl] ViT (exact FP32 host CPU) + 4 mergers loaded in {time.perf_counter() - t0:.2f} s", flush=True)
+
+            if use_cache and cache_dir is not None and self._try_load_from_weight_cache(st, cache_dir, cache_sig, cache_files):
+                print(
+                    f"[h3-qwen3vl] NVMe flatbuffer cache HIT ({len(cache_files)} tensors) in {time.perf_counter() - t0:.2f} s",
+                    flush=True,
+                )
             else:
-                self.vit_pos_embed = st.get("visual.pos_embed.weight")  # native BF16 for exact pos_embed
-                # All checkpoint ViT linear weights are native BF16 -> exact on BF16 grid for split_mm (half DRAM!)
-                vit_w_dt = ttnn.bfloat16
-                self.vit_jrot = self._put(
-                    make_rotate_half_matrix(VIT_HEAD_DIM_PAD, VIT_HEAD_DIM).reshape(
-                        1, 1, VIT_HEAD_DIM_PAD, VIT_HEAD_DIM_PAD
-                    ),
-                    vit_w_dt,
-                )
-
-                pw = st.get("visual.patch_embed.proj.weight").reshape(VIT_DIM, -1).T.contiguous()
-                pb = st.get("visual.patch_embed.proj.bias").reshape(1, 1, 1, VIT_DIM)
-                self.vit_patch_w = self._put(pw, vit_w_dt)
-                self.vit_patch_b = self._put(pb, vdt)
-
-                def _put_bcast_1d(t_1d: torch.Tensor, dim_sz: int, *, require_tp4: bool = False):
-                    t_r = t_1d.reshape(1, 1, 1, dim_sz)
-                    if self._vit_use_fused_fp32 and ((not require_tp4) or self.tp == QWEN_TP4):
-                        t_r = t_r.expand(1, 1, TILE_SIZE, dim_sz).contiguous()
-                    return self._put(t_r, vdt)
-
-                for i in range(VIT_LAYERS):
-                    p = f"visual.blocks.{i}."
-                    sh_v = shard_qwen3vl_vit_block_weights(
-                        st.get(p + "attn.qkv.weight"),
-                        st.get(p + "attn.qkv.bias"),
-                        st.get(p + "attn.proj.weight"),
-                        st.get(p + "attn.proj.bias"),
-                        st.get(p + "mlp.linear_fc1.weight"),
-                        st.get(p + "mlp.linear_fc1.bias"),
-                        st.get(p + "mlp.linear_fc2.weight"),
-                        st.get(p + "mlp.linear_fc2.bias"),
-                        tp=self.tp,
-                        halfsplit_qk=self._vit_use_fused_fp32,
+                if self.vit_device != "cpu":
+                    self.vit_pos_embed = st.get("visual.pos_embed.weight")  # native BF16 for exact pos_embed
+                    # All checkpoint ViT linear weights are native BF16 -> exact on BF16 grid for split_mm (half DRAM!)
+                    vit_w_dt = ttnn.bfloat16
+                    self.vit_jrot = self._put(
+                        make_rotate_half_matrix(VIT_HEAD_DIM_PAD, VIT_HEAD_DIM).reshape(
+                            1, 1, VIT_HEAD_DIM_PAD, VIT_HEAD_DIM_PAD
+                        ),
+                        vit_w_dt,
                     )
-                    self.vit_blocks.append({
-                        "n1_w": _put_bcast_1d(st.get(p + "norm1.weight"), VIT_DIM),
-                        "n1_b": _put_bcast_1d(st.get(p + "norm1.bias"), VIT_DIM),
-                        "n2_w": _put_bcast_1d(st.get(p + "norm2.weight"), VIT_DIM),
-                        "n2_b": _put_bcast_1d(st.get(p + "norm2.bias"), VIT_DIM),
-                        "qkv_w": self._put_sharded(sh_v["qkv_w"], vit_w_dt),
-                        "qkv_b": self._put_sharded(sh_v["qkv_b"], vdt),
-                        "proj_w": self._put_sharded(sh_v["proj_w"], vit_w_dt),
-                        "proj_b": _put_bcast_1d(sh_v["proj_b"], VIT_DIM, require_tp4=True),
-                        "fc1_w": self._put_sharded(sh_v["fc1_w"], vit_w_dt),
-                        "fc1_b": self._put_sharded(sh_v["fc1_b"], vdt),
-                        "fc2_w": self._put_sharded(sh_v["fc2_w"], vit_w_dt),
-                        "fc2_b": _put_bcast_1d(sh_v["fc2_b"], VIT_DIM, require_tp4=True),
-                    })
 
-                msh = shard_qwen3vl_vit_merger_weights(
-                    st.get("visual.merger.linear_fc1.weight"),
-                    st.get("visual.merger.linear_fc1.bias"),
-                    st.get("visual.merger.linear_fc2.weight"),
-                    st.get("visual.merger.linear_fc2.bias"),
-                    tp=self.tp,
-                )
-                self.vit_merger = {
-                    "n_w": _put_bcast_1d(st.get("visual.merger.norm.weight"), VIT_DIM),
-                    "n_b": _put_bcast_1d(st.get("visual.merger.norm.bias"), VIT_DIM),
-                    "fc1_w": self._put_sharded(msh["fc1_w"], vit_w_dt),
-                    "fc1_b": self._put_sharded(msh["fc1_b"], vdt),
-                    "fc2_w": self._put_sharded(msh["fc2_w"], vit_w_dt),
-                    "fc2_b": _put_bcast_1d(msh["fc2_b"], LM_DIM, require_tp4=True),
-                }
-                for k in range(len(VIT_DEEPSTACK_LAYERS)):
-                    dp = f"visual.deepstack_merger_list.{k}."
-                    dsh = shard_qwen3vl_vit_merger_weights(
-                        st.get(dp + "linear_fc1.weight"),
-                        st.get(dp + "linear_fc1.bias"),
-                        st.get(dp + "linear_fc2.weight"),
-                        st.get(dp + "linear_fc2.bias"),
+                    pw = st.get("visual.patch_embed.proj.weight").reshape(VIT_DIM, -1).T.contiguous()
+                    pb = st.get("visual.patch_embed.proj.bias").reshape(1, 1, 1, VIT_DIM)
+                    self.vit_patch_w = self._put(pw, vit_w_dt)
+                    self.vit_patch_b = self._put(pb, vdt)
+
+                    def _put_bcast_1d(t_1d: torch.Tensor, dim_sz: int, *, require_tp4: bool = False):
+                        t_r = t_1d.reshape(1, 1, 1, dim_sz)
+                        if self._vit_use_fused_fp32 and ((not require_tp4) or self.tp == QWEN_TP4):
+                            t_r = t_r.expand(1, 1, TILE_SIZE, dim_sz).contiguous()
+                        return self._put(t_r, vdt)
+
+                    for i in range(VIT_LAYERS):
+                        p = f"visual.blocks.{i}."
+                        sh_v = shard_qwen3vl_vit_block_weights(
+                            st.get(p + "attn.qkv.weight"),
+                            st.get(p + "attn.qkv.bias"),
+                            st.get(p + "attn.proj.weight"),
+                            st.get(p + "attn.proj.bias"),
+                            st.get(p + "mlp.linear_fc1.weight"),
+                            st.get(p + "mlp.linear_fc1.bias"),
+                            st.get(p + "mlp.linear_fc2.weight"),
+                            st.get(p + "mlp.linear_fc2.bias"),
+                            tp=self.tp,
+                            halfsplit_qk=self._vit_use_fused_fp32,
+                        )
+                        self.vit_blocks.append({
+                            "n1_w": _put_bcast_1d(st.get(p + "norm1.weight"), VIT_DIM),
+                            "n1_b": _put_bcast_1d(st.get(p + "norm1.bias"), VIT_DIM),
+                            "n2_w": _put_bcast_1d(st.get(p + "norm2.weight"), VIT_DIM),
+                            "n2_b": _put_bcast_1d(st.get(p + "norm2.bias"), VIT_DIM),
+                            "qkv_w": self._put_sharded(sh_v["qkv_w"], vit_w_dt),
+                            "qkv_b": self._put_sharded(sh_v["qkv_b"], vdt),
+                            "proj_w": self._put_sharded(sh_v["proj_w"], vit_w_dt),
+                            "proj_b": _put_bcast_1d(sh_v["proj_b"], VIT_DIM, require_tp4=True),
+                            "fc1_w": self._put_sharded(sh_v["fc1_w"], vit_w_dt),
+                            "fc1_b": self._put_sharded(sh_v["fc1_b"], vdt),
+                            "fc2_w": self._put_sharded(sh_v["fc2_w"], vit_w_dt),
+                            "fc2_b": _put_bcast_1d(sh_v["fc2_b"], VIT_DIM, require_tp4=True),
+                        })
+
+                    msh = shard_qwen3vl_vit_merger_weights(
+                        st.get("visual.merger.linear_fc1.weight"),
+                        st.get("visual.merger.linear_fc1.bias"),
+                        st.get("visual.merger.linear_fc2.weight"),
+                        st.get("visual.merger.linear_fc2.bias"),
                         tp=self.tp,
                     )
-                    self.vit_deepstack.append({
-                        "n_w": _put_bcast_1d(st.get(dp + "norm.weight"), VIT_MERGE_DIM),
-                        "n_b": _put_bcast_1d(st.get(dp + "norm.bias"), VIT_MERGE_DIM),
-                        "fc1_w": self._put_sharded(dsh["fc1_w"], vit_w_dt),
-                        "fc1_b": self._put_sharded(dsh["fc1_b"], vdt),
-                        "fc2_w": self._put_sharded(dsh["fc2_w"], vit_w_dt),
-                        "fc2_b": _put_bcast_1d(dsh["fc2_b"], LM_DIM, require_tp4=True),
-                    })
+                    self.vit_merger = {
+                        "n_w": _put_bcast_1d(st.get("visual.merger.norm.weight"), VIT_DIM),
+                        "n_b": _put_bcast_1d(st.get("visual.merger.norm.bias"), VIT_DIM),
+                        "fc1_w": self._put_sharded(msh["fc1_w"], vit_w_dt),
+                        "fc1_b": self._put_sharded(msh["fc1_b"], vdt),
+                        "fc2_w": self._put_sharded(msh["fc2_w"], vit_w_dt),
+                        "fc2_b": _put_bcast_1d(msh["fc2_b"], LM_DIM, require_tp4=True),
+                    }
+                    for k in range(len(VIT_DEEPSTACK_LAYERS)):
+                        dp = f"visual.deepstack_merger_list.{k}."
+                        dsh = shard_qwen3vl_vit_merger_weights(
+                            st.get(dp + "linear_fc1.weight"),
+                            st.get(dp + "linear_fc1.bias"),
+                            st.get(dp + "linear_fc2.weight"),
+                            st.get(dp + "linear_fc2.bias"),
+                            tp=self.tp,
+                        )
+                        self.vit_deepstack.append({
+                            "n_w": _put_bcast_1d(st.get(dp + "norm.weight"), VIT_MERGE_DIM),
+                            "n_b": _put_bcast_1d(st.get(dp + "norm.bias"), VIT_MERGE_DIM),
+                            "fc1_w": self._put_sharded(dsh["fc1_w"], vit_w_dt),
+                            "fc1_b": self._put_sharded(dsh["fc1_b"], vdt),
+                            "fc2_w": self._put_sharded(dsh["fc2_w"], vit_w_dt),
+                            "fc2_b": _put_bcast_1d(dsh["fc2_b"], LM_DIM, require_tp4=True),
+                        })
 
-                if self.verbose:
-                    print(f"[h3-qwen3vl] ViT (TP={self.tp} {'exact FP32' if self.vit_fp32 else 'BF16'} card) + 4 mergers loaded in {time.perf_counter() - t0:.2f} s", flush=True)
+                    if self.verbose:
+                        print(f"[h3-qwen3vl] ViT (TP={self.tp} {'exact FP32' if self.vit_fp32 else 'BF16'} card) + 4 mergers loaded in {time.perf_counter() - t0:.2f} s", flush=True)
 
-            for i in range(LM_LAYERS):
-                p = f"model.layers.{i}."
-                wq = st.get(p + "self_attn.q_proj.weight")
-                wk = st.get(p + "self_attn.k_proj.weight")
-                wv = st.get(p + "self_attn.v_proj.weight")
-                wo = st.get(p + "self_attn.o_proj.weight")
-                wgate = st.get(p + "mlp.gate_proj.weight")
-                wup = st.get(p + "mlp.up_proj.weight")
-                wdown = st.get(p + "mlp.down_proj.weight")
-                shards = shard_qwen3vl_layer_weights(
-                    wq, wk, wv, wo, wgate, wup, wdown, tp=self.tp, fuse_swiglu=self.fuse_swiglu
-                )
-                del wq, wk, wv, wo, wgate, wup, wdown
+                for i in range(LM_LAYERS):
+                    p = f"model.layers.{i}."
+                    wq = st.get(p + "self_attn.q_proj.weight")
+                    wk = st.get(p + "self_attn.k_proj.weight")
+                    wv = st.get(p + "self_attn.v_proj.weight")
+                    wo = st.get(p + "self_attn.o_proj.weight")
+                    wgate = st.get(p + "mlp.gate_proj.weight")
+                    wup = st.get(p + "mlp.up_proj.weight")
+                    wdown = st.get(p + "mlp.down_proj.weight")
+                    shards = shard_qwen3vl_layer_weights(
+                        wq, wk, wv, wo, wgate, wup, wdown, tp=self.tp, fuse_swiglu=self.fuse_swiglu
+                    )
+                    del wq, wk, wv, wo, wgate, wup, wdown
 
-                is_exact = i in self.bf16_layers
-                attn_dt = ttnn.bfloat16 if (is_exact or self.attn_bf16) else self.lm_weight_dtype
-                mlp_dt = ttnn.bfloat16 if is_exact else self.lm_weight_dtype
+                    is_exact = i in self.bf16_layers
+                    attn_dt = ttnn.bfloat16 if (is_exact or self.attn_bf16) else self.lm_weight_dtype
+                    mlp_dt = ttnn.bfloat16 if is_exact else self.lm_weight_dtype
 
-                qn_raw = st.get(p + "self_attn.q_norm.weight")
-                kn_raw = st.get(p + "self_attn.k_norm.weight")
-                entry: dict[str, Any] = {
-                    "in_norm": self._put(st.get(p + "input_layernorm.weight").reshape(1, 1, 1, LM_DIM), ttnn.bfloat16),
-                    "post_norm": self._put(st.get(p + "post_attention_layernorm.weight").reshape(1, 1, 1, LM_DIM), ttnn.bfloat16),
-                    "q_norm": self._put(qn_raw.reshape(1, 1, 1, LM_HEAD_DIM), ttnn.bfloat16),
-                    "k_norm": self._put(kn_raw.reshape(1, 1, 1, LM_HEAD_DIM), ttnn.bfloat16),
-                    "w_qkv": self._put_sharded(shards["w_qkv"], attn_dt),
-                    "w_o": self._put_sharded(shards["w_o"], attn_dt),
-                    "w_down": self._put_sharded(shards["w_down"], mlp_dt),
-                    "kc": self.kc_exact if (is_exact or attn_dt == ttnn.bfloat16) else self.kc_mm,
-                    "kc_mlp": self.kc_exact if (is_exact or mlp_dt != ttnn.bfloat8_b) else self.kc_mlp_hifi2,
-                    "cfg": self.mm_cfg_exact if is_exact else self.mm_cfg,
-                    "is_exact": is_exact,
-                }
-                if self.use_fused_gqa_qkv_nrs:
-                    entry["q_norm32"] = self._put(qn_raw.reshape(1, 1, 1, LM_HEAD_DIM).expand(1, 1, TILE_SIZE, LM_HEAD_DIM), ttnn.bfloat16)
-                    entry["k_norm32"] = self._put(kn_raw.reshape(1, 1, 1, LM_HEAD_DIM).expand(1, 1, TILE_SIZE, LM_HEAD_DIM), ttnn.bfloat16)
-                if self.fuse_swiglu:
-                    entry["w_gu"] = self._put_sharded(shards["w_gu"], mlp_dt)
-                else:
-                    entry["w_gate"] = self._put_sharded(shards["w_gate"], mlp_dt)
-                    entry["w_up"] = self._put_sharded(shards["w_up"], mlp_dt)
+                    qn_raw = st.get(p + "self_attn.q_norm.weight")
+                    kn_raw = st.get(p + "self_attn.k_norm.weight")
+                    entry: dict[str, Any] = {
+                        "in_norm": self._put(st.get(p + "input_layernorm.weight").reshape(1, 1, 1, LM_DIM), ttnn.bfloat16),
+                        "post_norm": self._put(st.get(p + "post_attention_layernorm.weight").reshape(1, 1, 1, LM_DIM), ttnn.bfloat16),
+                        "q_norm": self._put(qn_raw.reshape(1, 1, 1, LM_HEAD_DIM), ttnn.bfloat16),
+                        "k_norm": self._put(kn_raw.reshape(1, 1, 1, LM_HEAD_DIM), ttnn.bfloat16),
+                        "w_qkv": self._put_sharded(shards["w_qkv"], attn_dt),
+                        "w_o": self._put_sharded(shards["w_o"], attn_dt),
+                        "w_down": self._put_sharded(shards["w_down"], mlp_dt),
+                        "kc": self.kc_exact if (is_exact or attn_dt == ttnn.bfloat16) else self.kc_mm,
+                        "kc_mlp": self.kc_exact if (is_exact or mlp_dt != ttnn.bfloat8_b) else self.kc_mlp_hifi2,
+                        "cfg": self.mm_cfg_exact if is_exact else self.mm_cfg,
+                        "is_exact": is_exact,
+                    }
+                    if self.use_fused_gqa_qkv_nrs:
+                        entry["q_norm32"] = self._put(qn_raw.reshape(1, 1, 1, LM_HEAD_DIM).expand(1, 1, TILE_SIZE, LM_HEAD_DIM), ttnn.bfloat16)
+                        entry["k_norm32"] = self._put(kn_raw.reshape(1, 1, 1, LM_HEAD_DIM).expand(1, 1, TILE_SIZE, LM_HEAD_DIM), ttnn.bfloat16)
+                    if self.fuse_swiglu:
+                        entry["w_gu"] = self._put_sharded(shards["w_gu"], mlp_dt)
+                    else:
+                        entry["w_gate"] = self._put_sharded(shards["w_gate"], mlp_dt)
+                        entry["w_up"] = self._put_sharded(shards["w_up"], mlp_dt)
 
-                self.lm_layers.append(entry)
-                del shards
-                if self.verbose and (i + 1) % LM_LOG_INTERVAL == 0:
-                    print(f"[h3-qwen3vl] loaded LM {i + 1}/{LM_LAYERS} ({time.perf_counter() - t0:.1f} s)", flush=True)
+                    self.lm_layers.append(entry)
+                    del shards
+                    if self.verbose and (i + 1) % LM_LOG_INTERVAL == 0:
+                        print(f"[h3-qwen3vl] loaded LM {i + 1}/{LM_LAYERS} ({time.perf_counter() - t0:.1f} s)", flush=True)
+                if use_cache and cache_dir is not None:
+                    self._save_to_weight_cache(cache_dir, cache_sig, cache_files)
         finally:
             st.close()
             gc.collect()

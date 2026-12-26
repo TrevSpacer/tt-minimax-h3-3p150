@@ -5363,21 +5363,358 @@ def test_pristine_bf16_coresidency_auto_enables_ram_swap_and_bfp8_image(monkeypa
     assert dmode4 == "all_resident"
     assert img_prof4 == "pristine_bf16"
 
+def test_floor9_server_switch_ckpt_path_allowlist_and_cwe22(monkeypatch, tmp_path) -> None:
+    """Track 2 red-first: switch_ckpt RPC strictly allow-lists fl2va/ref2va inside base_ckpt dir (CWE-22 safe)."""
+    import importlib
+    import types
+
+    fake_stack = types.ModuleType("h6_stack_fast")
+    fake_stack.CTX_CACHE_MAX = 8
+    fake_stack.DEFAULT_RS_NUM_LINKS = 2
+    fake_stack.ONCARD_MODES = ("off", "final", "both")
+    fake_stack.PROFILES = ("bfp8_sparse", "pristine", "pristine_bf16")
+    fake_stack.H3FastStack = object
+    fake_dec = types.ModuleType("h7_vae_fast")
+    fake_dec.H3FastVAEDecoder = object
+    fake_enc = types.ModuleType("h7_vae_enc_fast")
+    fake_enc.H3FastVAEEncoder = object
+    monkeypatch.setitem(sys.modules, "h6_stack_fast", fake_stack)
+    monkeypatch.setitem(sys.modules, "h7_vae_fast", fake_dec)
+    monkeypatch.setitem(sys.modules, "h7_vae_enc_fast", fake_enc)
+    sys.modules.pop("h6_server_fast", None)
+    srv = importlib.import_module("h6_server_fast")
+
+    fl_p = tmp_path / "minimax_h3_fl2va_pruned_bf16.safetensors"
+    rf_p = tmp_path / "minimax_h3_ref2va_pruned_bf16.safetensors"
+    fl_p.write_bytes(b"fl")
+    rf_p.write_bytes(b"rf")
+
+    assert srv._resolve_switch_ckpt_path("fl2va", str(fl_p)) == str(fl_p.resolve())
+    assert srv._resolve_switch_ckpt_path("ref2va", str(fl_p)) == str(rf_p.resolve())
+    assert srv._resolve_switch_ckpt_path(str(rf_p), str(fl_p)) == str(rf_p.resolve())
+
+    for bad in ("../escape.safetensors", "/etc/passwd", "image", "", str(tmp_path / "other.safetensors")):
+        with pytest.raises(ValueError):
+            srv._resolve_switch_ckpt_path(bad, str(fl_p))
 
 
+def test_floor9_weight_cache_manifest_validation_cwe22_and_corrupt_rebuild(tmp_path) -> None:
+    """Track 3 red-first: h3_weight_cache validates manifest, sizes, mtime/size, CWE-22 containment, and corrupt files."""
+    import h3_weight_cache as wc
+
+    src = tmp_path / "model.safetensors"
+    src.write_bytes(b"0123456789abcdef")
+    root = tmp_path / "cache_root"
+
+    cdir = wc.resolve_cache_dir(root, src, component="dit", sig={"tp": 4, "profile": "bfp8_sparse"})
+    assert str(cdir).startswith(str(root.resolve()))
+
+    # Missing manifest -> invalid
+    assert wc.validate_cache_dir(cdir, src, expected_files=("b0_qkv.tensorbin",), sig={"tp": 4, "profile": "bfp8_sparse"}) is False
+
+    # Write tensor + atomic manifest -> valid
+    cdir.mkdir(parents=True, exist_ok=True)
+    tpath = wc.safe_tensor_path(cdir, "b0_qkv.tensorbin")
+    tpath.write_bytes(b"ABCD1234")
+    wc.write_manifest_atomic(cdir, src, files=("b0_qkv.tensorbin",), sig={"tp": 4, "profile": "bfp8_sparse"})
+    assert wc.validate_cache_dir(cdir, src, expected_files=("b0_qkv.tensorbin",), sig={"tp": 4, "profile": "bfp8_sparse"}) is True
+
+    # Truncated tensor -> MUST fail validation
+    tpath.write_bytes(b"AB")
+    assert wc.validate_cache_dir(cdir, src, expected_files=("b0_qkv.tensorbin",), sig={"tp": 4, "profile": "bfp8_sparse"}) is False
+    tpath.write_bytes(b"ABCD1234")
+
+    # Signature mismatch -> MUST fail validation
+    assert wc.validate_cache_dir(cdir, src, expected_files=("b0_qkv.tensorbin",), sig={"tp": 2, "profile": "bfp8_sparse"}) is False
+
+    # CWE-22 traversal in tensor name -> MUST raise ValueError
+    for bad_name in ("../escape.tensorbin", "/tmp/evil.tensorbin", "sub/a.tensorbin", ""):
+        with pytest.raises(ValueError):
+            wc.safe_tensor_path(cdir, bad_name)
 
 
+def test_floor9_cancellation_drops_socket_resets_oc_and_cleans_streams(monkeypatch, tmp_path) -> None:
+    """Track 4 red-first: mid-render interruption drops h6 sockets, cleans /tmp/h3_stream_* files, and DecodeAV supports -16 LUFS."""
+    import h3_3card_nodes as c3
+    import numpy as np
+
+    opt = c3.TTMiniMaxH3DecodeAV.INPUT_TYPES()["optional"]
+    assert list(opt.keys()) == ["fps", "normalize_lufs"]
+
+    # 1. Verify _call_h6_raw drops pooled socket even on BaseException (e.g., KeyboardInterrupt / InterruptProcessing)
+    dropped: list[str] = []
+    closed = [0]
+
+    class _FakeSock:
+        def sendall(self, _b):
+            raise KeyboardInterrupt("user cancel")
+        def close(self):
+            closed[0] += 1
+
+    monkeypatch.setattr(c3._H6SockPool, "acquire", classmethod(lambda cls, p: (_FakeSock(), True)))
+    monkeypatch.setattr(c3._H6SockPool, "drop", classmethod(lambda cls, p: dropped.append(p)))
+    with pytest.raises(KeyboardInterrupt):
+        c3._call_h6_raw("/tmp/fake_h6.sock", "vae_batch_z", {"x": torch.zeros((1, 2), dtype=torch.bfloat16)})
+    assert dropped == ["/tmp/fake_h6.sock"]
+
+    # 2. Verify TTMiniMaxH3DecodeAV applies -16 LUFS BEFORE _preencode_aac_track and cleans streams on cancel
+    preencoded_peaks: list[float] = []
+    sr = 32000
+    t = np.arange(sr, dtype=np.float32) / float(sr)
+    quiet_wf = torch.from_numpy(
+        np.stack([0.02 * np.sin(2 * np.pi * 800 * t), 0.02 * np.sin(2 * np.pi * 801 * t)], axis=0)[None, :, :]
+    )
+
+    class _FakeVVae:
+        def decode(self, z):
+            return torch.zeros((1, 24, 64, 64, 3), dtype=torch.float32)
+
+    monkeypatch.setattr(c3, "arm_all_runtime_fast_paths", lambda: None)
+    monkeypatch.setattr(c3, "_decode_audio_latent_exact", lambda _a, _s: {"waveform": quiet_wf.clone(), "sample_rate": sr})
+    monkeypatch.setattr(c3, "_preencode_aac_track", lambda aud, _nf, _fps: (preencoded_peaks.append(float(aud["waveform"].abs().max())), True)[1])
+    monkeypatch.setattr(c3, "_build_comfy_video_from_components", lambda imgs, aud, fps: ("VID", imgs, aud))
+
+    node = c3.TTMiniMaxH3DecodeAV()
+    _vid, _imgs, out_aud = node.decode({"samples": torch.zeros((1, 24, 1, 4, 4))}, _FakeVVae(), object(), fps=24.0, normalize_lufs=-16.0)
+    assert float(out_aud["waveform"].abs().max()) > 0.12, "normalize_lufs=-16.0 did not boost quiet audio"
+
+    # Cancellation inside video decode MUST call discard_preencoded_streams()
+    discarded = [0]
+    monkeypatch.setattr(c3, "discard_preencoded_streams", lambda: discarded.__setitem__(0, discarded[0] + 1))
+
+    class _CancelVVae:
+        def decode(self, _z):
+            raise KeyboardInterrupt("mid-decode cancel")
+
+    with pytest.raises(KeyboardInterrupt):
+        node.decode({"samples": torch.zeros((1, 24, 1, 4, 4))}, _CancelVVae(), object(), fps=24.0, normalize_lufs=0.0)
+    assert discarded[0] == 1
 
 
+def test_floor9_h6_stack_switch_ckpt_in_place_dma_zero_alloc_and_validation(monkeypatch, tmp_path) -> None:
+    """Track 2 red-first: H3FastStack.switch_ckpt swaps weights in-place via copy_host_to_device_tensor with 0 allocs."""
+    from collections import OrderedDict
+    from pathlib import Path
+    import test_h3_image_floor6 as f6
+
+    class _FakeTT:
+        def __init__(self, tag: str, val: float = 0.0):
+            self.tag = tag
+            self.val = float(val)
+            self.allocated = True
+        def cpu(self):
+            return _FakeTT(f"host:{self.tag}", self.val)
+        def is_allocated(self):
+            return self.allocated
+
+    copied: list[tuple[str, str, float]] = []
+    deallocs: list[str] = []
+    smod = f6._load_mod_with_stubs("_h6_st_f9_swap", Path(ENGINE_DIR) / "h6_stack_fast.py")
+    smod.ttnn.synchronize_device = lambda _m: None
+    smod.ttnn.deallocate = lambda t: (setattr(t, "allocated", False), deallocs.append(getattr(t, "tag", "?")))[0]
+    smod.ttnn.copy_host_to_device_tensor = lambda src, dst: (
+        setattr(dst, "val", src.val),
+        copied.append((src.tag, dst.tag, src.val)),
+    )[0]
+
+    p_fl = tmp_path / "minimax_h3_fl2va_pruned_bf16.safetensors"
+    p_rf = tmp_path / "minimax_h3_ref2va_pruned_bf16.safetensors"
+    p_fl.write_bytes(b"fl")
+    p_rf.write_bytes(b"rf")
+
+    def _make_bundle(val: float):
+        return {
+            "W": [{"n1": _FakeTT(f"h_n1_{val}", val), "qkv": _FakeTT(f"h_qkv_{val}", val)}],
+            "oc_dev": {"nw": _FakeTT(f"h_nw_{val}", val), "vw": _FakeTT(f"h_vw_{val}", val)},
+            "tr_w": {
+                "cond_w": _FakeTT(f"h_cw_{val}", val),
+                "cond_b": _FakeTT(f"h_cb_{val}", val),
+                "final_n": _FakeTT(f"h_fn_{val}", val),
+                "blocks": [{"n1": _FakeTT(f"h_tr_n1_{val}", val)}],
+            },
+            "adaln": [(torch.full((6, 8), val), torch.full((6,), val))],
+            "norm1_host": [torch.full((4,), val)],
+            "norm2_host": [torch.full((4,), val)],
+            "_adaln_w_all": torch.full((6, 8), val),
+            "_adaln_b_all": torch.full((6,), val),
+            "_norm1_stack": torch.full((1, 1, 4), val),
+            "_norm2_stack": torch.full((1, 1, 4), val),
+            "_adaln_wb_fold_t": torch.full((9, 6), val),
+            "oc_w": {"norm_w": torch.full((4,), val)},
+            "adaln_t_table": torch.full((4, 8), val),
+            "rope_inv_freq": torch.full((4,), val),
+        }
+
+    stk = object.__new__(smod.H3FastStack)
+    stk.ckpt = str(p_fl.resolve())
+    stk.mesh = "mesh"
+    stk.lora = None
+    stk.nblocks = 1
+    stk.audio_enabled = True
+    stk.pdd_steps = 1
+    stk.oc_level = "both"
+    stk._blocks_on_device = True
+    stk._out_lofi_loaded = False
+    stk._step_traces = {}
+    stk._host_swap_w = []
+    stk.W = [{"n1": _FakeTT("dev_n1", 1.0), "qkv": _FakeTT("dev_qkv", 1.0)}]
+    stk.oc_dev = {"nw": _FakeTT("dev_nw", 1.0), "vw": _FakeTT("dev_vw", 1.0)}
+    stk.tr_w = {
+        "cond_w": _FakeTT("dev_cw", 1.0),
+        "cond_b": _FakeTT("dev_cb", 1.0),
+        "final_n": _FakeTT("dev_fn", 1.0),
+        "blocks": [{"n1": _FakeTT("dev_tr_n1", 1.0)}],
+    }
+    stk.adaln = [(torch.full((6, 8), 1.0), torch.full((6,), 1.0))]
+    stk.norm1_host = [torch.full((4,), 1.0)]
+    stk.norm2_host = [torch.full((4,), 1.0)]
+    stk._adaln_w_all = torch.full((6, 8), 1.0)
+    stk._adaln_b_all = torch.full((6,), 1.0)
+    stk._norm1_stack = torch.full((1, 1, 4), 1.0)
+    stk._norm2_stack = torch.full((1, 1, 4), 1.0)
+    stk._adaln_wb_fold_t = torch.full((9, 6), 1.0)
+    stk.oc_w = {"norm_w": torch.full((4,), 1.0)}
+    stk.adaln_t_table = torch.full((4, 8), 1.0)
+    stk.rope_inv_freq = torch.full((4,), 1.0)
+    stk._ctx_cache = {"geom_keep": {"tag": "preserved"}}
+    stk._mod_dev_cache = {"m1": _FakeTT("mod1", 1.0)}
+    stk._mod_rm_dev_cache = {"mr1": _FakeTT("modrm1", 1.0)}
+    stk._txt_sp_cache = OrderedDict([("t1", _FakeTT("txt1", 1.0))])
+    stk._route_cache = {}
+    stk._route_caches = OrderedDict([("r1", {"routes": {0: _FakeTT("rt1", 1.0)}})])
+    stk._route_cache_key = "r1"
+    stk._magcache_slots = OrderedDict([("mc1", {"x": 1})])
+    stk._ckpt_host_bundles = {}
+    stk.st = None
+
+    monkeypatch.setattr(stk, "_build_host_bundle_from_ckpt", lambda path: _make_bundle(2.0))
+    monkeypatch.setattr(stk, "_reopen_st", lambda path: None)
+
+    orig_ids = (id(stk.W[0]["qkv"]), id(stk.oc_dev["vw"]), id(stk.tr_w["cond_w"]))
+    res = stk.switch_ckpt(str(p_rf))
+    assert res["ok"] is True
+    assert res["ckpt"] == str(p_rf.resolve())
+    assert (id(stk.W[0]["qkv"]), id(stk.oc_dev["vw"]), id(stk.tr_w["cond_w"])) == orig_ids  # ZERO device reallocs!
+    assert stk.W[0]["qkv"].val == 2.0
+    assert stk.oc_dev["vw"].val == 2.0
+    assert stk.tr_w["cond_w"].val == 2.0
+    assert float(stk.oc_w["norm_w"][0]) == 2.0
+    assert stk._ctx_cache == {"geom_keep": {"tag": "preserved"}}  # Geometry cache preserved!
+    assert not stk._mod_dev_cache and not stk._mod_rm_dev_cache and not stk._txt_sp_cache and not stk._route_caches and not stk._magcache_slots
+
+    # Switch back -> hits cached fl2va bundle (ZERO _build_host_bundle_from_ckpt call!)
+    monkeypatch.setattr(stk, "_build_host_bundle_from_ckpt", lambda _p: (_ for _ in ()).throw(AssertionError("should hit bundle cache")))
+    res2 = stk.switch_ckpt(str(p_fl))
+    assert res2["cached_bundle"] is True
+    assert stk.W[0]["qkv"].val == 1.0
+    assert stk.tr_w["cond_w"].val == 1.0
+
+    # Active LoRA must refuse hot-swap cleanly
+    stk.lora = object()
+    with pytest.raises(ValueError, match="(?i)lora"):
+        stk.switch_ckpt(str(p_rf))
 
 
+def test_saudit_floor9_vuln1_vuln2_mode_b_and_out_lofi_stale_weight_corruption(monkeypatch, tmp_path) -> None:
+    """/saudit VULN-1 & VULN-2 red-first: Mode B _host_swap_w and post-lofi cached bundle must never corrupt swapped weights."""
+    from collections import OrderedDict
+    from pathlib import Path
+    import test_h3_image_floor6 as f6
+
+    class _FakeTT:
+        def __init__(self, tag: str, val: float):
+            self.tag = tag
+            self.val = float(val)
+        def cpu(self):
+            return _FakeTT(f"h:{self.tag}", self.val)
+        def is_allocated(self):
+            return True
+
+    smod = f6._load_mod_with_stubs("_h6_st_f9_saudit", Path(ENGINE_DIR) / "h6_stack_fast.py")
+    smod.ttnn.synchronize_device = lambda _m: None
+    smod.ttnn.deallocate = lambda _t: None
+    smod.ttnn.copy_host_to_device_tensor = lambda src, dst: setattr(dst, "val", src.val)
+
+    p_fl = tmp_path / "minimax_h3_fl2va_pruned_bf16.safetensors"
+    p_rf = tmp_path / "minimax_h3_ref2va_pruned_bf16.safetensors"
+    p_fl.write_bytes(b"fl")
+    p_rf.write_bytes(b"rf")
+
+    def _bundle(val: float, with_lofi: bool):
+        blk = {"n1": _FakeTT("n1", val), "qkv": _FakeTT("qkv", val), "out": _FakeTT("out", val), "fc1": _FakeTT("fc1", val), "fc2": _FakeTT("fc2", val)}
+        if with_lofi:
+            blk["out_lofi"] = _FakeTT("out_lofi", val)
+        return {
+            "W": [blk], "oc_dev": {}, "tr_w": {}, "adaln": [], "norm1_host": [], "norm2_host": [],
+            "_adaln_w_all": None, "_adaln_b_all": None, "_norm1_stack": None, "_norm2_stack": None,
+            "_adaln_wb_fold_t": None, "oc_w": {}, "adaln_t_table": None, "rope_inv_freq": None,
+        }
+
+    stk = object.__new__(smod.H3FastStack)
+    stk.ckpt = str(p_fl.resolve())
+    stk.mesh = "mesh"
+    stk.lora = None
+    stk.nblocks = 1
+    stk.audio_enabled = True
+    stk.pdd_steps = 1
+    stk.oc_level = "off"
+    stk.oc_dev = {}
+    stk.tr_w = {}
+    stk._blocks_on_device = True
+    stk._out_lofi_loaded = False
+    stk._step_traces = {}
+    stk.W = [{"n1": _FakeTT("d_n1", 1.0), "qkv": _FakeTT("d_qkv", 1.0), "out": _FakeTT("d_out", 1.0), "fc1": _FakeTT("d_fc1", 1.0), "fc2": _FakeTT("d_fc2", 1.0)}]
+    # VULN-2 setup: Mode B previously populated _host_swap_w with fl2va (1.0), then reloaded to device
+    stk._host_swap_w = [{"qkv": _FakeTT("sw_qkv", 1.0), "out": _FakeTT("sw_out", 1.0), "fc1": _FakeTT("sw_fc1", 1.0), "fc2": _FakeTT("sw_fc2", 1.0)}]
+    stk.adaln = []; stk.norm1_host = []; stk.norm2_host = []
+    stk._adaln_w_all = stk._adaln_b_all = stk._norm1_stack = stk._norm2_stack = stk._adaln_wb_fold_t = None
+    stk.oc_w = {}; stk.adaln_t_table = None; stk.rope_inv_freq = None
+    stk._ctx_cache = {}; stk._mod_dev_cache = {}; stk._mod_rm_dev_cache = {}; stk._txt_sp_cache = OrderedDict()
+    stk._route_cache = {}; stk._route_caches = OrderedDict(); stk._route_cache_key = None; stk._magcache_slots = OrderedDict()
+    stk._ckpt_host_bundles = {}
+    stk.st = None
+
+    rebuild_calls = [0]
+    def _fake_build(path: str):
+        rebuild_calls[0] += 1
+        val = 2.0 if "ref2va" in path else 1.0
+        return _bundle(val, with_lofi=stk._out_lofi_loaded)
+
+    monkeypatch.setattr(stk, "_build_host_bundle_from_ckpt", _fake_build)
+    monkeypatch.setattr(stk, "_reopen_st", lambda _p: None)
+
+    # Switch fl2va -> ref2va while _blocks_on_device=True and _host_swap_w non-empty (VULN-2!)
+    stk.switch_ckpt(str(p_rf))
+    assert stk._host_swap_w[0]["qkv"].val == 2.0, "VULN-2: stale fl2va weights stayed in _host_swap_w after ref2va switch!"
+
+    # VULN-1 setup: load out_lofi on ref2va (2.0), then switch back to cached fl2va bundle (built before out_lofi!)
+    stk.W[0]["out_lofi"] = _FakeTT("d_out_lofi", 2.0)
+    stk._out_lofi_loaded = True
+    stk.switch_ckpt(str(p_fl))
+    assert stk.W[0]["out_lofi"].val == 1.0, "VULN-1: stale ref2va out_lofi weights survived switch to fl2va!"
 
 
+def test_saudit_floor9_vuln3_weight_cache_rejects_manifest_symlink_and_enforces_mode(tmp_path) -> None:
+    """/saudit VULN-3 red-first: h3_weight_cache creates 0o700 cache dir and reads manifest via O_NOFOLLOW fd."""
+    import stat as stat_mod
+    import h3_weight_cache as wc
 
+    src = tmp_path / "m.safetensors"
+    src.write_bytes(b"12345678")
+    root = tmp_path / "wcache"
+    cdir = wc.resolve_cache_dir(root, src, component="dit", sig={"tp": 4})
+    cdir.mkdir(parents=True, exist_ok=True)
+    tp = wc.safe_tensor_path(cdir, "b0_qkv.tensorbin")
+    tp.write_bytes(b"DATA")
+    wc.write_manifest_atomic(cdir, src, files=("b0_qkv.tensorbin",), sig={"tp": 4})
 
+    # Cache dir mode must not be group/world writable (0o700)
+    mode = stat_mod.S_IMODE(cdir.stat().st_mode)
+    assert (mode & 0o077) == 0, f"VULN-3: weight cache dir has overly permissive mode {oct(mode)}"
 
-
-
-
-
-
+    # Replace manifest with symlink -> MUST be rejected even if target is valid JSON
+    real_m = tmp_path / "external_manifest.json"
+    real_m.write_text((cdir / wc.MANIFEST_FILENAME).read_text(encoding="utf-8"), encoding="utf-8")
+    (cdir / wc.MANIFEST_FILENAME).unlink()
+    (cdir / wc.MANIFEST_FILENAME).symlink_to(real_m)
+    assert wc.validate_cache_dir(cdir, src, expected_files=("b0_qkv.tensorbin",), sig={"tp": 4}) is False

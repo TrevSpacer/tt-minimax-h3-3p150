@@ -346,6 +346,27 @@ def _open_vae_shm_view(shm_info: dict) -> torch.Tensor:
         return torch.frombuffer(mm, dtype=dt, count=numel).reshape(shape)
 
 
+def _check_comfy_interrupted() -> None:
+    """Propagate ComfyUI user cancellation immediately when running inside ComfyUI."""
+    try:
+        import comfy.model_management as mm  # type: ignore[import-not-found]
+
+        fn = getattr(mm, "throw_exception_if_processing_interrupted", None)
+        if callable(fn):
+            fn()
+    except ImportError:
+        pass
+
+
+def _make_progress_bar(total: int):
+    try:
+        from comfy.utils import ProgressBar  # type: ignore[import-not-found]
+
+        return ProgressBar(max(1, int(total)))
+    except Exception:
+        return None
+
+
 def _call_h6_raw(
     sock_path: str, op: str, tensors: dict[str, torch.Tensor], extra_hdr: dict | None = None
 ) -> tuple[dict, dict[str, torch.Tensor]]:
@@ -398,6 +419,10 @@ def _call_h6_raw(
                     _H6SockPool.drop(sock_path)
                     if attempt == 0:
                         continue
+                raise
+            except BaseException:
+                if pooled:
+                    _H6SockPool.drop(sock_path)
                 raise
             finally:
                 if not pooled:
@@ -1373,14 +1398,18 @@ def _decode_temporal_pipelined(model, z: torch.Tensor, output_buffer: torch.Tens
     rpc_fn = getattr(model, "_h3_decode_chunk_rpc", None)
     stitch_fn = getattr(model, "_h3_decode_chunk_stitch", None)
     use_split_stage = (rpc_fn is not None) and (stitch_fn is not None)
+    pbar = _make_progress_bar(num_chunks)
 
     if sync_mode or num_chunks <= 1:
         for i in range(num_chunks):
+            _check_comfy_interrupted()
             t0 = i * model.tokens_chunk_size
             t1 = t0 + model.tokens_chunk_size + model.token_overlap
             clip_z = z[:, :, t0:t1, :, :]
             clip_dec = stitch_fn(*rpc_fn(clip_z)) if use_split_stage else model._adaptive_decode(clip_z)
             _consume_chunk(i, clip_dec)
+            if pbar is not None:
+                pbar.update(1)
         return dec
 
     in_inf_mode = torch.is_inference_mode_enabled()
@@ -1395,6 +1424,7 @@ def _decode_temporal_pipelined(model, z: torch.Tensor, output_buffer: torch.Tens
             with ThreadPoolExecutor(max_workers=1) as pool:
                 prev_fut = None
                 for i in range(num_chunks):
+                    _check_comfy_interrupted()
                     t0 = i * model.tokens_chunk_size
                     t1 = t0 + model.tokens_chunk_size + model.token_overlap
                     clip_z = z[:, :, t0:t1, :, :]
@@ -1402,6 +1432,8 @@ def _decode_temporal_pipelined(model, z: torch.Tensor, output_buffer: torch.Tens
                     if prev_fut is not None:
                         prev_fut.result()
                     prev_fut = pool.submit(_worker_stage, i, payload)
+                    if pbar is not None:
+                        pbar.update(1)
                 if prev_fut is not None:
                     prev_fut.result()
         if stream_pipe is not None and stream_pipe.active:
@@ -1409,6 +1441,7 @@ def _decode_temporal_pipelined(model, z: torch.Tensor, output_buffer: torch.Tens
     except BaseException:
         if stream_pipe is not None:
             stream_pipe.abort()
+        discard_preencoded_streams()
         raise
     return dec
 
@@ -2451,7 +2484,10 @@ def _call_vae_encode_chunks(sock_path: str, tiles: list[torch.Tensor], max_batch
     out: list[torch.Tensor] = []
     t_fr = int(tiles[0].shape[2])
     t0 = time.perf_counter()
+    n_batches = (len(tiles) + max_batch_tiles - 1) // max_batch_tiles
+    pbar = _make_progress_bar(n_batches) if n_batches > 1 else None
     for pos in range(0, len(tiles), max_batch_tiles):
+        _check_comfy_interrupted()
         chunk = tiles[pos : pos + max_batch_tiles]
         same_shape = all(t.shape == chunk[0].shape and t.dtype == chunk[0].dtype for t in chunk)
         if same_shape:
@@ -2467,6 +2503,8 @@ def _call_vae_encode_chunks(sock_path: str, tiles: list[torch.Tensor], max_batch
         else:
             moms = resp["moments"]
         out.extend(moms)
+        if pbar is not None:
+            pbar.update(1)
     dt = time.perf_counter() - t0
     print(
         f"[h3-3card] DP=2 batched ref VAE encode: {len(tiles)}x{t_fr}f tiles in {dt:.2f}s "
@@ -3435,6 +3473,44 @@ def _build_comfy_video_from_components(images: torch.Tensor, audio: dict, fps: f
         return None
 
 
+DECODE_AV_DEFAULT_LUFS = 0.0
+DECODE_AV_MIN_LUFS = -30.0
+DECODE_AV_MAX_LUFS = 0.0
+DECODE_AV_LUFS_STEP = 1.0
+
+
+def _apply_optional_lufs_normalization(audio: dict, target_lufs: float) -> dict:
+    """Optionally normalize decoded BigVGAN audio to target_lufs (e.g. -16.0 LUFS) before AAC pre-encode."""
+    tgt = float(target_lufs)
+    if tgt >= 0.0 or not isinstance(audio, dict) or "waveform" not in audio:
+        return audio
+    tools_root = os.path.dirname(os.path.abspath(__file__))
+    if tools_root not in sys.path:
+        sys.path.insert(0, tools_root)
+    pkg_dir = os.path.join(os.path.dirname(tools_root), "tt_minimax_h3")
+    extra_dir = os.environ.get("H3_3CARD_DIR", "").strip()
+    for cand_dir in (pkg_dir, extra_dir):
+        if cand_dir and os.path.isdir(cand_dir) and cand_dir not in sys.path:
+            sys.path.append(cand_dir)
+    import h3_audio_gate as ag
+
+    wf = audio["waveform"]
+    sr = int(audio.get("sample_rate", ag.EXPECTED_SAMPLE_RATE))
+    wf_np = wf.detach().float().cpu().numpy() if torch.is_tensor(wf) else wf
+    norm_np, info = ag.normalize_waveform_lufs(wf_np, sample_rate=sr, target_lufs=tgt)
+    out_t = torch.from_numpy(norm_np.copy())
+    if torch.is_tensor(wf):
+        out_t = out_t.to(dtype=wf.dtype, device=wf.device)
+    print(
+        f"[h3-3card] Audio LUFS normalized: {info['input_lufs']} -> {info['output_lufs']} LUFS "
+        f"(gain={info['applied_gain_db']:+.2f} dB, peak={info['peak_db']} dBFS, limited={info['peak_limited']})",
+        flush=True,
+    )
+    out = dict(audio)
+    out["waveform"] = out_t
+    return out
+
+
 class TTMiniMaxH3DecodeAV:
     """Concurrent Video VAE (4x Blackhole P150) + Audio VAE (CPU) decoder + Video bundler (bit-exact)."""
 
@@ -3456,6 +3532,16 @@ class TTMiniMaxH3DecodeAV:
                         "step": 0.5,
                     },
                 ),
+                "normalize_lufs": (
+                    "FLOAT",
+                    {
+                        "default": DECODE_AV_DEFAULT_LUFS,
+                        "min": DECODE_AV_MIN_LUFS,
+                        "max": DECODE_AV_MAX_LUFS,
+                        "step": DECODE_AV_LUFS_STEP,
+                        "tooltip": "0.0 = off (raw audio); e.g. -16.0 normalizes integrated loudness to -16 LUFS (-1 dBTP ceiling).",
+                    },
+                ),
             },
         }
 
@@ -3464,8 +3550,16 @@ class TTMiniMaxH3DecodeAV:
     FUNCTION = "decode"
     CATEGORY = "MinimaxH3/3Card"
 
-    def decode(self, samples: dict, video_vae, audio_vae, fps: float = DECODE_AV_DEFAULT_FPS):
+    def decode(
+        self,
+        samples: dict,
+        video_vae,
+        audio_vae,
+        fps: float = DECODE_AV_DEFAULT_FPS,
+        normalize_lufs: float = DECODE_AV_DEFAULT_LUFS,
+    ):
         arm_all_runtime_fast_paths()
+        _check_comfy_interrupted()
         lat = samples["samples"]
         v_lat = lat.unbind()[0] if getattr(lat, "is_nested", False) else lat
         in_inf_mode = torch.is_inference_mode_enabled()
@@ -3495,6 +3589,7 @@ class TTMiniMaxH3DecodeAV:
             try:
                 with torch.inference_mode(in_inf_mode), torch.no_grad():
                     out_a = _decode_audio_latent_exact(audio_vae, samples)
+                    out_a = _apply_optional_lufs_normalization(out_a, float(normalize_lufs))
                     if expected_frames is not None and expected_frames > 0:
                         _preencode_aac_track(out_a, expected_frames, float(fps))
                     timings["audio"] = time.perf_counter() - ta0
@@ -3503,11 +3598,15 @@ class TTMiniMaxH3DecodeAV:
                 _CONCURRENT_AV_STATE.active = False
 
         t0 = time.perf_counter()
-        with _CpuThreadCap(VAE_DECODE_CONCURRENT_THREADS):
-            with ThreadPoolExecutor(max_workers=DECODE_AV_WORKERS, thread_name_prefix="h3-dec-av") as pool:
-                f_aud = pool.submit(_run_audio)
-                images = _run_video()
-                audio = f_aud.result()
+        try:
+            with _CpuThreadCap(VAE_DECODE_CONCURRENT_THREADS):
+                with ThreadPoolExecutor(max_workers=DECODE_AV_WORKERS, thread_name_prefix="h3-dec-av") as pool:
+                    f_aud = pool.submit(_run_audio)
+                    images = _run_video()
+                    audio = f_aud.result()
+        except BaseException:
+            discard_preencoded_streams()
+            raise
         dt = time.perf_counter() - t0
         print(
             f"[h3-3card] Concurrent AV decode ({int(images.shape[0])}f: "

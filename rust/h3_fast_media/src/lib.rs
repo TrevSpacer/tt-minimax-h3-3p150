@@ -221,6 +221,9 @@ fn unpatchify_and_stitch_impl(
     let tile_px = th
         .checked_mul(tw)
         .ok_or_else(|| "tile pixel count overflow".to_string())?;
+    let strip_px = th
+        .checked_mul(width)
+        .ok_or_else(|| "row strip pixel count overflow".to_string())?;
 
     // Validate tile placements fit within canvas bounds before parallel write.
     let mut row_specs = Vec::with_capacity(n_rows);
@@ -252,7 +255,9 @@ fn unpatchify_and_stitch_impl(
         out_x += eff_w;
     }
 
-    // Parallelize across (c, t) planes on bounded 4-thread pool; each plane keeps tile scratch in L2!
+    // Parallelize across (c, t) planes on bounded 4-thread pool; separable 2D bilinear stitch
+    // (horizontal blend across full 0..th into cur_strip, then vertical blend with prev_strip)
+    // eliminates (i>0, j>0) corner discontinuities while using less scratch than 2*n_cols tiles.
     let planes: Vec<&mut [f32]> = canvas.chunks_exact_mut(plane_len).collect();
     media_pool().install(|| {
         planes
@@ -265,13 +270,12 @@ fn unpatchify_and_stitch_impl(
                 let t_rem = t % pt;
                 let mut cur_tile = vec![0.0f32; tile_px];
                 let mut prev_x_tile = vec![0.0f32; tile_px];
-                let mut prev_row_tiles: Vec<Vec<f32>> =
-                    (0..n_cols).map(|_| vec![0.0f32; tile_px]).collect();
-                let mut cur_row_tiles: Vec<Vec<f32>> =
-                    (0..n_cols).map(|_| vec![0.0f32; tile_px]).collect();
+                let mut prev_strip = vec![0.0f32; strip_px];
+                let mut cur_strip = vec![0.0f32; strip_px];
 
                 for i in 0..n_rows {
                     let (oy, eff_h) = row_specs[i];
+                    // Pass 1: Horizontal stitch across full tile height (0..th) into cur_strip
                     for j in 0..n_cols {
                         let (ox, eff_w) = col_specs[j];
                         let tile_idx = i * n_cols + j;
@@ -291,54 +295,58 @@ fn unpatchify_and_stitch_impl(
                             t_rem,
                             &mut cur_tile,
                         );
-                        // Save unmodified tile copy for next row (i+1) vertical blend & next col (j+1) horizontal blend
-                        cur_row_tiles[j].copy_from_slice(&cur_tile);
-
-                        // 1. Copy base region
-                        for r in 0..eff_h {
-                            let d_off = (oy + r) * width + ox;
+                        for r in 0..th {
+                            let d_off = r * width + ox;
                             let s_off = r * tw;
-                            plane[d_off..d_off + eff_w]
+                            cur_strip[d_off..d_off + eff_w]
                                 .copy_from_slice(&cur_tile[s_off..s_off + eff_w]);
                         }
-                        // 2. Vertical overlap blend with raw tile (i-1, j)
-                        if i > 0 && y_overlap[i - 1] > 0 {
-                            let ov_raw = y_overlap[i - 1];
-                            let ov_y = ov_raw.min(eff_h).min(th);
-                            let y0 = th - ov_raw;
-                            let prev_y = &prev_row_tiles[j];
-                            let inv_ov = 1.0f32 / (ov_y as f32);
-                            for r in 0..ov_y {
-                                let wy = (r as f32) * inv_ov;
-                                let omw = 1.0f32 - wy;
-                                let d_off = (oy + r) * width + ox;
-                                let p_off = (y0 + r) * tw;
-                                for col in 0..eff_w {
-                                    plane[d_off + col] =
-                                        plane[d_off + col] * wy + prev_y[p_off + col] * omw;
-                                }
-                            }
-                        }
-                        // 3. Horizontal overlap blend with raw tile (i, j-1)
                         if j > 0 && x_overlap[j - 1] > 0 {
                             let ov_raw = x_overlap[j - 1];
                             let ov_x = ov_raw.min(eff_w).min(tw);
                             let x0 = tw - ov_raw;
                             let inv_ov = 1.0f32 / (ov_x as f32);
-                            for r in 0..eff_h {
-                                let d_off = (oy + r) * width + ox;
+                            for r in 0..th {
+                                let d_off = r * width + ox;
                                 let p_off = r * tw + x0;
                                 for col in 0..ov_x {
                                     let wx = (col as f32) * inv_ov;
                                     let omw = 1.0f32 - wx;
-                                    plane[d_off + col] =
-                                        plane[d_off + col] * wx + prev_x_tile[p_off + col] * omw;
+                                    cur_strip[d_off + col] =
+                                        cur_strip[d_off + col] * wx + prev_x_tile[p_off + col] * omw;
                                 }
                             }
                         }
                         std::mem::swap(&mut prev_x_tile, &mut cur_tile);
                     }
-                    std::mem::swap(&mut prev_row_tiles, &mut cur_row_tiles);
+
+                    // Pass 2: Vertical blend of horizontally-stitched cur_strip with prev_strip into plane
+                    if i > 0 && y_overlap[i - 1] > 0 {
+                        let ov_raw = y_overlap[i - 1];
+                        let ov_y = ov_raw.min(eff_h).min(th);
+                        let y0 = th - ov_raw;
+                        let inv_ov = 1.0f32 / (ov_y as f32);
+                        for r in 0..ov_y {
+                            let wy = (r as f32) * inv_ov;
+                            let omw = 1.0f32 - wy;
+                            let dst_row = &mut plane[(oy + r) * width..(oy + r + 1) * width];
+                            let cur_row = &cur_strip[r * width..(r + 1) * width];
+                            let prev_row = &prev_strip[(y0 + r) * width..(y0 + r + 1) * width];
+                            for col in 0..width {
+                                dst_row[col] = cur_row[col] * wy + prev_row[col] * omw;
+                            }
+                        }
+                        if eff_h > ov_y {
+                            let rem_start = (oy + ov_y) * width;
+                            let rem_end = (oy + eff_h) * width;
+                            plane[rem_start..rem_end]
+                                .copy_from_slice(&cur_strip[ov_y * width..eff_h * width]);
+                        }
+                    } else if eff_h > 0 {
+                        plane[oy * width..(oy + eff_h) * width]
+                            .copy_from_slice(&cur_strip[0..eff_h * width]);
+                    }
+                    std::mem::swap(&mut prev_strip, &mut cur_strip);
                 }
             });
     });
@@ -873,8 +881,60 @@ mod tests {
         assert!((canvas[4] - 3.0).abs() < 1e-6);
         // Vertical blend at row 3, col 0 (wy=0.5 -> 0.5*1 + 0.5*5 = 3.0)
         assert!((canvas[3 * 6] - 3.0).abs() < 1e-6);
-        // Corner blend at row 3, col 3: first y-blend (t1=3, t3=7 -> 5.0), then x-blend with raw t2=5.0 -> 5.0!
-        assert!((canvas[3 * 6 + 3] - 5.0).abs() < 1e-6);
+        // Corner blend at row 3, col 3: separable bilinear (0.25*(1+3+5+7) = 4.0)
+        assert!((canvas[3 * 6 + 3] - 4.0).abs() < 1e-6);
+        // Corner top-left (row 2, col 2: wy=0, wx=0): must match row 0 strip (t0=1.0), NOT raw t2=5.0!
+        assert!((canvas[2 * 6 + 2] - 1.0).abs() < 1e-6);
+        // Corner top-right (row 2, col 3: wy=0, wx=0.5): must match row 0 horizontal blend (0.5*(1+3)=2.0)
+        assert!((canvas[2 * 6 + 3] - 2.0).abs() < 1e-6);
+        // Corner bottom-left (row 3, col 2: wy=0.5, wx=0): must match col 0 vertical blend (0.5*(1+5)=3.0)
+        assert!((canvas[3 * 6 + 2] - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_unpatchify_and_stitch_2x2_corner_bilinear_nonlinear_values() {
+        // Non-linear tile values [1, 2, 10, 40] expose non-separable corner tears at every overlap point.
+        let (lt, lh, lw, c_out, pt, ph, pw) = (1, 2, 2, 1, 1, 2, 2);
+        let patch_dim = c_out * pt * ph * pw;
+        let n_tokens = lt * lh * lw;
+        let tile_vals = [1.0f32, 2.0f32, 10.0f32, 40.0f32];
+        let mut raw = Vec::new();
+        for &v in &tile_vals {
+            for _ in 0..(n_tokens * patch_dim) {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let mut canvas = vec![0.0f32; 6 * 6];
+        unpatchify_and_stitch_impl(
+            &raw,
+            &mut canvas,
+            false,
+            4,
+            n_tokens,
+            lt,
+            lh,
+            lw,
+            c_out,
+            pt,
+            ph,
+            pw,
+            &[0, 2],
+            &[2],
+            &[0, 2],
+            &[2],
+            6,
+            6,
+        )
+        .expect("stitch");
+        // Separable 2D bilinear weights at (oy+r, ox+c) for r,c in {0,1}, ov=2:
+        //   (2,2): wy=0.0, wx=0.0 -> t0 = 1.0
+        //   (2,3): wy=0.0, wx=0.5 -> 0.5*t0 + 0.5*t1 = 1.5
+        //   (3,2): wy=0.5, wx=0.0 -> 0.5*t0 + 0.5*t2 = 5.5
+        //   (3,3): wy=0.5, wx=0.5 -> 0.25*(1 + 2 + 10 + 40) = 13.25
+        assert!((canvas[2 * 6 + 2] - 1.0).abs() < 1e-6, "got {}", canvas[2 * 6 + 2]);
+        assert!((canvas[2 * 6 + 3] - 1.5).abs() < 1e-6, "got {}", canvas[2 * 6 + 3]);
+        assert!((canvas[3 * 6 + 2] - 5.5).abs() < 1e-6, "got {}", canvas[3 * 6 + 2]);
+        assert!((canvas[3 * 6 + 3] - 13.25).abs() < 1e-6, "got {}", canvas[3 * 6 + 3]);
     }
 
     #[test]

@@ -905,7 +905,7 @@ class H3FastStack:
         )
         self.image_dense_max_s = int(os.environ.get("H6_IMAGE_DENSE_MAX_S", str(IMAGE_DENSE_SDPA_MAX_S)))
         self.image_lofi_mid_sdpa = (not self.audio_enabled) and (
-            os.environ.get("H6_IMAGE_LOFI_MID_SDPA", "1").strip() != "0"
+            os.environ.get("H6_IMAGE_LOFI_MID_SDPA", "0").strip() != "0"
         )
         if self.image_lofi_mid_sdpa and not (os.environ.get("H6_LOFI_SDPA_RANGE") or "").strip():
             self.lofi_sdpa_start, self.lofi_sdpa_end = IMAGE_LOFI_SDPA_START, IMAGE_LOFI_SDPA_END
@@ -1819,21 +1819,29 @@ class H3FastStack:
             self._mod_rm_blk0_buf = blk0_buf
         else:
             blk0_buf.zero_()
-        ad_w, ad_b = self.adaln[0]
-        chunks = F.linear(t_f, ad_w, ad_b).reshape(n_t * MODALITY_NUM, MOD_CHUNKS * HID).chunk(MOD_CHUNKS, dim=-1)
+        w_fold = getattr(self, "_adaln_wb_fold_t", None)
         buf_v = blk0_buf.view(MOD_CHUNKS, eff, HID)
-        buf_v[MOD_SH_MSA, :n_avail] = chunks[MOD_SH_MSA][:n_avail].to(torch.bfloat16)
-        sc1 = 1.0 + chunks[MOD_SC_MSA][:n_avail]
-        if fold:
-            sc1 = sc1 * self.norm1_host[0].unsqueeze(0)
-        buf_v[MOD_SC_MSA, :n_avail] = sc1.to(torch.bfloat16)
-        buf_v[MOD_GA_MSA, :n_avail] = chunks[MOD_GA_MSA][:n_avail].to(torch.bfloat16)
-        buf_v[MOD_SH_MLP, :n_avail] = chunks[MOD_SH_MLP][:n_avail].to(torch.bfloat16)
-        sc2 = 1.0 + chunks[MOD_SC_MLP][:n_avail]
-        if fold:
-            sc2 = sc2 * self.norm2_host[0].unsqueeze(0)
-        buf_v[MOD_SC_MLP, :n_avail] = sc2.to(torch.bfloat16)
-        buf_v[MOD_GM_MLP, :n_avail] = chunks[MOD_GM_MLP][:n_avail].to(torch.bfloat16)
+        if fold and w_fold is not None and int(t_f.shape[-1]) == ADALN_IN_DIM:
+            t_aug = torch.cat([t_f, torch.ones(n_t, 1, dtype=torch.float32)], dim=1)
+            w_blk0 = w_fold[:, : MODALITY_NUM * MOD_CHUNKS * HID]
+            y0 = torch.mm(t_aug, w_blk0).view(n_t, MODALITY_NUM, MOD_CHUNKS, HID)
+            y0 = y0.permute(2, 0, 1, 3).reshape(MOD_CHUNKS, n_t * MODALITY_NUM, HID)[:, :n_avail]
+            buf_v[:, :n_avail].copy_(y0)
+        else:
+            ad_w, ad_b = self.adaln[0]
+            chunks = F.linear(t_f, ad_w, ad_b).reshape(n_t * MODALITY_NUM, MOD_CHUNKS * HID).chunk(MOD_CHUNKS, dim=-1)
+            buf_v[MOD_SH_MSA, :n_avail] = chunks[MOD_SH_MSA][:n_avail].to(torch.bfloat16)
+            sc1 = 1.0 + chunks[MOD_SC_MSA][:n_avail]
+            if fold:
+                sc1 = sc1 * self.norm1_host[0].unsqueeze(0)
+            buf_v[MOD_SC_MSA, :n_avail] = sc1.to(torch.bfloat16)
+            buf_v[MOD_GA_MSA, :n_avail] = chunks[MOD_GA_MSA][:n_avail].to(torch.bfloat16)
+            buf_v[MOD_SH_MLP, :n_avail] = chunks[MOD_SH_MLP][:n_avail].to(torch.bfloat16)
+            sc2 = 1.0 + chunks[MOD_SC_MLP][:n_avail]
+            if fold:
+                sc2 = sc2 * self.norm2_host[0].unsqueeze(0)
+            buf_v[MOD_SC_MLP, :n_avail] = sc2.to(torch.bfloat16)
+            buf_v[MOD_GM_MLP, :n_avail] = chunks[MOD_GM_MLP][:n_avail].to(torch.bfloat16)
         mod_blk0 = ttnn.from_torch(
             blk0_buf.reshape(1, 1, MOD_CHUNKS * eff, HID),
             dtype=ttnn.bfloat16,
@@ -2196,7 +2204,7 @@ class H3FastStack:
         npad = self.npad
         off = (block_idx * MOD_CHUNKS + slot) * npad
         r_slice = ttnn.slice(mod_dev, (0, 0, off, 0), (1, 1, off + npad, HID))
-        tbl = ttnn.experimental.minimal_matmul(self.exp_onehot_sp, r_slice, compute_kernel_config=self.ck_lofi)
+        tbl = ttnn.experimental.minimal_matmul(self.exp_onehot_sp, r_slice, compute_kernel_config=self.ck_hifi2)
         ttnn.deallocate(r_slice)
         return tbl
 
@@ -2543,11 +2551,9 @@ class H3FastStack:
                 ttnn.deallocate(at_p)
 
                 # While Block 0 attn+SDPA+OUT+RS runs async on silicon, compute & upload Blocks 0..49 AdaLN on CPU!
+                # Keep mod_blk0 alive until finally: so async Block-0 expand_mod_rows can never UAF its DRAM buffer.
                 if defer_full_mods and i == 0:
                     full_mod = self._stage_step_mods_rm(t_emb)
-                    if mod_blk0 is not None:
-                        ttnn.deallocate(mod_blk0)
-                        mod_blk0 = None
                     mod_dev = full_mod
                     owned_mod_dev = True
                     defer_full_mods = False
@@ -2656,6 +2662,7 @@ class H3FastStack:
         *,
         sigma_v: float | None = None,
         sample_sigmas: list[float] | tuple[float, ...] | torch.Tensor | None = None,
+        consume_x_sp: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Exact FP32 + HiFi4 FinalLayer on device after 50 blocks (4x tile-sharded + 6-head PDD support, 0 AG!)."""
         assert self.oc_vseg is not None
@@ -2692,22 +2699,28 @@ class H3FastStack:
             vw_c = int(self.oc_w["vw"].shape[0])
         aw_c = int(self.oc_w["aw"].shape[0]) if self.audio_enabled else 0
 
-        xs = ttnn.typecast(x_sp, f32)
-        n_all = ttnn.rms_norm(xs, weight=self.oc_dev["nw"], epsilon=EPS, compute_kernel_config=self.ck_hifi4)
-        ttnn.deallocate(xs)
+        xs: ttnn.Tensor | None = None
+        x_owned: ttnn.Tensor | None = x_sp if consume_x_sp else None
+        n_all: ttnn.Tensor | None = None
         yv = None
+        sc_v: ttnn.Tensor | None = None
+        sh_v: ttnn.Tensor | None = None
+        mv: ttnn.Tensor | None = None
+        mv2: ttnn.Tensor | None = None
         a_slices: list[tuple[int, int, int, ttnn.Tensor]] = []
+        v_stage_ok = False
         try:
-            sc_v = self._rep((1.0 + scale[vr]).reshape(1, 1, 1, HID), f32)
-            sh_v = self._rep(shift[vr].reshape(1, 1, 1, HID), f32)
-            mv = ttnn.mul(n_all, sc_v)
-            ttnn.deallocate(sc_v)
-            mv2 = ttnn.add(mv, sh_v)
-            ttnn.deallocate(mv)
-            ttnn.deallocate(sh_v)
-            yv = ttnn.linear(mv2, vw_dev, bias=vb_dev, compute_kernel_config=self.ck_hifi4)
-            ttnn.deallocate(mv2)
+            xs = ttnn.typecast(x_sp, f32)
+            if x_owned is not None:
+                ttnn.deallocate(x_owned)
+                x_owned = None
+            n_all = ttnn.rms_norm(
+                xs, weight=self.oc_dev["nw"], epsilon=EPS, compute_kernel_config=self.ck_hifi4
+            )
+            ttnn.deallocate(xs)
+            xs = None
 
+            # Slice tiny audio segment BEFORE freeing full-length FP32 n_all (~442 MiB/card saved at 1920x1088!)
             if self.audio_enabled and self.oc_aseg is not None:
                 aa, ab, _ar = self.oc_aseg
                 c_a0 = aa // s_half
@@ -2719,8 +2732,42 @@ class H3FastStack:
                     lb_t = _align_up(lb, TILE)
                     na_c = ttnn.slice(n_all, (0, 0, la_t, 0), (1, 1, lb_t, HID))
                     a_slices.append((c_idx, la - la_t, lb - la_t, na_c))
-        finally:
+
+            sc_v = self._rep((1.0 + scale[vr]).reshape(1, 1, 1, HID), f32)
+            sh_v = self._rep(shift[vr].reshape(1, 1, 1, HID), f32)
+            mv = ttnn.mul(n_all, sc_v)
             ttnn.deallocate(n_all)
+            n_all = None
+            ttnn.deallocate(sc_v)
+            sc_v = None
+            mv2 = ttnn.add(mv, sh_v)
+            ttnn.deallocate(mv)
+            mv = None
+            ttnn.deallocate(sh_v)
+            sh_v = None
+            yv = ttnn.linear(mv2, vw_dev, bias=vb_dev, compute_kernel_config=self.ck_hifi4)
+            ttnn.deallocate(mv2)
+            mv2 = None
+            v_stage_ok = True
+        finally:
+            if x_owned is not None:
+                ttnn.deallocate(x_owned)
+            if xs is not None:
+                ttnn.deallocate(xs)
+            if n_all is not None:
+                ttnn.deallocate(n_all)
+            if sc_v is not None:
+                ttnn.deallocate(sc_v)
+            if sh_v is not None:
+                ttnn.deallocate(sh_v)
+            if mv is not None:
+                ttnn.deallocate(mv)
+            if mv2 is not None:
+                ttnn.deallocate(mv2)
+            if not v_stage_ok:
+                for _c_idx, _off0, _off1, na_c in a_slices:
+                    ttnn.deallocate(na_c)
+                a_slices.clear()
             if vw_temp is not None:
                 ttnn.deallocate(vw_temp)
             if vb_temp is not None:
@@ -2937,7 +2984,11 @@ class H3FastStack:
                 ttnn.synchronize_device(self.mesh)
             t_blks = time.perf_counter() - t1
             t2 = time.perf_counter()
-            v_out, a_out = self._run_final_dev(x_sp, t_emb, sigma_v=sigma_v, sample_sigmas=sample_sigmas)
+            x_fin = x_sp
+            x_sp = None
+            v_out, a_out = self._run_final_dev(
+                x_fin, t_emb, sigma_v=sigma_v, sample_sigmas=sample_sigmas, consume_x_sp=True
+            )
             t_fin = time.perf_counter() - t2
             if self.verbose:
                 print(
@@ -2946,7 +2997,8 @@ class H3FastStack:
                     flush=True,
                 )
         finally:
-            ttnn.deallocate(x_sp)
+            if x_sp is not None:
+                ttnn.deallocate(x_sp)
             if mod_dev is not None:
                 self._release_mod_dev(mod_dev)
         if not self.audio_enabled:

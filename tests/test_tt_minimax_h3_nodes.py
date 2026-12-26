@@ -44,6 +44,7 @@ CFG_V3 = 1.6
 ETA_V3 = 0.25
 SIGMA_V3 = 0.98
 SIGMA_CINEMA = 0.82
+SIGMA_FINAL_FULL = 0.0
 STRIDE_TWO = 2
 STRIDE_ONE = 1
 EXPECTED_TEMPLATE_COUNT = 4
@@ -369,6 +370,14 @@ def test_cinema_sampler_wires_locked_tiers_and_handles_optional_negative(monkeyp
     assert guider_u == "BASIC_GUIDER"
     assert sigmas_u == f"SIGMAS:beta57:{STEPS_V3}"
     assert "av_guider" not in calls
+
+    # Draft (unchanged fast default) and Final (16st full-guidance) mode aliases resolve cleanly
+    draft_spec = h3_pack.resolve_tier("draft")
+    assert draft_spec.key == "sub90_cinema_v3"
+    assert draft_spec.steps == STEPS_V3 and draft_spec.sigma_min == SIGMA_V3
+    final_spec = h3_pack.resolve_tier("final")
+    assert final_spec.key == "final_16_full"
+    assert final_spec.steps == STEPS_16 and final_spec.sigma_min == SIGMA_FINAL_FULL and final_spec.uncond_reuse_stride == STRIDE_ONE
 
     # Extreme Action 16-step tier uses sigma_min=0.82 and stride=1
     calls.clear()

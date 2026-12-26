@@ -104,6 +104,7 @@ PROFILE_TABLE: tuple[tuple[str, str], ...] = (
     ("bfp8_sparse_hi", "bfp8_sparse_hi — Higher-Density Sparse HiFi2 (K=56)"),
     ("bfp8_fast", "bfp8_fast — 100% Dense HiFi2 (Extreme Fast Action)"),
     ("bfp8_turbo", "bfp8_turbo — Fast Guided Dense LoFi"),
+    ("pristine", "pristine — HiFi2 Matmul + BF16 Residuals (Co-Resident Final)"),
     ("pristine_bf16", "pristine_bf16 — Pure BF16 Reference (Gold Master)"),
 )
 PROFILE_LABELS = [label for _, label in PROFILE_TABLE]
@@ -223,13 +224,30 @@ SAMPLER_TIER_TABLE: tuple[SamplerTierSpec, ...] = (
         sigma_max=1.0,
         uncond_reuse_stride=2,
     ),
+    SamplerTierSpec(
+        key="final_16_full",
+        label="Final Pristine 16st Full Guidance (16st res_2m, APG s>=0.00 stride=1)",
+        steps=16,
+        eta=0.25,
+        guider="apg",
+        cfg_video=1.6,
+        cfg_audio=1.0,
+        sigma_min=0.0,
+        sigma_max=1.0,
+        uncond_reuse_stride=1,
+    ),
 )
 TIER_LABELS = [spec.label for spec in SAMPLER_TIER_TABLE]
 TIER_BY_LABEL = {spec.label: spec for spec in SAMPLER_TIER_TABLE}
 TIER_BY_KEY = {spec.key: spec for spec in SAMPLER_TIER_TABLE}
+LEGACY_TIER_LABEL_ALIASES: dict[str, str] = {
+    "draft": "sub90_cinema_v3",
+    "final": "final_16_full",
+}
 DEFAULT_TIER_LABEL = SAMPLER_TIER_TABLE[0].label
 EXTREME_ACTION_TIER_LABEL = SAMPLER_TIER_TABLE[3].label
 UNGUIDED_TIER_LABEL = SAMPLER_TIER_TABLE[4].label
+FINAL_TIER_LABEL = SAMPLER_TIER_TABLE[6].label
 
 FIRST_FRAME_PREFIX = (
     "For the target video, at 0.00 seconds into the target video, "
@@ -314,6 +332,9 @@ def resolve_tier(tier: str) -> SamplerTierSpec:
         return TIER_BY_LABEL[tier]
     if tier in TIER_BY_KEY:
         return TIER_BY_KEY[tier]
+    alias_key = LEGACY_TIER_LABEL_ALIASES.get(tier)
+    if alias_key is not None:
+        return TIER_BY_KEY[alias_key]
     raise ValueError(f"Unsupported sampler tier {tier!r}; expected one of {list(TIER_BY_KEY)}")
 
 

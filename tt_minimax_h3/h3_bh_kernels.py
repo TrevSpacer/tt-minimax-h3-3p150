@@ -7779,7 +7779,7 @@ void kernel_main() {
         }
     }
     const volatile tt_l1_ptr uint32_t* mix_ptr = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(mix_l1);
-    const uint32_t* rm_u32 = reinterpret_cast<const uint32_t*>(rm_l1);
+    const volatile tt_l1_ptr uint32_t* rm_u32 = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(rm_l1);
 
     const uint32_t col_off = c_start * 64;
     const uint32_t read_bytes = c_count * 64;
@@ -7801,13 +7801,14 @@ void kernel_main() {
                 }
                 const uint32_t cur_l1 = tile_l1_base + buf_idx * tb_out;
                 if (tr < eff_rows) {
-                    const uint64_t* rs64 = reinterpret_cast<const uint64_t*>(rm_u32 + (tr * c_count + ci) * 16);
+                    const volatile tt_l1_ptr uint64_t* rs64 =
+                        reinterpret_cast<const volatile tt_l1_ptr uint64_t*>(rm_u32 + (tr * c_count + ci) * 16);
                     const uint64_t a0 = rs64[0], a1 = rs64[1], a2 = rs64[2], a3 = rs64[3];
                     const uint64_t b0v = rs64[4], b1v = rs64[5], b2v = rs64[6], b3v = rs64[7];
-                    uint64_t* f0 = reinterpret_cast<uint64_t*>(cur_l1);
-                    uint64_t* f1 = f0 + 64;
-                    uint64_t* f2 = f0 + 128;
-                    uint64_t* f3 = f0 + 192;
+                    volatile tt_l1_ptr uint64_t* f0 = reinterpret_cast<volatile tt_l1_ptr uint64_t*>(cur_l1);
+                    volatile tt_l1_ptr uint64_t* f1 = f0 + 64;
+                    volatile tt_l1_ptr uint64_t* f2 = f0 + 128;
+                    volatile tt_l1_ptr uint64_t* f3 = f0 + 192;
                     for (uint32_t r = 0; r < 16; ++r) {
                         const uint32_t o = r * 4;
                         f0[o] = a0; f0[o + 1] = a1; f0[o + 2] = a2; f0[o + 3] = a3;
@@ -7816,14 +7817,14 @@ void kernel_main() {
                         f3[o] = b0v; f3[o + 1] = b1v; f3[o + 2] = b2v; f3[o + 3] = b3v;
                     }
                 } else {
-                    uint32_t* dst = reinterpret_cast<uint32_t*>(cur_l1);
+                    volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cur_l1);
                     const volatile tt_l1_ptr uint32_t* mrow = mix_ptr + (tr - eff_rows) * 32;
                     for (uint32_t row = 0; row < 32; ++row) {
                         const uint32_t rid = mrow[row];
-                        const uint32_t* rs = rm_u32 + (rid * c_count + ci) * 16;
+                        const volatile tt_l1_ptr uint32_t* rs = rm_u32 + (rid * c_count + ci) * 16;
                         const uint32_t f_off = ((row >= 16) ? 256u : 0u) + (row & 15u) * 8u;
-                        uint32_t* d0 = dst + f_off;
-                        uint32_t* d1 = dst + f_off + 128;
+                        volatile tt_l1_ptr uint32_t* d0 = dst + f_off;
+                        volatile tt_l1_ptr uint32_t* d1 = dst + f_off + 128;
                         for (uint32_t k = 0; k < 8; ++k) d0[k] = rs[k];
                         for (uint32_t k = 0; k < 8; ++k) d1[k] = rs[8 + k];
                     }
@@ -8144,7 +8145,7 @@ def build_multiref_route_plan(
                 break
         k_early = min(max_k, max(SPARSE_IMAGE_MIN_K_EARLY, int(round(n_k * SPARSE_IMAGE_FRAC_EARLY))))
         k_mid = min(max_k, max(SPARSE_IMAGE_MIN_K_MID, int(round(n_k * SPARSE_IMAGE_FRAC_MID))))
-        k_early = min(k_early, SPARSE_MAX_CHUNKS - 1)
+        k_early = min(k_early, TOPK_MAX_K_ACTIVE, SPARSE_MAX_CHUNKS - 1)
         k_mid = min(k_mid, k_early)
     elif k_override is None and n_img_segs >= REF_IMG_MANY_THRESH:
         k_early = max(k_early, SPARSE_K_HI_MAX if is_hi else SPARSE_K_EARLY_MAX)

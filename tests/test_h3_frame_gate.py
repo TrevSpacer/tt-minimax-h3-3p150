@@ -1,0 +1,171 @@
+# Copyright 2026 TrevSpacer
+# SPDX-License-Identifier: Apache-2.0
+"""Red-first unit tests for permanent per-frame quality gate & auto-retry (MinimaxH3/tools/h3_frame_gate.py)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+
+import numpy as np
+from PIL import Image
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import h3_frame_gate as fg
+
+
+def _make_clean_frames(n_frames: int = 12, height: int = 128, width: int = 160, seed: int = 7) -> np.ndarray:
+    """Create realistic smooth natural-textured RGB frames [T, H, W, 3] in uint8 with gentle camera drift."""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    # Multi-frequency smooth organic texture (not periodic at 8 or 16 px)
+    base = (
+        115.0
+        + 35.0 * np.sin(xx / 19.3 + 0.4) * np.cos(yy / 23.7)
+        + 18.0 * np.sin((xx + yy) / 11.7)
+        + 10.0 * np.cos((xx - 0.7 * yy) / 5.3)
+    )
+    grain = rng.normal(0.0, 3.0, size=(height, width)).astype(np.float32)
+    frames = np.empty((n_frames, height, width, 3), dtype=np.uint8)
+    for t in range(n_frames):
+        # Smooth 1-px drift per frame
+        shifted = np.roll(base + grain, shift=t, axis=1)
+        r = np.clip(shifted + 6.0, 0, 255)
+        g = np.clip(shifted, 0, 255)
+        b = np.clip(shifted - 6.0, 0, 255)
+        frames[t] = np.stack([r, g, b], axis=-1).astype(np.uint8)
+    return frames
+
+
+def test_clean_clip_passes_every_per_frame_check():
+    frames = _make_clean_frames()
+    rep = fg.evaluate_frames(frames)
+    assert rep.passed, f"Expected clean synthetic clip to pass, got failures: {rep.failures}"
+    assert rep.num_frames == 12
+    assert len(rep.worst_frames) == 5
+    assert rep.max_p16 < fg.DEFAULT_THRESHOLDS.max_p16
+    assert rep.max_p8 < fg.DEFAULT_THRESHOLDS.max_p8
+
+
+def test_single_bad_frame_16px_and_8px_dots_never_hidden_by_averaging():
+    """Even ONE defective frame in a clean clip must fail the gate (never averaged away)."""
+    # 16 px dot grid on frame 7 only
+    f16 = _make_clean_frames()
+    yy, xx = np.mgrid[0 : f16.shape[1], 0 : f16.shape[2]]
+    dot16 = ((yy % 16 == 0) & (xx % 16 == 0)).astype(np.float32) * 85.0
+    for c in range(3):
+        f16[7, :, :, c] = np.clip(f16[7, :, :, c].astype(np.float32) - dot16, 0, 255).astype(np.uint8)
+    # Add faint 16-px horizontal/vertical grid line on frame 7 (matches VAE 16x16 patch dot artifact)
+    grid16 = ((yy % 16 == 0).astype(np.float32) + (xx % 16 == 0).astype(np.float32)) * 22.0
+    for c in range(3):
+        f16[7, :, :, c] = np.clip(f16[7, :, :, c].astype(np.float32) - grid16, 0, 255).astype(np.uint8)
+    rep16 = fg.evaluate_frames(f16)
+    assert not rep16.passed
+    assert any("p16" in msg for msg in rep16.failures)
+    assert rep16.worst_p16_frame == 7
+    assert 7 in rep16.worst_frames
+
+    # 8 px dot grid on frame 4 only
+    f8 = _make_clean_frames()
+    grid8 = ((yy % 8 == 0).astype(np.float32) + (xx % 8 == 0).astype(np.float32)) * 20.0
+    for c in range(3):
+        f8[4, :, :, c] = np.clip(f8[4, :, :, c].astype(np.float32) - grid8, 0, 255).astype(np.uint8)
+    rep8 = fg.evaluate_frames(f8)
+    assert not rep8.passed
+    assert any("p8" in msg for msg in rep8.failures)
+    assert rep8.worst_p8_frame == 4
+
+
+def test_detail_loss_flicker_jump_and_anatomy_rope_hook_fail_cleanly():
+    # 1. Detail loss after frame 0 (even ONE single blurred frame t=6 must fail; never averaged!)
+    f_blur = _make_clean_frames()
+    arr = f_blur[6].astype(np.float32)
+    for _ in range(30):
+        arr = (
+            arr
+            + np.roll(arr, 1, 0)
+            + np.roll(arr, -1, 0)
+            + np.roll(arr, 1, 1)
+            + np.roll(arr, -1, 1)
+        ) / 5.0
+    f_blur[6] = np.clip(arr, 0, 255).astype(np.uint8)
+    rep_blur = fg.evaluate_frames(f_blur)
+    assert not rep_blur.passed
+    assert any("detail" in msg for msg in rep_blur.failures)
+    assert rep_blur.worst_detail_frame == 6
+
+    # 2. Flicker (single-frame brightness strobe on frame 6)
+    f_flk = _make_clean_frames()
+    f_flk[6] = np.clip(f_flk[6].astype(np.float32) + 55.0, 0, 255).astype(np.uint8)
+    rep_flk = fg.evaluate_frames(f_flk)
+    assert not rep_flk.passed
+    assert any("flicker" in msg for msg in rep_flk.failures)
+
+    # 3. Sudden jump (abrupt scene cut starting at frame 6)
+    f_jmp = _make_clean_frames()
+    f_jmp[6:] = 255 - f_jmp[6:]
+    rep_jmp = fg.evaluate_frames(f_jmp)
+    assert not rep_jmp.passed
+    assert any("jump" in msg for msg in rep_jmp.failures)
+
+    # 4. Anatomy / rope defect hook (broken face, hands, or rope)
+    f_ok = _make_clean_frames()
+
+    def _broken_rope_check(frames_rgb: np.ndarray, worst_indices: list[int]) -> list[str]:
+        assert len(worst_indices) == 5
+        return ["broken_rope: twisted cord splits into disconnected floating strands on frame 6"]
+
+    rep_rope = fg.evaluate_frames(f_ok, visual_defect_fn=_broken_rope_check)
+    assert not rep_rope.passed
+    assert any("broken_rope" in msg for msg in rep_rope.failures)
+
+
+def test_export_worst_5_frames_preserves_native_1_to_1_resolution(tmp_path: Path):
+    frames = _make_clean_frames(n_frames=10, height=112, width=144)
+    rep = fg.evaluate_frames(frames)
+    saved = fg.export_worst_frames(frames, rep, tmp_path, prefix="sample")
+    assert len(saved) == 5
+    for p in saved:
+        assert p.is_file()
+        im = Image.open(p)
+        assert im.size == (144, 112)
+
+
+def test_auto_retry_up_to_3_new_seeds_and_never_marks_failed_as_good(tmp_path: Path):
+    clean = _make_clean_frames()
+    bad = _make_clean_frames()
+    yy, xx = np.mgrid[0 : bad.shape[1], 0 : bad.shape[2]]
+    grid16 = ((yy % 16 == 0).astype(np.float32) + (xx % 16 == 0).astype(np.float32)) * 25.0
+    for c in range(3):
+        bad[5, :, :, c] = np.clip(bad[5, :, :, c].astype(np.float32) - grid16, 0, 255).astype(np.uint8)
+
+    # Case A: fails first 2 seeds, passes on retry #2 (3rd attempt total)
+    seen_seeds: list[int] = []
+
+    def render_pass_on_3rd(seed: int) -> tuple[str, np.ndarray]:
+        seen_seeds.append(seed)
+        arr = clean if len(seen_seeds) == 3 else bad
+        return str(tmp_path / f"clip_s{seed}.mp4"), arr
+
+    res_ok = fg.render_with_gate_retry(render_pass_on_3rd, initial_seed=7919, max_retries=3)
+    assert res_ok.passed is True
+    assert len(res_ok.attempts) == 3
+    assert len(set(seen_seeds)) == 3
+    assert res_ok.chosen_seed == seen_seeds[2]
+
+    # Case B: fails all 4 attempts (initial + 3 retries) -> MUST return passed=False!
+    seen_fail: list[int] = []
+
+    def render_always_bad(seed: int) -> tuple[str, np.ndarray]:
+        seen_fail.append(seed)
+        return str(tmp_path / f"fail_s{seed}.mp4"), bad
+
+    res_fail = fg.render_with_gate_retry(render_always_bad, initial_seed=7919, max_retries=3)
+    assert res_fail.passed is False
+    assert len(res_fail.attempts) == 4
+    assert len(set(seen_fail)) == 4
+    assert res_fail.chosen_path is None
+    assert res_fail.failure_summary

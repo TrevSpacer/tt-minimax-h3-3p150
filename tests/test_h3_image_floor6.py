@@ -610,3 +610,223 @@ def test_saudit_floor6_image_http_and_url_hardening():
     # VULN-2c: Non-HTTP(S) URL scheme in TTMiniMaxH3ImageGenerate server_url must be rejected (no file:// SSRF)
     with pytest.raises(ValueError, match="http"):
         h3_pack._default_image_post("file:///etc/passwd", {"prompt": "hi"}, 5)
+
+
+def test_separable_2d_tile_corner_bilinear_and_image_hifi2_default():
+    """Bug #2 & #4A regression tests: separable 2D bilinear tile stitch (zero corner tear) + Image HiFi2 SDPA default."""
+    imod = _load_mod_with_stubs("_h3_img_stitch_bug2", TOOLS_DIR / "h3_image_engine.py")
+    n3 = _load_mod_with_stubs("_h3_n3_stitch_bug2", COMFYUI_DIR / "h3_3card_nodes.py")
+
+    # 1. Image engine separable 2D grid stitch on non-linear 2x2 tiles [1, 2, 10, 40], 4x4 tiles, ov=2 -> 6x6
+    vals = [1.0, 2.0, 10.0, 40.0]
+    rows = [[torch.full((1, 1, 1, 4, 4), v, dtype=torch.float32) for v in vals[:2]],
+            [torch.full((1, 1, 1, 4, 4), v, dtype=torch.float32) for v in vals[2:]]]
+    stitched = imod._stitch_grid_2d_separable(rows, [2], [2])[0, 0, 0]
+    assert stitched.shape == (6, 6)
+    assert abs(float(stitched[2, 2]) - 1.0) < 1e-6
+    assert abs(float(stitched[2, 3]) - 1.5) < 1e-6
+    assert abs(float(stitched[3, 2]) - 5.5) < 1e-6
+    assert abs(float(stitched[3, 3]) - 13.25) < 1e-6
+
+    # 2. Video encoder _stitch_encoded_tiles uses identical separable 2D bilinear blend
+    class _FakeModel:
+        vae_ratio = 1
+
+        @staticmethod
+        def blend(a, b, ov, dim):
+            return imod._blend_axis(a, b, ov, dim)
+
+    moms = [torch.full((1, 1, 1, 4, 4), v, dtype=torch.float32) for v in vals]
+    enc_st = n3._stitch_encoded_tiles(_FakeModel(), moms, [0, 2], [2], [0, 2], [2], torch.float32, torch.device("cpu"))[0, 0, 0]
+    assert torch.allclose(enc_st, stitched, atol=1e-6)
+
+    # 3. Video decoder Python fallback _stitch_decoded_tiles_fast (force Python path by passing list of tiles)
+    class _FakeDec:
+        out_channels = 1
+        patch_size_t = 1
+        patch_size = 2
+
+    outs_list = [torch.full((1, 4, 4), v, dtype=torch.float32) for v in vals]
+    metas = [(1, 1, 2, 2, 4, torch.float32)] * 4
+    dec_st = n3._stitch_decoded_tiles_fast(_FakeDec(), outs_list, metas, [0, 2], [2], [0, 2], [2], 6, 6, torch.device("cpu"))[0, 0, 0]
+    assert torch.allclose(dec_st, stitched, atol=1e-6)
+
+    # 4. Bug #4A: H6_IMAGE_LOFI_MID_SDPA defaults to "0" (100% dense HiFi2 SDPA for pristine 4K Image highlights)
+    h6_src = (TOOLS_DIR / "h6_stack_fast.py").read_text(encoding="utf-8")
+    assert 'os.environ.get("H6_IMAGE_LOFI_MID_SDPA", "0")' in h6_src
+
+
+def test_bug6_blk0_adaln_bit_exact_and_no_midblock_uaf():
+    """Bug #6 regression test: _stage_step_mods_rm_blk0 matches _compute_mod_host_buf Block 0 bit-for-bit,
+    keeps mod_blk0 alive past Block 0 (no UAF), _expand_mod_row uses HiFi2, and _MOD_EXPAND_ROWS_CPP is volatile."""
+    h6 = _load_mod_with_stubs("_h6_bug6_mod", TOOLS_DIR / "h6_stack_fast.py")
+    h6_src = (TOOLS_DIR / "h6_stack_fast.py").read_text(encoding="utf-8")
+    bh_src = (TOOLS_DIR / "h3_bh_kernels.py").read_text(encoding="utf-8")
+
+    # 1. Bit-exact parity between _stage_step_mods_rm_blk0 and _compute_mod_host_buf Block 0
+    torch.manual_seed(17)
+    nb = 3
+    adaln = [
+        (torch.randn(h6.MODALITY_NUM * h6.MOD_CHUNKS * h6.HID, h6.ADALN_IN_DIM),
+         torch.randn(h6.MODALITY_NUM * h6.MOD_CHUNKS * h6.HID))
+        for _ in range(nb)
+    ]
+    n1 = [torch.randn(h6.HID) for _ in range(nb)]
+    n2 = [torch.randn(h6.HID) for _ in range(nb)]
+
+    st = object.__new__(h6.H3FastStack)
+    st.nblocks = nb
+    st.eff_rows = 6
+    st.n_rows = 6
+    st.npad = 32
+    st.use_tilerow = True
+    st.adaln = adaln
+    st.norm1_host = n1
+    st.norm2_host = n2
+    st._adaln_wb_fold_t = h6.build_adaln_prefolded_cpu_weight(adaln, n1, n2, hid=h6.HID)
+    st._mod_rm_dev_cache = {}
+    st.mesh = "fake_mesh"
+
+    captured: list[torch.Tensor] = []
+    h6.ttnn.ROW_MAJOR_LAYOUT = "RM"
+    h6.ttnn.bfloat16 = torch.bfloat16
+    h6.ttnn.ReplicateTensorToMesh = lambda m: m
+    h6.ttnn.from_torch = lambda t, **_kw: captured.append(t.clone()) or t.clone()
+
+    t_emb = torch.randn(2, h6.ADALN_IN_DIM, dtype=torch.float32)
+    full_buf = st._compute_mod_host_buf(t_emb, stride_rows=st.eff_rows, rm_buf=True)
+    _blk0_dev, is_cached = st._stage_step_mods_rm_blk0(t_emb)
+    assert is_cached is False
+    blk0_ref = full_buf[: h6.MOD_CHUNKS * st.eff_rows]
+    blk0_got = captured[-1].reshape(h6.MOD_CHUNKS * st.eff_rows, h6.HID)
+    assert torch.equal(blk0_got, blk0_ref), f"Block-0 AdaLN drift: max={(blk0_got.float() - blk0_ref.float()).abs().max()}"
+
+    # 2. No mid-Block-0 deallocation of mod_blk0 inside defer_full_mods branch; _expand_mod_row uses ck_hifi2
+    d_idx = h6_src.index("if defer_full_mods and i == 0:")
+    d_block = h6_src[d_idx : d_idx + 260]
+    assert "deallocate(mod_blk0)" not in d_block
+    e_idx = h6_src.index("def _expand_mod_row(")
+    e_block = h6_src[e_idx : e_idx + 450]
+    assert "self.ck_hifi2" in e_block and "self.ck_lofi" not in e_block
+
+    # 3. _MOD_EXPAND_ROWS_CPP uses volatile tt_l1_ptr for L1 DMA reads/writes
+    m_idx = bh_src.index("_MOD_EXPAND_ROWS_CPP =")
+    m_end = bh_src.index("_KERNEL_SOURCES =", m_idx)
+    m_body = bh_src[m_idx:m_end]
+    assert "const volatile tt_l1_ptr uint32_t* rm_u32" in m_body
+    assert "const volatile tt_l1_ptr uint64_t* rs64" in m_body
+
+
+def test_build_multiref_route_plan_16ref_4k_clamps_k_active_within_topk_limit() -> None:
+    """16-ref 4K edit (S~75k, n_k~296) must clamp k_early/k_mid <= TOPK_MAX_K_ACTIVE (128)."""
+    import h3_bh_kernels as bhk
+
+    # Simulate 16 widescreen refs (each 3520 tokens) + 256 text tokens + 16384 target 4K image tokens
+    ref_meta = [{"start": 0, "end": 256, "role": "text"}]
+    cur = 256
+    for _ in range(16):
+        ref_meta.append({"start": cur, "end": cur + 3520, "role": "ref_image"})
+        cur += 3520
+    ref_meta.append({"start": cur, "end": cur + 16384, "role": "video"})
+    s_log = cur + 16384
+    plan = bhk.build_multiref_route_plan(
+        s_logical=s_log,
+        s_tensor=((s_log + 255) // 256) * 256,
+        ref_meta=ref_meta,
+        image_mode=True,
+    )
+    assert plan["n_k"] > 256
+    assert plan["k_early"] <= bhk.TOPK_MAX_K_ACTIVE
+    assert plan["k_mid"] <= plan["k_early"]
+    assert plan["n_img_segs"] == 16
+
+
+def test_run_final_dev_frees_n_all_and_x_sp_before_add_for_1080p_dram() -> None:
+    """_run_final_dev must slice audio and free n_all/x_sp before allocating mv2 (saves ~663 MiB/card at 1920x1088)."""
+    h6_src = (TOOLS_DIR / "h6_stack_fast.py").read_text()
+    f_idx = h6_src.index("def _run_final_dev(")
+    f_end = h6_src.index("def _get_or_upload_txt_sp(", f_idx)
+    body = h6_src[f_idx:f_end]
+    assert "consume_x_sp: bool = False" in body
+    idx_slice_a = body.index("a_slices.append(")
+    idx_mv = body.index("mv = ttnn.mul(n_all, sc_v)")
+    idx_free_n = body.index("ttnn.deallocate(n_all)", idx_mv)
+    idx_mv2 = body.index("mv2 = ttnn.add(mv, sh_v)")
+    assert idx_slice_a < idx_mv < idx_free_n < idx_mv2, "audio slice and n_all dealloc must precede mv2 alloc"
+
+
+def test_saudit_run_final_dev_releases_consumed_x_sp_and_slices_on_oom() -> None:
+    """/saudit VULN-1: _run_final_dev(consume_x_sp=True) must never leak x_sp, xs, vw_temp, or a_slices on OOM."""
+    h6 = _load_mod_with_stubs("_h6_saudit_final", TOOLS_DIR / "h6_stack_fast.py")
+
+    deallocs: list[str] = []
+
+    class _FakeTT:
+        float32 = "f32"
+
+        def __init__(self, fail_at: str):
+            self.fail_at = fail_at
+
+        def typecast(self, x, dt):
+            if self.fail_at == "typecast":
+                raise RuntimeError("OOM at typecast")
+            return "xs_tok"
+
+        def rms_norm(self, x, weight=None, epsilon=0.0, compute_kernel_config=None):
+            if self.fail_at == "rms_norm":
+                raise RuntimeError("OOM at rms_norm")
+            return "n_all_tok"
+
+        def slice(self, x, s, e):
+            return "na_slice_tok"
+
+        def mul(self, a, b):
+            if self.fail_at == "mul":
+                raise RuntimeError("OOM at mul")
+            return "mv_tok"
+
+        def deallocate(self, t):
+            deallocs.append(str(t))
+
+    def _make_stack():
+        st = object.__new__(h6.H3FastStack)
+        st.audio_enabled = True
+        st.pdd_steps = 0
+        st.tp = 4
+        st.oc_vseg = (0, 64, 0)
+        st.oc_aseg = (64, 96, 1)
+        st.S_half = 32
+        st.oc_w = {
+            "ad_w": torch.zeros(h6.ONCARD_FINAL_CHUNKS * h6.HID, h6.ADALN_IN_DIM),
+            "ad_b": torch.zeros(h6.ONCARD_FINAL_CHUNKS * h6.HID),
+            "vw": torch.zeros(96, h6.HID),
+            "aw": torch.zeros(32, h6.HID),
+        }
+        st.oc_dev = {"nw": "nw_dev", "vw": "vw_dev", "vb": "vb_dev"}
+        st.ck_hifi4 = "hifi4"
+        st._rep = lambda arr, dt: "rep_tok"
+        return st
+
+    # Case 1: OOM during typecast must still free consumed x_sp
+    deallocs.clear()
+    h6.ttnn = _FakeTT("typecast")
+    with pytest.raises(RuntimeError, match="typecast"):
+        _make_stack()._run_final_dev("x_sp_tok", torch.zeros(2, h6.ADALN_IN_DIM), consume_x_sp=True)
+    assert "x_sp_tok" in deallocs, f"consumed x_sp leaked on typecast OOM: {deallocs}"
+
+    # Case 2: OOM during rms_norm must free both x_sp and xs
+    deallocs.clear()
+    h6.ttnn = _FakeTT("rms_norm")
+    with pytest.raises(RuntimeError, match="rms_norm"):
+        _make_stack()._run_final_dev("x_sp_tok", torch.zeros(2, h6.ADALN_IN_DIM), consume_x_sp=True)
+    assert "x_sp_tok" in deallocs and "xs_tok" in deallocs, f"xs leaked on rms_norm OOM: {deallocs}"
+
+    # Case 3: OOM during mul after audio slice must free a_slices na_c too
+    deallocs.clear()
+    h6.ttnn = _FakeTT("mul")
+    with pytest.raises(RuntimeError, match="mul"):
+        _make_stack()._run_final_dev("x_sp_tok", torch.zeros(2, h6.ADALN_IN_DIM), consume_x_sp=True)
+    assert "na_slice_tok" in deallocs, f"a_slices leaked on mul OOM: {deallocs}"
+
+
+

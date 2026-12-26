@@ -392,6 +392,37 @@ def _blend_axis(a: torch.Tensor, b: torch.Tensor, overlap: int, dim: int) -> tor
     return blended
 
 
+def _stitch_grid_2d_separable(
+    rows: list[list[torch.Tensor]],
+    y_overlap: list[int],
+    x_overlap: list[int],
+) -> torch.Tensor:
+    """Separable 2D bilinear tile stitch: horizontal blend per row strip first, then vertical blend across strips."""
+    n_rows = len(rows)
+    n_cols = len(rows[0]) if n_rows else 0
+    row_strips: list[torch.Tensor] = []
+    for row in rows:
+        res_row: list[torch.Tensor] = []
+        for j, tile in enumerate(row):
+            if j > 0 and x_overlap[j - 1] > 0:
+                tile = _blend_axis(row[j - 1], tile, x_overlap[j - 1], dim=-1)
+            if j < n_cols - 1 and x_overlap[j] > 0:
+                tile = tile[..., :, : -x_overlap[j]]
+            res_row.append(tile)
+        row_strips.append(torch.cat(res_row, dim=-1))
+    res_rows: list[torch.Tensor] = []
+    for i, strip in enumerate(row_strips):
+        out_s = (
+            _blend_axis(row_strips[i - 1], strip, y_overlap[i - 1], dim=-2)
+            if (i > 0 and y_overlap[i - 1] > 0)
+            else strip
+        )
+        if i < n_rows - 1 and y_overlap[i] > 0:
+            out_s = out_s[..., : -y_overlap[i], :]
+        res_rows.append(out_s)
+    return torch.cat(res_rows, dim=-2)
+
+
 def stitch_image_vae_tiles(
     outs_packed: torch.Tensor,
     y_idx: list[int],
@@ -439,7 +470,7 @@ def stitch_image_vae_tiles(
         )
         return canvas[0, :, 0]
 
-    # Exact PyTorch fallback matching vae.py tiled_decode
+    # Exact separable 2D bilinear PyTorch fallback matching Rust unpatchify_and_stitch_impl
     rows = []
     for i in range(n_rows):
         row = []
@@ -452,21 +483,7 @@ def stitch_image_vae_tiles(
             )
             row.append(tile)
         rows.append(row)
-    res_rows = []
-    for i, row in enumerate(rows):
-        res_row = []
-        for j, tile in enumerate(row):
-            if i > 0:
-                tile = _blend_axis(rows[i - 1][j], tile, y_overlap[i - 1], dim=-2)
-            if j > 0:
-                tile = _blend_axis(row[j - 1], tile, x_overlap[j - 1], dim=-1)
-            if i < n_rows - 1:
-                tile = tile[..., : -y_overlap[i], :]
-            if j < n_cols - 1:
-                tile = tile[..., :, : -x_overlap[j]]
-            res_row.append(tile)
-        res_rows.append(torch.cat(res_row, dim=-1))
-    return torch.cat(res_rows, dim=-2)[0, :, 0]
+    return _stitch_grid_2d_separable(rows, y_overlap, x_overlap)[0, :, 0]
 
 
 class MiniMaxH3ImageEngine:
@@ -575,21 +592,7 @@ class MiniMaxH3ImageEngine:
                 lat_y_ov = [o // VAE_RATIO for o in sp["y_ov"]]
                 lat_x_ov = [o // VAE_RATIO for o in sp["x_ov"]]
                 rows = [[m_slice[i * n_cols + j] for j in range(n_cols)] for i in range(n_rows)]
-                res_rows = []
-                for i, row in enumerate(rows):
-                    res_row = []
-                    for j, tile in enumerate(row):
-                        if i > 0:
-                            tile = _blend_axis(rows[i - 1][j], tile, lat_y_ov[i - 1], dim=-2)
-                        if j > 0:
-                            tile = _blend_axis(row[j - 1], tile, lat_x_ov[j - 1], dim=-1)
-                        if i < n_rows - 1:
-                            tile = tile[..., : -lat_y_ov[i], :]
-                        if j < n_cols - 1:
-                            tile = tile[..., :, : -lat_x_ov[j]]
-                        res_row.append(tile)
-                    res_rows.append(torch.cat(res_row, dim=-1))
-                moments = torch.cat(res_rows, dim=-2)
+                moments = _stitch_grid_2d_separable(rows, lat_y_ov, lat_x_ov)
                 mean, logvar = moments.float().chunk(2, dim=1)
                 gen = torch.Generator().manual_seed(IMAGE_ENCODE_SEED)
                 noise = torch.randn(mean.shape, generator=gen, dtype=torch.float32)

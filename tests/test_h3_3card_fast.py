@@ -392,20 +392,23 @@ def test_fast_vae_tiled_encode_matches_vendor_blend() -> None:
                 for ip, il in zip(y_idx, y_len)
             ]
             ly, lx = [o // vae_ratio for o in y_ov], [o // vae_ratio for o in x_ov]
-            out_rows = []
-            for i, row in enumerate(rows):
+            row_strips = []
+            for row in rows:
                 out_row = []
                 for j, tile in enumerate(row):
-                    if i > 0:
-                        tile = self.blend(rows[i - 1][j], tile, ly[i - 1], dim=-2)
                     if j > 0:
                         tile = self.blend(row[j - 1], tile, lx[j - 1], dim=-1)
-                    if i < len(rows) - 1:
-                        tile = tile[..., : -ly[i], :]
                     if j < len(row) - 1:
                         tile = tile[..., :, : -lx[j]]
                     out_row.append(tile)
-                out_rows.append(torch.cat(out_row, dim=-1))
+                row_strips.append(torch.cat(out_row, dim=-1))
+            out_rows = []
+            for i, strip in enumerate(row_strips):
+                if i > 0:
+                    strip = self.blend(row_strips[i - 1], strip, ly[i - 1], dim=-2)
+                if i < len(row_strips) - 1:
+                    strip = strip[..., : -ly[i], :]
+                out_rows.append(strip)
             return torch.cat(out_rows, dim=-2)
 
     ref_model = _ToyVAEModel()
@@ -3582,7 +3585,8 @@ def test_wave2_host_superfast_mp4_audio_low_contention_and_packed_noise():
     import types
     import h3_3card_nodes as n3
 
-    assert n3.FAST_MP4_PRESET == "ultrafast"
+    assert n3.FAST_MP4_PRESET == "veryfast"
+    assert n3.FAST_MP4_CRF == 14
     assert hasattr(n3, "AUDIO_VAE_CONCURRENT_OMP_THREADS")
     assert int(n3.AUDIO_VAE_CONCURRENT_OMP_THREADS) >= 2
     assert hasattr(n3, "_VAE_TILE_ENC_CACHE")
@@ -3695,34 +3699,30 @@ def test_wave2b_floor2_shm_fast_stitch_mod_cache_and_lofi1_48():
 
     dec = _FakeDec()
     mdl = _FakeModel()
-    # Reference stitch
-    ref = torch.empty(1, 3, 2, 14, 20, dtype=torch.float32)
-    row_tails = []
-    oy = 0
+    # Separable 2D bilinear reference stitch (horizontal strip blend first, then vertical blend)
+    row_strips = []
     k = 0
     for i in range(len(y_idx)):
-        nt = []
         ltail = None
-        ox = 0
+        row_parts = []
         for j in range(len(x_idx)):
             t = n3._vae_tile_epilogue(dec, outs[k], meta, torch.device("cpu"))
             k += 1
-            if i < len(y_idx) - 1:
-                nt.append(t[..., -y_ov[i] :, :].clone())
             nlt = t[..., :, -x_ov[j] :].clone() if j < len(x_idx) - 1 else None
-            if i > 0:
-                t = mdl.blend(row_tails[j], t, y_ov[i - 1], dim=-2)
             if j > 0:
                 t = mdl.blend(ltail, t, x_ov[j - 1], dim=-1)
             ltail = nlt
-            if i < len(y_idx) - 1:
-                t = t[..., : -y_ov[i], :]
             if j < len(x_idx) - 1:
                 t = t[..., :, : -x_ov[j]]
-            ref[..., oy : oy + t.shape[-2], ox : ox + t.shape[-1]].copy_(t)
-            ox += t.shape[-1]
-        row_tails = nt
-        oy += t.shape[-2]
+            row_parts.append(t)
+        row_strips.append(torch.cat(row_parts, dim=-1))
+    ref_rows = []
+    for i, strip in enumerate(row_strips):
+        s = mdl.blend(row_strips[i - 1], strip, y_ov[i - 1], dim=-2) if i > 0 else strip
+        if i < len(row_strips) - 1:
+            s = s[..., : -y_ov[i], :]
+        ref_rows.append(s)
+    ref = torch.cat(ref_rows, dim=-2)
 
     got = n3._stitch_decoded_tiles_fast(dec, outs, [meta] * 6, y_idx, y_ov, x_idx, x_ov, 14, 20, torch.device("cpu"))
     assert got.shape == ref.shape

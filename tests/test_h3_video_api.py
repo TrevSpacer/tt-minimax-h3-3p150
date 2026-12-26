@@ -104,6 +104,7 @@ def test_build_comfy_graph_covers_t2va_fl2va_and_ref2va() -> None:
     assert g_fl["1"]["inputs"]["mode"] == api.MODE_KEY_TO_LABEL["fl2va"]
     assert g_fl["4"]["class_type"] == "MiniMaxH3ImageToVideo"
     assert "first_frame" in g_fl["4"]["inputs"] and "last_frame" in g_fl["4"]["inputs"]
+    assert "first_frame" in g_fl["5"]["inputs"] and "last_frame" in g_fl["5"]["inputs"]
     assert g_fl["6"]["class_type"] == "TTMiniMaxH3CinemaSampler"
     assert g_fl["11"]["class_type"] == "SaveVideo"
 
@@ -132,6 +133,7 @@ def test_build_comfy_graph_covers_t2va_fl2va_and_ref2va() -> None:
     assert g_ref["4"]["inputs"]["ref_images.ref_image_0"][0] in g_ref
     assert g_ref["4"]["inputs"]["ref_videos.ref_video_0"][0] in g_ref
     assert g_ref["4"]["inputs"]["ref_audios.ref_audio_0"][0] in g_ref
+    assert g_ref["5"]["inputs"]["ref_images.ref_image_0"][0] in g_ref
 
     # Max-load 9 images + 3 videos + 3 audios must stay within 0..8 / 0..2 (never emit _9 or _3)
     g_max = api.build_comfy_graph(

@@ -104,9 +104,12 @@ PROFILE_KEY_TO_LABEL: dict[str, str] = {
 }
 TIER_KEY_TO_LABEL: dict[str, str] = {
     "sub90_cinema_v3": "Sub-90s Cinema Master v3 (10st res_2m, APG s>=0.98 stride=2) [Default]",
+    "draft": "Sub-90s Cinema Master v3 (10st res_2m, APG s>=0.98 stride=2) [Default]",
     "sub90_exact_action": "Sub-90s Exact Action (10st res_2m, APG s>=0.98 stride=1)",
     "fast_guided_12": "Fast Guided Cinema (12st res_2m, APG s>=0.82 stride=2)",
     "cinema_16_extreme": "Cinema Master 16st Extreme Action (16st res_2m, APG s>=0.82 stride=1)",
+    "final_16_full": "Final Pristine 16st Full Guidance (16st res_2m, APG s>=0.00 stride=1)",
+    "final": "Final Pristine 16st Full Guidance (16st res_2m, APG s>=0.00 stride=1)",
     "fast_daily_unguided": "Fast Daily Unguided (10st res_2m, BasicGuider — No Negative)",
     "ref2va_5f_lookdev": "Ref2VA 5f Rapid Look-Dev (10st res_2m, APG s>=0.98 stride=2)",
 }
@@ -400,6 +403,7 @@ def build_comfy_graph(
                 "length": ["1", 6],
                 "ref_image_size": req.ref_image_size,
             }
+            # Keep reference anchors on both Positive and Negative (blind-eye 5/6 winner: R-H3-4C-FLOOR6-BLIND-PICK-2026-12-25).
             inputs.update(ref_inputs)
             graph[nid] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": inputs}
     else:
@@ -424,6 +428,8 @@ def build_comfy_graph(
                 "height": ["1", 5],
                 "length": ["1", 6],
             }
+            # Keep first/last keyframes on both Positive and Negative so APG/CFG guides motion rather than freezing
+            # toward frame 0 (blind-eye 5/6 winner: R-H3-4C-FLOOR6-BLIND-PICK-2026-12-25).
             inputs.update(kf_inputs)
             graph[nid] = {"class_type": "MiniMaxH3ImageToVideo", "inputs": inputs}
 

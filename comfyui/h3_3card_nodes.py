@@ -128,8 +128,8 @@ DECODE_AV_MAX_FPS = 120.0
 DECODE_AV_WORKERS = 2
 AUDIO_STD_SCALE = 5.0
 DEFAULT_AUDIO_SAMPLE_RATE = 44100
-FAST_MP4_PRESET = "ultrafast"
-FAST_MP4_CRF = 18
+FAST_MP4_PRESET = "veryfast"
+FAST_MP4_CRF = 14
 FAST_MP4_THREADS = 16
 FAST_MP4_YUV_WORKERS = 8
 FAST_MP4_TMPFS_DIR = "/tmp"
@@ -1841,39 +1841,48 @@ def _stitch_decoded_tiles_fast(
             w_cache[key] = w
         return w
 
-    out_y = 0
+    # Separable 2D bilinear stitch: horizontal blend per full-height row strip, then vertical blend across strips.
+    row_strips: list[torch.Tensor] = []
+    prefix_shape = tuple(canvas.shape[:-2])
     for i in range(n_rows):
+        row_th = int(tiles[i * n_cols].shape[-2])
+        strip = torch.empty((*prefix_shape, row_th, int(width)), device=z_device, dtype=out_dt)
         out_x = 0
-        row_h = 0
         for j in range(n_cols):
             t = tiles[i * n_cols + j]
-            th, tw = int(t.shape[-2]), int(t.shape[-1])
-            y_trim = y_overlap[i] if i < n_rows - 1 else 0
+            tw = int(t.shape[-1])
             x_trim = x_overlap[j] if j < n_cols - 1 else 0
-            eff_h = th - y_trim
             eff_w = tw - x_trim
-            dst = canvas[..., out_y : out_y + eff_h, out_x : out_x + eff_w]
-            dst.copy_(t[..., :eff_h, :eff_w])
-            if i > 0:
-                prev_t = tiles[(i - 1) * n_cols + j]
-                ov_y = min(y_overlap[i - 1], eff_h, int(prev_t.shape[-2]))
-                y0 = int(prev_t.shape[-2]) - y_overlap[i - 1]
-                wy = _ramp(ov_y, -2)
-                prev_y = prev_t[..., y0 : y0 + ov_y, :eff_w]
-                dst_y = dst[..., :ov_y, :]
-                # Exact match to comfy blend(): a * (1 - w) + b * w == lerp(a, b, w)
-                dst_y.mul_(wy).add_(prev_y * (1.0 - wy))
-            if j > 0:
+            dst = strip[..., :, out_x : out_x + eff_w]
+            dst.copy_(t[..., :, :eff_w])
+            if j > 0 and x_overlap[j - 1] > 0:
                 prev_t = tiles[i * n_cols + (j - 1)]
                 ov_x = min(x_overlap[j - 1], eff_w, int(prev_t.shape[-1]))
                 x0 = int(prev_t.shape[-1]) - x_overlap[j - 1]
                 wx = _ramp(ov_x, -1)
-                prev_x = prev_t[..., :eff_h, x0 : x0 + ov_x]
+                prev_x = prev_t[..., :, x0 : x0 + ov_x]
                 dst_x = dst[..., :, :ov_x]
                 dst_x.mul_(wx).add_(prev_x * (1.0 - wx))
             out_x += eff_w
-            row_h = eff_h
-        out_y += row_h
+        row_strips.append(strip)
+
+    out_y = 0
+    for i in range(n_rows):
+        strip = row_strips[i]
+        th = int(strip.shape[-2])
+        y_trim = y_overlap[i] if i < n_rows - 1 else 0
+        eff_h = th - y_trim
+        dst = canvas[..., out_y : out_y + eff_h, :]
+        dst.copy_(strip[..., :eff_h, :])
+        if i > 0 and y_overlap[i - 1] > 0:
+            prev_s = row_strips[i - 1]
+            ov_y = min(y_overlap[i - 1], eff_h, int(prev_s.shape[-2]))
+            y0 = int(prev_s.shape[-2]) - y_overlap[i - 1]
+            wy = _ramp(ov_y, -2)
+            prev_y = prev_s[..., y0 : y0 + ov_y, :]
+            dst_y = dst[..., :ov_y, :]
+            dst_y.mul_(wy).add_(prev_y * (1.0 - wy))
+        out_y += eff_h
     return canvas
 
 
@@ -2094,29 +2103,9 @@ class TTMiniMaxH3FastVAE:
                 flush=True,
             )
 
-            n_cols = len(x_idx)
-            rows = [
-                [moments[i * n_cols + j].to(dtype=x.dtype, device=x.device) for j in range(n_cols)]
-                for i in range(len(y_idx))
-            ]
-            latent_y_overlap = [o // model.vae_ratio for o in y_overlap]
-            latent_x_overlap = [o // model.vae_ratio for o in x_overlap]
-
-            result_rows = []
-            for i, row in enumerate(rows):
-                result_row = []
-                for j, tile in enumerate(row):
-                    if i > 0:
-                        tile = model.blend(rows[i - 1][j], tile, latent_y_overlap[i - 1], dim=-2)
-                    if j > 0:
-                        tile = model.blend(row[j - 1], tile, latent_x_overlap[j - 1], dim=-1)
-                    if i < len(rows) - 1:
-                        tile = tile[..., : -latent_y_overlap[i], :]
-                    if j < len(row) - 1:
-                        tile = tile[..., :, : -latent_x_overlap[j]]
-                    result_row.append(tile)
-                result_rows.append(torch.cat(result_row, dim=-1))
-            out_mom = torch.cat(result_rows, dim=-2)
+            out_mom = _stitch_encoded_tiles(
+                model, moments, y_idx, y_overlap, x_idx, x_overlap, x.dtype, x.device
+            )
             if enc_key is not None:
                 _VAE_TILE_ENC_CACHE.put(enc_key, out_mom.detach().cpu())
             return out_mom
@@ -2380,20 +2369,26 @@ def _stitch_encoded_tiles(
     latent_y_overlap = [o // model.vae_ratio for o in y_overlap]
     latent_x_overlap = [o // model.vae_ratio for o in x_overlap]
 
-    result_rows = []
-    for i, row in enumerate(rows):
+    row_strips = []
+    for row in rows:
         result_row = []
         for j, tile in enumerate(row):
-            if i > 0:
-                tile = model.blend(rows[i - 1][j], tile, latent_y_overlap[i - 1], dim=-2)
-            if j > 0:
+            if j > 0 and latent_x_overlap[j - 1] > 0:
                 tile = model.blend(row[j - 1], tile, latent_x_overlap[j - 1], dim=-1)
-            if i < len(rows) - 1:
-                tile = tile[..., : -latent_y_overlap[i], :]
-            if j < len(row) - 1:
+            if j < len(row) - 1 and latent_x_overlap[j] > 0:
                 tile = tile[..., :, : -latent_x_overlap[j]]
             result_row.append(tile)
-        result_rows.append(torch.cat(result_row, dim=-1))
+        row_strips.append(torch.cat(result_row, dim=-1))
+    result_rows = []
+    for i, strip in enumerate(row_strips):
+        out_s = (
+            model.blend(row_strips[i - 1], strip, latent_y_overlap[i - 1], dim=-2)
+            if (i > 0 and latent_y_overlap[i - 1] > 0)
+            else strip
+        )
+        if i < len(row_strips) - 1 and latent_y_overlap[i] > 0:
+            out_s = out_s[..., : -latent_y_overlap[i], :]
+        result_rows.append(out_s)
     return torch.cat(result_rows, dim=-2)
 
 

@@ -573,6 +573,24 @@ def _parse_sparse_dense_min_s() -> int:
     return val
 
 
+LATE_REFINE_MODES = ("pristine", "bfp8_fast")
+DEFAULT_LATE_REFINE_SIGMA = 0.0
+DEFAULT_LATE_REFINE_MODE = "pristine"
+
+
+def should_use_late_refine(
+    profile: str,
+    sigma_v: float | None,
+    late_sigma: float = DEFAULT_LATE_REFINE_SIGMA,
+) -> bool:
+    """Return True when a sparse profile should elevate precision on late detail steps (sigma_v <= late_sigma)."""
+    if profile not in ("bfp8_sparse", "bfp8_sparse_hi"):
+        return False
+    if sigma_v is None or float(late_sigma) <= 0.0:
+        return False
+    return float(sigma_v) <= float(late_sigma)
+
+
 def should_use_dense_early(
     profile: str,
     s_logical: int,
@@ -904,6 +922,15 @@ class H3FastStack:
             self.st.get("rope.inv_freq").float().clone() if self.st.has("rope.inv_freq") else None
         )
         self.image_dense_max_s = int(os.environ.get("H6_IMAGE_DENSE_MAX_S", str(IMAGE_DENSE_SDPA_MAX_S)))
+        self.late_refine_sigma = float(os.environ.get("H6_LATE_REFINE_SIGMA", str(DEFAULT_LATE_REFINE_SIGMA)))
+        if not (0.0 <= self.late_refine_sigma <= 1.0):
+            raise ValueError(f"H6_LATE_REFINE_SIGMA must be in [0.0, 1.0], got {self.late_refine_sigma!r}")
+        self.late_refine_mode = (
+            os.environ.get("H6_LATE_REFINE_MODE", DEFAULT_LATE_REFINE_MODE).strip() or DEFAULT_LATE_REFINE_MODE
+        )
+        if self.late_refine_mode not in LATE_REFINE_MODES:
+            raise ValueError(f"Unsupported H6_LATE_REFINE_MODE={self.late_refine_mode!r}; expected {LATE_REFINE_MODES}")
+        self.last_step_late_refine = False
         self.image_lofi_mid_sdpa = (not self.audio_enabled) and (
             os.environ.get("H6_IMAGE_LOFI_MID_SDPA", "0").strip() != "0"
         )
@@ -1245,6 +1272,16 @@ class H3FastStack:
             ttnn.deallocate(cu_t)
             ttnn.deallocate(x_sp)
 
+    def _detach_active_route_cache(self) -> None:
+        tracked = {id(slot.get("routes")) for slot in getattr(self, "_route_caches", {}).values()}
+        if id(self._route_cache) not in tracked:
+            for t in self._route_cache.values():
+                if t is not None and hasattr(t, "is_allocated"):
+                    ttnn.deallocate(t)
+            self._route_cache.clear()
+        self._route_cache = {}
+        self._route_cache_key = None
+
     def _free_route_cache(self) -> None:
         for t in self._route_cache.values():
             if t is not None and hasattr(t, "is_allocated"):
@@ -1324,16 +1361,29 @@ class H3FastStack:
                 flush=True,
             )
 
-    def set_profile(self, profile: str) -> None:
+    def set_profile(
+        self,
+        profile: str,
+        *,
+        late_sigma: float = DEFAULT_LATE_REFINE_SIGMA,
+        late_mode: str = DEFAULT_LATE_REFINE_MODE,
+    ) -> None:
         if profile not in PROFILES:
             raise ValueError(f"Supported profiles: {PROFILES}, got {profile!r}")
-        if profile == self.profile:
-            return
+        ls = float(late_sigma)
+        if not (0.0 <= ls <= 1.0):
+            raise ValueError(f"late_sigma must be in [0.0, 1.0], got {late_sigma!r}")
+        if late_mode not in LATE_REFINE_MODES:
+            raise ValueError(f"Supported late_mode values: {LATE_REFINE_MODES}, got {late_mode!r}")
         if (profile == "pristine_bf16") != (self.profile == "pristine_bf16"):
             raise ValueError(
                 f"Cannot runtime-switch {self.profile!r} -> {profile!r} (different weight dtype); "
                 "relaunch server with --profile"
             )
+        self.late_refine_sigma = ls
+        self.late_refine_mode = late_mode
+        if profile == self.profile:
+            return
         if profile == "bfp8_turbo":
             self._ensure_out_lofi()
         self.release_traces()
@@ -1539,7 +1589,7 @@ class H3FastStack:
             entry = self._ctx_cache.pop(sig)
             self._ctx_cache[sig] = entry
             self._sig = sig
-            self._free_route_cache()
+            self._detach_active_route_cache()
             self._apply_ctx_entry(entry)
             self._rebuild_sparse_plan()
             return
@@ -1901,7 +1951,12 @@ class H3FastStack:
             cache[ckey] = mod_dev
         return mod_dev
 
-    def _can_use_bh_fast(self) -> bool:
+    def _can_use_bh_fast(self, sigma_v: float | None = None) -> bool:
+        if (
+            getattr(self, "late_refine_mode", DEFAULT_LATE_REFINE_MODE) == "pristine"
+            and should_use_late_refine(self.profile, sigma_v, getattr(self, "late_refine_sigma", 0.0))
+        ):
+            return False
         return (
             self.profile in BH_FAST_PROFILES
             and self.bh_kernels is not None
@@ -2234,11 +2289,17 @@ class H3FastStack:
             self.profile, S, sigma_v, self.sparse_dense_sigma, self.sparse_dense_min_s,
             target_vid_tokens=target_vid_tokens,
         )
+        dense_late = (
+            getattr(self, "late_refine_mode", DEFAULT_LATE_REFINE_MODE) == "bfp8_fast"
+            and should_use_late_refine(self.profile, sigma_v, getattr(self, "late_refine_sigma", 0.0))
+        )
         self.last_step_dense_early = dense_early
+        self.last_step_late_refine = dense_late
         min_sparse_s = SPARSE_SDPA_MIN_SEQ if self.audio_enabled else max(SPARSE_SDPA_MIN_SEQ, self.image_dense_max_s + 1)
         use_sparse_profile = (
             is_sparse_prof
             and (not dense_early)
+            and (not dense_late)
             and plan is not None
             and S >= min_sparse_s
             and n_k_chunks <= SPARSE_MAX_CHUNKS
@@ -2645,10 +2706,13 @@ class H3FastStack:
         sigma_v: float | None = None,
         t_emb: torch.Tensor | None = None,
     ) -> ttnn.Tensor:
-        if self._can_use_bh_fast():
+        if self._can_use_bh_fast(sigma_v=sigma_v):
             return self._run_blocks_bh_fast(x_sp, mod_dev, sigma_v=sigma_v, t_emb=t_emb)
         assert mod_dev is not None
         self.last_step_dense_early = False
+        self.last_step_late_refine = should_use_late_refine(
+            self.profile, sigma_v, getattr(self, "late_refine_sigma", 0.0)
+        )
         for i in range(self.nblocks):
             z = self._block(x_sp, i, mod_dev)
             ttnn.deallocate(x_sp)
@@ -2974,7 +3038,7 @@ class H3FastStack:
                 mesh_mapper=self._row_shard_mapper(),
             )
 
-        use_rm_stage = self._can_use_bh_fast() and getattr(self, "mix_rows_tt", None) is not None
+        use_rm_stage = self._can_use_bh_fast(sigma_v=sigma_v) and getattr(self, "mix_rows_tt", None) is not None
         mod_dev = None if use_rm_stage else self._stage_step_mods(t_emb)
         t_stage = time.perf_counter() - t0
         try:
@@ -3401,7 +3465,7 @@ class H3FastStack:
             device=self.mesh,
             mesh_mapper=self._row_shard_mapper(),
         )
-        use_rm_stage = self._can_use_bh_fast() and getattr(self, "mix_rows_tt", None) is not None
+        use_rm_stage = self._can_use_bh_fast(sigma_v=sigma_v) and getattr(self, "mix_rows_tt", None) is not None
         mod_dev = None if use_rm_stage else self._stage_step_mods(t_emb)
         t_stage = time.perf_counter() - t0
         try:

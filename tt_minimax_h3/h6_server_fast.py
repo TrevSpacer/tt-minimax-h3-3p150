@@ -1000,12 +1000,22 @@ def main() -> None:
                         want = str(h.get("profile", "")).strip()
                         prev = eng.profile
                         try:
+                            late_sigma = float(h.get("late_sigma", 0.0))
+                            late_mode = str(h.get("late_mode", "pristine")).strip() or "pristine"
                             with dev_lock.acquire(PRIO_MINIMAX):
-                                eng.set_profile(want)
+                                eng.set_profile(want, late_sigma=late_sigma, late_mode=late_mode)
                             ready_info["profile"] = eng.profile
+                            ready_info["late_sigma"] = eng.late_refine_sigma
+                            ready_info["late_mode"] = eng.late_refine_mode
                             _atomic_write_json(a.ready, ready_info)
-                            ack = {"ok": True, "previous": prev, "applied": eng.profile}
-                        except ValueError as exc:
+                            ack = {
+                                "ok": True,
+                                "previous": prev,
+                                "applied": eng.profile,
+                                "late_sigma": eng.late_refine_sigma,
+                                "late_mode": eng.late_refine_mode,
+                            }
+                        except (ValueError, TypeError) as exc:
                             ack = {"ok": False, "previous": prev, "applied": eng.profile, "error": str(exc)}
                         print(f"[h6-fast] profile switch (rpc): {json.dumps(ack)}", flush=True)
                         _send(conn, ack)
@@ -1015,6 +1025,8 @@ def main() -> None:
                             {
                                 "ok": True,
                                 "profile": eng.profile,
+                                "late_sigma": getattr(eng, "late_refine_sigma", 0.0),
+                                "late_mode": getattr(eng, "late_refine_mode", "pristine"),
                                 "ckpt": a.ckpt,
                                 "steps": steps,
                                 "total_s": tot_dit_s,

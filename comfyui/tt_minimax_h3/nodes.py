@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -40,7 +41,8 @@ DEFAULT_CARD2_URL = "http://127.0.0.1:8198"
 DEFAULT_SWITCH_SCRIPT = os.environ.get("H3_CKPT_SWITCH_CMD", "")
 DEFAULT_VIDEO_VAE = "minimax_h3_video_vae_fp16.safetensors"
 DEFAULT_AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
-DEFAULT_SHIFT_VIDEO = 12.0
+DEFAULT_SHIFT_VIDEO = 8.0
+SHIFT_VIDEO_LEGACY_12 = 12.0
 DEFAULT_SHIFT_AUDIO = 3.0
 MIN_SHIFT = 0.01
 MAX_SHIFT = 100.0
@@ -149,12 +151,39 @@ class SamplerTierSpec:
     sigma_min: float
     sigma_max: float
     uncond_reuse_stride: int
+    shift_video: float = DEFAULT_SHIFT_VIDEO
 
 
 SAMPLER_TIER_TABLE: tuple[SamplerTierSpec, ...] = (
     SamplerTierSpec(
+        key="fast48_pristine",
+        label="Fast-48s Pristine (10st res_2m, sh=8.0, APG [0.75,0.96] stride=1) [Default]",
+        steps=10,
+        eta=0.25,
+        guider="apg",
+        cfg_video=1.6,
+        cfg_audio=1.0,
+        sigma_min=0.75,
+        sigma_max=0.96,
+        uncond_reuse_stride=1,
+        shift_video=DEFAULT_SHIFT_VIDEO,
+    ),
+    SamplerTierSpec(
+        key="smart12_cinema",
+        label="Smart-12 Cinema Master (12st res_2m, sh=12.0, APG s>=0.75 stride=1)",
+        steps=12,
+        eta=0.25,
+        guider="apg",
+        cfg_video=1.6,
+        cfg_audio=1.0,
+        sigma_min=0.75,
+        sigma_max=1.0,
+        uncond_reuse_stride=1,
+        shift_video=SHIFT_VIDEO_LEGACY_12,
+    ),
+    SamplerTierSpec(
         key="sub90_cinema_v3",
-        label="Sub-90s Cinema Master v3 (10st res_2m, APG s>=0.98 stride=2) [Default]",
+        label="Legacy Draft 10st (10st res_2m, sh=12.0, APG s>=0.98 stride=2)",
         steps=10,
         eta=0.25,
         guider="apg",
@@ -163,10 +192,11 @@ SAMPLER_TIER_TABLE: tuple[SamplerTierSpec, ...] = (
         sigma_min=0.98,
         sigma_max=1.0,
         uncond_reuse_stride=2,
+        shift_video=SHIFT_VIDEO_LEGACY_12,
     ),
     SamplerTierSpec(
         key="sub90_exact_action",
-        label="Sub-90s Exact Action (10st res_2m, APG s>=0.98 stride=1)",
+        label="Sub-90s Exact Action (10st res_2m, sh=12.0, APG s>=0.98 stride=1)",
         steps=10,
         eta=0.25,
         guider="apg",
@@ -175,10 +205,11 @@ SAMPLER_TIER_TABLE: tuple[SamplerTierSpec, ...] = (
         sigma_min=0.98,
         sigma_max=1.0,
         uncond_reuse_stride=1,
+        shift_video=SHIFT_VIDEO_LEGACY_12,
     ),
     SamplerTierSpec(
         key="fast_guided_12",
-        label="Fast Guided Cinema (12st res_2m, APG s>=0.82 stride=2)",
+        label="Fast Guided Cinema (12st res_2m, sh=12.0, APG s>=0.82 stride=2)",
         steps=12,
         eta=0.25,
         guider="apg",
@@ -187,10 +218,11 @@ SAMPLER_TIER_TABLE: tuple[SamplerTierSpec, ...] = (
         sigma_min=0.82,
         sigma_max=1.0,
         uncond_reuse_stride=2,
+        shift_video=SHIFT_VIDEO_LEGACY_12,
     ),
     SamplerTierSpec(
         key="cinema_16_extreme",
-        label="Cinema Master 16st Extreme Action (16st res_2m, APG s>=0.82 stride=1)",
+        label="Cinema Master 16st Extreme Action (16st res_2m, sh=12.0, APG s>=0.82 stride=1)",
         steps=16,
         eta=0.25,
         guider="apg",
@@ -199,6 +231,7 @@ SAMPLER_TIER_TABLE: tuple[SamplerTierSpec, ...] = (
         sigma_min=0.82,
         sigma_max=1.0,
         uncond_reuse_stride=1,
+        shift_video=SHIFT_VIDEO_LEGACY_12,
     ),
     SamplerTierSpec(
         key="fast_daily_unguided",
@@ -211,22 +244,24 @@ SAMPLER_TIER_TABLE: tuple[SamplerTierSpec, ...] = (
         sigma_min=1.0,
         sigma_max=1.0,
         uncond_reuse_stride=1,
+        shift_video=DEFAULT_SHIFT_VIDEO,
     ),
     SamplerTierSpec(
         key="ref2va_5f_lookdev",
-        label="Ref2VA 5f Rapid Look-Dev (10st res_2m, APG s>=0.98 stride=2)",
+        label="Ref2VA 5f Rapid Look-Dev (10st res_2m, sh=8.0, APG [0.75,0.96] stride=1)",
         steps=10,
         eta=0.25,
         guider="apg",
         cfg_video=1.6,
         cfg_audio=1.0,
-        sigma_min=0.98,
-        sigma_max=1.0,
-        uncond_reuse_stride=2,
+        sigma_min=0.75,
+        sigma_max=0.96,
+        uncond_reuse_stride=1,
+        shift_video=DEFAULT_SHIFT_VIDEO,
     ),
     SamplerTierSpec(
         key="final_16_full",
-        label="Final Pristine 16st Full Guidance (16st res_2m, APG s>=0.00 stride=1)",
+        label="Final Pristine 16st Full Guidance (16st res_2m, sh=12.0, APG s>=0.00 stride=1)",
         steps=16,
         eta=0.25,
         guider="apg",
@@ -235,19 +270,28 @@ SAMPLER_TIER_TABLE: tuple[SamplerTierSpec, ...] = (
         sigma_min=0.0,
         sigma_max=1.0,
         uncond_reuse_stride=1,
+        shift_video=SHIFT_VIDEO_LEGACY_12,
     ),
 )
 TIER_LABELS = [spec.label for spec in SAMPLER_TIER_TABLE]
 TIER_BY_LABEL = {spec.label: spec for spec in SAMPLER_TIER_TABLE}
 TIER_BY_KEY = {spec.key: spec for spec in SAMPLER_TIER_TABLE}
 LEGACY_TIER_LABEL_ALIASES: dict[str, str] = {
-    "draft": "sub90_cinema_v3",
+    "draft": "fast48_pristine",
+    "default": "fast48_pristine",
+    "option_a": "smart12_cinema",
     "final": "final_16_full",
+    "Sub-90s Cinema Master v3 (10st res_2m, APG s>=0.98 stride=2) [Default]": "fast48_pristine",
+    "Sub-90s Exact Action (10st res_2m, APG s>=0.98 stride=1)": "sub90_exact_action",
+    "Fast Guided Cinema (12st res_2m, APG s>=0.82 stride=2)": "fast_guided_12",
+    "Cinema Master 16st Extreme Action (16st res_2m, APG s>=0.82 stride=1)": "cinema_16_extreme",
+    "Ref2VA 5f Rapid Look-Dev (10st res_2m, APG s>=0.98 stride=2)": "ref2va_5f_lookdev",
+    "Final Pristine 16st Full Guidance (16st res_2m, APG s>=0.00 stride=1)": "final_16_full",
 }
-DEFAULT_TIER_LABEL = SAMPLER_TIER_TABLE[0].label
-EXTREME_ACTION_TIER_LABEL = SAMPLER_TIER_TABLE[3].label
-UNGUIDED_TIER_LABEL = SAMPLER_TIER_TABLE[4].label
-FINAL_TIER_LABEL = SAMPLER_TIER_TABLE[6].label
+DEFAULT_TIER_LABEL = TIER_BY_KEY["fast48_pristine"].label
+EXTREME_ACTION_TIER_LABEL = TIER_BY_KEY["cinema_16_extreme"].label
+UNGUIDED_TIER_LABEL = TIER_BY_KEY["fast_daily_unguided"].label
+FINAL_TIER_LABEL = TIER_BY_KEY["final_16_full"].label
 
 FIRST_FRAME_PREFIX = (
     "For the target video, at 0.00 seconds into the target video, "
@@ -401,6 +445,7 @@ class _SamplerHooks:
     build_av_guider: Callable[..., Any]
     build_basic_guider: Callable[[Any, Any], Any]
     zero_out_cond: Callable[[Any], Any]
+    sigma_shift: Callable[[Any, float, float], Any] | None = None
 
 
 def _default_stack_hooks() -> _StackHooks:
@@ -489,11 +534,16 @@ def _default_stack_hooks() -> _StackHooks:
 def _default_sampler_hooks() -> _SamplerHooks:
     _ensure_custom_nodes_importable()
     import nodes as comfy_nodes  # type: ignore
-    from comfy_extras import nodes_custom_sampler  # type: ignore
+    from comfy_extras import nodes_custom_sampler, nodes_minimax_h3  # type: ignore
     import h3_3card_nodes  # type: ignore
 
     def _build_noise(seed: int):
         return unwrap_node_output(nodes_custom_sampler.RandomNoise.execute(seed))[0]
+
+    def _sigma_shift(model, shift_v: float, shift_a: float):
+        return unwrap_node_output(
+            nodes_minimax_h3.MiniMaxH3SigmaShift.execute(model, shift_v, shift_a)
+        )[0]
 
     def _build_sigmas(model, scheduler: str, steps: int):
         return unwrap_node_output(nodes_custom_sampler.BasicScheduler.execute(model, scheduler, steps, 1.0))[0]
@@ -530,6 +580,7 @@ def _default_sampler_hooks() -> _SamplerHooks:
         build_av_guider=_build_av_guider,
         build_basic_guider=_build_basic_guider,
         zero_out_cond=_zero_out_cond,
+        sigma_shift=_sigma_shift,
     )
 
 
@@ -870,6 +921,16 @@ class TTMiniMaxH3CinemaSampler:
                         "tooltip": "-1.0 = use locked tier eta (0.25).",
                     },
                 ),
+                "shift_video_override": (
+                    "FLOAT",
+                    {
+                        "default": MIN_OVERRIDE_DISABLE,
+                        "min": MIN_OVERRIDE_DISABLE,
+                        "max": MAX_SHIFT,
+                        "step": SHIFT_STEP,
+                        "tooltip": "0.0 = use locked tier shift_video (8.0 for Fast-48s 10st; 12.0 for 12st/16st).",
+                    },
+                ),
             },
         }
 
@@ -889,6 +950,7 @@ class TTMiniMaxH3CinemaSampler:
         cfg_video_override: float = MIN_OVERRIDE_DISABLE,
         cfg_audio_override: float = MIN_OVERRIDE_DISABLE,
         eta_override: float = ETA_OVERRIDE_DISABLE,
+        shift_video_override: float = MIN_OVERRIDE_DISABLE,
     ):
         spec = resolve_tier(tier)
         hooks = _get_sampler_hooks()
@@ -896,16 +958,21 @@ class TTMiniMaxH3CinemaSampler:
         eta = float(eta_override) if float(eta_override) >= 0.0 else spec.eta
         cfg_v = float(cfg_video_override) if float(cfg_video_override) > 0.0 else spec.cfg_video
         cfg_a = float(cfg_audio_override) if float(cfg_audio_override) > 0.0 else spec.cfg_audio
+        sv_raw = float(shift_video_override)
+        if not math.isfinite(sv_raw) or sv_raw < 0.0 or sv_raw > MAX_SHIFT:
+            raise ValueError(f"shift_video_override must be finite and in [0.0, {MAX_SHIFT}], got {shift_video_override!r}")
+        eff_shift_v = sv_raw if sv_raw > 0.0 else spec.shift_video
+        model_s = hooks.sigma_shift(model, eff_shift_v, DEFAULT_SHIFT_AUDIO) if hooks.sigma_shift is not None else model
 
         noise = hooks.build_noise(int(seed))
-        sigmas = hooks.build_sigmas(model, DEFAULT_SCHEDULER, steps)
+        sigmas = hooks.build_sigmas(model_s, DEFAULT_SCHEDULER, steps)
         sampler = hooks.build_sampler(eta, DEFAULT_SAMPLER_NAME, int(seed))
         if spec.guider == "basic":
-            guider = hooks.build_basic_guider(model, positive)
+            guider = hooks.build_basic_guider(model_s, positive)
         else:
             neg_cond = negative if negative is not None else hooks.zero_out_cond(positive)
             guider = hooks.build_av_guider(
-                model,
+                model_s,
                 positive,
                 neg_cond,
                 spec.guider,

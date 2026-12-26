@@ -4,7 +4,7 @@ author: TrevSpacer
 license: Apache-2.0
 license_url: https://github.com/TrevSpacer/tt-minimax-h3-3p150/blob/main/LICENSE
 source_repo: https://github.com/TrevSpacer/tt-minimax-h3-3p150
-release: v3.7.0
+release: v3.8.0
 hardware:
   arch: blackhole
   device: p150

@@ -22,11 +22,11 @@ base_model:
 
 # TrevSpacer/minimax-h3_p150x3
 
-**Author:** [TrevSpacer](https://github.com/TrevSpacer) · **Source Repo:** [TrevSpacer/tt-minimax-h3-3p150](https://github.com/TrevSpacer/tt-minimax-h3-3p150) · **Release:** [`v3.7.0`](https://github.com/TrevSpacer/tt-minimax-h3-3p150/releases/tag/v3.7.0)
+**Author:** [TrevSpacer](https://github.com/TrevSpacer) · **Source Repo:** [TrevSpacer/tt-minimax-h3-3p150](https://github.com/TrevSpacer/tt-minimax-h3-3p150) · **Release:** [`v3.8.0`](https://github.com/TrevSpacer/tt-minimax-h3-3p150/releases/tag/v3.8.0)
 
 Multi-card **Tenstorrent Blackhole P150** runtime bundle for **MiniMax H3 20.11B Audio-Video & Image Diffusion** (`fl2va`, `t2va`, multi-ref `ref2va` + 3D Blender playblasts, and 16-Ref 4–16 MP **`MiniMax-H3-Image`**) supporting **4× Blackhole P150 K4 Ring (`MeshShape(1, 4)`, `TP=4` Unified H3-Family or FLUX 3 Stack)** and **2×–3× Blackhole P150 (`MeshShape(1, 2)`, `TP=2`)** — built on stock `ttnn==0.81.1` + unmodified `tt-metal v0.81.1` with zero wheel rebuilds.
 
-- **4× Blackhole P150 K4 Unified Engine (`v3.7.0` Floor 6, `150 W` stock TDP, `0` `allocator.cpp:142` warnings):**
+- **4× Blackhole P150 K4 Unified Engine (`v3.8.0` Floor 6, `150 W` stock TDP, `0` `allocator.cpp:142` warnings):**
   - **NEW Co-Resident `MiniMax-H3-Image` (`:8199` + ComfyUI `TTMiniMaxH3ImageGenerate` + Templates `05..08`, Mode A All-Resident `10,119.5 MiB/card` free idle / `5,610–6,238 MiB/card` flat under simultaneous `16-Ref 4K + 243f + ref2va B2`, `<= 72.3 °C`, `0 UE`; opt-in `--dit-ram-swap` Mode B frees `+4,880.9 MiB/card`, `0.499 s` DMA reload):** **`1.191 s`** (`2.3 MP`), **`1.815 s`** (`4 MP`), **`7.656 s`** (`16 MP 4096×4096`), **`9.363 s`** (`1-Ref 4K`), **`19.944 s`** (`16-Ref 2K` warm), **`28.185 s`** (`16-Ref 4K` warm)
   - **Pristine 15-Eval `MiniMax-H3-Video` (NO MagCache, NO Turbo LoRAs):** **`42.93 s` hot (`43.41 s` E2E, `10.27×` vs `440.9 s` BF16 gold, `2.11×` vs 3-card, `0` spikes)** `fl2va 141f`, **`161.37 s`** `fl2va 243f`, **`ref2va` B1 `60.26 s` hot / `106.60 s` cold (`-20.64 s` vs `v3.5.0`, `0%` clay)**, **B2 `9p+3v+3a` `95.65 s` hot / `136.92 s` cold (`-20.72 s` hot / `-28.05 s` cold vs `v3.5.0`, `0%` clay)**, `4.31 s` AV decode + `0.37 s` overlapped `stream-remux-av`
   - **Selectable FLUX 3 + 9B EAGLE-2 MTP `PUP` Stack (`scripts/h3-stack.sh`):** FLUX 3 2K `ultra` `2.123 s` hot (`0.146 s` FastGN VAE), 9B PUP `4.06 ms/tok` (`0.807 s` T2I), shared `TP=4` Qwen3-VL-32B (`0.111 s` warm Pos, `34.2 ms` Neg, `float64 PCC=0.9998523`)

@@ -133,3 +133,14 @@ Measured at stock `150 W` TDP (`80%` active fan, peak `72.3 °C <= 82 °C`, `0 U
    - `addcmul_rmsnorm_tilerow_rm` (`H3_ACMRMS_RM=1`): `4.937 ms` vs `2.662 ms` legacy (`+227.5 ms`/100 calls) — dead `39.3 KB` kernel stripped.
    - `dense_sdpa_masked` on 14-head Image/Video DiT: slower than stock `scaled_dot_product_attention` (`2K: 2.004 vs 1.075 ms`; `4K: 13.180 vs 10.121 ms`).
    - Union-Mcast sparse SDPA (`+20–40%` slower), `QKV split3 dtype=BFP8` (`PCC=0.99905`), `exp_approx_mode=True` (`0.00 ms`), `H7_VAE_HALFSPLIT_ROPE=1` on 36L Video VAE (`41.58 dB` PSNR), `qkv_nrs_hs hgrp=14` (L1 overflow `2.06 MB`), `cu_window_seqlens` on dense DiT `256×1024` (L1 overflow), `Ring RS nw=1 cps=4` (hangs Blackhole Ring — keep `RS_CONTIG_NUM_WORKERS=8, CPS=160`).
+---
+
+## `Fast-48s Pristine` Default Tier & Roofline Verification (2026-12-26)
+
+- **Why `Fast-48s Pristine` (`shift_video=8.0, APG [0.75, 0.96] stride=1`) beats `12st` (`72 s`) at `10st` (`49 s`) speed:**
+  - Lowering `shift_video` from `12.0 -> 8.0` on `10` steps restores a smooth 5-step low-sigma refinement tail (`0.562 -> 0.350 -> 0.206 -> 0.122 -> 0.031`), while Kynkaanniemi CFG interval `[0.75, 0.96]` at `uncond_reuse_stride=1` places all 3 exact uncond evaluations on the peak structure steps (`0.936, 0.889, 0.819`) — `17` total evals (`14 cond + 3 uncond`), eliminating both `stride=2` grid artifacts and wasted pure-noise uncond evaluations.
+  - `12st` (`smart12_cinema`) and `16st` (`final_16_full`) tiers **must** retain `shift_video=12.0` (`14st`/`16st` at `shift_video=8.0` cram too many guided steps into `[0.75, 0.96]`); `TTMiniMaxH3CinemaSampler.setup()` enforces per-tier `shift_video` via `MiniMaxH3SigmaShift` automatically.
+  - Verified live on 4× P150 K4 Ring (`L1_SMALL_BYTES=16384`, `150 W` TDP, `0` `allocator.cpp:142`, `<= 73.1 °C`, `0 UE`): `fl2va 141f` **`47.89–49.86 s`** (`6/6` scenes PASS `s7919` & `s1001`), `fl2va 243f` **`185.9–186.3 s`** (`3/3`), `ref2va` B1 **`86.98 s` hot** (`FULL PASS`, `0%` clay), `ref2va` B2 MAX-LOAD (`9p+3v+3a`) **`132.75 s` hot** (`133.05 s` post-4K-image loop, `0%` clay), co-resident `MiniMax-H3-Image` **`1.19 s`** (`2.3 MP`) / **`1.84 s`** (`4 MP`) / **`8.97 s`** (`16 MP` 100% dense `HiFi2`).
+- **Lossless Silicon Micro-Wins & Confirmed Roofline Dead Ends:**
+  - Shipped: 36L Video VAE `ff2` uses `mm_cfg (8,8,8,2,4)` (`-2.3 ms/wave`, `PCC=1.000000`); `_detach_active_route_cache()` clears stale untracked `_route_cache` on `set_context` cache hits while keeping `_sig`-keyed `_route_caches` intact.
+  - Confirmed dead ends (do not re-enable): `H6_IMAGE_STEP_TRACE=1` on 4× Ring CCLs (`TT_FATAL: Event Synchronization is not supported during trace capture`), Video VAE SDPA `(160, 512)` on `S_pad % 160 != 0` (`41.31 dB` PSNR), Video VAE `qkv_nrs_bfp8` (`1.076 vs 0.798 ms`), wider DiT matmuls overflowing `1,572,864 B` L1, and `late_mode="bfp8_fast"`.

@@ -71,25 +71,30 @@ MIN_ETA_OVERRIDE = -1.0
 MAX_ETA_OVERRIDE = 1.0
 
 VALID_MODES = frozenset({"fl2va", "t2va", "ref2va"})
-VALID_PROFILES = frozenset({"bfp8_sparse", "bfp8_sparse_hi", "bfp8_fast", "bfp8_turbo", "pristine_bf16"})
+VALID_PROFILES = frozenset({"bfp8_sparse", "bfp8_sparse_hi", "bfp8_fast", "bfp8_turbo", "pristine", "pristine_bf16"})
 VALID_TIERS = frozenset(
     {
+        "fast48_pristine",
+        "smart12_cinema",
         "sub90_cinema_v3",
         "sub90_exact_action",
         "fast_guided_12",
         "cinema_16_extreme",
+        "final_16_full",
         "fast_daily_unguided",
         "ref2va_5f_lookdev",
+        "draft",
+        "final",
     }
 )
 VALID_REF_IMAGE_SIZES = frozenset({"match", "max"})
 
 DEFAULT_PROFILE = "bfp8_sparse"
-DEFAULT_TIER = "sub90_cinema_v3"
+DEFAULT_TIER = "fast48_pristine"
 DEFAULT_REF_IMAGE_SIZE = "match"
 DEFAULT_NEGATIVE_PROMPT = (
     "blurry, distorted face, extra fingers, morphing limbs, flickering, temporal jitter, "
-    "static frozen frame, oversaturated, muddy shadows, compression artifacts, text, watermark"
+    "static frozen frame, compression artifacts, text, watermark"
 )
 MODE_KEY_TO_LABEL: dict[str, str] = {
     "fl2va": "fl2va — Image / Text / First+Last to Video (Sub-90s) [Default]",
@@ -100,18 +105,21 @@ PROFILE_KEY_TO_LABEL: dict[str, str] = {
     "bfp8_sparse_hi": "bfp8_sparse_hi — Higher-Density Sparse HiFi2 (K=56)",
     "bfp8_fast": "bfp8_fast — 100% Dense HiFi2 (Extreme Fast Action)",
     "bfp8_turbo": "bfp8_turbo — Fast Guided Dense LoFi",
+    "pristine": "pristine — HiFi2 Matmul + BF16 Residuals (Co-Resident Final)",
     "pristine_bf16": "pristine_bf16 — Pure BF16 Reference (Gold Master)",
 }
 TIER_KEY_TO_LABEL: dict[str, str] = {
-    "sub90_cinema_v3": "Sub-90s Cinema Master v3 (10st res_2m, APG s>=0.98 stride=2) [Default]",
-    "draft": "Sub-90s Cinema Master v3 (10st res_2m, APG s>=0.98 stride=2) [Default]",
-    "sub90_exact_action": "Sub-90s Exact Action (10st res_2m, APG s>=0.98 stride=1)",
-    "fast_guided_12": "Fast Guided Cinema (12st res_2m, APG s>=0.82 stride=2)",
-    "cinema_16_extreme": "Cinema Master 16st Extreme Action (16st res_2m, APG s>=0.82 stride=1)",
-    "final_16_full": "Final Pristine 16st Full Guidance (16st res_2m, APG s>=0.00 stride=1)",
-    "final": "Final Pristine 16st Full Guidance (16st res_2m, APG s>=0.00 stride=1)",
+    "fast48_pristine": "Fast-48s Pristine (10st res_2m, sh=8.0, APG [0.75,0.96] stride=1) [Default]",
+    "draft": "Fast-48s Pristine (10st res_2m, sh=8.0, APG [0.75,0.96] stride=1) [Default]",
+    "smart12_cinema": "Smart-12 Cinema Master (12st res_2m, sh=12.0, APG s>=0.75 stride=1)",
+    "sub90_cinema_v3": "Legacy Draft 10st (10st res_2m, sh=12.0, APG s>=0.98 stride=2)",
+    "sub90_exact_action": "Sub-90s Exact Action (10st res_2m, sh=12.0, APG s>=0.98 stride=1)",
+    "fast_guided_12": "Fast Guided Cinema (12st res_2m, sh=12.0, APG s>=0.82 stride=2)",
+    "cinema_16_extreme": "Cinema Master 16st Extreme Action (16st res_2m, sh=12.0, APG s>=0.82 stride=1)",
+    "final_16_full": "Final Pristine 16st Full Guidance (16st res_2m, sh=12.0, APG s>=0.00 stride=1)",
+    "final": "Final Pristine 16st Full Guidance (16st res_2m, sh=12.0, APG s>=0.00 stride=1)",
     "fast_daily_unguided": "Fast Daily Unguided (10st res_2m, BasicGuider — No Negative)",
-    "ref2va_5f_lookdev": "Ref2VA 5f Rapid Look-Dev (10st res_2m, APG s>=0.98 stride=2)",
+    "ref2va_5f_lookdev": "Ref2VA 5f Rapid Look-Dev (10st res_2m, sh=8.0, APG [0.75,0.96] stride=1)",
 }
 CUSTOM_CANVAS_LABEL = "Custom (use custom_width & custom_height — snapped /32)"
 CUSTOM_DURATION_LABEL = "Custom (use custom_frames — snapped to 17k+5)"

@@ -829,4 +829,77 @@ def test_saudit_run_final_dev_releases_consumed_x_sp_and_slices_on_oom() -> None
     assert "na_slice_tok" in deallocs, f"a_slices leaked on mul OOM: {deallocs}"
 
 
+def test_hybrid_late_refine_dispatches_pristine_and_dense_by_sigma() -> None:
+    """Red-first: late_refine_sigma elevates bfp8_sparse on sigma_v <= threshold without touching early steps or DRAM."""
+    h6 = _load_mod_with_stubs("_h6_late_ref", TOOLS_DIR / "h6_stack_fast.py")
+
+    assert h6.should_use_late_refine("bfp8_sparse", 0.56, 0.60) is True
+    assert h6.should_use_late_refine("bfp8_sparse", 0.70, 0.60) is False
+    assert h6.should_use_late_refine("bfp8_sparse", 0.12, 0.0) is False
+    assert h6.should_use_late_refine("pristine", 0.12, 0.60) is False
+    assert h6.should_use_late_refine("bfp8_sparse", None, 0.60) is False
+
+    st = object.__new__(h6.H3FastStack)
+    st.profile = "bfp8_sparse"
+    st.bh_kernels = object()
+    st.use_tilerow = True
+    st.rle_pair = object()
+    st.S_tile = h6.SMALL_M_THRESHOLD + 64
+    st.late_refine_sigma = 0.0
+    st.late_refine_mode = "pristine"
+    st.release_traces = lambda: None
+    st._free_route_cache = lambda: None
+    st._rebuild_sparse_plan = lambda: None
+
+    # Default off -> BH fast active at all sigmas
+    assert st._can_use_bh_fast(sigma_v=0.15) is True
+
+    # Enable late-step pristine at sigma <= 0.60 without changing base profile
+    st.set_profile("bfp8_sparse", late_sigma=0.60, late_mode="pristine")
+    assert st.late_refine_sigma == 0.60
+    assert st.late_refine_mode == "pristine"
+    assert st._can_use_bh_fast(sigma_v=0.80) is True
+    assert st._can_use_bh_fast(sigma_v=0.56) is False  # routes cleanly to pristine _block()
+
+    # Enable late-step bfp8_fast dense SDPA -> stays in BH fast (sets dense_late inside _run_blocks_bh_fast)
+    st.set_profile("bfp8_sparse", late_sigma=0.60, late_mode="bfp8_fast")
+    assert st._can_use_bh_fast(sigma_v=0.56) is True
+
+    # Calling set_profile("bfp8_sparse") with no kwargs resets late_sigma back to 0.0
+    st.set_profile("bfp8_sparse")
+    assert st.late_refine_sigma == 0.0
+    assert st._can_use_bh_fast(sigma_v=0.15) is True
+
+    # Reject out-of-range sigma or unknown mode
+    with pytest.raises(ValueError):
+        st.set_profile("bfp8_sparse", late_sigma=1.5)
+    with pytest.raises(ValueError):
+        st.set_profile("bfp8_sparse", late_sigma=0.5, late_mode="invalid_mode")
+
+
+def test_h6_stack_default_image_step_trace_and_ctx_route_cache_preservation() -> None:
+    """Verify H6_IMAGE_STEP_TRACE defaults off (4x Ring CCL event sync forbids trace capture) and set_context hit keeps _route_caches."""
+    h6_src = (TOOLS_DIR / "h6_stack_fast.py").read_text(encoding="utf-8")
+    assert 'os.environ.get("H6_IMAGE_STEP_TRACE", "0")' in h6_src
+    s_idx = h6_src.index("if sig in self._ctx_cache:")
+    s_end = h6_src.index("return", s_idx)
+    hit_block = h6_src[s_idx:s_end]
+    assert "_free_route_cache()" not in hit_block, "set_context cache hit must not wipe keyed _route_caches!"
+    assert "_detach_active_route_cache()" in hit_block
+
+
+def test_saudit_set_profile_rpc_guards_malformed_late_sigma() -> None:
+    """/saudit VULN-1: h6_server_fast.py set_profile must parse late_sigma inside try/except (ValueError, TypeError)."""
+    srv_src = (TOOLS_DIR / "h6_server_fast.py").read_text(encoding="utf-8")
+    idx = srv_src.index('elif op == "set_profile":')
+    end = srv_src.index('elif op == "stat":', idx)
+    block = srv_src[idx:end]
+    try_pos = block.index("try:")
+    ls_pos = block.index('float(h.get("late_sigma"')
+    assert ls_pos > try_pos, "late_sigma float() parsing sits outside try/except and drops client on bad RPC input!"
+    assert "except (ValueError, TypeError)" in block
+
+
+
+
 

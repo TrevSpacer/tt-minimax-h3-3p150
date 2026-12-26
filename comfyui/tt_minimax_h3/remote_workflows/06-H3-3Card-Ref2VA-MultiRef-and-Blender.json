@@ -308,7 +308,7 @@
       "widgets_values": [
         "ref2va \u2014 Multi-Ref (<=9 pics + Blender video + audio)",
         "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
-        "Ref2VA 5f Rapid Look-Dev (10st res_2m, APG s>=0.98 stride=2)",
+        "Ref2VA 5f Rapid Look-Dev (10st res_2m, sh=8.0, APG [0.75,0.96] stride=1)",
         "HD Widescreen 16:9 (1280x704) [Default]",
         "0.2s Look-Dev Still (5 frames, ~20s)",
         7919,

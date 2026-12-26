@@ -25,7 +25,7 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## MiniMax H3 v3 (3x Blackhole P150) \u2014 Image to Video + Audio (Sub-90s)\n\n- **Speed (`bfp8_sparse` v3):** **`89\u201392 s` (`1.5 min`)** for `1280x704x141f` (5.9s @ 24fps + synced audio) \u00b7 **`166 s` (`2.8 min`)** for `243f` (10.1s) \u00b7 **`~15 s`** for `5f` Look-Dev.\n- **Zero setup:** Runs on 2x–3x Blackhole P150s via the shared FIFO video gateway (`http://127.0.0.1:8197`) and saves straight to your ComfyUI output folder.\n- **Optional Last Frame:** Select `Optional Last Frame` and press **`Ctrl+B`** to un-bypass (keep matching lens/lighting/aspect ratio to avoid a mid-clip cut).\n- **Tip:** Write timed action beats (`0.0\u20132.0s`, `2.0\u20134.0s`, `4.0\u20135.9s`) and concrete soundscape foley; keep `auto_mid_motion = true` so frame 0 starts moving immediately."
+        "## MiniMax H3 v3 (3x Blackhole P150) \u2014 Image to Video + Audio (Sub-90s)\n\n- **Speed (`bfp8_sparse` v3):** **`89\u201392 s` (`1.5 min`)** for `1280x704x141f` (5.9s @ 24fps + synced audio) \u00b7 **`166 s` (`2.8 min`)** for `243f` (10.1s) \u00b7 **`~15 s`** for `5f` Look-Dev.\n- **Zero setup:** Runs on 2x\u20133x Blackhole P150s via the shared FIFO video gateway (`http://127.0.0.1:8197`) and saves straight to your ComfyUI output folder.\n- **Optional Last Frame:** Select `Optional Last Frame` and press **`Ctrl+B`** to un-bypass (keep matching lens/lighting/aspect ratio to avoid a mid-clip cut).\n- **Tip:** Write timed action beats (`0.0\u20132.0s`, `2.0\u20134.0s`, `4.0\u20135.9s`) and concrete soundscape foley; keep `auto_mid_motion = true` so frame 0 starts moving immediately."
       ],
       "title": "04 \u00b7 MiniMax H3 v3 FL2VA Guide"
     },
@@ -226,7 +226,7 @@
       "widgets_values": [
         "fl2va \u2014 First / Last Frame to Video (Sub-90s) [Default]",
         "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
-        "Sub-90s Cinema Master v3 (10st res_2m, APG s>=0.98 stride=2) [Default]",
+        "Fast-48s Pristine (10st res_2m, sh=8.0, APG [0.75,0.96] stride=1) [Default]",
         "HD Widescreen 16:9 (1280x704) [Default]",
         "5.9s Standard Cinema (141 frames, ~90s) [Default]",
         7919,

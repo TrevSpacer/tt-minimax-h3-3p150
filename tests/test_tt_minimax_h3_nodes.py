@@ -42,7 +42,10 @@ STEPS_V3 = 10
 STEPS_16 = 16
 CFG_V3 = 1.6
 ETA_V3 = 0.25
-SIGMA_V3 = 0.98
+SIGMA_V3 = 0.75
+SIGMA_MAX_V3 = 0.96
+SHIFT_V_FAST48 = 8.0
+SHIFT_V_LEGACY12 = 12.0
 SIGMA_CINEMA = 0.82
 SIGMA_FINAL_FULL = 0.0
 STRIDE_TWO = 2
@@ -310,8 +313,12 @@ def test_cinema_sampler_wires_locked_tiers_and_handles_optional_negative(monkeyp
         calls["noise"] = (seed,)
         return f"NOISE:{seed}"
 
+    def fake_sigma_shift(model, shift_v: float, shift_a: float):
+        calls["sigma_shift"] = (model, shift_v, shift_a)
+        return f"{model}@shift({shift_v},{shift_a})"
+
     def fake_build_sigmas(model, scheduler: str, steps: int):
-        calls["sigmas"] = (scheduler, steps)
+        calls["sigmas"] = (model, scheduler, steps)
         return f"SIGMAS:{scheduler}:{steps}"
 
     def fake_build_sampler(eta: float, sampler_name: str, seed: int):
@@ -319,11 +326,11 @@ def test_cinema_sampler_wires_locked_tiers_and_handles_optional_negative(monkeyp
         return f"SAMPLER:{sampler_name}:{eta}:{seed}"
 
     def fake_build_av_guider(model, pos, neg, mode, cfg_v, cfg_a, smin, smax, apg_eta, apg_norm, stride):
-        calls["av_guider"] = (mode, cfg_v, cfg_a, smin, smax, stride, neg)
+        calls["av_guider"] = (model, mode, cfg_v, cfg_a, smin, smax, stride, neg)
         return "AV_GUIDER"
 
     def fake_build_basic_guider(model, pos):
-        calls["basic_guider"] = (pos,)
+        calls["basic_guider"] = (model, pos)
         return "BASIC_GUIDER"
 
     def fake_zero_out(pos):
@@ -340,6 +347,7 @@ def test_cinema_sampler_wires_locked_tiers_and_handles_optional_negative(monkeyp
             build_av_guider=fake_build_av_guider,
             build_basic_guider=fake_build_basic_guider,
             zero_out_cond=fake_zero_out,
+            sigma_shift=fake_sigma_shift,
         ),
     )
 
@@ -355,8 +363,19 @@ def test_cinema_sampler_wires_locked_tiers_and_handles_optional_negative(monkeyp
     assert guider == "AV_GUIDER"
     assert sampler == f"SAMPLER:multistep/res_2m:{ETA_V3}:{SEED_DEFAULT}"
     assert sigmas == f"SIGMAS:beta57:{STEPS_V3}"
+    assert calls["sigma_shift"] == ("M", SHIFT_V_FAST48, h3_pack.DEFAULT_SHIFT_AUDIO)
+    assert calls["sigmas"] == (f"M@shift({SHIFT_V_FAST48},{h3_pack.DEFAULT_SHIFT_AUDIO})", "beta57", STEPS_V3)
     assert calls["zero_out"] == ("POS",)
-    assert calls["av_guider"] == ("apg", CFG_V3, 1.0, SIGMA_V3, 1.0, STRIDE_TWO, "ZERO_NEG")
+    assert calls["av_guider"] == (
+        f"M@shift({SHIFT_V_FAST48},{h3_pack.DEFAULT_SHIFT_AUDIO})",
+        "apg",
+        CFG_V3,
+        1.0,
+        SIGMA_V3,
+        SIGMA_MAX_V3,
+        STRIDE_ONE,
+        "ZERO_NEG",
+    )
 
     # Unguided daily tier skips AV guider and uses BasicGuider
     calls.clear()
@@ -371,15 +390,21 @@ def test_cinema_sampler_wires_locked_tiers_and_handles_optional_negative(monkeyp
     assert sigmas_u == f"SIGMAS:beta57:{STEPS_V3}"
     assert "av_guider" not in calls
 
-    # Draft (unchanged fast default) and Final (16st full-guidance) mode aliases resolve cleanly
+    # Fast-48s default, Smart-12 Option A, legacy label alias, and Final 16st resolve cleanly
     draft_spec = h3_pack.resolve_tier("draft")
-    assert draft_spec.key == "sub90_cinema_v3"
-    assert draft_spec.steps == STEPS_V3 and draft_spec.sigma_min == SIGMA_V3
+    assert draft_spec.key == "fast48_pristine"
+    assert draft_spec.steps == STEPS_V3 and draft_spec.sigma_min == SIGMA_V3 and draft_spec.sigma_max == SIGMA_MAX_V3
+    assert draft_spec.uncond_reuse_stride == STRIDE_ONE and draft_spec.shift_video == SHIFT_V_FAST48
+    legacy_spec = h3_pack.resolve_tier("Sub-90s Cinema Master v3 (10st res_2m, APG s>=0.98 stride=2) [Default]")
+    assert legacy_spec.key == "fast48_pristine"
+    opt_a = h3_pack.resolve_tier("smart12_cinema")
+    assert opt_a.steps == 12 and opt_a.shift_video == SHIFT_V_LEGACY12 and opt_a.sigma_min == 0.75 and opt_a.uncond_reuse_stride == STRIDE_ONE
     final_spec = h3_pack.resolve_tier("final")
     assert final_spec.key == "final_16_full"
     assert final_spec.steps == STEPS_16 and final_spec.sigma_min == SIGMA_FINAL_FULL and final_spec.uncond_reuse_stride == STRIDE_ONE
+    assert final_spec.shift_video == SHIFT_V_LEGACY12
 
-    # Extreme Action 16-step tier uses sigma_min=0.82 and stride=1
+    # Extreme Action 16-step tier uses shift_video=12.0, sigma_min=0.82 and stride=1
     calls.clear()
     _, guider_e, _, sigmas_e = node.setup(
         model="M",
@@ -390,7 +415,17 @@ def test_cinema_sampler_wires_locked_tiers_and_handles_optional_negative(monkeyp
     )
     assert guider_e == "AV_GUIDER"
     assert sigmas_e == f"SIGMAS:beta57:{STEPS_16}"
-    assert calls["av_guider"] == ("apg", CFG_V3, 1.0, SIGMA_CINEMA, 1.0, STRIDE_ONE, "NEG")
+    assert calls["sigma_shift"] == ("M", SHIFT_V_LEGACY12, h3_pack.DEFAULT_SHIFT_AUDIO)
+    assert calls["av_guider"] == (
+        f"M@shift({SHIFT_V_LEGACY12},{h3_pack.DEFAULT_SHIFT_AUDIO})",
+        "apg",
+        CFG_V3,
+        1.0,
+        SIGMA_CINEMA,
+        1.0,
+        STRIDE_ONE,
+        "NEG",
+    )
 
 
 def test_example_workflows_valid_schema() -> None:
@@ -459,7 +494,7 @@ def test_remote_generator_payload_encoding_and_response(monkeypatch) -> None:
     pl = captured["payload"]
     assert pl["mode"] == "ref2va"
     assert pl["profile"] == "bfp8_sparse"
-    assert pl["tier"] == "sub90_cinema_v3"
+    assert pl["tier"] == "fast48_pristine"
     assert (pl["width"], pl["height"], pl["length"]) == (DIM_HD_W, DIM_HD_H, FRAMES_5)
     assert len(pl["ref_images_b64"]) == 1
     assert len(pl["ref_videos_b64"]) == 1
@@ -621,3 +656,46 @@ def test_stack_loader_arms_runtime_fast_paths_before_conditioning(monkeypatch, t
         h6_sock=sock_path,
     )
     assert armed[0] == 1, "StackLoader.load() did not arm runtime fast paths!"
+
+
+def test_workflow_tier_labels_match_combo_exact() -> None:
+    """Every workflow JSON must use an exact TTMiniMaxH3CinemaSampler COMBO label (prevents HTTP 400 drift)."""
+    valid_tiers = set(h3_pack.TIER_LABELS)
+    for wf_dir in (
+        TOOLS_DIR / "tt_minimax_h3" / "example_workflows",
+        TOOLS_DIR / "tt_minimax_h3" / "remote_workflows",
+    ):
+        for path in sorted(wf_dir.glob("*.json")):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for node in data.get("nodes", []):
+                if node.get("type") == "TTMiniMaxH3CinemaSampler":
+                    tier_val = node["widgets_values"][0]
+                    assert tier_val in valid_tiers, f"{path.name}: stale tier label {tier_val!r}"
+                elif node.get("type") == "TTMiniMaxH3GenerateRemote":
+                    tier_val = node["widgets_values"][2]
+                    assert tier_val in valid_tiers, f"{path.name}: stale remote tier label {tier_val!r}"
+
+
+def test_saudit_cinema_sampler_rejects_nonfinite_shift_override(monkeypatch) -> None:
+    """/saudit VULN-2: non-finite shift_video_override (inf/nan) must never poison MiniMaxH3SigmaShift."""
+    shifts: list[float] = []
+    monkeypatch.setattr(
+        h3_pack,
+        "_SAMPLER_HOOKS",
+        h3_pack._SamplerHooks(
+            build_noise=lambda s: f"N:{s}",
+            build_sigmas=lambda m, sc, st: f"S:{st}",
+            build_sampler=lambda e, n, s: f"SM:{e}",
+            build_av_guider=lambda *a: "G",
+            build_basic_guider=lambda m, p: "BG",
+            zero_out_cond=lambda p: "Z",
+            sigma_shift=lambda m, sv, sa: (shifts.append(sv), m)[1],
+        ),
+    )
+    node = h3_pack.TTMiniMaxH3CinemaSampler()
+    with pytest.raises(ValueError, match="shift_video_override"):
+        node.setup(model="M", positive="P", tier=h3_pack.DEFAULT_TIER_LABEL, shift_video_override=float("inf"))
+    with pytest.raises(ValueError, match="shift_video_override"):
+        node.setup(model="M", positive="P", tier=h3_pack.DEFAULT_TIER_LABEL, shift_video_override=float("nan"))
+    assert shifts == []
+

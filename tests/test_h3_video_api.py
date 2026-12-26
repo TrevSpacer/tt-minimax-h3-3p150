@@ -56,6 +56,23 @@ def test_validate_request_sanitizes_and_rejects_bad_inputs() -> None:
     assert (req.width, req.height, req.length) == (DIM_W, DIM_H, 107)
     assert req.first_frame == PNG_1X1
 
+    # Default tier is fast48_pristine and every API COMBO label matches tt_minimax_h3.nodes byte-for-byte
+    req_def = api.validate_generate_payload({"mode": "t2va", "positive_prompt": "hi"})
+    assert req_def.tier == "fast48_pristine"
+    import importlib.util
+    _spec = importlib.util.spec_from_file_location(
+        "tt_minimax_h3_comfy_nodes_vapi", Path(__file__).resolve().parent.parent / "comfyui" / "tt_minimax_h3" / "nodes.py"
+    )
+    assert _spec is not None and _spec.loader is not None
+    h3_pack = importlib.util.module_from_spec(_spec)
+    sys.modules[_spec.name] = h3_pack
+    _spec.loader.exec_module(h3_pack)
+    assert set(api.TIER_KEY_TO_LABEL.values()).issubset(set(h3_pack.TIER_LABELS))
+    assert set(api.PROFILE_KEY_TO_LABEL.values()).issubset(set(h3_pack.PROFILE_LABELS))
+    assert set(api.MODE_KEY_TO_LABEL.values()).issubset(set(h3_pack.MODE_LABELS))
+    assert "fast48_pristine" in api.VALID_TIERS and "smart12_cinema" in api.VALID_TIERS and "final_16_full" in api.VALID_TIERS
+    assert "pristine" in api.VALID_PROFILES
+
     # Invalid mode / profile / tier / empty prompt / bad image magic / too many refs
     with pytest.raises(api.BadRequestError, match="mode"):
         api.validate_generate_payload({"mode": "exec_shell", "positive_prompt": "hi"})

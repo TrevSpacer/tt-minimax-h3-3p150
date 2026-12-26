@@ -650,7 +650,7 @@ class H3FastVAEDecoder:
                 ttnn.deallocate(h2)
                 f2 = ttnn.experimental.minimal_matmul(
                     f1, b["ff2_w"], bias_tensor=b["ff2_b"],
-                    config=mm_qkv, dtype=ttnn.bfloat16, compute_kernel_config=ck_mm,
+                    config=mm_cfg, dtype=ttnn.bfloat16, compute_kernel_config=ck_mm,
                 )
                 ttnn.deallocate(f1)
                 if idx + 1 < len(self.W):

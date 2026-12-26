@@ -2,7 +2,7 @@
   "id": "00000000-0000-4000-8000-000000000000",
   "revision": 0,
   "last_node_id": 16,
-  "last_link_id": 38,
+  "last_link_id": 45,
   "nodes": [
     {
       "id": 1,
@@ -69,7 +69,7 @@
           "links": [
             3,
             14,
-            33
+            40
           ]
         },
         {
@@ -79,7 +79,7 @@
           "links": [
             4,
             15,
-            35
+            41
           ]
         },
         {
@@ -253,7 +253,7 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        ""
+        "m6_blender_rope_141f_832x448.mp4"
       ],
       "title": "Optional Blender Playblast (<Video 1> \u2014 Ctrl+B)"
     },
@@ -306,6 +306,12 @@
           "name": "bit_depth",
           "type": "INT",
           "slot_index": 3,
+          "links": []
+        },
+        {
+          "name": "color_space",
+          "type": "COMBO",
+          "slot_index": 4,
           "links": []
         }
       ],
@@ -433,22 +439,22 @@
           "link": 4
         },
         {
-          "name": "ref_images.ref_image_1",
+          "name": "ref_images.ref_image_0",
           "type": "*",
           "link": 5
         },
         {
-          "name": "ref_images.ref_image_2",
+          "name": "ref_images.ref_image_1",
           "type": "*",
           "link": 6
         },
         {
-          "name": "ref_videos.ref_video_1",
+          "name": "ref_videos.ref_video_0",
           "type": "*",
           "link": 7
         },
         {
-          "name": "ref_audios.ref_audio_1",
+          "name": "ref_audios.ref_audio_0",
           "type": "*",
           "link": 8
         },
@@ -547,22 +553,22 @@
           "link": 15
         },
         {
-          "name": "ref_images.ref_image_1",
+          "name": "ref_images.ref_image_0",
           "type": "*",
           "link": 16
         },
         {
-          "name": "ref_images.ref_image_2",
+          "name": "ref_images.ref_image_1",
           "type": "*",
           "link": 17
         },
         {
-          "name": "ref_videos.ref_video_1",
+          "name": "ref_videos.ref_video_0",
           "type": "*",
           "link": 18
         },
         {
-          "name": "ref_audios.ref_audio_1",
+          "name": "ref_audios.ref_audio_0",
           "type": "*",
           "link": 19
         },
@@ -755,8 +761,7 @@
           "type": "LATENT",
           "slot_index": 0,
           "links": [
-            32,
-            34
+            39
           ]
         },
         {
@@ -774,14 +779,14 @@
     },
     {
       "id": 13,
-      "type": "VAEDecode",
+      "type": "TTMiniMaxH3DecodeAV",
       "pos": [
         2280,
         260
       ],
       "size": [
-        260,
-        74
+        290,
+        122
       ],
       "flags": {},
       "order": 12,
@@ -790,77 +795,122 @@
         {
           "name": "samples",
           "type": "LATENT",
-          "link": 32
+          "link": 39
         },
         {
-          "name": "vae",
+          "name": "video_vae",
           "type": "VAE",
-          "link": 33
+          "link": 40
+        },
+        {
+          "name": "audio_vae",
+          "type": "VAE",
+          "link": 41
         }
       ],
       "outputs": [
         {
-          "name": "IMAGE",
-          "type": "IMAGE",
+          "name": "video",
+          "type": "VIDEO",
           "slot_index": 0,
+          "links": []
+        },
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "slot_index": 1,
           "links": [
-            36
+            42
+          ]
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "slot_index": 2,
+          "links": [
+            43,
+            45
           ]
         }
       ],
       "properties": {
-        "Node name for S&R": "VAEDecode",
-        "cnr_id": "comfy-core"
+        "Node name for S&R": "TTMiniMaxH3DecodeAV"
       },
-      "widgets_values": []
+      "widgets_values": [
+        24.0
+      ],
+      "title": "5. Parallel Video+Audio VAE Decode (4x P150)"
     },
     {
       "id": 14,
-      "type": "VAEDecodeAudio",
+      "type": "TTMiniMaxH3QualityGate",
       "pos": [
-        2280,
-        380
+        2610,
+        260
       ],
       "size": [
-        260,
-        74
+        300,
+        180
       ],
       "flags": {},
       "order": 13,
       "mode": 0,
       "inputs": [
         {
-          "name": "samples",
-          "type": "LATENT",
-          "link": 34
+          "name": "images",
+          "type": "IMAGE",
+          "link": 42
         },
         {
-          "name": "vae",
-          "type": "VAE",
-          "link": 35
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 43
         }
       ],
       "outputs": [
         {
-          "name": "AUDIO",
-          "type": "AUDIO",
+          "name": "images",
+          "type": "IMAGE",
           "slot_index": 0,
           "links": [
-            37
+            44
           ]
+        },
+        {
+          "name": "passed",
+          "type": "BOOLEAN",
+          "slot_index": 1,
+          "links": []
+        },
+        {
+          "name": "report_json",
+          "type": "STRING",
+          "slot_index": 2,
+          "links": []
+        },
+        {
+          "name": "worst_frame",
+          "type": "IMAGE",
+          "slot_index": 3,
+          "links": []
         }
       ],
       "properties": {
-        "Node name for S&R": "VAEDecodeAudio",
-        "cnr_id": "comfy-core"
+        "Node name for S&R": "TTMiniMaxH3QualityGate"
       },
-      "widgets_values": []
+      "widgets_values": [
+        2.2,
+        1.9,
+        false,
+        24.0
+      ],
+      "title": "6. Video + Audio Quality Gate (Zero-Dot + AV Sync)"
     },
     {
       "id": 15,
       "type": "CreateVideo",
       "pos": [
-        2590,
+        2960,
         260
       ],
       "size": [
@@ -874,12 +924,12 @@
         {
           "name": "images",
           "type": "IMAGE",
-          "link": 36
+          "link": 44
         },
         {
           "name": "audio",
           "type": "AUDIO",
-          "link": 37
+          "link": 45
         }
       ],
       "outputs": [
@@ -897,15 +947,19 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        24.0
+        24.0,
+        "auto",
+        "sRGB",
+        "auto",
+        "none"
       ]
     },
     {
       "id": 16,
       "type": "SaveVideo",
       "pos": [
-        2590,
-        400
+        2960,
+        450
       ],
       "size": [
         320,
@@ -1190,60 +1244,68 @@
       "LATENT"
     ],
     [
-      32,
-      12,
-      0,
-      13,
-      0,
-      "LATENT"
-    ],
-    [
-      33,
-      2,
-      2,
-      13,
-      1,
-      "VAE"
-    ],
-    [
-      34,
-      12,
-      0,
-      14,
-      0,
-      "LATENT"
-    ],
-    [
-      35,
-      2,
-      3,
-      14,
-      1,
-      "VAE"
-    ],
-    [
-      36,
-      13,
-      0,
-      15,
-      0,
-      "IMAGE"
-    ],
-    [
-      37,
-      14,
-      0,
-      15,
-      1,
-      "AUDIO"
-    ],
-    [
       38,
       15,
       0,
       16,
       0,
       "VIDEO"
+    ],
+    [
+      39,
+      12,
+      0,
+      13,
+      0,
+      "LATENT"
+    ],
+    [
+      40,
+      2,
+      2,
+      13,
+      1,
+      "VAE"
+    ],
+    [
+      41,
+      2,
+      3,
+      13,
+      2,
+      "VAE"
+    ],
+    [
+      42,
+      13,
+      1,
+      14,
+      0,
+      "IMAGE"
+    ],
+    [
+      43,
+      13,
+      2,
+      14,
+      1,
+      "AUDIO"
+    ],
+    [
+      44,
+      14,
+      0,
+      15,
+      0,
+      "IMAGE"
+    ],
+    [
+      45,
+      13,
+      2,
+      15,
+      1,
+      "AUDIO"
     ]
   ],
   "groups": [],

@@ -4935,6 +4935,11 @@ def test_floor7_stream_pipe_and_fast_save_cleanup_on_error(tmp_path, monkeypatch
     fake_input_impl = types.ModuleType("comfy_api.latest._input_impl")
     fake_input_impl.video_types = fake_vt
 
+    fake_av = types.ModuleType("av")
+    fake_av.container = types.SimpleNamespace(
+        OutputContainer=types.SimpleNamespace(add_stream_from_template=lambda *a, **kw: None)
+    )
+    monkeypatch.setitem(sys.modules, "av", fake_av)
     monkeypatch.setitem(sys.modules, "comfy_api", fake_api)
     monkeypatch.setitem(sys.modules, "comfy_api.latest", fake_latest)
     monkeypatch.setitem(sys.modules, "comfy_api.latest._input_impl", fake_input_impl)
@@ -4945,6 +4950,421 @@ def test_floor7_stream_pipe_and_fast_save_cleanup_on_error(tmp_path, monkeypatch
     with pytest.raises(RuntimeError, match="boom_open_kwargs"):
         _FakeVFC().save_to(str(tmp_path / "remote_out.mp4"))
     assert list(tmp_path.glob("h3_mp4_*.mp4")) == [], "staged temp mp4 must be unlinked on early failure"
+
+
+def test_audio_audit_h6_nodes_cond_audio_denoise_mask_and_7arg_final(monkeypatch):
+    """Track 1 red-first: h6_nodes _fast_both_fwd handles cond_audio + denoise_mask fallback; final() accepts 7 args."""
+    from pathlib import Path
+    import types
+    import h6_nodes as hn
+
+    # 1. Source contract for cond_audio + denoise_mask fallback in _fast_both_fwd
+    src = (Path(TOOLS_DIR) / "h6_nodes.py").read_text(encoding="utf-8")
+    fb_start = src.index("def _fast_both_fwd(")
+    fb_end = src.index("def fwd(", fb_start)
+    fb_body = src[fb_start:fb_end]
+    assert '"cond_audio"' in fb_body, "_fast_both_fwd missing cond_audio in seg_t / seg_tag / has_aud_cond"
+    fwd_start = fb_end
+    fwd_end = src.index("dit._forward = fwd", fwd_start)
+    fwd_body = src[fwd_start:fwd_end]
+    assert "denoise_mask" in fwd_body and "audio_denoise_mask" in fwd_body, "fwd must bypass _fast_both_fwd on denoise masks"
+
+    # 2. Live 7-arg FinalLayer.forward fallback (ComfyUI 0.50 passes sigma, sample_sigmas, grids)
+    got_final_args = []
+
+    class _FakeFinal:
+        def forward(self, x, t_emb, video_seg, audio_seg, sigma=None, sample_sigmas=None, grids=None):
+            got_final_args.append((sigma, sample_sigmas, grids))
+            return "v_fallback", "a_fallback"
+
+    class _FakeProj:
+        out_features = 8
+
+        def forward(self, rows):
+            return rows
+
+    class _FakeDiT:
+        def __init__(self):
+            self.video_patch_proj = _FakeProj()
+            self.audio_patch_proj = _FakeProj()
+            self.final_layer = _FakeFinal()
+
+        def _forward(self, *a, **kw):
+            return "orig"
+
+    dit = _FakeDiT()
+    saved_ok = hn._OC["ok"]
+    saved_res = hn._OC["res"]
+    try:
+        hn._OC["ok"] = True
+        hn._OC["res"] = None
+        hn._oc_install(dit)
+        v_out, a_out = dit.final_layer.forward("x", "t", (0, 1, 0), (1, 2, 0), 0.5, [1.0, 0.5], ["g"])
+        assert (v_out, a_out) == ("v_fallback", "a_fallback")
+        assert got_final_args == [(0.5, [1.0, 0.5], ["g"])]
+    finally:
+        hn._OC["ok"] = saved_ok
+        hn._OC["res"] = saved_res
+
+
+def test_audio_audit_ref_audio_mono_stereo_optional_vaes_and_fast_save_kwargs(tmp_path, monkeypatch):
+    """Track 1 red-first: mono/multich ref audio normalized to stereo, optional vae/audio_vae, fast_save_to 0.50 kwargs & AAC bitrate."""
+    import types
+    import h3_3card_nodes as nodes
+
+    # 1. _encode_ref_audio_cached normalizes mono [1, 1, L] and 4-ch [1, 4, L] -> stereo [1, 2, L]
+    seen_shapes = []
+
+    class _FakeAudioVAE:
+        audio_sample_rate = 32000
+
+        def encode(self, wav_blc):
+            seen_shapes.append(tuple(wav_blc.shape))
+            # ComfyUI audio_vae.encode expects [B, L, C=2] -> [B, 32, 2, T]
+            return torch.zeros((1, 32, int(wav_blc.shape[-1]), 10), dtype=torch.float32)
+
+    nodes._REF_AUD_LATENT_CACHE.clear()
+    fake_avae = _FakeAudioVAE()
+    z_mono, t_mono = nodes._encode_ref_audio_cached(
+        fake_avae, {"waveform": torch.ones((1, 1, 3200), dtype=torch.float32), "sample_rate": 32000}
+    )
+    assert seen_shapes[-1] == (1, 3200, 2), f"Mono ref_audio was not normalized to stereo: {seen_shapes[-1]}"
+    assert z_mono.shape == (1, 32, 2, 10) and t_mono == 10
+
+    z_quad, _ = nodes._encode_ref_audio_cached(
+        fake_avae, {"waveform": torch.ones((1, 4, 3200), dtype=torch.float32), "sample_rate": 32000}
+    )
+    assert seen_shapes[-1] == (1, 3200, 2), f"4-ch ref_audio was not normalized to stereo: {seen_shapes[-1]}"
+    assert z_quad.shape == (1, 32, 2, 10)
+
+    # 2. _decode_audio_latent_exact checks first_stage_model.output_sample_rate before 44100 fallback
+    class _FakeDecodeAVAE:
+        first_stage_model = types.SimpleNamespace(output_sample_rate=32000)
+
+        def decode(self, z):
+            return torch.zeros((1, 640, 2), dtype=torch.float32)
+
+    dec = nodes._decode_audio_latent_exact(_FakeDecodeAVAE(), {"audio_samples": torch.zeros((1, 32, 2, 4))})
+    assert dec["sample_rate"] == 32000
+
+    # 3. Transparent AAC bitrate constant >= 192000 and discard_preencoded_streams cleans cached files
+    assert getattr(nodes, "FAST_MP4_AAC_BITRATE", 0) >= 192000
+    assert callable(getattr(nodes, "discard_preencoded_streams", None))
+    dummy_v = tmp_path / "h3_stream_v_dummy.mp4"
+    dummy_a = tmp_path / "h3_stream_a_dummy.mp4"
+    dummy_v.write_bytes(b"v")
+    dummy_a.write_bytes(b"a")
+    with nodes._PREENCODED_VIDEO_LOCK:
+        nodes._PREENCODED_VIDEO_CACHE[("dummy_v",)] = str(dummy_v)
+    with nodes._PREENCODED_AUDIO_LOCK:
+        nodes._PREENCODED_AUDIO_CACHE[("dummy_a",)] = str(dummy_a)
+    nodes.discard_preencoded_streams()
+    assert not dummy_v.exists() and not dummy_a.exists()
+
+    # 4. fast_save_to accepts ComfyUI 0.50 kwargs (color_space, preset, chroma_subsampling) and falls back cleanly
+    orig_called = []
+    fake_types = types.SimpleNamespace(
+        VideoContainer=types.SimpleNamespace(AUTO="auto", MP4="mp4"),
+        VideoCodec=types.SimpleNamespace(AUTO="auto", H264="h264"),
+    )
+
+    class _FakeVFC2:
+        def get_bit_depth(self):
+            return 8
+
+        def get_components(self):
+            return types.SimpleNamespace(images=torch.zeros((4, 32, 32, 3)), audio=None, frame_rate=24.0)
+
+        def save_to(self, path, format="auto", codec="auto", metadata=None, bit_depth=None, crf=None,
+                    color_space=None, preset=None, chroma_subsampling=None):
+            orig_called.append((color_space, preset, chroma_subsampling))
+            return "orig_ok"
+
+    fake_vt = types.ModuleType("comfy_api.latest._input_impl.video_types")
+    fake_vt.VideoFromComponents = _FakeVFC2
+    fake_latest = types.ModuleType("comfy_api.latest")
+    fake_latest.Types = fake_types
+    fake_api = types.ModuleType("comfy_api")
+    fake_api.latest = fake_latest
+    fake_input_impl = types.ModuleType("comfy_api.latest._input_impl")
+    fake_input_impl.video_types = fake_vt
+    fake_av = types.ModuleType("av")
+    fake_av.container = types.SimpleNamespace(
+        OutputContainer=types.SimpleNamespace(add_stream_from_template=lambda *a, **kw: None)
+    )
+    monkeypatch.setitem(sys.modules, "av", fake_av)
+    monkeypatch.setitem(sys.modules, "comfy_api", fake_api)
+    monkeypatch.setitem(sys.modules, "comfy_api.latest", fake_latest)
+    monkeypatch.setitem(sys.modules, "comfy_api.latest._input_impl", fake_input_impl)
+    monkeypatch.setitem(sys.modules, "comfy_api.latest._input_impl.video_types", fake_vt)
+
+    assert nodes._install_fast_video_save() is True
+    res = _FakeVFC2().save_to(
+        str(tmp_path / "x.mp4"),
+        color_space="bt2020",
+        preset="slow",
+        chroma_subsampling="444",
+    )
+    assert res == "orig_ok" and orig_called == [("bt2020", "slow", "444")]
+
+    # 5. fast_ref_execute matches upstream signature with optional vae=None, audio_vae=None
+    fake_nmh3 = types.ModuleType("comfy_extras.nodes_minimax_h3")
+    fake_nmh3.CANVAS_MULTIPLE = 32
+    fake_nmh3.REF_IMAGE_SHORT_EDGE = 704
+    fake_nmh3.FPS = 24
+    fake_nmh3._empty_av_latent = lambda w, h, l: ({"samples": None}, l)
+    fake_nmh3._resize = lambda img, tw, th, _m: img
+    fake_nmh3.adapt_canvas = lambda vw, vh: (vw, vh)
+
+    class _FakeRefNode:
+        @classmethod
+        def execute(cls, clip, prompt, width, height, length, ref_image_size="match", vae=None, audio_vae=None,
+                    ref_images=None, ref_videos=None, ref_video_audios=None, ref_audios=None):
+            return None
+
+    fake_nmh3.MiniMaxH3ReferenceToVideo = _FakeRefNode
+    fake_ce = types.ModuleType("comfy_extras")
+    fake_ce.nodes_minimax_h3 = fake_nmh3
+    fake_nh = types.ModuleType("node_helpers")
+    fake_nh.conditioning_set_values = lambda c, v: (c, v)
+    fake_cio = types.SimpleNamespace(NodeOutput=lambda *a: a)
+    fake_latest.io = fake_cio
+    monkeypatch.setitem(sys.modules, "comfy_extras", fake_ce)
+    monkeypatch.setitem(sys.modules, "comfy_extras.nodes_minimax_h3", fake_nmh3)
+    monkeypatch.setitem(sys.modules, "node_helpers", fake_nh)
+
+    assert nodes._install_parallel_ref_conditioning() is True
+
+    class _FakeClip:
+        def tokenize(self, prompt, minimax_ref_items=None):
+            return (prompt, minimax_ref_items)
+
+        def encode_from_tokens_scheduled(self, tokens):
+            return [("cond", tokens)]
+
+    out_cond, _out_lat = _FakeRefNode.execute(
+        clip=_FakeClip(),
+        prompt="hello",
+        width=1280,
+        height=704,
+        length=39,
+        vae=None,
+        audio_vae=None,
+        ref_audios={"ref_audio_0": {"waveform": torch.zeros((1, 2, 1600)), "sample_rate": 32000}},
+    )
+    assert out_cond[0][0] == "cond"
+
+
+def test_audio_audit_build_multiref_route_plan_recognizes_cond_audio():
+    """Track 1 red-first: build_multiref_route_plan maps cond_audio segments to SEG_AUDIO."""
+    import h3_bh_kernels as bk
+
+    kinds = [
+        (0, 512, "text"),
+        (512, 768, "cond_audio"),
+        (768, 1024, "audio"),
+        (1024, 8192, "video"),
+    ]
+    plan = bk.build_multiref_route_plan(8192, 8192, kinds=kinds)
+    audio_segs = [s for s in plan["segs"] if s[2] == bk.SEG_AUDIO]
+    # Both cond_audio (chunk 2..3) and target audio (chunk 3..4) must be present as SEG_AUDIO
+    assert any(c0 == 2 and c1 == 3 for c0, c1, _st, _aux in audio_segs), f"cond_audio missing from segs: {plan['segs']}"
+    assert any(c0 == 3 and c1 == 4 and aux == 1 for c0, c1, _st, aux in audio_segs)
+
+
+def test_audio_audit_av_guider_applies_independent_cfg_audio_on_3d_packed_and_nested(monkeypatch):
+    """Track 1 red-first: ComfyUI pack_latents returns 3D [B,1,N]; AVGuider MUST unpack & apply cfg_audio + audio_mode!"""
+    import types
+    import h3_3card_nodes as nodes
+
+    def _pack(latents):
+        shapes = [t.shape for t in latents]
+        return torch.cat([t.reshape(t.shape[0], 1, -1) for t in latents], dim=-1), shapes
+
+    def _unpack(comb, shapes):
+        out = []
+        rem = comb
+        for sh in shapes:
+            cut = 1
+            for d in sh[1:]:
+                cut *= d
+            out.append(rem[:, :, :cut].reshape([rem.shape[0]] + list(sh)[1:]))
+            rem = rem[:, :, cut:]
+        return out
+
+    v_c = torch.full((1, 2, 2, 2), 1.0)
+    a_c = torch.full((1, 2, 4), 2.0)
+    v_u = torch.full((1, 2, 2, 2), 0.5)
+    a_u = torch.full((1, 2, 4), 0.2)
+    packed_c, shapes = _pack([v_c, a_c])
+    packed_u, _ = _pack([v_u, a_u])
+    assert packed_c.ndim == 3
+
+    class _FakeCFGGuider:
+        def __init__(self, mp):
+            self.model_patcher = mp
+            self.inner_model = types.SimpleNamespace(latent_shapes=shapes)
+            self.model_options = {}
+            self.conds = {}
+            self.cfg = 1.0
+
+        def set_conds(self, pos, neg):
+            self.conds = {"positive": pos, "negative": neg}
+
+        def set_cfg(self, c):
+            self.cfg = c
+
+    fake_samplers = types.ModuleType("comfy.samplers")
+    fake_samplers.CFGGuider = _FakeCFGGuider
+    fake_samplers.calc_cond_batch = lambda _m, conds, _x, _t, _o: [packed_c, packed_u][: len(conds)]
+    fake_samplers.sampling_function = lambda _m, _x, _t, _n, _p, _cfg, **_kw: packed_c
+    fake_utils = types.ModuleType("comfy.utils")
+    fake_utils.pack_latents = _pack
+    fake_utils.unpack_latents = _unpack
+    fake_comfy = types.ModuleType("comfy")
+    fake_comfy.samplers = fake_samplers
+    fake_comfy.utils = fake_utils
+    monkeypatch.setitem(sys.modules, "comfy", fake_comfy)
+    monkeypatch.setitem(sys.modules, "comfy.samplers", fake_samplers)
+    monkeypatch.setitem(sys.modules, "comfy.utils", fake_utils)
+
+    # 1. cfg_video=2.0, cfg_audio=1.0 -> audio MUST equal a_c (unmodified!), NOT guided by cfg_video=2.0!
+    g1 = nodes._make_av_guider(
+        None, "P", "N",
+        mode="cfg", cfg_video=2.0, cfg_audio=1.0,
+        sigma_min=0.0, sigma_max=1.0, apg_eta=0.0, apg_norm_threshold=2.5,
+    )
+    out1 = g1.predict_noise(packed_c, torch.tensor([0.85]))
+    v1, a1 = _unpack(out1, shapes)
+    assert torch.allclose(v1, v_u + 2.0 * (v_c - v_u), atol=1e-5)
+    assert torch.allclose(a1, a_c, atol=1e-5), f"Audio was guided by cfg_video instead of cfg_audio=1.0! got={a1.mean():.3f}"
+
+    # 2. cfg_video=1.6 (apg), cfg_audio=3.0 (audio_mode='cfg') -> audio MUST equal a_u + 3.0 * (a_c - a_u)!
+    g2 = nodes._make_av_guider(
+        None, "P", "N",
+        mode="apg", cfg_video=1.6, cfg_audio=3.0,
+        sigma_min=0.0, sigma_max=1.0, apg_eta=0.0, apg_norm_threshold=2.5,
+        audio_mode="cfg",
+    )
+    out2 = g2.predict_noise(packed_c, torch.tensor([0.85]))
+    v2, a2 = _unpack(out2, shapes)
+    expected_a2 = a_u + 3.0 * (a_c - a_u)
+    assert torch.allclose(a2, expected_a2, atol=1e-5), f"Audio CFG failed: got={a2.mean():.3f}, expected={expected_a2.mean():.3f}"
+    # Video APG must NOT be polluted by audio norm either
+    expected_v2 = nodes._apg_combine(v_c, v_u, 1.6, "apg", 0.0, 2.5)
+    assert torch.allclose(v2, expected_v2, atol=1e-5)
+
+
+def test_audio_audit_dense_audio_q_plan_mcast_and_ref_audio_4chunk():
+    """Track 1 red-first: plan exposes audio_q_range, mcast excludes dense audio Q chunks, ref_audio <=4 chunks forced."""
+    import h3_bh_kernels as bk
+
+    # 1. build_multiref_route_plan exposes target audio_q_range (exclude ref_audio from target range)
+    kinds = [
+        (0, 768, "text"),           # chunks 0..3
+        (768, 1792, "ref_audio"),   # chunks 3..7 (4 chunks!)
+        (1792, 2048, "audio"),      # chunk 7..8
+        (2048, 33792, "video"),     # chunks 8..132
+    ]
+    plan = bk.build_multiref_route_plan(33792, 33792, kinds=kinds)
+    assert plan.get("audio_q_range") == (7, 8), f"Expected audio_q_range=(7, 8), got {plan.get('audio_q_range')}"
+
+    # 2. ref_audio with 4 chunks (slen <= 4) must force ALL 4 chunks (3, 4, 5, 6), not just endpoints (3, 6)!
+    scores = torch.zeros(plan["n_k"], dtype=torch.bfloat16)
+    routed = bk.simulate_multiref_route_row(scores, q_group_idx=20, plan=plan, k_active=32)
+    for rc in (3, 4, 5, 6):
+        assert rc in routed, f"ref_audio middle chunk {rc} was dropped! routed={routed}"
+
+    # 3. plan_sparse_sdpa_zcmcast_groups excludes dense audio Q chunks from multicast groups (marks them unicast, exact cover)
+    core_tasks, _max_t = bk.plan_sparse_sdpa_zcmcast_groups(
+        1, 10, 132, 11, 10, sub_w=5, exclude_q_range=(7, 8)
+    )
+    seen = set()
+    for tasks in core_tasks.values():
+        for packed in tasks:
+            is_mc = (packed & bk.SPARSE_MCAST_FLAG_BIT) != 0
+            g = packed & bk.SPARSE_MCAST_TASK_MASK
+            q_chunk = g % 132
+            assert g not in seen, f"Duplicate task g={g}"
+            seen.add(g)
+            if q_chunk == 7:
+                assert not is_mc, "Dense audio Q chunk 7 must NOT be placed in a multicast group!"
+    assert len(seen) == 10 * 132
+
+
+def test_saudit_normalize_ref_audio_1d_empty_and_dense_q_l1_bound():
+    """/saudit VULN-3 & VULN-4 red-first: 1D waveform normalized cleanly, empty batch/ch rejected, C++ L1 active_k clamped."""
+    from pathlib import Path
+    import pytest
+    import h3_3card_nodes as nodes
+
+    # VULN-4: 1D waveform [L] must expand to [1, 2, L] (not slice to 1 sample and crash!)
+    w1d = torch.linspace(-0.5, 0.5, 1600, dtype=torch.float32)
+    out1d = nodes._normalize_ref_audio_stereo(w1d)
+    assert tuple(out1d.shape) == (1, 2, 1600)
+    assert torch.allclose(out1d[0, 0], w1d) and torch.allclose(out1d[0, 1], w1d)
+
+    # Empty batch or zero channels must raise clean ValueError
+    with pytest.raises(ValueError, match="waveform"):
+        nodes._normalize_ref_audio_stereo(torch.zeros((0, 2, 100)))
+    with pytest.raises(ValueError, match="waveform"):
+        nodes._normalize_ref_audio_stereo(torch.zeros((1, 0, 100)))
+
+    # VULN-3: C++ dense_q mcast reader clamps active_k <= 1024 before writing uniq_list in 4096B L1 scratch
+    src = (Path(ENGINE_DIR) / "h3_bh_kernels.py").read_text(encoding="utf-8")
+    mcast_src = src.split('_SPARSE_SDPA_MCAST_READER_CPP = r"""')[1].split('"""')[0]
+    idx = mcast_src.index("if (!is_mc) {")
+    snippet = mcast_src[idx : idx + 450]
+    assert "1024u" in snippet, "Missing defensive active_k <= 1024u clamp before uniq_list write"
+    assert "n_k_total > 0" in snippet, "Missing defensive n_k_total > 0 guard before n_k_total - 1"
+
+
+def test_pristine_bf16_coresidency_auto_enables_ram_swap_and_bfp8_image(monkeypatch):
+    """Track 2 red-first: pristine_bf16 + co-resident --image-ckpt must auto-enable ram_swap + bfp8_sparse image to avoid 1.95 GiB DRAM OOM."""
+    import importlib
+    import types
+
+    fake_stack = types.ModuleType("h6_stack_fast")
+    fake_stack.CTX_CACHE_MAX = 8
+    fake_stack.DEFAULT_RS_NUM_LINKS = 2
+    fake_stack.ONCARD_MODES = ("off", "final", "both")
+    fake_stack.PROFILES = ("bfp8_sparse", "pristine", "pristine_bf16")
+    fake_stack.H3FastStack = object
+    fake_dec = types.ModuleType("h7_vae_fast")
+    fake_dec.H3FastVAEDecoder = object
+    fake_enc = types.ModuleType("h7_vae_enc_fast")
+    fake_enc.H3FastVAEEncoder = object
+    monkeypatch.setitem(sys.modules, "h6_stack_fast", fake_stack)
+    monkeypatch.setitem(sys.modules, "h7_vae_fast", fake_dec)
+    monkeypatch.setitem(sys.modules, "h7_vae_enc_fast", fake_enc)
+    sys.modules.pop("h6_server_fast", None)
+    srv = importlib.import_module("h6_server_fast")
+
+    use_swap, dmode, img_prof = srv._resolve_image_coresidency("pristine_bf16", "/path/img.safetensors", False)
+    assert use_swap is True
+    assert dmode == "ram_swap"
+    assert img_prof == "bfp8_sparse"
+
+    # Normal bfp8_sparse keeps Mode A all_resident untouched
+    use_swap2, dmode2, img_prof2 = srv._resolve_image_coresidency("bfp8_sparse", "/path/img.safetensors", False)
+    assert use_swap2 is False
+    assert dmode2 == "all_resident"
+    assert img_prof2 == "bfp8_sparse"
+
+    # Explicit --dit-ram-swap still honored on non-bf16
+    use_swap3, dmode3, img_prof3 = srv._resolve_image_coresidency("pristine", "/path/img.safetensors", True)
+    assert use_swap3 is True
+    assert dmode3 == "ram_swap"
+    assert img_prof3 == "pristine"
+
+    # No image_ckpt keeps all_resident and no swap
+    use_swap4, dmode4, img_prof4 = srv._resolve_image_coresidency("pristine_bf16", None, False)
+    assert use_swap4 is False
+    assert dmode4 == "all_resident"
+    assert img_prof4 == "pristine_bf16"
+
+
+
 
 
 

@@ -1,0 +1,196 @@
+# Copyright 2026 TrevSpacer
+# SPDX-License-Identifier: Apache-2.0
+"""Red-first unit tests for permanent Audio Quality Gate (MinimaxH3/tools/h3_audio_gate.py)."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+import sys
+
+import numpy as np
+import pytest
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import h3_audio_gate as ag  # noqa: E402
+
+SR_32K = 32000
+DUR_S = 2.0
+
+
+def _make_clean_stereo(dur_s: float = DUR_S, sr: int = SR_32K) -> np.ndarray:
+    """Create clean dynamic stereo audio [2, N] at 32 kHz (smooth fade-in/out, distinct L/R ambience)."""
+    n = int(round(dur_s * sr))
+    t = np.arange(n, dtype=np.float32) / float(sr)
+    env = np.sin(math.pi * np.clip(t / dur_s, 0.0, 1.0)) ** 0.5
+    left = env * (0.22 * np.sin(2 * math.pi * 220.0 * t) + 0.12 * np.sin(2 * math.pi * 660.0 * t + 0.3))
+    right = env * (0.20 * np.sin(2 * math.pi * 220.0 * t + 0.25) + 0.14 * np.sin(2 * math.pi * 440.0 * t + 0.7))
+    return np.stack([left, right], axis=0).astype(np.float32)
+
+
+def test_clean_stereo_audio_passes_all_gates() -> None:
+    wf = _make_clean_stereo()
+    rep = ag.evaluate_waveform(wf, sample_rate=SR_32K, video_duration_s=DUR_S)
+    assert rep.passed, f"Expected clean stereo audio to pass, got failures: {rep.failures}"
+    assert rep.sample_rate == SR_32K
+    assert rep.channels == 2
+    assert rep.clip_pct == 0.0
+    assert abs(rep.dc_offset) < 1e-3
+    assert rep.av_duration_diff_s is not None and rep.av_duration_diff_s <= 0.01
+    summary = rep.to_summary_dict()
+    assert summary["passed"] is True
+    assert "rms_db" in summary and "stereo_corr" in summary
+
+
+def test_nan_inf_and_silence_fail_loudly() -> None:
+    wf_nan = _make_clean_stereo()
+    wf_nan[0, 1000] = float("nan")
+    rep_nan = ag.evaluate_waveform(wf_nan, sample_rate=SR_32K)
+    assert not rep_nan.passed
+    assert any("non_finite" in f for f in rep_nan.failures)
+
+    wf_inf = _make_clean_stereo()
+    wf_inf[1, 500] = float("inf")
+    rep_inf = ag.evaluate_waveform(wf_inf, sample_rate=SR_32K)
+    assert not rep_inf.passed
+    assert any("non_finite" in f for f in rep_inf.failures)
+
+    wf_silent = np.zeros((2, SR_32K * 2), dtype=np.float32)
+    rep_sil = ag.evaluate_waveform(wf_silent, sample_rate=SR_32K)
+    assert not rep_sil.passed
+    assert any("silence" in f for f in rep_sil.failures)
+
+
+def test_clipping_dc_offset_and_hf_hiss_fail() -> None:
+    # Hard clipping (> 2% clipped samples)
+    wf_clip = np.clip(_make_clean_stereo() * 8.0, -1.0, 1.0)
+    rep_clip = ag.evaluate_waveform(wf_clip, sample_rate=SR_32K)
+    assert not rep_clip.passed
+    assert any("clip" in f for f in rep_clip.failures)
+
+    # DC offset (+0.08)
+    wf_dc = _make_clean_stereo() + 0.08
+    rep_dc = ag.evaluate_waveform(wf_dc, sample_rate=SR_32K)
+    assert not rep_dc.passed
+    assert any("dc_offset" in f for f in rep_dc.failures)
+
+    # High-frequency white-noise hiss above 8 kHz (modulated random carrier at 12 kHz)
+    rng = np.random.default_rng(123)
+    n = SR_32K * 2
+    t = np.arange(n, dtype=np.float32) / float(SR_32K)
+    raw_noise = rng.normal(0.0, 1.0, size=(2, n)).astype(np.float32)
+    # High-pass via alternating-sign modulation (pushes bulk energy to 8..16 kHz)
+    alt = np.where((np.arange(n) % 2) == 0, 1.0, -1.0).astype(np.float32)
+    hiss = 0.25 * (raw_noise * alt[None, :]) + 0.02 * np.sin(2 * math.pi * 440.0 * t)[None, :]
+    rep_hiss = ag.evaluate_waveform(hiss.astype(np.float32), sample_rate=SR_32K)
+    assert not rep_hiss.passed
+    assert any("hf_hiss" in f for f in rep_hiss.failures)
+
+
+def test_stereo_collapse_dead_channel_sr_mismatch_and_av_desync_fail() -> None:
+    # Mono input when stereo is required
+    wf_mono = _make_clean_stereo()[:1, :]
+    rep_mono = ag.evaluate_waveform(wf_mono, sample_rate=SR_32K)
+    assert not rep_mono.passed
+    assert any("stereo" in f or "channels" in f for f in rep_mono.failures)
+
+    # Dead right channel (L active, R silent)
+    wf_dead_r = _make_clean_stereo()
+    wf_dead_r[1, :] = 0.0
+    rep_dead_r = ag.evaluate_waveform(wf_dead_r, sample_rate=SR_32K)
+    assert not rep_dead_r.passed
+    assert any("dead_channel" in f or "imbalance" in f for f in rep_dead_r.failures)
+
+    # Exact bit-identical mono duplication (stereo collapse)
+    wf_dup = _make_clean_stereo()
+    wf_dup[1, :] = wf_dup[0, :]
+    rep_dup = ag.evaluate_waveform(wf_dup, sample_rate=SR_32K)
+    assert not rep_dup.passed
+    assert any("stereo_collapse" in f for f in rep_dup.failures)
+
+    # Wrong sample rate (44100 instead of 32000)
+    wf_ok = _make_clean_stereo()
+    rep_sr = ag.evaluate_waveform(wf_ok, sample_rate=44100)
+    assert not rep_sr.passed
+    assert any("sample_rate" in f for f in rep_sr.failures)
+
+    # AV duration desync (audio 2.0s vs video 2.5s -> 0.50s > 0.15s)
+    rep_sync = ag.evaluate_waveform(wf_ok, sample_rate=SR_32K, video_duration_s=2.5)
+    assert not rep_sync.passed
+    assert any("av_duration" in f for f in rep_sync.failures)
+
+
+def test_boundary_click_detection_and_comparative_parity() -> None:
+    # Abrupt digital step click at end boundary
+    wf_click = _make_clean_stereo()
+    wf_click[:, -4:] = 0.95
+    rep_click = ag.evaluate_waveform(wf_click, sample_rate=SR_32K)
+    assert not rep_click.passed
+    assert any("click" in f for f in rep_click.failures)
+
+    # Comparative metrics: identical pair vs 50ms shifted pair
+    ref = _make_clean_stereo(dur_s=2.0, sr=SR_32K)
+    # Add sharp envelope burst at 0.5s so lag detection is unambiguous
+    ref[:, 16000:16640] += 0.35
+    same = ag.compare_waveforms(ref, ref.copy(), sample_rate=SR_32K)
+    assert same["si_sdr_db"] > 60.0
+    assert same["lsd_db"] < 1e-4
+    assert same["env_pcc"] > 0.999
+    assert abs(same["env_lag_ms"]) <= 1.0
+
+    shift_samples = int(0.050 * SR_32K)  # +50 ms delay
+    delayed = np.zeros_like(ref)
+    delayed[:, shift_samples:] = ref[:, :-shift_samples]
+    diff_m = ag.compare_waveforms(ref, delayed, sample_rate=SR_32K)
+    assert 40.0 <= diff_m["env_lag_ms"] <= 60.0
+
+
+def test_malformed_inputs_raise_clean_value_error() -> None:
+    with pytest.raises(ValueError, match="audio waveform"):
+        ag.evaluate_waveform(np.zeros((2, 10), dtype=np.float32), sample_rate=SR_32K)
+    with pytest.raises(ValueError, match="sample_rate"):
+        ag.evaluate_waveform(_make_clean_stereo(), sample_rate=0)
+
+
+def test_saudit_probe_media_audio_rejects_zero_channels_and_zero_sr(tmp_path, monkeypatch) -> None:
+    """/saudit VULN-2 red-first: corrupt ffprobe metadata (channels=0 / sample_rate=0 / empty PCM) raises ValueError, never ZeroDivisionError."""
+    dummy = tmp_path / "corrupt.mp4"
+    dummy.write_bytes(b"FAKE")
+
+    # 1. channels == 0 must raise ValueError (not ZeroDivisionError in arr.size // ch)
+    monkeypatch.setattr(
+        ag.subprocess,
+        "check_output",
+        lambda cmd, **kw: '{"streams":[{"codec_type":"audio","sample_rate":"32000","channels":0}]}'
+        if cmd[0] == "ffprobe"
+        else b"\x00" * 32,
+    )
+    with pytest.raises(ValueError, match="channels"):
+        ag.probe_media_audio(dummy)
+
+    # 2. sample_rate == 0 must raise ValueError
+    monkeypatch.setattr(
+        ag.subprocess,
+        "check_output",
+        lambda cmd, **kw: '{"streams":[{"codec_type":"audio","sample_rate":"0","channels":2}]}'
+        if cmd[0] == "ffprobe"
+        else b"\x00" * 32,
+    )
+    with pytest.raises(ValueError, match="sample_rate"):
+        ag.probe_media_audio(dummy)
+
+    # 3. Empty PCM payload must raise ValueError cleanly
+    monkeypatch.setattr(
+        ag.subprocess,
+        "check_output",
+        lambda cmd, **kw: '{"streams":[{"codec_type":"audio","sample_rate":"32000","channels":2}]}'
+        if cmd[0] == "ffprobe"
+        else b"",
+    )
+    with pytest.raises(ValueError, match="empty PCM"):
+        ag.probe_media_audio(dummy)
+
+

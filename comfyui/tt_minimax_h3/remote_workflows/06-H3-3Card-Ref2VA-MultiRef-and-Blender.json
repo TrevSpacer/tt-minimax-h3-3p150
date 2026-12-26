@@ -323,7 +323,9 @@
         0.0,
         -1.0,
         "http://127.0.0.1:8197",
-        900
+        900,
+        true,
+        3
       ],
       "title": "3. MiniMax H3 v3 Ref2VA (5f Look-Dev -> 141f Final)"
     },

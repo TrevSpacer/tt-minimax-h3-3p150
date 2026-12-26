@@ -75,7 +75,7 @@ DEFAULT_SCHEDULER = "beta57"
 DEFAULT_SAMPLER_NAME = "multistep/res_2m"
 DEFAULT_ETA = 0.25
 DEFAULT_CFG_VIDEO = 1.6
-DEFAULT_CFG_AUDIO = 1.0
+DEFAULT_CFG_AUDIO = 2.5
 DEFAULT_APG_ETA = 0.0
 DEFAULT_APG_NORM_THRESH = 0.0
 MIN_OVERRIDE_DISABLE = 0.0
@@ -162,7 +162,7 @@ SAMPLER_TIER_TABLE: tuple[SamplerTierSpec, ...] = (
         eta=0.25,
         guider="apg",
         cfg_video=1.6,
-        cfg_audio=1.0,
+        cfg_audio=DEFAULT_CFG_AUDIO,
         sigma_min=0.75,
         sigma_max=0.96,
         uncond_reuse_stride=1,
@@ -175,7 +175,7 @@ SAMPLER_TIER_TABLE: tuple[SamplerTierSpec, ...] = (
         eta=0.25,
         guider="apg",
         cfg_video=1.6,
-        cfg_audio=1.0,
+        cfg_audio=DEFAULT_CFG_AUDIO,
         sigma_min=0.75,
         sigma_max=1.0,
         uncond_reuse_stride=1,
@@ -188,7 +188,7 @@ SAMPLER_TIER_TABLE: tuple[SamplerTierSpec, ...] = (
         eta=0.25,
         guider="apg",
         cfg_video=1.6,
-        cfg_audio=1.0,
+        cfg_audio=DEFAULT_CFG_AUDIO,
         sigma_min=0.98,
         sigma_max=1.0,
         uncond_reuse_stride=2,
@@ -201,7 +201,7 @@ SAMPLER_TIER_TABLE: tuple[SamplerTierSpec, ...] = (
         eta=0.25,
         guider="apg",
         cfg_video=1.6,
-        cfg_audio=1.0,
+        cfg_audio=DEFAULT_CFG_AUDIO,
         sigma_min=0.98,
         sigma_max=1.0,
         uncond_reuse_stride=1,
@@ -214,7 +214,7 @@ SAMPLER_TIER_TABLE: tuple[SamplerTierSpec, ...] = (
         eta=0.25,
         guider="apg",
         cfg_video=1.6,
-        cfg_audio=1.0,
+        cfg_audio=DEFAULT_CFG_AUDIO,
         sigma_min=0.82,
         sigma_max=1.0,
         uncond_reuse_stride=2,
@@ -227,7 +227,7 @@ SAMPLER_TIER_TABLE: tuple[SamplerTierSpec, ...] = (
         eta=0.25,
         guider="apg",
         cfg_video=1.6,
-        cfg_audio=1.0,
+        cfg_audio=DEFAULT_CFG_AUDIO,
         sigma_min=0.82,
         sigma_max=1.0,
         uncond_reuse_stride=1,
@@ -253,7 +253,7 @@ SAMPLER_TIER_TABLE: tuple[SamplerTierSpec, ...] = (
         eta=0.25,
         guider="apg",
         cfg_video=1.6,
-        cfg_audio=1.0,
+        cfg_audio=DEFAULT_CFG_AUDIO,
         sigma_min=0.75,
         sigma_max=0.96,
         uncond_reuse_stride=1,
@@ -266,7 +266,7 @@ SAMPLER_TIER_TABLE: tuple[SamplerTierSpec, ...] = (
         eta=0.25,
         guider="apg",
         cfg_video=1.6,
-        cfg_audio=1.0,
+        cfg_audio=DEFAULT_CFG_AUDIO,
         sigma_min=0.0,
         sigma_max=1.0,
         uncond_reuse_stride=1,
@@ -561,9 +561,12 @@ def _default_sampler_hooks() -> _SamplerHooks:
         return unwrap_node_output(fn(eta=eta, sampler_name=sampler_name, seed=seed, bongmath=True))[0]
 
     def _build_av_guider(model, pos, neg, mode, cfg_v, cfg_a, smin, smax, apg_eta, apg_norm, stride):
+        a_mode = os.environ.get("H3_AUDIO_GUIDANCE_MODE", "inherit").strip().lower()
+        if a_mode not in ("inherit", "apg", "cfg"):
+            a_mode = "inherit"
         return unwrap_node_output(
             h3_3card_nodes.TTMiniMaxH3AVGuider().get_guider(
-                model, pos, neg, mode, cfg_v, cfg_a, smin, smax, apg_eta, apg_norm, stride
+                model, pos, neg, mode, cfg_v, cfg_a, smin, smax, apg_eta, apg_norm, stride, audio_mode=a_mode
             )
         )[0]
 
@@ -870,6 +873,30 @@ class TTMiniMaxH3PromptBuilder:
         return (pos, neg)
 
 
+def _resolve_model_shift_audio(model, default_shift: float = DEFAULT_SHIFT_AUDIO) -> float:
+    """Preserve any custom minimax_h3_sigma_shift_audio configured on the model (e.g. via StackLoader)."""
+    opts = getattr(model, "model_options", None)
+    if isinstance(opts, dict):
+        topts = opts.get("transformer_options")
+        if isinstance(topts, dict) and "minimax_h3_sigma_shift_audio" in topts:
+            try:
+                val = float(topts["minimax_h3_sigma_shift_audio"])
+                if math.isfinite(val) and val > 0.0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+    inner = getattr(model, "model", None)
+    ms = getattr(inner, "model_sampling", None)
+    if ms is not None and hasattr(ms, "audio_shift"):
+        try:
+            val = float(ms.audio_shift)
+            if math.isfinite(val) and val > 0.0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    return float(default_shift)
+
+
 class TTMiniMaxH3CinemaSampler:
     """Locked 24fps v3 sampler + beta57 sigmas + APG/Basic guider preset for SamplerCustomAdvanced."""
 
@@ -908,7 +935,7 @@ class TTMiniMaxH3CinemaSampler:
                         "min": MIN_OVERRIDE_DISABLE,
                         "max": MAX_CFG,
                         "step": CFG_STEP,
-                        "tooltip": "0.0 = use locked tier cfg_audio (1.0).",
+                        "tooltip": "0.0 = use locked tier cfg_audio (2.5 APG).",
                     },
                 ),
                 "eta_override": (
@@ -962,7 +989,8 @@ class TTMiniMaxH3CinemaSampler:
         if not math.isfinite(sv_raw) or sv_raw < 0.0 or sv_raw > MAX_SHIFT:
             raise ValueError(f"shift_video_override must be finite and in [0.0, {MAX_SHIFT}], got {shift_video_override!r}")
         eff_shift_v = sv_raw if sv_raw > 0.0 else spec.shift_video
-        model_s = hooks.sigma_shift(model, eff_shift_v, DEFAULT_SHIFT_AUDIO) if hooks.sigma_shift is not None else model
+        eff_shift_a = _resolve_model_shift_audio(model, DEFAULT_SHIFT_AUDIO)
+        model_s = hooks.sigma_shift(model, eff_shift_v, eff_shift_a) if hooks.sigma_shift is not None else model
 
         noise = hooks.build_noise(int(seed))
         sigmas = hooks.build_sigmas(model_s, DEFAULT_SCHEDULER, steps)
@@ -1510,10 +1538,15 @@ DEFAULT_GATE_MAX_P8 = 1.9
 GATE_THRESHOLD_MIN = 0.5
 GATE_THRESHOLD_MAX = 10.0
 GATE_THRESHOLD_STEP = 0.05
+GATE_DEFAULT_FPS = 24.0
+GATE_MIN_FPS = 1.0
+GATE_MAX_FPS = 120.0
+GATE_FPS_STEP = 0.5
+GATE_DEFAULT_SAMPLE_RATE = 32000
 
 
 class TTMiniMaxH3QualityGate:
-    """In-memory per-frame quality gate (16px/8px dot pattern, detail retention, flicker, jump) for ComfyUI IMAGE batches."""
+    """In-memory per-frame video + audio quality gate (dot-grid, detail, flicker, clipping, silence, AV sync)."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -1547,6 +1580,17 @@ class TTMiniMaxH3QualityGate:
                         "tooltip": "When true, raises RuntimeError on gate failure instead of passing through.",
                     },
                 ),
+                "audio": ("AUDIO",),
+                "fps": (
+                    "FLOAT",
+                    {
+                        "default": GATE_DEFAULT_FPS,
+                        "min": GATE_MIN_FPS,
+                        "max": GATE_MAX_FPS,
+                        "step": GATE_FPS_STEP,
+                        "tooltip": "Video FPS used to verify AV duration sync when audio is connected.",
+                    },
+                ),
             },
         }
 
@@ -1561,6 +1605,8 @@ class TTMiniMaxH3QualityGate:
         max_p16: float = DEFAULT_GATE_MAX_P16,
         max_p8: float = DEFAULT_GATE_MAX_P8,
         strict_raise: bool = False,
+        audio=None,
+        fps: float = GATE_DEFAULT_FPS,
     ):
         import numpy as np
         import torch
@@ -1584,6 +1630,25 @@ class TTMiniMaxH3QualityGate:
         thr = fg.GateThresholds(max_p16=float(max_p16), max_p8=float(max_p8))
         rep = fg.evaluate_frames(frames_u8, thresholds=thr)
         summary = rep.to_summary_dict()
+        all_passed = bool(rep.passed)
+        all_failures = list(rep.failures)
+
+        if audio is not None and isinstance(audio, dict) and "waveform" in audio:
+            import h3_audio_gate as ag
+
+            wf = audio["waveform"]
+            wf_np = wf.detach().cpu().numpy() if hasattr(wf, "detach") else np.asarray(wf)
+            sr = int(audio.get("sample_rate", GATE_DEFAULT_SAMPLE_RATE))
+            eff_fps = float(fps) if (math.isfinite(float(fps)) and float(fps) > 0.0) else GATE_DEFAULT_FPS
+            vid_dur_s = float(arr.shape[0]) / eff_fps
+            a_rep = ag.evaluate_waveform(wf_np, sample_rate=sr, video_duration_s=vid_dur_s)
+            summary["audio_gate"] = a_rep.to_summary_dict()
+            if not a_rep.passed:
+                all_passed = False
+                all_failures.extend(f"audio:{f}" for f in a_rep.failures)
+            summary["passed"] = all_passed
+            summary["failures"] = all_failures
+
         rep_json = json.dumps(summary)
         worst_idx = int(rep.worst_frames[0]) if rep.worst_frames else 0
         worst_idx = max(0, min(int(arr.shape[0]) - 1, worst_idx))
@@ -1591,9 +1656,17 @@ class TTMiniMaxH3QualityGate:
             worst_t = images[worst_idx : worst_idx + 1]
         else:
             worst_t = torch.from_numpy(arr[worst_idx : worst_idx + 1].copy())
-        if strict_raise and not rep.passed:
-            raise RuntimeError(f"MiniMax H3 Quality Gate FAILED: {'; '.join(rep.failures)}")
-        return (images, bool(rep.passed), rep_json, worst_t)
+        if strict_raise and not all_passed:
+            try:
+                import h3_3card_nodes as c3
+
+                discard_fn = getattr(c3, "discard_preencoded_streams", None)
+                if callable(discard_fn):
+                    discard_fn()
+            except Exception:
+                pass
+            raise RuntimeError(f"MiniMax H3 Quality Gate FAILED: {'; '.join(all_failures)}")
+        return (images, all_passed, rep_json, worst_t)
 
 
 REMOTE_NODE_KEYS = (

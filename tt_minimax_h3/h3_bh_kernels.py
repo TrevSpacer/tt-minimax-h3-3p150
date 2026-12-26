@@ -130,6 +130,8 @@ SPARSE_MCAST_SCR_BYTES = 4096
 SPARSE_MCAST_SEM_COUNT = 4
 SPARSE_MCAST_FLAG_BIT = 0x80000000
 SPARSE_MCAST_TASK_MASK = 0x7FFFFFFF
+REF_AUDIO_FORCE_ALL_MAX_CHUNKS = 4
+SPARSE_SDPA_CACHE_TAG = "sparse_sdpa_g8"
 SPARSE_ADAPTIVE_K_MIN_FL2VA = 20
 SPARSE_ADAPTIVE_K_MIN_MED = 32
 SPARSE_ADAPTIVE_K_MIN_MAX = 44
@@ -1552,6 +1554,9 @@ void kernel_main() {
     const uint32_t tensor_Sqt = get_common_arg_val<uint32_t>(4);
     const uint32_t valid_Skt_logical = get_common_arg_val<uint32_t>(5);
     const uint32_t q_num_chunks = get_common_arg_val<uint32_t>(6);
+    const uint32_t comp_k_num_super = get_common_arg_val<uint32_t>(7);
+    const uint32_t dense_q0 = get_common_arg_val<uint32_t>(8);
+    const uint32_t dense_q1 = get_common_arg_val<uint32_t>(9);
 
     constexpr uint32_t q_tb = get_tile_size(cb_q_in);
     constexpr uint32_t k_tb = get_tile_size(cb_k_in);
@@ -1559,6 +1564,7 @@ void kernel_main() {
     constexpr uint32_t Sk_chunk_t = sub_blk_t * group;
     constexpr uint32_t k_super_tiles = Sk_chunk_t * DHt;
     constexpr uint32_t v_super_tiles = Sk_chunk_t * vDHt;
+    const uint32_t n_k_total = (valid_Skt_logical + sub_blk_t - 1) / sub_blk_t;
     constexpr uint32_t barrier_threshold = get_barrier_read_threshold<q_tb, num_cores>();
 
     const auto q_reader = TensorAccessor(q_args, q_addr);
@@ -1594,19 +1600,26 @@ void kernel_main() {
             noc, q_reader, cb_q_in, (nb * NQH + nq) * q_head_stride + q_row0 * DHt, q_rows, Sq_chunk_t, DHt);
 
         uint32_t active_super = k_num_super;
+        const bool is_dense_q = (use_adaptive_k != 0) && (q_chunk >= dense_q0) && (q_chunk < dense_q1);
         if constexpr (use_adaptive_k != 0) {
-            uint32_t k_used = idx_ptr[k_num_super * group];
-            uint32_t k_used_sup = (k_used + group - 1) / group;
-            if (k_used_sup < 1) k_used_sup = 1;
-            if (k_used_sup > k_num_super) k_used_sup = k_num_super;
-            active_super = k_used_sup;
+            if (is_dense_q) {
+                active_super = comp_k_num_super;
+            } else {
+                uint32_t k_used = idx_ptr[k_num_super * group];
+                uint32_t k_used_sup = (k_used + group - 1) / group;
+                if (k_used_sup < 1) k_used_sup = 1;
+                if (k_used_sup > k_num_super) k_used_sup = k_num_super;
+                active_super = k_used_sup;
+            }
             CircularBuffer cb_kr(cb_k_range);
             cb_kr.reserve_back(1);
             volatile tt_l1_ptr uint32_t* kr_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_kr.get_write_ptr());
-            kr_ptr[0] = k_num_super - active_super;
-            kr_ptr[1] = k_num_super;
+            kr_ptr[0] = comp_k_num_super - active_super;
+            kr_ptr[1] = comp_k_num_super;
             cb_kr.push_back(1);
         }
+        const uint32_t active_k = active_super * group;
+        const uint32_t last_k = (n_k_total > 0) ? (n_k_total - 1) : 0;
 
         const uint32_t k_base_head = (nb * NQH + nq) * k_head_stride;
         const uint32_t v_base_head = (nb * NQH + nq) * v_head_stride;
@@ -1617,7 +1630,8 @@ void kernel_main() {
             const uint32_t k_l1 = cb_k.get_write_ptr();
             uint32_t bc = 0;
             for (uint32_t gr = 0; gr < group; ++gr) {
-                const uint32_t kc = idx_ptr[slot0 + gr];
+                const uint32_t slot = slot0 + gr;
+                const uint32_t kc = is_dense_q ? ((slot + 1 == active_k) ? last_k : slot) : idx_ptr[slot];
                 const uint32_t kr0 = kc * sub_blk_t;
                 const uint32_t k_rows = (kr0 < valid_Skt_logical)
                     ? (((valid_Skt_logical - kr0) < sub_blk_t) ? (valid_Skt_logical - kr0) : sub_blk_t)
@@ -1649,7 +1663,8 @@ void kernel_main() {
             const uint32_t v_l1 = cb_v.get_write_ptr();
             uint32_t bc = 0;
             for (uint32_t gr = 0; gr < group; ++gr) {
-                const uint32_t kc = idx_ptr[slot0 + gr];
+                const uint32_t slot = slot0 + gr;
+                const uint32_t kc = is_dense_q ? ((slot + 1 == active_k) ? last_k : slot) : idx_ptr[slot];
                 const uint32_t kr0 = kc * sub_blk_t;
                 const uint32_t k_rows = (kr0 < valid_Skt_logical)
                     ? (((valid_Skt_logical - kr0) < sub_blk_t) ? (valid_Skt_logical - kr0) : sub_blk_t)
@@ -1739,6 +1754,9 @@ void kernel_main() {
     const uint32_t tensor_Sqt = get_common_arg_val<uint32_t>(4);
     const uint32_t valid_Skt_logical = get_common_arg_val<uint32_t>(5);
     const uint32_t q_num_chunks = get_common_arg_val<uint32_t>(6);
+    const uint32_t comp_k_num_super = get_common_arg_val<uint32_t>(7);
+    const uint32_t dense_q0 = get_common_arg_val<uint32_t>(8);
+    const uint32_t dense_q1 = get_common_arg_val<uint32_t>(9);
 
     constexpr uint32_t q_tb = get_tile_size(cb_q_in);
     constexpr uint32_t k_tb = get_tile_size(cb_k_in);
@@ -1833,18 +1851,24 @@ void kernel_main() {
 
         uint32_t active_super = k_num_super;
         uint32_t active_k = k_active;
+        const bool is_dense_q = (use_adaptive_k != 0) && (!is_mc) && (q_chunk >= dense_q0) && (q_chunk < dense_q1);
         if constexpr (use_adaptive_k != 0) {
-            uint32_t k_used = idx_ptr[k_active];
-            uint32_t k_used_sup = (k_used + group - 1) / group;
-            if (k_used_sup < 1) k_used_sup = 1;
-            if (k_used_sup > k_num_super) k_used_sup = k_num_super;
-            active_super = k_used_sup;
-            active_k = active_super * group;
+            if (is_dense_q) {
+                active_super = comp_k_num_super;
+                active_k = active_super * group;
+            } else {
+                uint32_t k_used = idx_ptr[k_active];
+                uint32_t k_used_sup = (k_used + group - 1) / group;
+                if (k_used_sup < 1) k_used_sup = 1;
+                if (k_used_sup > k_num_super) k_used_sup = k_num_super;
+                active_super = k_used_sup;
+                active_k = active_super * group;
+            }
             CircularBuffer cb_kr(cb_k_range);
             cb_kr.reserve_back(1);
             volatile tt_l1_ptr uint32_t* kr_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_kr.get_write_ptr());
-            kr_ptr[0] = k_num_super - active_super;
-            kr_ptr[1] = k_num_super;
+            kr_ptr[0] = comp_k_num_super - active_super;
+            kr_ptr[1] = comp_k_num_super;
             cb_kr.push_back(1);
         }
 
@@ -1905,7 +1929,15 @@ void kernel_main() {
 
         uint32_t n_uniq = 0;
         if (!is_mc) {
-            for (uint32_t j = 0; j < active_k; ++j) uniq_list[n_uniq++] = static_cast<uint16_t>(idx_ptr[j]);
+            if (active_k > 1024u) active_k = 1024u;
+            if (is_dense_q) {
+                if (active_k > 0 && n_k_total > 0) {
+                    for (uint32_t j = 0; j + 1 < active_k; ++j) uniq_list[n_uniq++] = static_cast<uint16_t>(j);
+                    uniq_list[n_uniq++] = static_cast<uint16_t>(n_k_total - 1);
+                }
+            } else {
+                for (uint32_t j = 0; j < active_k; ++j) uniq_list[n_uniq++] = static_cast<uint16_t>(idx_ptr[j]);
+            }
         } else {
             for (uint32_t b = 0; b < bm_bytes; ++b) seen_bm[b] = 0;
             uint32_t nm_sup = 0;
@@ -2933,8 +2965,8 @@ void kernel_main() {
                         pick_top_range(s_ord, forced, o_ptr, n_f, budget, h_end, t0, 4);
                     }
                 }
-            } else if (stype == 1) {  // SEG_AUDIO (target aux=1 -> all; ref_audio aux=0 -> up to 2 endpoints)
-                if (aux != 0 || slen <= 2) {
+            } else if (stype == 1) {  // SEG_AUDIO (target aux=1 -> all; ref_audio aux=0 -> all if <= 4 chunks else endpoints)
+                if (aux != 0 || slen <= 4) {
                     for (uint32_t k = c0; k < ce; ++k) force_one(k);
                 } else {
                     force_one(c0);
@@ -3574,7 +3606,7 @@ void kernel_main() {
                     }
                 }
             } else if (stype == 1) {
-                if (aux != 0 || slen <= 2) {
+                if (aux != 0 || slen <= 4) {
                     for (uint32_t k = c0; k < ce; ++k) force_one(k);
                 } else {
                     force_one(c0);
@@ -8067,7 +8099,7 @@ def build_multiref_route_plan(
                 raw_segs.append((a, b, SEG_TEXT, 0))
             elif role == "audio":
                 raw_segs.append((a, b, SEG_AUDIO, 1))
-            elif role == "ref_audio":
+            elif role in ("ref_audio", "cond_audio"):
                 raw_segs.append((a, b, SEG_AUDIO, 0))
             elif role in ("cond", "ref_image"):
                 raw_segs.append((a, b, SEG_REF_IMG, 0))
@@ -8082,7 +8114,7 @@ def build_multiref_route_plan(
                 raw_segs.append((a_i, b_i, SEG_TEXT, 0))
             elif k_s == "audio":
                 raw_segs.append((a_i, b_i, SEG_AUDIO, 1))
-            elif k_s == "ref_audio":
+            elif k_s in ("ref_audio", "cond_audio"):
                 raw_segs.append((a_i, b_i, SEG_AUDIO, 0))
             elif k_s == "cond":
                 raw_segs.append((a_i, b_i, SEG_REF_IMG, 0))
@@ -8158,6 +8190,20 @@ def build_multiref_route_plan(
     f_lo, f_hi = SPARSE_FRAME_STRIDE_HD_K if s_logical >= SPARSE_HD_SEQ_THRESH_K else SPARSE_FRAME_STRIDE_SD_K
     text_tail_force = SPARSE_IMAGE_TEXT_TAIL_FORCE if (image_mode and n_img_segs > 0) else TEXT_TAIL_FORCE_DEFAULT
 
+    audio_q_range: tuple[int, int] | None = None
+    for a, b, stype, aux in raw_segs:
+        if stype == SEG_AUDIO and aux == 1:
+            ac0 = a // SPARSE_BLK_TOKS
+            ac1 = (b + SPARSE_BLK_TOKS - 1) // SPARSE_BLK_TOKS
+            aq0 = min(q_num_chunks, ac0 // q_per_group)
+            aq1 = min(q_num_chunks, (ac1 + q_per_group - 1) // q_per_group)
+            if aq1 > aq0:
+                audio_q_range = (
+                    (min(audio_q_range[0], aq0), max(audio_q_range[1], aq1))
+                    if audio_q_range is not None
+                    else (aq0, aq1)
+                )
+
     return {
         "s_logical": s_logical,
         "s_tensor": s_tensor,
@@ -8171,6 +8217,7 @@ def build_multiref_route_plan(
         "k_mid": k_mid,
         "v_c0": v_c0,
         "v_c1": v_c1,
+        "audio_q_range": audio_q_range,
         "segs": segs,
         "n_img_segs": n_img_segs,
         "n_vid_segs": n_vid_segs,
@@ -8327,7 +8374,7 @@ def simulate_multiref_route_row(
                 if t0 > h_end:
                     pick_top(h_end, t0, TEXT_MID_TOP_K)
         elif stype == SEG_AUDIO:
-            if aux != 0 or slen <= 2:
+            if aux != 0 or slen <= REF_AUDIO_FORCE_ALL_MAX_CHUNKS:
                 for k in range(c0, ce):
                     force_one(k)
             else:
@@ -8479,14 +8526,21 @@ def sparse_mcast_pad_tasks(max_tasks: int) -> int:
 
 
 def plan_sparse_sdpa_zcmcast_groups(
-    b_sz: int, nqh: int, q_num_chunks: int, nx: int, ny: int, sub_w: int = SPARSE_MCAST_SUB_W
+    b_sz: int,
+    nqh: int,
+    q_num_chunks: int,
+    nx: int,
+    ny: int,
+    sub_w: int = SPARSE_MCAST_SUB_W,
+    exclude_q_range: tuple[int, int] | None = None,
 ) -> tuple[dict[tuple[int, int], list[int]], int]:
     """Partition every (b, h, q_chunk) into sub_w-wide intersection-mcast groups (100% grid coverage on 11x10).
 
     Uses horizontal sub_w x 1 groups across cols [0..mc_cols) PLUS vertical 1 x sub_w groups on any
     extra columns when (ny % sub_w) == 0 (on Blackhole 11x10: 20 horiz + 2 vert = 22 5-core mcast slots,
     zero unicast straggler cores!). Iterates q0 outer and (b, h) inner so heavy prefix/ref q0 chunks
-    interleave across all mcast slots (100% bit-exact).
+    interleave across all mcast slots (100% bit-exact). Any q_chunk in `exclude_q_range` is routed as
+    unicast so dense audio Q chunks never synchronize with sparse video multicast groups.
     Returns (core_tasks_dict, max_tasks_per_core).
     """
     n_sub = nx // sub_w
@@ -8496,16 +8550,32 @@ def plan_sparse_sdpa_zcmcast_groups(
     mc_groups: list[list[int]] = []
     uni_tasks: list[int] = []
     n_bh = b_sz * nqh
-    q0 = 0
-    while q0 + sub_w <= q_num_chunks:
-        for bh in range(n_bh):
-            base = bh * q_num_chunks
-            mc_groups.append([base + q0 + c for c in range(sub_w)])
-        q0 += sub_w
-    while q0 < q_num_chunks:
-        for bh in range(n_bh):
-            uni_tasks.append(bh * q_num_chunks + q0)
-        q0 += 1
+    eq0, eq1 = (0, 0)
+    if exclude_q_range is not None:
+        a_q, b_q = int(exclude_q_range[0]), int(exclude_q_range[1])
+        if 0 <= a_q < b_q <= q_num_chunks:
+            eq0, eq1 = a_q, b_q
+
+    def _emit_run(r0: int, r1: int) -> None:
+        q0 = r0
+        while q0 + sub_w <= r1:
+            for bh in range(n_bh):
+                base = bh * q_num_chunks
+                mc_groups.append([base + q0 + c for c in range(sub_w)])
+            q0 += sub_w
+        while q0 < r1:
+            for bh in range(n_bh):
+                uni_tasks.append(bh * q_num_chunks + q0)
+            q0 += 1
+
+    if eq1 > eq0:
+        _emit_run(0, eq0)
+        for q_ex in range(eq0, eq1):
+            for bh in range(n_bh):
+                uni_tasks.append(bh * q_num_chunks + q_ex)
+        _emit_run(eq1, q_num_chunks)
+    else:
+        _emit_run(0, q_num_chunks)
 
     total = b_sz * nqh * q_num_chunks
     if extra_cols > 0 and not use_vert_extra:
@@ -10037,6 +10107,7 @@ class H3BlackholeKernels:
         group_max: int | None = None,
         even_k_used: bool = False,
         mm_lofi: bool = False,
+        dense_q_range: tuple[int, int] | None = None,
     ) -> ttnn.Tensor:
         """Zero-copy odd-S block-sparse HiFi2/MM-LoFi FlashAttention-2 with W=5 intersection mcast & adaptive K."""
         b_sz, nqh, s_tensor, dim = [int(x) for x in q.shape]
@@ -10074,10 +10145,32 @@ class H3BlackholeKernels:
         idx_cols = (k_active + 1) if use_adapt else k_active
         idx_stick_bytes = idx_cols * UINT32_BYTES
         n_k_total = (valid_st_logical + SPARSE_BLK_TILES - 1) // SPARSE_BLK_TILES
+        eff_dense_q: tuple[int, int] | None = None
+        comp_k_num_super = k_num_super
+        comp_skt_eff = skt_eff
+        comp_valid_skt_eff = valid_skt_eff
+        dq0, dq1 = 0, 0
+        if (
+            use_adapt == 1
+            and dense_q_range is not None
+            and os.environ.get("H3_SPARSE_DENSE_AUDIO_Q", "1").strip() != "0"
+        ):
+            cand_q0, cand_q1 = int(dense_q_range[0]), int(dense_q_range[1])
+            dense_k_super = n_k_total // group
+            if (
+                0 <= cand_q0 < cand_q1 <= q_num_chunks
+                and dense_k_super > k_num_super
+                and dense_k_super * group <= SPARSE_MAX_CHUNKS
+            ):
+                eff_dense_q = (cand_q0, cand_q1)
+                dq0, dq1 = cand_q0, cand_q1
+                comp_k_num_super = dense_k_super
+                comp_skt_eff = comp_k_num_super * sk_chunk_t
+                comp_valid_skt_eff = (comp_k_num_super - 1) * sk_chunk_t + last_valid_tiles
         # ttnn 0.81.1 sdpa_pv_mm_setup re-records LoFi replay per shape, so SDPA_MATMUL_FIDELITY=0 works
         # directly for all even and odd valid_skt_eff (rem 1,3,5,7) and k_partial_col >= 0 (0 hangs, PCC=0.99943).
         allow_odd_lofi = os.environ.get("H3_SPARSE_ODD_LOFI", "1").strip() != "0"
-        mm_lofi_bit = 1 if (mm_lofi and (allow_odd_lofi or (valid_skt_eff % DOUBLE_BUF) == 0)) else 0
+        mm_lofi_bit = 1 if (mm_lofi and (allow_odd_lofi or (comp_valid_skt_eff % DOUBLE_BUF) == 0)) else 0
         adapt_mcast_ok = (use_adapt == 0) or (even_k_used and (k_active % (DOUBLE_BUF * group)) == 0)
         can_mcast = (
             mcast_env
@@ -10091,7 +10184,7 @@ class H3BlackholeKernels:
         max_tasks = 0
         if can_mcast:
             core_tasks, max_tasks = plan_sparse_sdpa_zcmcast_groups(
-                b_sz, nqh, q_num_chunks, self.nx, self.ny, mc_sub_w
+                b_sz, nqh, q_num_chunks, self.nx, self.ny, mc_sub_w, exclude_q_range=eff_dense_q
             )
             if max_tasks <= SPARSE_MCAST_MAX_TASKS:
                 mc_sched = core_tasks
@@ -10110,7 +10203,10 @@ class H3BlackholeKernels:
         if rt_cache is None:
             rt_cache = {}
             self._sparse_rt_cache = rt_cache
-        rt_key = (b_sz, nqh, q_num_chunks, use_mcast_row, mc_sub_w if use_mcast_row else 0, use_adapt, pad_tasks)
+        rt_key = (
+            b_sz, nqh, q_num_chunks, use_mcast_row, mc_sub_w if use_mcast_row else 0,
+            use_adapt, pad_tasks, eff_dense_q,
+        )
         rt_cached = rt_cache.get(rt_key)
         if rt_cached is None:
             if use_mcast_row:
@@ -10165,11 +10261,12 @@ class H3BlackholeKernels:
         rt_reader, rt_comp, rt_w_meta = rt_cached
 
         key = (
-            "sparse_sdpa_g7",
+            SPARSE_SDPA_CACHE_TAG,
             sq_chunk_t,
             nqh,
             dh_t,
             k_active,
+            comp_k_num_super,
             group,
             last_valid_tiles,
             k_partial_col,
@@ -10213,12 +10310,12 @@ class H3BlackholeKernels:
                     + ttnn.TensorAccessorArgs(idx_tbl).get_compile_time_args()
                 )
             c_ct = [
-                skt_eff, dh_t, dh_t, sq_chunk_t, 1, sk_chunk_t, k_num_super,
+                comp_skt_eff, dh_t, dh_t, sq_chunk_t, 1, sk_chunk_t, comp_k_num_super,
                 dh_t, SPARSE_QK_SB_W, SPARSE_QK_SB_H,
                 sq_chunk_t // SPARSE_QK_SB_H, sk_chunk_t // SPARSE_QK_SB_W,
                 sk_chunk_t, SPARSE_OUT_SB_W, SPARSE_OUT_SB_H,
                 sq_chunk_t // SPARSE_OUT_SB_H, dh_t // SPARSE_OUT_SB_W,
-                0, 0, use_padded_mask, 0, scale_bits, 0, 0, 1, valid_skt_eff, k_partial_col, 0, use_adapt,
+                0, 0, use_padded_mask, 0, scale_bits, 0, 0, 1, comp_valid_skt_eff, k_partial_col, 0, use_adapt,
                 SPARSE_CB_Q, SPARSE_CB_K, SPARSE_CB_V, SPARSE_CB_MASK, 0,
                 SPARSE_CB_ID_SCALE, SPARSE_CB_COL_ID, 0, SPARSE_CB_RECIP, SPARSE_CB_OUT,
                 SPARSE_CB_QK_IM, SPARSE_CB_OUT_A, SPARSE_CB_OUT_B,
@@ -10348,7 +10445,10 @@ class H3BlackholeKernels:
         rngs = self._get_dev_ranges()
         mpd = ttnn.MeshProgramDescriptor()
         for d in range(self.mesh_cols):
-            rks[d].common_runtime_args = [q_a[d], k_a[d], v_a[d], i_a[d], tensor_st, valid_st_logical, q_num_chunks]
+            rks[d].common_runtime_args = [
+                q_a[d], k_a[d], v_a[d], i_a[d], tensor_st, valid_st_logical, q_num_chunks,
+                comp_k_num_super, dq0, dq1,
+            ]
             if wks is not None:
                 wks[d].common_runtime_args = [tensor_st, q_num_chunks, o_a[d]]
                 writer = wks[d]
@@ -10600,11 +10700,12 @@ class H3BlackholeKernels:
         use_adapt = (adaptive_k_min is not None and adaptive_delta_raw is not None)
         sq_bt = plan.get("sq_blk_tiles")
         eff_gmax, k_grp_ov, even_ku = self._sparse_mcast_group_cfg(k_active, use_adapt, plan.get("group_max"))
+        audio_q_rng = plan.get("audio_q_range")
         if cached_idx is not None:
             return self.sparse_sdpa_hifi2(
                 q, k, v, cached_idx, s_logical=s_logical, k_active=k_active,
                 adaptive_k=use_adapt, sq_blk_tiles=sq_bt, group_max=eff_gmax,
-                even_k_used=even_ku, mm_lofi=mm_lofi,
+                even_k_used=even_ku, mm_lofi=mm_lofi, dense_q_range=audio_q_rng,
             )
         idx_tt = self.route_sparse_indices(
             q,
@@ -10619,7 +10720,7 @@ class H3BlackholeKernels:
         out = self.sparse_sdpa_hifi2(
             q, k, v, idx_tt, s_logical=s_logical, k_active=k_active,
             adaptive_k=use_adapt, sq_blk_tiles=sq_bt, group_max=eff_gmax,
-            even_k_used=even_ku, mm_lofi=mm_lofi,
+            even_k_used=even_ku, mm_lofi=mm_lofi, dense_q_range=audio_q_rng,
         )
         ttnn.deallocate(idx_tt)
         return out

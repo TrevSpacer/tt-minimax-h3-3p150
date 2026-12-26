@@ -335,6 +335,30 @@ class PriorityDeviceLock:
                 self._cond.notify_all()
 
 
+PRISTINE_BF16_PROFILE = "pristine_bf16"
+CORESIDENT_IMAGE_FALLBACK_PROFILE = "bfp8_sparse"
+
+
+def _resolve_image_coresidency(
+    profile: str,
+    image_ckpt: str | None,
+    dit_ram_swap: bool,
+) -> tuple[bool, str, str]:
+    """Resolve (use_ram_swap, dram_mode, image_profile) for co-resident H3-Image.
+
+    Under pristine_bf16, loading both 50-block Video and Image DiTs in BF16 leaves only
+    ~1.95 GiB/card free DRAM and OOMs on the first 141f ReduceScatter. Automatically switch
+    to ram_swap with compact bfp8_sparse Image DiT so Video Gold Master keeps ~10.5 GiB/card
+    free DRAM while :8199 Image stays callable on demand.
+    """
+    if not image_ckpt:
+        return False, "all_resident", profile
+    if profile == PRISTINE_BF16_PROFILE:
+        return True, "ram_swap", CORESIDENT_IMAGE_FALLBACK_PROFILE
+    use_swap = bool(dit_ram_swap)
+    return use_swap, ("ram_swap" if use_swap else "all_resident"), profile
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="MiniMax H3 native ttnn 0.81.1 Blackhole P150 card server")
     ap.add_argument("--ckpt", default=os.environ.get("H3_DIT_CKPT", "models/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors"))
@@ -452,7 +476,7 @@ def main() -> None:
     qwen_port = (a.qwen3vl_port or DEFAULT_QWEN3VL_PORT) if a.qwen3vl_ckpt else None
     flux3_port = (a.flux3_port or DEFAULT_FLUX3_PORT) if a.flux3_model_dir else None
     image_port = (a.image_port or DEFAULT_IMAGE_PORT) if a.image_ckpt else None
-    dram_mode = "ram_swap" if (a.image_ckpt and a.dit_ram_swap) else "all_resident"
+    use_ram_swap, dram_mode, image_profile = _resolve_image_coresidency(a.profile, a.image_ckpt, a.dit_ram_swap)
     vit_dev = ("card" if a.tp >= TP4_THRESHOLD else "cpu") if a.qwen3vl_vit_device == "auto" else a.qwen3vl_vit_device
     vae_shm = _VaeShmPool()
     srv = None
@@ -526,7 +550,7 @@ def main() -> None:
                 a.image_ckpt,
                 tp=a.tp,
                 blocks=a.blocks,
-                profile=a.profile,
+                profile=image_profile,
                 oncard=a.oncard,
                 rs_num_links=a.num_links,
                 mesh=eng.mesh,
@@ -537,14 +561,18 @@ def main() -> None:
                 # Evict stale large (>=32k) Video SP CCL buffers before Image DiT runs (zero effect on small Image buffers)
                 if hasattr(eng, "evict_large_ccl_bufs"):
                     eng.evict_large_ccl_bufs()
-                if a.dit_ram_swap and not img_dit._blocks_on_device:
+                if use_ram_swap and not img_dit._blocks_on_device:
                     if eng._blocks_on_device:
                         eng.offload_blocks_to_host()
                     img_dit.load_blocks_from_host()
 
-            if a.dit_ram_swap:
+            if use_ram_swap:
                 dt_off = img_dit.offload_blocks_to_host()
-                print(f"[h6-fast] Mode B (--dit-ram-swap): offloaded Image DiT to pinned host RAM in {dt_off:.2f}s", flush=True)
+                print(
+                    f"[h6-fast] Mode B ({'auto pristine_bf16' if a.profile == PRISTINE_BF16_PROFILE else '--dit-ram-swap'}): "
+                    f"offloaded Image DiT ({image_profile}) to pinned host RAM in {dt_off:.2f}s",
+                    flush=True,
+                )
 
             prev_hook = dev_lock._on_acquire.get(PRIO_MINIMAX)
 
@@ -553,7 +581,7 @@ def main() -> None:
                     prev_hook()
                 if hasattr(img_dit, "evict_large_ccl_bufs"):
                     img_dit.evict_large_ccl_bufs()
-                if a.dit_ram_swap and not eng._blocks_on_device:
+                if use_ram_swap and not eng._blocks_on_device:
                     if img_dit._blocks_on_device:
                         img_dit.offload_blocks_to_host()
                     eng.load_blocks_from_host()

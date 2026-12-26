@@ -68,11 +68,13 @@ BLOB_LEN_BYTES = 8
 RAW_ALIGN_BYTES = 64
 PROFILE_CHOICES = ("pristine", "pristine_bf16", "bfp8_fast", "bfp8_turbo", "bfp8_sparse", "bfp8_sparse_hi")
 GUIDANCE_MODES = ("apg", "cfg")
+AUDIO_GUIDANCE_MODES = ("inherit", "apg", "cfg")
+PACKED_LATENT_NDIM = 3
 DEFAULT_UNCOND_REUSE_STRIDE = 1
 MAX_UNCOND_REUSE_STRIDE = 4
 UNCOND_RESET_EPS = 1e-6
 DEFAULT_CFG_VIDEO = 1.6
-DEFAULT_CFG_AUDIO = 1.0
+DEFAULT_CFG_AUDIO = 2.5
 DEFAULT_SIGMA_MIN = 0.82
 DEFAULT_SIGMA_MAX = 1.0
 DEFAULT_APG_ETA = 0.0
@@ -121,6 +123,7 @@ COND_CACHE_MAX_ITEMS = 8
 REF_ENC_IMG_MAX_BATCH_TILES = 256
 REF_ENC_VID_MAX_BATCH_TILES = 96
 REF_COND_WORKERS = 3
+VID_SPEC_SOUNDTRACK_IDX = 3
 CONTENT_HASH_BYTES = 16
 DECODE_AV_DEFAULT_FPS = 24.0
 DECODE_AV_MIN_FPS = 1.0
@@ -130,6 +133,9 @@ AUDIO_STD_SCALE = 5.0
 DEFAULT_AUDIO_SAMPLE_RATE = 44100
 FAST_MP4_PRESET = "veryfast"
 FAST_MP4_CRF = 14
+FAST_MP4_AAC_BITRATE = 256000
+MIN_AAC_BITRATE = 64000
+STEREO_CHANNELS = 2
 FAST_MP4_THREADS = 16
 FAST_MP4_YUV_WORKERS = 8
 FAST_MP4_TMPFS_DIR = "/tmp"
@@ -1559,6 +1565,23 @@ def _pop_preencoded_audio(key: tuple) -> str | None:
     return None
 
 
+def discard_preencoded_streams() -> None:
+    """Discard and unlink any unconsumed pre-encoded H.264 / AAC temp files (e.g. on strict quality-gate abort)."""
+    _cleanup_preencoded_videos()
+
+
+def _resolve_aac_bitrate() -> int:
+    raw = os.environ.get("H3_FAST_MP4_AAC_BITRATE", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= MIN_AAC_BITRATE:
+                return val
+        except ValueError:
+            pass
+    return FAST_MP4_AAC_BITRATE
+
+
 def _preencode_aac_track(audio: dict, n_frames: int, fps: float) -> bool:
     """Pre-encode AAC audio in /tmp while DP=4 Video VAE finishes so fast_save_to stream-copies both A+V."""
     if (
@@ -1588,6 +1611,7 @@ def _preencode_aac_track(audio: dict, n_frames: int, fps: float) -> bool:
         os.close(fd)
         with av.open(tmp_path, mode="w", format="mp4") as a_out:
             a_st = a_out.add_stream("aac", rate=audio_sample_rate, layout=layout)
+            a_st.bit_rate = _resolve_aac_bitrate()
             aframe = av.AudioFrame.from_ndarray(wf_2d.numpy(), format="fltp", layout=layout)
             aframe.sample_rate = audio_sample_rate
             aframe.pts = 0
@@ -2218,12 +2242,14 @@ def _make_av_guider(
     apg_eta: float,
     apg_norm_threshold: float,
     uncond_reuse_stride: int = DEFAULT_UNCOND_REUSE_STRIDE,
+    audio_mode: str = "inherit",
 ):
     """Build a real comfy.samplers.CFGGuider subclass for AV-aware sigma-windowed CFG/APG."""
     import comfy.samplers
     import comfy.utils
 
     stride = max(DEFAULT_UNCOND_REUSE_STRIDE, int(uncond_reuse_stride))
+    eff_audio_mode = mode if audio_mode == "inherit" else audio_mode
     reuse_state: dict[str, object] = {"prev_sig": None, "guided_idx": 0, "cached_uncond": None}
 
     class _MiniMaxH3AVGuider(comfy.samplers.CFGGuider):
@@ -2265,13 +2291,22 @@ def _make_av_guider(
                     reuse_state["cached_uncond"] = uncond_out.detach()
             reuse_state["guided_idx"] = g_idx + 1
             shapes = getattr(self.inner_model, "latent_shapes", None)
-            if shapes and len(shapes) >= 2 and x.ndim == 2:
-                v_c, a_c = comfy.utils.unpack_latents(cond_out, shapes)[:2]
-                v_u, a_u = comfy.utils.unpack_latents(uncond_out, shapes)[:2]
-                v_g = _apg_combine(v_c, v_u, cfg_video, mode, apg_eta, apg_norm_threshold)
-                a_g = _apg_combine(a_c, a_u, cfg_audio, mode, apg_eta, apg_norm_threshold)
-                packed, _ = comfy.utils.pack_latents([v_g, a_g])
+            if shapes and len(shapes) >= STEREO_CHANNELS and x.ndim == PACKED_LATENT_NDIM:
+                c_parts = list(comfy.utils.unpack_latents(cond_out, shapes))
+                u_parts = list(comfy.utils.unpack_latents(uncond_out, shapes))
+                v_g = _apg_combine(c_parts[0], u_parts[0], cfg_video, mode, apg_eta, apg_norm_threshold)
+                a_g = _apg_combine(c_parts[1], u_parts[1], cfg_audio, eff_audio_mode, apg_eta, apg_norm_threshold)
+                packed, _ = comfy.utils.pack_latents([v_g, a_g, *c_parts[STEREO_CHANNELS:]])
                 return packed
+            if getattr(cond_out, "is_nested", False) and getattr(uncond_out, "is_nested", False):
+                c_parts = list(cond_out.unbind())
+                u_parts = list(uncond_out.unbind())
+                if len(c_parts) >= STEREO_CHANNELS and len(u_parts) >= STEREO_CHANNELS:
+                    v_g = _apg_combine(c_parts[0], u_parts[0], cfg_video, mode, apg_eta, apg_norm_threshold)
+                    a_g = _apg_combine(
+                        c_parts[1], u_parts[1], cfg_audio, eff_audio_mode, apg_eta, apg_norm_threshold
+                    )
+                    return type(cond_out)([v_g, a_g, *c_parts[STEREO_CHANNELS:]])
             return _apg_combine(cond_out, uncond_out, cfg_video, mode, apg_eta, apg_norm_threshold)
 
     guider = _MiniMaxH3AVGuider(model_patcher)
@@ -2311,6 +2346,7 @@ class TTMiniMaxH3AVGuider:
                         "step": 1,
                     },
                 ),
+                "audio_mode": (list(AUDIO_GUIDANCE_MODES), {"default": "inherit"}),
             },
         }
 
@@ -2332,6 +2368,7 @@ class TTMiniMaxH3AVGuider:
         apg_eta: float,
         apg_norm_threshold: float,
         uncond_reuse_stride: int = DEFAULT_UNCOND_REUSE_STRIDE,
+        audio_mode: str = "inherit",
     ):
         arm_all_runtime_fast_paths()
         guider = _make_av_guider(
@@ -2346,6 +2383,7 @@ class TTMiniMaxH3AVGuider:
             apg_eta=apg_eta,
             apg_norm_threshold=apg_norm_threshold,
             uncond_reuse_stride=uncond_reuse_stride,
+            audio_mode=audio_mode,
         )
         return (guider,)
 
@@ -2629,22 +2667,57 @@ def _batch_encode_ref_videos(vae, vid_list: list[torch.Tensor]) -> list[torch.Te
     return [r for r in results if r is not None]
 
 
+REF_AUDIO_BATCH_NDIM = 3
+
+
+def _normalize_ref_audio_stereo(waveform: torch.Tensor) -> torch.Tensor:
+    """Normalize [L], [C, L], or [B, C, L] reference audio to stereo [1, 2, L]."""
+    if waveform.ndim == 1:
+        wav = waveform.unsqueeze(0).unsqueeze(0)
+    elif waveform.ndim == STEREO_CHANNELS:
+        wav = waveform.unsqueeze(0)
+    elif waveform.ndim == REF_AUDIO_BATCH_NDIM:
+        if int(waveform.shape[0]) < 1:
+            raise ValueError(f"Empty audio waveform batch shape {tuple(waveform.shape)}")
+        wav = waveform[:1]
+    else:
+        raise ValueError(f"Unsupported audio waveform rank {waveform.ndim} (shape {tuple(waveform.shape)})")
+    ch = int(wav.shape[1])
+    if ch < 1 or int(wav.shape[2]) < 1:
+        raise ValueError(f"Empty audio waveform shape {tuple(waveform.shape)}")
+    if ch == 1:
+        return wav.repeat(1, STEREO_CHANNELS, 1)
+    if ch > STEREO_CHANNELS:
+        return wav[:, :STEREO_CHANNELS, :]
+    return wav
+
+
+def _resample_ref_audio(wav: torch.Tensor, sr: int, target_sr: int) -> torch.Tensor:
+    if sr == target_sr:
+        return wav
+    try:
+        import comfy.audio as comfy_audio
+
+        return comfy_audio.resample(wav, sr, target_sr)
+    except Exception:
+        import torchaudio
+
+        return torchaudio.functional.resample(wav, sr, target_sr)
+
+
 def _encode_ref_audio_cached(audio_vae, audio: dict) -> tuple[torch.Tensor, int]:
-    waveform = audio["waveform"]
+    waveform = _normalize_ref_audio_stereo(audio["waveform"])
     sr = int(audio["sample_rate"])
     use_cache = _ref_cache_enabled()
-    ckey = ("aud", id(audio_vae), sr, _tensor_content_hash(waveform[:1])) if use_cache else None
+    ckey = ("aud", id(audio_vae), sr, _tensor_content_hash(waveform)) if use_cache else None
     if ckey is not None:
         hit = _REF_AUD_LATENT_CACHE.get(ckey)
         if hit is not None:
             return hit
     vae_sr = int(getattr(audio_vae, "audio_sample_rate", 32000))
-    wav = waveform
-    if sr != vae_sr:
-        import torchaudio
-        wav = torchaudio.functional.resample(wav, sr, vae_sr)
+    wav = _resample_ref_audio(waveform, sr, vae_sr)
     with _CpuThreadCap(AUDIO_VAE_CPU_THREADS):
-        z = audio_vae.encode(wav[:1].movedim(1, -1))
+        z = audio_vae.encode(wav.movedim(1, -1))
     res = (z, int(z.shape[-1]))
     if ckey is not None:
         _REF_AUD_LATENT_CACHE.put(ckey, res)
@@ -2670,15 +2743,21 @@ def _run_ref2va_conditioning_parallel(
             return clip.encode_from_tokens_scheduled(tokens)
 
     def _run_video_vae():
+        if vae is None:
+            return [], []
         with torch.inference_mode(in_inf_mode), torch.no_grad():
             img_zs = _batch_encode_ref_images(vae, [sp[0] for sp in img_specs])
             vid_zs = _batch_encode_ref_videos(vae, [sp[0] for sp in vid_specs])
             return img_zs, vid_zs
 
     def _run_audio_vae():
+        if audio_vae is None:
+            return [(None, 0)] * len(vid_specs), []
         with torch.inference_mode(in_inf_mode), torch.no_grad():
             vid_auds = [
-                _encode_ref_audio_cached(audio_vae, sp[3]) if sp[3] is not None else (None, 0)
+                _encode_ref_audio_cached(audio_vae, sp[VID_SPEC_SOUNDTRACK_IDX])
+                if (vae is not None and sp[VID_SPEC_SOUNDTRACK_IDX] is not None)
+                else (None, 0)
                 for sp in vid_specs
             ]
             standalone_auds = [_encode_ref_audio_cached(audio_vae, aud) for aud in aud_specs]
@@ -2686,8 +2765,10 @@ def _run_ref2va_conditioning_parallel(
 
     t0 = time.perf_counter()
     can_parallel_qwen = isinstance(clip, _TTCard2CLIP)
-    has_video_work = bool(img_specs or vid_specs)
-    has_audio_work = bool(aud_specs or any(sp[3] is not None for sp in vid_specs))
+    has_video_work = vae is not None and bool(img_specs or vid_specs)
+    has_audio_work = audio_vae is not None and bool(
+        aud_specs or (vae is not None and any(sp[VID_SPEC_SOUNDTRACK_IDX] is not None for sp in vid_specs))
+    )
 
     if can_parallel_qwen and (has_video_work or has_audio_work):
         with ThreadPoolExecutor(max_workers=REF_COND_WORKERS) as pool:
@@ -2751,13 +2832,13 @@ def _install_parallel_ref_conditioning() -> bool:
         def fast_ref_execute(
             cls,
             clip,
-            vae,
-            audio_vae,
             prompt,
             width,
             height,
             length,
             ref_image_size="match",
+            vae=None,
+            audio_vae=None,
             ref_images=None,
             ref_videos=None,
             ref_video_audios=None,
@@ -2918,16 +2999,32 @@ def _install_fast_video_save() -> bool:
         metadata=None,
         bit_depth=None,
         crf=None,
+        color_space=None,
+        preset=None,
+        chroma_subsampling=None,
+        **extra_kwargs,
     ):
         eff_depth = self.get_bit_depth() if bit_depth is None else bit_depth
         if (
             os.environ.get("H3_FAST_MP4", "1").strip() == "0"
             or eff_depth >= 10
             or crf is not None
+            or color_space is not None
+            or preset is not None
+            or chroma_subsampling is not None
+            or bool(extra_kwargs)
             or codec not in (Types.VideoCodec.AUTO, Types.VideoCodec.H264)
             or format not in (Types.VideoContainer.AUTO, Types.VideoContainer.MP4)
         ):
-            return orig_save(self, path, format=format, codec=codec, metadata=metadata, bit_depth=bit_depth, crf=crf)
+            call_kw = dict(format=format, codec=codec, metadata=metadata, bit_depth=bit_depth, crf=crf)
+            if color_space is not None:
+                call_kw["color_space"] = color_space
+            if preset is not None:
+                call_kw["preset"] = preset
+            if chroma_subsampling is not None:
+                call_kw["chroma_subsampling"] = chroma_subsampling
+            call_kw.update(extra_kwargs)
+            return orig_save(self, path, **call_kw)
 
         import shutil
         import tempfile
@@ -3017,6 +3114,7 @@ def _install_fast_video_save() -> bool:
                         audio_stream = output.add_stream_from_template(in_as)
                     elif audio and waveform is not None:
                         audio_stream = output.add_stream("aac", rate=audio_sample_rate, layout=layout)
+                        audio_stream.bit_rate = _resolve_aac_bitrate()
                     for pkt in v_in.demux(in_vs):
                         if pkt.dts is None:
                             continue
@@ -3039,6 +3137,7 @@ def _install_fast_video_save() -> bool:
                         audio_stream = output.add_stream_from_template(in_as)
                     elif audio and waveform is not None:
                         audio_stream = output.add_stream("aac", rate=audio_sample_rate, layout=layout)
+                        audio_stream.bit_rate = _resolve_aac_bitrate()
 
                     fm = _try_import_fast_media() if os.environ.get("H3_RUST_YUV", "1").strip() != "0" else None
                     if (
@@ -3308,10 +3407,15 @@ def _decode_audio_latent_exact(audio_vae, samples: dict) -> dict:
     std = torch.std(audio, dim=[1, 2], keepdim=True) * AUDIO_STD_SCALE
     std[std < 1.0] = 1.0
     audio = audio / std
+    fsm = getattr(audio_vae, "first_stage_model", None)
     vae_sr = getattr(
         audio_vae,
         "audio_sample_rate_output",
-        getattr(audio_vae, "audio_sample_rate", DEFAULT_AUDIO_SAMPLE_RATE),
+        getattr(
+            audio_vae,
+            "audio_sample_rate",
+            getattr(fsm, "output_sample_rate", DEFAULT_AUDIO_SAMPLE_RATE),
+        ),
     )
     sr = samples["sample_rate"] if "sample_rate" in samples else vae_sr
     return {"waveform": audio, "sample_rate": int(sr)}

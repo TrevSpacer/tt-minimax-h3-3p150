@@ -304,7 +304,9 @@
         0.0,
         -1.0,
         "http://127.0.0.1:8197",
-        900
+        900,
+        true,
+        3
       ],
       "title": "Stage 2 \u00b7 MiniMax H3 v3 Generator (Sub-90s)"
     },

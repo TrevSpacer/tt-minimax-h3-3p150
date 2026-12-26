@@ -19,7 +19,9 @@ import base64
 from dataclasses import dataclass
 import http.server
 import json
+import math
 import os
+import re
 import stat
 from pathlib import Path
 import subprocess
@@ -119,6 +121,16 @@ FL2VA_FIRST_LAST_FRAME_PREFIX = (
     "and at the end of the target video, <Picture 2> (from [Shot 1]) is fully referenced."
 )
 DEFAULT_SOUNDSCAPE = "Natural ambient room tone. No voices, no speech."
+DIALOGUE_SOUNDSCAPE = "Natural cinematic ambient soundscape with clear spoken dialogue matching the scene."
+MUSIC_SCORE_DEFAULT = "Cinematic musical score matching the prompt."
+SPEECH_CUE_RE = re.compile(
+    r'\b(says?|speaks?|speaking|spoken|whispers?|shouts?|yells?|dialogue|dialog|voice|voices|narrat\w+|sings?|singing|speech|monologue|conversation)\b|"[^"]{2,}"',
+    re.IGNORECASE,
+)
+MUSIC_CUE_RE = re.compile(
+    r"\b(music|musical|orchestra\w*|symphon\w*|violin|cello|piano|guitar|drums?|soundtrack|score|melody|choir|choral|synth|piano|strings|brass|song)\b",
+    re.IGNORECASE,
+)
 STRUCTURED_PROMPT_MARKER = "integrated_multimodal_description:"
 MODE_KEY_TO_LABEL: dict[str, str] = {
     "fl2va": "fl2va — Image / Text / First+Last to Video (Sub-90s) [Default]",
@@ -209,12 +221,41 @@ class GenerateRequest:
     ref_images: tuple[bytes, ...]
     ref_videos: tuple[bytes, ...]
     ref_audios: tuple[bytes, ...]
+    cfg_audio_override: float = 0.0
     quality_gate: bool = False
     max_retries: int = DEFAULT_QUALITY_GATE_RETRIES
     reject_on_gate_fail: bool = False
 
 
+def _parse_int_bounded(raw: Any, default: int, lo: int, hi: int, label: str) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise BadRequestError(f"Invalid numeric parameter {label}: {raw!r}")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise BadRequestError(f"Invalid numeric parameter {label}: {exc}") from exc
+    return max(lo, min(hi, val))
+
+
+def _parse_float_bounded(raw: Any, default: float, lo: float, hi: float, label: str) -> float:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise BadRequestError(f"Invalid numeric parameter {label}: {raw!r}")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise BadRequestError(f"Invalid numeric parameter {label}: {exc}") from exc
+    if not math.isfinite(val):
+        raise BadRequestError(f"Invalid numeric parameter {label}: must be finite, got {raw!r}")
+    return max(lo, min(hi, val))
+
+
 def _snap_dim(raw: Any, default: int) -> int:
+    if isinstance(raw, bool):
+        raise BadRequestError(f"Invalid dimension: {raw!r}")
     try:
         v = int(raw) if raw is not None else default
     except (TypeError, ValueError) as exc:
@@ -224,6 +265,8 @@ def _snap_dim(raw: Any, default: int) -> int:
 
 
 def _snap_frames(raw: Any) -> int:
+    if isinstance(raw, bool):
+        raise BadRequestError(f"Invalid length: {raw!r}")
     try:
         v = int(raw) if raw is not None else DEFAULT_FRAMES
     except (TypeError, ValueError) as exc:
@@ -312,13 +355,11 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
     if ref_img_size not in VALID_REF_IMAGE_SIZES:
         raise BadRequestError(f"Unsupported ref_image_size {ref_img_size!r}")
 
-    try:
-        seed = max(0, min(MAX_SEED, int(payload.get("seed", DEFAULT_SEED))))
-        steps_ov = max(0, min(MAX_STEPS_OVERRIDE, int(payload.get("steps_override", 0))))
-        cfg_ov = max(0.0, min(MAX_CFG_OVERRIDE, float(payload.get("cfg_video_override", 0.0))))
-        eta_ov = max(MIN_ETA_OVERRIDE, min(MAX_ETA_OVERRIDE, float(payload.get("eta_override", -1.0))))
-    except (TypeError, ValueError) as exc:
-        raise BadRequestError(f"Invalid numeric parameter: {exc}") from exc
+    seed = _parse_int_bounded(payload.get("seed"), DEFAULT_SEED, 0, MAX_SEED, "seed")
+    steps_ov = _parse_int_bounded(payload.get("steps_override"), 0, 0, MAX_STEPS_OVERRIDE, "steps_override")
+    cfg_ov = _parse_float_bounded(payload.get("cfg_video_override"), 0.0, 0.0, MAX_CFG_OVERRIDE, "cfg_video_override")
+    cfg_a_ov = _parse_float_bounded(payload.get("cfg_audio_override"), 0.0, 0.0, MAX_CFG_OVERRIDE, "cfg_audio_override")
+    eta_ov = _parse_float_bounded(payload.get("eta_override"), -1.0, MIN_ETA_OVERRIDE, MAX_ETA_OVERRIDE, "eta_override")
 
     width = _snap_dim(payload.get("width"), DEFAULT_W)
     height = _snap_dim(payload.get("height"), DEFAULT_H)
@@ -384,6 +425,7 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
         ref_image_size=ref_img_size,
         steps_override=steps_ov,
         cfg_video_override=cfg_ov,
+        cfg_audio_override=cfg_a_ov,
         eta_override=eta_ov,
         first_frame=first_frame,
         last_frame=last_frame,
@@ -414,8 +456,10 @@ def format_h3_positive_prompt(
     elif mode == "fl2va" and has_first_frame and "<Picture 1>" not in body:
         sections.append(FL2VA_FIRST_FRAME_PREFIX)
     sections.append(f"{STRUCTURED_PROMPT_MARKER}\n{shot_line}")
-    sections.append(f"overall_soundscape:\n{DEFAULT_SOUNDSCAPE}")
-    sections.append("non_diegetic_music:\nN/A")
+    has_speech = bool(SPEECH_CUE_RE.search(body))
+    has_music = bool(MUSIC_CUE_RE.search(body))
+    sections.append(f"overall_soundscape:\n{DIALOGUE_SOUNDSCAPE if has_speech else DEFAULT_SOUNDSCAPE}")
+    sections.append(f"non_diegetic_music:\n{MUSIC_SCORE_DEFAULT if has_music else 'N/A'}")
     return "\n\n".join(sections)
 
 
@@ -450,6 +494,7 @@ def build_comfy_graph(
                 "seed": req.seed,
                 "steps_override": req.steps_override,
                 "cfg_video_override": req.cfg_video_override,
+                "cfg_audio_override": req.cfg_audio_override,
                 "eta_override": req.eta_override,
             },
         },
@@ -641,8 +686,27 @@ def _resolve_gate_python() -> str:
     return sys.executable
 
 
+def _run_gate_script_json(script_name: str, mp4_path: Path) -> dict[str, Any]:
+    gate_script = Path(__file__).resolve().parent / script_name
+    if not gate_script.is_file():
+        raise FileNotFoundError(f"Gate script missing: {gate_script}")
+    gate_py = _resolve_gate_python()
+    proc = subprocess.run(
+        [gate_py, str(gate_script), str(mp4_path), "--json"],
+        capture_output=True,
+        text=True,
+        timeout=GATE_SUBPROC_TIMEOUT_S,
+    )
+    if proc.returncode not in (0, 1):
+        raise RuntimeError(f"{script_name} subprocess failed (rc={proc.returncode}): {proc.stderr.strip()}")
+    records = json.loads(proc.stdout)
+    if not isinstance(records, list) or not records or not isinstance(records[0], dict):
+        raise RuntimeError(f"Unexpected {script_name} --json output: {proc.stdout[:GATE_OUTPUT_PREVIEW_CHARS]}")
+    return records[0]
+
+
 def _default_gate_eval_mp4(mp4_bytes: bytes) -> dict[str, Any]:
-    """Evaluate every decoded frame of MP4 bytes with permanent h3_frame_gate (in-process or venv subprocess)."""
+    """Evaluate every decoded frame + audio track of MP4 bytes with h3_frame_gate + h3_audio_gate."""
     with tempfile.TemporaryDirectory(prefix="h3gate_") as td:
         mp4_path = Path(td) / "clip.mp4"
         mp4_path.write_bytes(mp4_bytes)
@@ -650,24 +714,34 @@ def _default_gate_eval_mp4(mp4_bytes: bytes) -> dict[str, Any]:
             import h3_frame_gate as fg
 
             rep, _frames = fg.evaluate_media_file(mp4_path)
-            return rep.to_summary_dict()
+            result = rep.to_summary_dict()
         except ImportError:
-            gate_script = Path(__file__).resolve().parent / "h3_frame_gate.py"
-            if not gate_script.is_file():
-                raise
-            gate_py = _resolve_gate_python()
-            proc = subprocess.run(
-                [gate_py, str(gate_script), str(mp4_path), "--json"],
-                capture_output=True,
-                text=True,
-                timeout=GATE_SUBPROC_TIMEOUT_S,
-            )
-            if proc.returncode not in (0, 1):
-                raise RuntimeError(f"h3_frame_gate subprocess failed (rc={proc.returncode}): {proc.stderr.strip()}")
-            records = json.loads(proc.stdout)
-            if not isinstance(records, list) or not records or not isinstance(records[0], dict):
-                raise RuntimeError(f"Unexpected h3_frame_gate --json output: {proc.stdout[:GATE_OUTPUT_PREVIEW_CHARS]}")
-            return records[0]
+            result = _run_gate_script_json("h3_frame_gate.py", mp4_path)
+
+        audio_summary: dict[str, Any] | None = None
+        try:
+            import h3_audio_gate as ag
+
+            a_rep, _wf = ag.evaluate_media_file(mp4_path)
+            audio_summary = a_rep.to_summary_dict()
+        except ImportError:
+            audio_script = Path(__file__).resolve().parent / "h3_audio_gate.py"
+            if audio_script.is_file():
+                try:
+                    audio_summary = _run_gate_script_json("h3_audio_gate.py", mp4_path)
+                except Exception:
+                    audio_summary = None
+        except Exception:
+            audio_summary = None
+
+        if audio_summary is not None:
+            result["audio_gate"] = audio_summary
+            if not audio_summary.get("passed", True):
+                result["passed"] = False
+                existing = list(result.get("failures") or [])
+                existing.extend(f"audio:{f}" for f in (audio_summary.get("failures") or ()))
+                result["failures"] = existing
+        return result
 
 
 def _derive_retry_seed(initial_seed: int, attempt_idx: int) -> int:
@@ -705,6 +779,7 @@ def _run_comfy_attempt(
                 ref_image_size=req.ref_image_size,
                 steps_override=req.steps_override,
                 cfg_video_override=req.cfg_video_override,
+                cfg_audio_override=req.cfg_audio_override,
                 eta_override=req.eta_override,
                 first_frame=req.first_frame,
                 last_frame=req.last_frame,

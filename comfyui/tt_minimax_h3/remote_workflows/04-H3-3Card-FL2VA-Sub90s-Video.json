@@ -25,7 +25,7 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## MiniMax H3 v3 (3x Blackhole P150) \u2014 Image to Video + Audio (Sub-90s)\n\n- **Speed (`bfp8_sparse` v3):** **`89\u201392 s` (`1.5 min`)** for `1280x704x141f` (5.9s @ 24fps + synced audio) \u00b7 **`166 s` (`2.8 min`)** for `243f` (10.1s) \u00b7 **`~15 s`** for `5f` Look-Dev.\n- **Zero setup:** Runs on 2x\u20133x Blackhole P150s via the shared FIFO video gateway (`http://127.0.0.1:8197`) and saves straight to your ComfyUI output folder.\n- **Optional Last Frame:** Select `Optional Last Frame` and press **`Ctrl+B`** to un-bypass (keep matching lens/lighting/aspect ratio to avoid a mid-clip cut).\n- **Tip:** Write timed action beats (`0.0\u20132.0s`, `2.0\u20134.0s`, `4.0\u20135.9s`) and concrete soundscape foley; keep `auto_mid_motion = true` so frame 0 starts moving immediately."
+        "## MiniMax H3 v3 (3x Blackhole P150) \u2014 Image to Video + Audio (Sub-90s)\n\n- **Speed (`bfp8_sparse` v3):** **`89\u201392 s` (`1.5 min`)** for `1280x704x141f` (5.9s @ 24fps + synced audio) \u00b7 **`166 s` (`2.8 min`)** for `243f` (10.1s) \u00b7 **`~15 s`** for `5f` Look-Dev.\n- **Zero setup:** Runs on 2x\u20134x Blackhole P150s via the shared FIFO video gateway (`http://127.0.0.1:8197`) and saves straight to your ComfyUI output folder.\n- **Optional Last Frame:** Select `Optional Last Frame` and press **`Ctrl+B`** to un-bypass (keep matching lens/lighting/aspect ratio to avoid a mid-clip cut).\n- **Tip:** Write timed action beats (`0.0\u20132.0s`, `2.0\u20134.0s`, `4.0\u20135.9s`) and concrete soundscape foley; keep `auto_mid_motion = true` so frame 0 starts moving immediately."
       ],
       "title": "04 \u00b7 MiniMax H3 v3 FL2VA Guide"
     },
@@ -241,7 +241,9 @@
         0.0,
         -1.0,
         "http://127.0.0.1:8197",
-        900
+        900,
+        true,
+        3
       ],
       "title": "3. MiniMax H3 v3 Generator (3x P150 \u00b7 Sub-90s)"
     },

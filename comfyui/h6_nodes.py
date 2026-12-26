@@ -772,11 +772,11 @@ def _oc_install(dit):
         vis_aug = float(payload.get("visual_cond_noise_aug", mod.VISUAL_COND_TIMESTEP))
         aud_aug = float(payload.get("audio_cond_noise_aug", mod.AUDIO_COND_TIMESTEP))
         has_vis_cond = any(k in ("cond", "ref_img") for _, _, k in layout.segments)
-        has_aud_cond = any(k == "ref_audio" for _, _, k in layout.segments)
+        has_aud_cond = any(k in ("ref_audio", "cond_audio") for _, _, k in layout.segments)
         seg_t = {
             "text": t_v, "video": t_v, "audio": t_a,
             "cond": max(t_v, vis_aug), "ref_img": max(t_v, vis_aug),
-            "ref_audio": max(t_a, aud_aug),
+            "cond_audio": max(t_a, aud_aug), "ref_audio": max(t_a, aud_aug),
         }
         unique_t = sorted(
             {t_v, t_a}
@@ -784,7 +784,7 @@ def _oc_install(dit):
             | ({seg_t["ref_audio"]} if has_aud_cond else set())
         )
         t_row = {t: i for i, t in enumerate(unique_t)}
-        seg_tag = {"text": 1, "video": 0, "audio": 2, "cond": 0, "ref_img": 0, "ref_audio": 2}
+        seg_tag = {"text": 1, "video": 0, "audio": 2, "cond": 0, "ref_img": 0, "cond_audio": 2, "ref_audio": 2}
         text_tags = payload.get("text_token_tags")
         mod_segments = []
         for a, b, kind in layout.segments:
@@ -898,7 +898,8 @@ def _oc_install(dit):
                 # Skip host patch_proj matmul on step 1+ whenever layout shape matches oncard contract!
                 if _OC["okinds"] == kinds or kinds in _OC["known_kinds"] or _oc_kinds_valid_shape(kinds):
                     cap["mode"] = _Card.pick_oncard(_Card.srv_oncard)
-        if _OC["ok"] and cap.get("mode") == "both" and os.environ.get("H6_FAST_BOTH_FWD", "1").strip() != "0":
+        has_masks = kw.get("denoise_mask") is not None or kw.get("audio_denoise_mask") is not None
+        if _OC["ok"] and not has_masks and cap.get("mode") == "both" and os.environ.get("H6_FAST_BOTH_FWD", "1").strip() != "0":
             fast_out = _fast_both_fwd(x, timestep, context, transformer_options, minimax_payload, cap)
             if fast_out is not None:
                 return fast_out
@@ -926,10 +927,10 @@ def _oc_install(dit):
     fl = dit.final_layer
     orig_final = fl.forward
 
-    def final(x, t_emb, video_seg, audio_seg):
+    def final(x, t_emb, video_seg, audio_seg, *args, **kwargs):
         res, _OC["res"] = _OC["res"], None
         if res is None:
-            return orig_final(x, t_emb, video_seg, audio_seg)
+            return orig_final(x, t_emb, video_seg, audio_seg, *args, **kwargs)
         got = [list(map(int, video_seg)), list(map(int, audio_seg))]
         if got != res["segs"]:
             raise RuntimeError(f"h6 oncard: the model's final-layer segments {got} differ from the ones the server applied {res['segs']}")

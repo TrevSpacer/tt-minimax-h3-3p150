@@ -2642,11 +2642,12 @@ class H3FastStack:
                     ak_delta = (eff_delta * SPARSE_HDIM_SQRT) if use_adapt_blk else None
                     eff_gmax, k_grp_ov, even_ku = bh._sparse_mcast_group_cfg(blk_k, use_adapt_blk, g_max)
                     use_sparse_mm_lofi = use_lofi_mm and (os.environ.get("H6_SPARSE_MM_LOFI", "1").strip() != "0")
+                    audio_q_rng = plan.get("audio_q_range")
                     if reuse_routes and i in self._route_cache:
                         at_in = bh.sparse_sdpa_hifi2(
                             q, k, v, self._route_cache[i], s_logical=S, k_active=blk_k,
                             adaptive_k=use_adapt_blk, sq_blk_tiles=sq_bt, group_max=eff_gmax,
-                            even_k_used=even_ku, mm_lofi=use_sparse_mm_lofi,
+                            even_k_used=even_ku, mm_lofi=use_sparse_mm_lofi, dense_q_range=audio_q_rng,
                         )
                     elif refresh_routes:
                         idx_tt = bh.route_sparse_indices(
@@ -2658,7 +2659,7 @@ class H3FastStack:
                         at_in = bh.sparse_sdpa_hifi2(
                             q, k, v, idx_tt, s_logical=S, k_active=blk_k,
                             adaptive_k=use_adapt_blk, sq_blk_tiles=sq_bt, group_max=eff_gmax,
-                            even_k_used=even_ku, mm_lofi=use_sparse_mm_lofi,
+                            even_k_used=even_ku, mm_lofi=use_sparse_mm_lofi, dense_q_range=audio_q_rng,
                         )
                     else:
                         at_in = bh.route_and_sparse_sdpa(

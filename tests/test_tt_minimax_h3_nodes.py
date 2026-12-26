@@ -370,7 +370,7 @@ def test_cinema_sampler_wires_locked_tiers_and_handles_optional_negative(monkeyp
         f"M@shift({SHIFT_V_FAST48},{h3_pack.DEFAULT_SHIFT_AUDIO})",
         "apg",
         CFG_V3,
-        1.0,
+        h3_pack.DEFAULT_CFG_AUDIO,
         SIGMA_V3,
         SIGMA_MAX_V3,
         STRIDE_ONE,
@@ -420,7 +420,7 @@ def test_cinema_sampler_wires_locked_tiers_and_handles_optional_negative(monkeyp
         f"M@shift({SHIFT_V_LEGACY12},{h3_pack.DEFAULT_SHIFT_AUDIO})",
         "apg",
         CFG_V3,
-        1.0,
+        h3_pack.DEFAULT_CFG_AUDIO,
         SIGMA_CINEMA,
         1.0,
         STRIDE_ONE,
@@ -739,6 +739,128 @@ def test_tt_minimax_h3_quality_gate_node_passes_clean_and_flags_dots() -> None:
         gate_node.check(images=torch.zeros((0, 64, 64, 3), dtype=torch.float32))
     with pytest.raises(ValueError, match="images"):
         gate_node.check(images=torch.zeros((1, 64, 64, 1), dtype=torch.float32))
+
+
+def test_cinema_sampler_preserves_custom_model_shift_audio(monkeypatch) -> None:
+    """Track 1 red-first: TTMiniMaxH3CinemaSampler preserves model's custom minimax_h3_sigma_shift_audio."""
+    seen_shifts: list[tuple[float, float]] = []
+
+    monkeypatch.setattr(
+        h3_pack,
+        "_SAMPLER_HOOKS",
+        h3_pack._SamplerHooks(
+            build_noise=lambda s: f"N:{s}",
+            build_sigmas=lambda m, sc, st: f"S:{st}",
+            build_sampler=lambda e, n, s: f"SM:{e}",
+            build_av_guider=lambda *a: "G",
+            build_basic_guider=lambda m, p: "BG",
+            zero_out_cond=lambda p: "Z",
+            sigma_shift=lambda m, sv, sa: (seen_shifts.append((sv, sa)), m)[1],
+        ),
+    )
+
+    custom_model = SimpleNamespace(
+        model_options={"transformer_options": {"minimax_h3_sigma_shift_audio": 4.5}},
+    )
+    node = h3_pack.TTMiniMaxH3CinemaSampler()
+    node.setup(model=custom_model, positive="P", tier=h3_pack.DEFAULT_TIER_LABEL)
+    assert seen_shifts == [(SHIFT_V_FAST48, 4.5)], f"Clobbered custom shift_audio: {seen_shifts}"
+
+
+def test_quality_gate_node_evaluates_optional_audio_and_cleans_streams(monkeypatch) -> None:
+    """Track 1+3 red-first: TTMiniMaxH3QualityGate accepts optional audio/fps, runs h3_audio_gate, cleans streams on strict fail."""
+    import numpy as np
+    import torch
+
+    opt_keys = list(h3_pack.TTMiniMaxH3QualityGate.INPUT_TYPES()["optional"].keys())
+    assert opt_keys[:3] == ["max_p16", "max_p8", "strict_raise"], f"Existing widget order shifted: {opt_keys}"
+    assert "audio" in opt_keys and "fps" in opt_keys
+
+    gate_node = h3_pack.TTMiniMaxH3QualityGate()
+    n_frames = 24
+    clean_imgs = torch.zeros((n_frames, 128, 128, 3), dtype=torch.float32)
+    clean_imgs[:] = torch.linspace(0.25, 0.75, 128).view(1, 1, 128, 1)
+
+    # Clean 1.0s 32 kHz stereo sine -> both video and audio PASS
+    t = np.arange(32000, dtype=np.float32) / 32000.0
+    wf_ok = np.stack([0.2 * np.sin(2.0 * np.pi * 440.0 * t), 0.2 * np.sin(2.0 * np.pi * 441.5 * t)], axis=0)
+    aud_ok = {"waveform": torch.from_numpy(wf_ok[None, :, :]), "sample_rate": 32000}
+    out_imgs, passed, rep_json, _worst = gate_node.check(images=clean_imgs, audio=aud_ok, fps=24.0)
+    assert out_imgs is clean_imgs
+    assert passed is True
+    rep = json.loads(rep_json)
+    assert rep["passed"] is True and rep["audio_gate"]["passed"] is True
+
+    # Dead-silent audio -> overall passed=False, audio_gate fails, strict_raise cleans preencoded streams
+    aud_dead = {"waveform": torch.zeros((1, 2, 32000), dtype=torch.float32), "sample_rate": 32000}
+    _o, passed_bad, rep_bad_json, _w = gate_node.check(images=clean_imgs, audio=aud_dead, fps=24.0)
+    assert passed_bad is False
+    rep_bad = json.loads(rep_bad_json)
+    assert rep_bad["audio_gate"]["passed"] is False
+
+    import h3_3card_nodes as c3
+    discarded = [0]
+    monkeypatch.setattr(c3, "discard_preencoded_streams", lambda: discarded.__setitem__(0, discarded[0] + 1), raising=False)
+    with pytest.raises(RuntimeError, match="Quality Gate FAILED"):
+        gate_node.check(images=clean_imgs, audio=aud_dead, fps=24.0, strict_raise=True)
+    assert discarded[0] == 1
+
+
+def test_all_workflows_match_comfyui_050_widget_counts_autogrow_and_quality_gate() -> None:
+    """Track 3 red-first: every example & remote workflow matches live ComfyUI 0.50 schemas, 0-based Autogrow, and QualityGate."""
+    expected_wlen = {
+        "TTMiniMaxH3StackLoader": 14,
+        "TTMiniMaxH3PromptBuilder": 9,
+        "TTMiniMaxH3CinemaSampler": 8,
+        "TTMiniMaxH3DecodeAV": 1,
+        "TTMiniMaxH3QualityGate": 4,
+        "TTMiniMaxH3ImageGenerate": 12,
+        "TTMiniMaxH3GenerateRemote": 20,
+        "CreateVideo": 5,
+    }
+    ex_dir = TOOLS_DIR / "tt_minimax_h3" / "example_workflows"
+    rem_dir = TOOLS_DIR / "tt_minimax_h3" / "remote_workflows"
+
+    for path in sorted(list(ex_dir.glob("*.json")) + list(rem_dir.glob("*.json"))):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        nodes = data.get("nodes", [])
+        node_types = {n["type"] for n in nodes}
+        for n in nodes:
+            ntype = n["type"]
+            wv = n.get("widgets_values", [])
+            if ntype in expected_wlen:
+                assert len(wv) == expected_wlen[ntype], (
+                    f"{path.name}: node {n['id']} ({ntype}) has {len(wv)} widgets_values, expected {expected_wlen[ntype]}"
+                )
+            if ntype == "MiniMaxH3ReferenceToVideo":
+                in_names = [inp["name"] for inp in n.get("inputs", [])]
+                for prefix in ("ref_images.ref_image_", "ref_videos.ref_video_", "ref_audios.ref_audio_"):
+                    matched = [nm for nm in in_names if nm.startswith(prefix)]
+                    if matched:
+                        assert f"{prefix}0" in matched, f"{path.name}: 1-based Autogrow key in {matched}"
+            if ntype == "GetVideoComponents":
+                out_names = [o["name"] for o in n.get("outputs", [])]
+                assert "color_space" in out_names, f"{path.name}: GetVideoComponents missing color_space output"
+
+        # Local video workflows must wire TTMiniMaxH3DecodeAV + TTMiniMaxH3QualityGate (both images & audio!)
+        if path.parent == ex_dir and "TTMiniMaxH3StackLoader" in node_types:
+            assert "TTMiniMaxH3DecodeAV" in node_types, f"{path.name}: missing TTMiniMaxH3DecodeAV"
+            assert "TTMiniMaxH3QualityGate" in node_types, f"{path.name}: missing TTMiniMaxH3QualityGate"
+            qg_nodes = [n for n in nodes if n["type"] == "TTMiniMaxH3QualityGate"]
+            assert len(qg_nodes) == 1
+            qg_in = {inp["name"] for inp in qg_nodes[0].get("inputs", []) if inp.get("link") is not None}
+            assert {"images", "audio"}.issubset(qg_in), f"{path.name}: QualityGate missing images/audio links: {qg_in}"
+
+    # Workflow 03 must have non-empty LoadVideo default; Workflow 08 must not reuse FL2VA SaveVideo prefix
+    wf03 = json.loads((ex_dir / "03-H3-3Card-Ref2VA-MultiRef-and-Blender.json").read_text(encoding="utf-8"))
+    lv03 = [n for n in wf03["nodes"] if n["type"] == "LoadVideo"]
+    assert lv03 and lv03[0]["widgets_values"][0], "03 LoadVideo default must be non-empty"
+
+    wf08 = json.loads((ex_dir / "08-MASTER-H3-Image-to-H3-Video.json").read_text(encoding="utf-8"))
+    sv08 = [n for n in wf08["nodes"] if n["type"] == "SaveVideo"]
+    assert sv08 and sv08[0]["widgets_values"][0] != "video/h3_fl2va_sub90s_v3", "08 SaveVideo prefix is stale"
+
+
 
 
 

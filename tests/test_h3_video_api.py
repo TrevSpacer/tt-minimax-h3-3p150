@@ -714,5 +714,85 @@ def test_format_h3_positive_prompt_wraps_plain_fl2va_and_preserves_structured() 
     assert g2["4"]["inputs"]["prompt"] == structured
 
 
+def test_format_h3_positive_prompt_respects_dialogue_and_music_cues() -> None:
+    """Track 1 red-first: plain prompts asking for speech or music must not get contradicted by 'No voices' / 'N/A'."""
+    p_dlg = api.format_h3_positive_prompt(
+        'An old sailor turns to the camera and says "The storm is coming tonight."',
+        mode="fl2va",
+        has_first_frame=True,
+        has_last_frame=False,
+    )
+    assert "No voices, no speech" not in p_dlg
+    assert "overall_soundscape:" in p_dlg
+
+    p_mus = api.format_h3_positive_prompt(
+        "Mist rolls over a gothic cathedral as a dramatic orchestral cello and violin score swells.",
+        mode="t2va",
+        has_first_frame=False,
+        has_last_frame=False,
+    )
+    assert "non_diegetic_music:\nN/A" not in p_mus
+    assert "non_diegetic_music:" in p_mus
+
+
+def test_video_api_cfg_audio_override_and_audio_gate_combined(monkeypatch, tmp_path) -> None:
+    """Track 1 red-first: cfg_audio_override forwarded to CinemaSampler; _default_gate_eval_mp4 runs audio gate too."""
+    req = api.validate_generate_payload({
+        "mode": "fl2va",
+        "positive_prompt": "A sailor speaks clearly.",
+        "cfg_audio_override": 2.5,
+        "first_frame_b64": base64.b64encode(PNG_1X1).decode("ascii"),
+    })
+    assert req.cfg_audio_override == 2.5
+    g = api.build_comfy_graph(
+        req,
+        staged={"first_frame": "_h3api_f1.png", "last_frame": None, "ref_images": [], "ref_videos": [], "ref_audios": []},
+        output_prefix="video/_h3api_cfga",
+        allow_ckpt_switch=False,
+    )
+    assert g["6"]["inputs"]["cfg_audio_override"] == 2.5
+
+    # Mock both h3_frame_gate (PASS) and h3_audio_gate (FAIL) -> combined report must FAIL!
+    import types
+    fake_fg = types.ModuleType("h3_frame_gate")
+    fake_fg.evaluate_media_file = lambda _p: (
+        types.SimpleNamespace(to_summary_dict=lambda: {"passed": True, "max_p16": 1.2, "max_p8": 1.3, "failures": []}),
+        None,
+    )
+    fake_ag = types.ModuleType("h3_audio_gate")
+    fake_ag.evaluate_media_file = lambda _p: (
+        types.SimpleNamespace(
+            to_summary_dict=lambda: {"passed": False, "rms_db": -90.0, "failures": ["dead_audio_silence"]}
+        ),
+        None,
+    )
+    monkeypatch.setitem(sys.modules, "h3_frame_gate", fake_fg)
+    monkeypatch.setitem(sys.modules, "h3_audio_gate", fake_ag)
+    rep = api._default_gate_eval_mp4(b"FAKE_MP4")
+    assert rep["passed"] is False
+    assert rep["audio_gate"]["passed"] is False
+    assert any("dead_audio_silence" in f for f in rep["failures"])
+
+
+def test_saudit_audio_audit_rejects_nan_inf_and_bool_numeric_overrides() -> None:
+    """/saudit VULN-1 red-first: NaN/Inf/bool overrides must raise BadRequestError instead of silently clamping."""
+    for field, bad_val in (
+        ("cfg_audio_override", float("nan")),
+        ("cfg_audio_override", float("inf")),
+        ("cfg_video_override", float("nan")),
+        ("eta_override", float("inf")),
+        ("cfg_audio_override", True),
+        ("seed", False),
+    ):
+        with pytest.raises(api.BadRequestError, match="Invalid numeric"):
+            api.validate_generate_payload({
+                "mode": "t2va",
+                "positive_prompt": "hi",
+                field: bad_val,
+            })
+
+
+
+
 
 

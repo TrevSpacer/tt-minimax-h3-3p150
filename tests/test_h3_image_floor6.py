@@ -1161,3 +1161,91 @@ def test_floor9_16ref_4mp_area_sizing_group4_sparse_plan_and_zero_double_resize(
     p2 = eng._prepare_ref_images(imgs5, ref_max_short_edge=0)
     assert resize_calls[0] == 5, f"Warm repeat re-ran PIL resize ({resize_calls[0]} calls)"
     assert p1[0]["vae_key"] == p2[0]["vae_key"]
+
+
+def test_floor10_image_http_batch_n_seeds_and_bounds() -> None:
+    """Refinement #3 red-first: OpenAI-compatible n (1..4) sequential seed sweep on :8199 reuses refs & enforces bounds."""
+    import base64
+    import io
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+    from PIL import Image
+
+    ieng = _load_mod_with_stubs("_h3_img_f10_batch", TOOLS_DIR / "h3_image_engine.py")
+    assert ieng.validate_batch_count(1) == 1
+    assert ieng.validate_batch_count(4) == 4
+    for bad in (0, -1, 5, True, "abc"):
+        with pytest.raises(ValueError):
+            ieng.validate_batch_count(bad)
+
+    seen_seeds: list[int] = []
+    seen_ref_ids: list[int] = []
+
+    class _FakeImgEng:
+        pdd_sigmas = [1.0, 0.5, 0.0]
+        _stats = {"requests": 0, "last_s": 0.0, "ref_cache_hits": 0}
+        _ref_latent_lru: dict = {}
+
+        def generate(self, prompt, *, size=None, ref_images=None, seed=42, **kw):
+            seen_seeds.append(int(seed))
+            if ref_images:
+                seen_ref_ids.append(id(ref_images[0]))
+            buf = io.BytesIO()
+            Image.new("RGB", (16, 16), (int(seed) % 255, 40, 80)).save(buf, format="PNG")
+            return buf.getvalue(), {
+                "total_s": 0.05,
+                "qwen_s": 0.01,
+                "ref_enc_s": 0.01,
+                "refiner_s": 0.0,
+                "dit_s": 0.02,
+                "vae_s": 0.01,
+                "png_s": 0.0,
+                "S": 128,
+                "out_size": size or "2048x2048",
+                "n_refs": len(ref_images or []),
+            }
+
+    srv, _th = ieng.start_image_http_background(_FakeImgEng(), "127.0.0.1", 0, threading.Lock())
+    port = srv.server_address[1]
+    try:
+        ref_buf = io.BytesIO()
+        Image.new("RGB", (32, 32), (10, 20, 30)).save(ref_buf, format="PNG")
+        ref_b64 = base64.b64encode(ref_buf.getvalue()).decode("ascii")
+
+        # Valid n=3 edit: generates seeds 100, 101, 102 reusing the exact decoded ref object!
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/images/edits",
+            data=json.dumps({"prompt": "Portrait Picture 1", "images": [ref_b64], "seed": 100, "n": 3}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as r:
+            res = json.loads(r.read().decode("utf-8"))
+        assert len(res["data"]) == 3
+        assert seen_seeds == [100, 101, 102]
+        assert len(set(seen_ref_ids)) == 1, "Reference image was re-decoded per batch item!"
+        assert [d["seed"] for d in res["data"]] == [100, 101, 102]
+
+        # Out-of-bounds n=5 rejected with HTTP 400
+        req_bad = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/images/generations",
+            data=json.dumps({"prompt": "hi", "n": 5}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_e:
+            urllib.request.urlopen(req_bad, timeout=5)
+        assert exc_e.value.code == 400
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
+
+
+
+
+
+
+

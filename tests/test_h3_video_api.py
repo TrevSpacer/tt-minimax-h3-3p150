@@ -831,3 +831,231 @@ def test_floor9_video_api_audio_mode_lufs_and_health_hot_swap(tmp_path) -> None:
     )
     h = api.get_health_info(cfg)
     assert h["hot_swap_ckpt"] is True
+
+
+def test_floor10_async_jobs_progress_result_and_safe_cancel(tmp_path) -> None:
+    """Refinement #1 red-first: async /jobs submit, live progress poll, /result delivery, targeted /cancel, CWE-22 id guard."""
+    import http.server
+    import threading
+    import time
+    import urllib.error
+    import urllib.request
+
+    # 1. Pure RFC 6455 text frame parser unit test (single unmasked server frame)
+    payload_bytes = json.dumps({"type": "progress", "data": {"value": 5, "max": 17, "prompt_id": "p1"}}).encode("utf-8")
+    frame = bytes([0x81, len(payload_bytes)]) + payload_bytes
+    op, msg = api._decode_ws_frame_from_bytes(frame)
+    assert op == 0x1 and json.loads(msg.decode("utf-8"))["data"]["value"] == 5
+
+    # 2. Fake ComfyUI server tracking prompts, queue, and interrupt calls
+    fake_state = {
+        "prompt_counter": 0,
+        "running_pid": None,
+        "interrupted": [],
+        "deleted": [],
+        "hold_event": threading.Event(),
+    }
+    mp4_dummy = b"\x00\x00\x00\x18ftypmp42FAKE_FLOOR10_MP4_DATA"
+
+    class _FakeComfy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def _json(self, code: int, obj: dict):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path == "/system_stats":
+                self._json(200, {"ok": True})
+            elif self.path == "/queue":
+                run_q = [[0, fake_state["running_pid"]]] if fake_state["running_pid"] else []
+                self._json(200, {"queue_running": run_q, "queue_pending": []})
+            elif self.path.startswith("/history/"):
+                pid = self.path.split("/history/", 1)[1]
+                if fake_state["hold_event"].is_set():
+                    out_dir = tmp_path / "out" / "video"
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    fn = f"_h3api_test_{pid}.mp4"
+                    (out_dir / fn).write_bytes(mp4_dummy)
+                    self._json(
+                        200,
+                        {
+                            pid: {
+                                "status": {"status_str": "success"},
+                                "outputs": {"11": {"images": [{"filename": fn, "subfolder": "video", "type": "output"}]}},
+                            }
+                        },
+                    )
+                else:
+                    self._json(200, {})
+            else:
+                self._json(404, {})
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+            if self.path == "/prompt":
+                fake_state["prompt_counter"] += 1
+                pid = f"pid-{fake_state['prompt_counter']}"
+                fake_state["running_pid"] = pid
+                self._json(200, {"prompt_id": pid})
+            elif self.path == "/interrupt":
+                fake_state["interrupted"].append(fake_state["running_pid"])
+                self._json(200, {"ok": True})
+            elif self.path == "/queue":
+                fake_state["deleted"].extend(body.get("delete") or [])
+                self._json(200, {"ok": True})
+            else:
+                self._json(404, {})
+
+    comfy_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeComfy)
+    comfy_port = comfy_srv.server_address[1]
+    threading.Thread(target=comfy_srv.serve_forever, daemon=True).start()
+
+    ready_p = tmp_path / "h6.ready"
+    ready_p.write_text(json.dumps({"ckpt": "/m/minimax_h3_fl2va_pruned_bf16.safetensors", "profile": "bfp8_sparse"}), encoding="utf-8")
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url=f"http://127.0.0.1:{comfy_port}",
+        comfy_input_dir=tmp_path / "in",
+        comfy_output_dir=tmp_path / "out",
+        ready_file=ready_p,
+        poll_interval_s=0.02,
+    )
+    gw = api.create_gateway_server(cfg)
+    gw_port = gw.server_address[1]
+    threading.Thread(target=gw.serve_forever, daemon=True).start()
+
+    try:
+        base = f"http://127.0.0.1:{gw_port}"
+
+        # Invalid job_id rejected (CWE-22 / format check)
+        with pytest.raises(urllib.error.HTTPError) as exc_bad:
+            urllib.request.urlopen(f"{base}/jobs/..%2Fetc", timeout=5)
+        assert exc_bad.value.code in (400, 404)
+
+        # Submit async job (success path)
+        fake_state["hold_event"].set()
+        req = urllib.request.Request(
+            f"{base}/jobs",
+            data=json.dumps({"mode": "t2va", "positive_prompt": "Sunrise waves.", "length": 5, "quality_gate": False}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert r.status == 202
+            j1 = json.loads(r.read().decode("utf-8"))
+        jid1 = j1["job_id"]
+        st1 = {}
+        for _ in range(100):
+            with urllib.request.urlopen(f"{base}/jobs/{jid1}", timeout=5) as r:
+                st1 = json.loads(r.read().decode("utf-8"))
+            if st1["status"] == "done":
+                break
+            time.sleep(0.02)
+        assert st1["status"] == "done" and "step" in st1 and "max_steps" in st1 and "stage" in st1
+        with urllib.request.urlopen(f"{base}/jobs/{jid1}/result", timeout=5) as r:
+            assert r.status == 200
+            assert r.read() == mp4_dummy
+            m1 = json.loads(r.headers["X-H3-Metrics"])
+            assert m1["ok"] is True
+
+        # Submit second async job (held) -> cancel it mid-flight -> verify targeted /interrupt
+        fake_state["hold_event"].clear()
+        req2 = urllib.request.Request(
+            f"{base}/jobs",
+            data=json.dumps({"mode": "t2va", "positive_prompt": "Cancel me.", "length": 5, "quality_gate": False}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req2, timeout=5) as r:
+            jid2 = json.loads(r.read().decode("utf-8"))["job_id"]
+        time.sleep(0.1)
+        creq = urllib.request.Request(f"{base}/jobs/{jid2}/cancel", data=b"{}", headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(creq, timeout=5) as r:
+            cres = json.loads(r.read().decode("utf-8"))
+        assert cres["ok"] is True and cres["status"] in ("cancelling", "cancelled")
+        for _ in range(100):
+            with urllib.request.urlopen(f"{base}/jobs/{jid2}", timeout=5) as r:
+                st2 = json.loads(r.read().decode("utf-8"))
+            if st2["status"] == "cancelled":
+                break
+            time.sleep(0.02)
+        assert st2["status"] == "cancelled"
+        assert "pid-2" in fake_state["interrupted"] or "pid-2" in fake_state["deleted"]
+    finally:
+        gw.shutdown()
+        gw.server_close()
+        comfy_srv.shutdown()
+        comfy_srv.server_close()
+
+
+def test_saudit_floor10_ws_monitor_preserves_coalesced_first_frame_after_101() -> None:
+    """/saudit VULN-1 red-first: WS frame coalesced in the same TCP packet as HTTP 101 upgrade must NOT be dropped."""
+    import base64
+    import hashlib
+    import socket
+    import threading
+    import time
+
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv_sock.bind(("127.0.0.1", 0))
+    srv_sock.listen(1)
+    port = srv_sock.getsockname()[1]
+
+    ev_msg = json.dumps({"type": "progress", "data": {"value": 7, "max": 17, "prompt_id": "p-coal"}}).encode("utf-8")
+    ws_frame = bytes([0x81, len(ev_msg)]) + ev_msg
+
+    def _fake_ws_server() -> None:
+        conn, _ = srv_sock.accept()
+        try:
+            req = conn.recv(4096).decode("ascii", errors="ignore")
+            ws_key = ""
+            for line in req.split("\r\n"):
+                if line.lower().startswith("sec-websocket-key:"):
+                    ws_key = line.split(":", 1)[1].strip()
+            acc = base64.b64encode(hashlib.sha1((ws_key + api.WS_MAGIC_GUID).encode("ascii")).digest()).decode("ascii")
+            hdr = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {acc}\r\n\r\n"
+            ).encode("ascii")
+            # Send 101 header AND first WS progress frame in ONE single TCP write!
+            conn.sendall(hdr + ws_frame)
+            time.sleep(0.3)
+        finally:
+            conn.close()
+            srv_sock.close()
+
+    t = threading.Thread(target=_fake_ws_server, daemon=True)
+    t.start()
+
+    seen: list[tuple] = []
+    mon = api._ComfyWsProgressMonitor(f"http://127.0.0.1:{port}", "cid-test", lambda v, m, s, i: seen.append((v, m, s, i)))
+    mon.set_prompt_id("p-coal")
+    mon.start()
+    try:
+        for _ in range(40):
+            if seen:
+                break
+            time.sleep(0.02)
+    finally:
+        mon.stop()
+        t.join(timeout=2.0)
+
+    assert seen == [(7, 17, None, False)], f"VULN-1: coalesced WS frame after 101 was lost: {seen}"
+
+
+
+
+
+
+
+
+

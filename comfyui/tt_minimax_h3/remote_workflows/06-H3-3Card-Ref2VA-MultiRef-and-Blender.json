@@ -25,7 +25,7 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## MiniMax H3 v3 \u2014 Multi-Ref (`<Picture 1..4>` + Blender `<Video 1>` + `<Audio 1>`) & 5f Look-Dev\n\n- **Auto mode switch:** Selecting `ref2va` automatically switches the shared 3-card server to `ref2va bfp8_sparse` (~55s one-time, queued safely behind any running render).\n- **Speed (`1280x704x141f`):** 4-ref + Blender **`133 s` cold / `120 s` cached re-roll** (`2.0 min`!) \u00b7 **`~20 s`** when `duration` is set to `0.2s Look-Dev Still (5 frames)`.\n- **Hero Face & Blender rules:** Put your primary character face in `Ref 1 (<Picture 1>)`. For Blender clay playblasts, export at exact **`17k+5`** frames (`22, 39, 56, 73, 141`), press **`Ctrl+B`** on `LoadVideo`, and keep `blender_anti_clay = true` (`0%` clay leakage)."
+        "## MiniMax H3 Video (4x Blackhole P150 K4) \u2014 Multi-Ref + Blender Clay + Voice Ref2VA (up to 9p+3v+3a)\n\n- **Instant `~0.6 s` DMA hot-swap:** Automatically switches the 4x P150 engine to `ref2va` in **`~0.6 s`** with zero service restarts.\n- **Full 9p + 3v + 3a Inputs:** Wire up to 9 reference images (`ref_image_1..9`, Hero face in `Ref 1`), up to 3 Blender/reference videos (`ref_video_1..3`, `17k+5` frames), and up to 3 reference voices/audios (`ref_audio_1..3`).\n- **Live Progress, Cancel & LUFS:** Live step progress bar + instant safe Cancel; `cfg_audio_override = -1.0` uses `2.5` APG; set `normalize_lufs = -16.0` for broadcast loudness."
       ],
       "title": "06 \u00b7 MiniMax H3 v3 Ref2VA & Blender Guide"
     },
@@ -325,7 +325,10 @@
         "http://127.0.0.1:8197",
         900,
         true,
-        3
+        3,
+        -1.0,
+        "inherit",
+        0.0
       ],
       "title": "3. MiniMax H3 v3 Ref2VA (5f Look-Dev -> 141f Final)"
     },

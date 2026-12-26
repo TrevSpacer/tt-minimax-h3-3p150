@@ -509,13 +509,21 @@ def test_remote_workflows_valid_schema() -> None:
         data = json.loads(path.read_text(encoding="utf-8"))
         nodes_by_id = {n["id"]: n for n in data["nodes"]}
         node_types = {n["type"] for n in data["nodes"]}
-        assert "TTMiniMaxH3GenerateRemote" in node_types, f"{path.name}: missing TTMiniMaxH3GenerateRemote"
-        assert "TTMiniMaxH3PromptBuilder" in node_types, f"{path.name}: missing TTMiniMaxH3PromptBuilder"
-        assert "SaveVideo" in node_types, f"{path.name}: missing SaveVideo"
+        is_image_only = "TTMiniMaxH3ImageGenerate" in node_types and "TTMiniMaxH3GenerateRemote" not in node_types
+        if is_image_only:
+            assert "SaveImage" in node_types, f"{path.name}: image workflow missing SaveImage"
+        else:
+            assert "TTMiniMaxH3GenerateRemote" in node_types, f"{path.name}: missing TTMiniMaxH3GenerateRemote"
+            assert "TTMiniMaxH3PromptBuilder" in node_types, f"{path.name}: missing TTMiniMaxH3PromptBuilder"
+            assert "SaveVideo" in node_types, f"{path.name}: missing SaveVideo"
         for link in data["links"]:
             link_id, src_id, src_slot, dst_id, dst_slot, link_type = link
             assert src_id in nodes_by_id and dst_id in nodes_by_id
             assert src_slot >= 0 and dst_slot >= 0 and link_type
+        for n in data["nodes"]:
+            for v in n.get("widgets_values") or []:
+                if isinstance(v, str) and ":8199" in v:
+                    assert not v.startswith("http://192." + "168."), f"{path.name}: private LAN URL {v!r}"
     master_wf = json.loads((rem_dir / "07-MASTER-FLUX3-to-H3-Sub90s-Video.json").read_text(encoding="utf-8"))
     flux_nodes = [n for n in master_wf["nodes"] if n["type"] == "TTFlux3Generate"]
     assert len(flux_nodes) == 1
@@ -525,6 +533,13 @@ def test_remote_workflows_valid_schema() -> None:
         "ref_image_3",
         "ref_image_4",
     ]
+    for expected_rem in (
+        "08-H3-Image-4K-16MP-T2I.json",
+        "09-H3-Image-1Ref-4K-Edit.json",
+        "10-H3-Image-16Ref-4MP-Edit.json",
+        "11-MASTER-H3-Image-to-H3-Video.json",
+    ):
+        assert (rem_dir / expected_rem).is_file(), f"Missing remote H3-Image template: {expected_rem}"
 
 
 def test_stack_loader_same_mode_bfp8_pristine_bf16_autoswitch(monkeypatch, tmp_path) -> None:
@@ -730,9 +745,9 @@ def test_tt_minimax_h3_quality_gate_node_passes_clean_and_flags_dots() -> None:
     with pytest.raises(RuntimeError, match="Quality Gate FAILED"):
         gate_node.check(images=bad, strict_raise=True)
 
-    # Verify TTMiniMaxH3GenerateRemote forwards quality_gate & max_retries without shifting existing optional inputs
+    # Verify TTMiniMaxH3GenerateRemote appends quality_gate, max_retries, and Floor 9 audio/LUFS without shifting order
     rem_opt = list(h3_pack.TTMiniMaxH3GenerateRemote.INPUT_TYPES()["optional"].keys())
-    assert rem_opt[-2:] == ["quality_gate", "max_retries"]
+    assert rem_opt[-5:] == ["quality_gate", "max_retries", "cfg_audio_override", "audio_mode", "normalize_lufs"]
 
     # Floor 7 /saudit VULN-3 red-first: malformed empty / 2D / 1-channel tensors raise clean ValueError
     with pytest.raises(ValueError, match="images"):
@@ -814,8 +829,8 @@ def test_all_workflows_match_comfyui_050_widget_counts_autogrow_and_quality_gate
         "TTMiniMaxH3CinemaSampler": 9,
         "TTMiniMaxH3DecodeAV": 2,
         "TTMiniMaxH3QualityGate": 4,
-        "TTMiniMaxH3ImageGenerate": 12,
-        "TTMiniMaxH3GenerateRemote": 20,
+        "TTMiniMaxH3ImageGenerate": 13,
+        "TTMiniMaxH3GenerateRemote": 23,
         "CreateVideo": 5,
     }
     ex_dir = TOOLS_DIR / "tt_minimax_h3" / "example_workflows"
@@ -966,3 +981,168 @@ def test_floor9_cinema_sampler_cfg_audio_minus1_and_audio_mode(monkeypatch) -> N
 
     with pytest.raises(ValueError, match="audio_mode"):
         node.setup(model="M", positive="P", tier=h3_pack.DEFAULT_TIER_LABEL, audio_mode="bogus")
+
+
+def test_floor9_remote_generate_forwards_audio_mode_lufs_and_local_8199_urls(monkeypatch) -> None:
+    """Red-first: TTMiniMaxH3GenerateRemote forwards cfg_audio_override, audio_mode, normalize_lufs; local URLs only."""
+    captured: dict = {}
+
+    def _fake_post(url: str, payload: dict, timeout_s: int) -> tuple[bytes, str]:
+        captured["url"] = url
+        captured["payload"] = dict(payload)
+        return b"FAKE_MP4", '{"ok":true}'
+
+    monkeypatch.setattr(h3_pack, "_REMOTE_POST_FN", _fake_post)
+    monkeypatch.setattr(h3_pack, "_REMOTE_VIDEO_WRAP_FN", lambda b: b)
+
+    node = h3_pack.TTMiniMaxH3GenerateRemote()
+    node.generate(
+        mode=h3_pack.REMOTE_MODE_LABELS[0],
+        profile=h3_pack.DEFAULT_PROFILE_LABEL,
+        tier=h3_pack.DEFAULT_TIER_LABEL,
+        canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+        duration=h3_pack.DURATION_LABELS[-2],
+        seed=42,
+        positive_prompt="A calm river flowing at dawn.",
+        cfg_audio_override=-1.0,
+        audio_mode="cfg",
+        normalize_lufs=-16.0,
+    )
+    pl = captured["payload"]
+    assert pl["cfg_audio_override"] == -1.0
+    assert pl["audio_mode"] == "cfg"
+    assert pl["normalize_lufs"] == -16.0
+
+    with pytest.raises(ValueError, match="audio_mode"):
+        node.generate(
+            mode=h3_pack.REMOTE_MODE_LABELS[0],
+            profile=h3_pack.DEFAULT_PROFILE_LABEL,
+            tier=h3_pack.DEFAULT_TIER_LABEL,
+            canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+            duration=h3_pack.DURATION_LABELS[-2],
+            seed=42,
+            positive_prompt="hi",
+            audio_mode="bogus",
+        )
+
+    # Zero private LAN URLs across all example & remote workflows
+    for sub in ("example_workflows", "remote_workflows"):
+        for path in sorted((TOOLS_DIR / "tt_minimax_h3" / sub).glob("*.json")):
+            raw = path.read_text(encoding="utf-8")
+            assert ("192." + "168.") not in raw, f"{sub}/{path.name} must not contain private LAN IP"
+
+
+def test_floor10_remote_multiref_9p3v3a_progress_cancel_and_image_batch(monkeypatch) -> None:
+    """Refinement #1+#3 red-first: 9p+3v+3a remote slots, async /jobs ProgressBar + cancel, Image batch_count 1..4."""
+    import base64
+    import io
+    import torch
+    from PIL import Image
+
+    # 1. TTMiniMaxH3GenerateRemote supports ref_image_1..9, ref_video_1..3, ref_audio_1..3 without shifting widgets
+    rem_opt = h3_pack.TTMiniMaxH3GenerateRemote.INPUT_TYPES()["optional"]
+    for i in range(1, 10):
+        assert f"ref_image_{i}" in rem_opt
+    for i in range(1, 4):
+        assert f"ref_video_{i}" in rem_opt
+        assert f"ref_audio_{i}" in rem_opt
+
+    captured: dict = {}
+    monkeypatch.setattr(h3_pack, "_REMOTE_POST_FN", lambda u, p, t: (captured.update(p) or b"MP4", '{"ok":true}'))
+    monkeypatch.setattr(h3_pack, "_REMOTE_VIDEO_WRAP_FN", lambda b: b)
+    monkeypatch.setattr(h3_pack, "_video_input_to_b64", lambda v: f"V:{v}")
+    monkeypatch.setattr(h3_pack, "_audio_input_to_wav_b64", lambda a: f"A:{a}")
+
+    rem = h3_pack.TTMiniMaxH3GenerateRemote()
+    img_t = torch.zeros((1, 8, 8, 3), dtype=torch.float32)
+    kwargs = {f"ref_image_{i}": img_t for i in range(1, 10)}
+    kwargs.update({f"ref_video_{i}": f"vid{i}" for i in range(1, 4)})
+    kwargs.update({f"ref_audio_{i}": f"aud{i}" for i in range(1, 4)})
+    rem.generate(
+        mode=h3_pack.REMOTE_MODE_LABELS[2],
+        profile=h3_pack.DEFAULT_PROFILE_LABEL,
+        tier=h3_pack.DEFAULT_TIER_LABEL,
+        canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+        duration=h3_pack.DURATION_LABELS[-2],
+        seed=7,
+        positive_prompt="9 pics 3 vids 3 auds",
+        **kwargs,
+    )
+    assert len(captured["ref_images_b64"]) == 9
+    assert captured["ref_videos_b64"] == ["V:vid1", "V:vid2", "V:vid3"]
+    assert captured["ref_audios_b64"] == ["A:aud1", "A:aud2", "A:aud3"]
+
+    # 2. TTMiniMaxH3ImageGenerate appends batch_count (1..4, default 1) and stacks [B, H, W, 3]
+    img_opt = h3_pack.TTMiniMaxH3ImageGenerate.INPUT_TYPES()["optional"]
+    assert list(img_opt.keys())[-1] == "batch_count"
+    assert img_opt["batch_count"][1]["default"] == 1
+    assert img_opt["batch_count"][1]["max"] == 4
+
+    def _fake_img_post(ep: str, payload: dict, timeout_s: int) -> dict:
+        n = int(payload.get("n", 1))
+        data = []
+        for idx in range(n):
+            buf = io.BytesIO()
+            Image.new("RGB", (16, 16), (idx * 50, 10, 20)).save(buf, format="PNG")
+            data.append({"b64_json": base64.b64encode(buf.getvalue()).decode("ascii"), "seed": payload["seed"] + idx})
+        return {"data": data, "timing": {"total_s": 0.1, "n": n}}
+
+    monkeypatch.setattr(h3_pack, "_IMAGE_POST_FN", _fake_img_post)
+    img_node = h3_pack.TTMiniMaxH3ImageGenerate()
+    out_t, m_json = img_node.generate(
+        prompt="A golden lantern.",
+        size_preset=h3_pack.DEFAULT_IMAGE_SIZE_LABEL,
+        seed=50,
+        steps=6,
+        batch_count=3,
+    )
+    assert tuple(out_t.shape) == (3, 16, 16, 3)
+    assert json.loads(m_json)["n"] == 3
+
+    # 3. Async /jobs client helper updates progress callback and posts /cancel on interrupt!
+    progress_seen: list[tuple[int, int]] = []
+    cancel_posted: list[str] = []
+
+    class _Interrupt(BaseException):
+        pass
+
+    poll_calls = [0]
+
+    def _fake_http(method: str, url: str, body=None, timeout_s: int = 30):
+        if method == "POST" and url.endswith("/jobs"):
+            return 202, json.dumps({"ok": True, "job_id": "abcdef012345", "status": "queued"}).encode("utf-8"), {}
+        if method == "GET" and url.endswith("/jobs/abcdef012345"):
+            poll_calls[0] += 1
+            return (
+                200,
+                json.dumps({"ok": True, "status": "running", "step": poll_calls[0], "max_steps": 10, "stage": "dit"}).encode("utf-8"),
+                {},
+            )
+        if method == "POST" and url.endswith("/jobs/abcdef012345/cancel"):
+            cancel_posted.append(url)
+            return 200, b'{"ok":true,"status":"cancelled"}', {}
+        raise AssertionError(f"Unexpected call: {method} {url}")
+
+    def _check_int():
+        if poll_calls[0] >= 2:
+            raise _Interrupt("user cancelled")
+
+    with pytest.raises(_Interrupt):
+        h3_pack._remote_post_via_async_jobs(
+            "http://127.0.0.1:8197",
+            {"mode": "t2va", "positive_prompt": "hi"},
+            60,
+            http_fn=_fake_http,
+            progress_fn=lambda v, m: progress_seen.append((v, m)),
+            interrupt_check_fn=_check_int,
+            poll_interval_s=0.0,
+        )
+    assert progress_seen == [(1, 10), (2, 10)]
+    assert len(cancel_posted) == 1 and cancel_posted[0].endswith("/jobs/abcdef012345/cancel")
+
+
+
+
+
+
+

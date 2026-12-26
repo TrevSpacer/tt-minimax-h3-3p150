@@ -25,7 +25,7 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## 04 MASTER PIPELINE \u2014 FLUX 3 Ultra-v2 (`:8199`) -> MiniMax H3 3-Card Sub-90s APG (Blackhole P150)\n\n1. **Stage 1 (1x P150, `5.3\u201318 s`):** Compose your exact Face A + Traits B + Merged Styles 1 & 2 hero keyframe in FLUX 3 (`direct10` ~5.3s drafts -> `ultra` ~9.2s 2K master; keep `auto_upsample=False` for ref fidelity; `Ctrl+B` to enable Refs 2\u20134).\n2. **Optional Studio Push (`Ctrl+B`):** Un-bypass `UGP Project -> UGP Shot -> UGP Use Picture` to upload the 2K still straight into UGP Production Studio.\n3. **Stage 2 (2x Blackhole P150 (+ optional Card 2 Qwen3-VL), `89\u201392 s` `141f` / `166 s` `243f`):** `TTMiniMaxH3StackLoader` (`fl2va`, `bfp8_sparse` v3) animates the locked FLUX 3 keyframe directly at 24fps + synced audio with `TTMiniMaxH3CinemaSampler` (`Sub-90s Cinema Master v3`)!"
+        "## 04 MASTER PIPELINE \u2014 FLUX 3 Ultra-v2 (`127.0.0.1:8199`, `h3-stack flux3`) -> MiniMax H3 Video (`4x P150 K4`)\n\n1. **Stage 1 (Co-Resident FLUX 3 on `127.0.0.1:8199`, `2.1\u20135.7 s`):** Requires `h3-stack flux3` (`h6-card-fast.service`). Compose Face A + Traits B + Merged Styles 1 & 2 (`ultra` `~2.1 s` 2K T2I, `~2.5 s` 1-ref, `~5.7 s` 10-ref; `Ctrl+B` to enable Refs 2\u20134).\n2. **Optional Studio Push (`Ctrl+B`):** Un-bypass `UGP Project -> UGP Shot -> UGP Use Picture` to upload the 2K still straight into UGP Production Studio.\n3. **Stage 2 (MiniMax H3 Video, `~48 s` `141f` / `~185 s` `243f`):** `TTMiniMaxH3StackLoader` (`fl2va`, `bfp8_sparse`) animates the locked FLUX 3 keyframe at 24fps + 32 kHz stereo audio (`cfg_audio=2.5` APG, optional `-16 LUFS`)."
       ],
       "title": "04 \u00b7 Master Pipeline Guide (FLUX 3 -> H3 v3)"
     },
@@ -279,7 +279,7 @@
         "http://127.0.0.1:8199",
         180
       ],
-      "title": "Stage 1 \u00b7 FLUX 3 Ultra-v2 Keyframe (:8199)"
+      "title": "Stage 1 \u00b7 FLUX 3 Ultra-v2 Keyframe (127.0.0.1:8199)"
     },
     {
       "id": 7,

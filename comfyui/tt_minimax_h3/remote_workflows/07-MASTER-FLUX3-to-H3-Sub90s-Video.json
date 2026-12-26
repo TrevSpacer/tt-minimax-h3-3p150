@@ -25,7 +25,7 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## 07 MASTER PIPELINE \u2014 FLUX 3 Ultra-v2 4-Ref (`:8199`) -> MiniMax H3 v3 (`127.0.0.1:8197`)\n\n1. **Stage 1 (FLUX 3 Ultra-v2, ~5\u20139 s):** Generate your hero 2K keyframe via FLUX 3 (`direct10` for ~5.3s drafts -> `ultra` for ~9.2s finals). Select any of **Ref 1..4** on the left and press **`Ctrl+B`** to enable 1\u20134 ref Face + Trait + Dual-Style composition (`Auto \u2014 Smart Safe` ref area).\n2. **Stage 2 (MiniMax H3 v3, ~90 s):** Automatically animates your FLUX 3 hero keyframe at 24fps + synced audio (`1280x704x141f`, or `243f` for 10.1s) and saves directly to your ComfyUI output folder!"
+        "## 07 MASTER PIPELINE \u2014 FLUX 3 Ultra-v2 (`127.0.0.1:8199`, `h3-stack flux3`) -> MiniMax H3 Video (`127.0.0.1:8197`)\n\n1. **Stage 1 (Co-Resident FLUX 3 on `127.0.0.1:8199`, `2.1\u20135.7 s`):** Active when host runs `h3-stack flux3`. Select any of **Ref 1..4** and press **`Ctrl+B`** for 1\u20134 ref Face + Trait + Dual-Style composition (`Auto \u2014 Smart Safe`).\n2. **Stage 2 (MiniMax H3 Video on `127.0.0.1:8197`, `~48\u201352 s`):** Automatically animates your FLUX 3 hero keyframe at 24fps + 32 kHz stereo audio (`cfg_audio=2.5` APG, optional `-16 LUFS`) and saves directly to your ComfyUI output folder.\n- *(When host runs `h3-stack h3image`, use **Template 11 \u00b7 MASTER H3-Image -> H3-Video** instead!)*"
       ],
       "title": "07 \u00b7 FLUX 3 -> MiniMax H3 v3 Master Pipeline"
     },
@@ -148,7 +148,7 @@
         "http://127.0.0.1:8199",
         180
       ],
-      "title": "Stage 1 \u00b7 FLUX 3 Ultra-v2 Keyframe (:8199)"
+      "title": "Stage 1 \u00b7 FLUX 3 Ultra-v2 Keyframe (127.0.0.1:8199)"
     },
     {
       "id": 4,
@@ -306,7 +306,10 @@
         "http://127.0.0.1:8197",
         900,
         true,
-        3
+        3,
+        -1.0,
+        "inherit",
+        0.0
       ],
       "title": "Stage 2 \u00b7 MiniMax H3 v3 Generator (Sub-90s)"
     },

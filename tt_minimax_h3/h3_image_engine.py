@@ -57,6 +57,10 @@ MAX_PROMPT_TOKENS = 4096
 MAX_PROMPT_CHARS = 65536
 MIN_PDD_STEPS = 1
 MAX_PDD_STEPS = 12
+MIN_BATCH_COUNT = 1
+MAX_BATCH_COUNT = 4
+DEFAULT_BATCH_COUNT = 1
+SEED_MODULUS = 1 << 32
 MAX_REF_INPUT_PIXELS = 33_554_432
 VISUAL_COND_TIMESTEP = 0.999
 IMAGE_ENCODE_SEED = 42
@@ -230,6 +234,18 @@ def resolve_ref_vae_max_short_edge(n_refs: int, override: int = 0) -> int:
             f"ref_max_short_edge must be 0 or in [{MIN_REF_SHORT_EDGE}, {IMAGE_REF_VAE_MAX_SHORT_EDGE}], got {override!r}"
         )
     return ov
+
+
+def validate_batch_count(n: Any) -> int:
+    if isinstance(n, bool):
+        raise ValueError(f"n must be an integer in [{MIN_BATCH_COUNT}..{MAX_BATCH_COUNT}], got bool {n!r}")
+    try:
+        val = int(n)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid n={n!r}; expected integer in [{MIN_BATCH_COUNT}..{MAX_BATCH_COUNT}]") from exc
+    if val < MIN_BATCH_COUNT or val > MAX_BATCH_COUNT:
+        raise ValueError(f"n must be in [{MIN_BATCH_COUNT}..{MAX_BATCH_COUNT}], got {val}")
+    return val
 
 
 def validate_quality_gate_retries(max_retries: int) -> int:
@@ -1232,6 +1248,7 @@ def start_image_http_background(
                     ref_max_short = int(fields.get("ref_max_short_edge", "0") or "0")
                     q_gate = str(fields.get("quality_gate", "false")).strip().lower() in ("1", "true", "yes", "on")
                     q_retries = int(fields.get("max_retries", str(MAX_QUALITY_GATE_RETRIES)) or str(MAX_QUALITY_GATE_RETRIES))
+                    batch_n = validate_batch_count(fields.get("n", str(DEFAULT_BATCH_COUNT)) or str(DEFAULT_BATCH_COUNT))
                 else:
                     req = json.loads(body.decode("utf-8"))
                     if not isinstance(req, dict):
@@ -1252,6 +1269,7 @@ def start_image_http_background(
                     if isinstance(raw_qr, bool):
                         raise ValueError(f"Invalid max_retries: {raw_qr!r}")
                     q_retries = int(raw_qr)
+                    batch_n = validate_batch_count(req.get("n", DEFAULT_BATCH_COUNT))
                     raw_imgs = req.get("images") or req.get("images_b64") or req.get("image") or []
                     if isinstance(raw_imgs, str):
                         raw_imgs = [raw_imgs]
@@ -1279,20 +1297,32 @@ def start_image_http_background(
                     self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "at least one reference image is required"})
                     return
 
+                t_batch0 = time.perf_counter()
+                data_items: list[dict[str, Any]] = []
+                per_image_timings: list[dict[str, Any]] = []
                 with _dev_ctx():
-                    png_bytes, timing = engine.generate(
-                        prompt,
-                        size=size,
-                        ref_images=ref_imgs,
-                        seed=seed,
-                        steps=steps,
-                        min_generation_area=min_area,
-                        ref_max_short_edge=ref_max_short,
-                        quality_gate=q_gate,
-                        max_retries=q_retries,
-                    )
+                    for b_idx in range(batch_n):
+                        seed_i = int((int(seed) + b_idx) % SEED_MODULUS)
+                        png_bytes, timing_i = engine.generate(
+                            prompt,
+                            size=size,
+                            ref_images=ref_imgs,
+                            seed=seed_i,
+                            steps=steps,
+                            min_generation_area=min_area,
+                            ref_max_short_edge=ref_max_short,
+                            quality_gate=q_gate,
+                            max_retries=q_retries,
+                        )
+                        data_items.append({"b64_json": base64.b64encode(png_bytes).decode("ascii"), "seed": seed_i})
+                        per_image_timings.append(timing_i)
+                timing = dict(per_image_timings[-1])
+                if batch_n > 1:
+                    timing["n"] = batch_n
+                    timing["total_s"] = round(time.perf_counter() - t_batch0, ROUND_TIMING_DIGITS)
+                    timing["per_image_s"] = [t["total_s"] for t in per_image_timings]
                 print(
-                    f"[h3-image-http] {self.path} {timing['out_size']} refs={timing['n_refs']} "
+                    f"[h3-image-http] {self.path} {timing['out_size']} n={batch_n} refs={timing['n_refs']} "
                     f"S={timing['S']} total={timing['total_s']:.2f}s "
                     f"(qwen={timing['qwen_s']:.2f} ref_enc={timing['ref_enc_s']:.2f} "
                     f"tr={timing['refiner_s']:.2f} dit={timing['dit_s']:.2f} "
@@ -1303,7 +1333,7 @@ def start_image_http_background(
                     HTTP_OK,
                     {
                         "created": int(time.time()),
-                        "data": [{"b64_json": base64.b64encode(png_bytes).decode("ascii")}],
+                        "data": data_items,
                         "timing": timing,
                     },
                 )

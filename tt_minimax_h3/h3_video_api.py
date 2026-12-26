@@ -17,16 +17,20 @@ from __future__ import annotations
 import argparse
 import base64
 from dataclasses import dataclass
+import hashlib
 import http.server
 import json
 import math
 import os
 import re
+import socket
 import stat
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable
 import urllib.error
@@ -88,6 +92,51 @@ METRICS_ROUND_DIGITS = 2
 GATE_METRIC_ROUND_DIGITS = 3
 DEFAULT_FAIL_P16_SENTINEL = 999.0
 JOB_ID_HEX_CHARS = 12
+SAFE_JOB_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+MAX_STORED_JOBS = 32
+MAX_ACTIVE_JOBS = 8
+JOB_TTL_S = 600.0
+JOB_RESULT_TTL_S = 180.0
+WS_MAX_FRAME_BYTES = 1 * 1024 * 1024
+WS_READ_TIMEOUT_S = 1.0
+WS_CONNECT_TIMEOUT_S = 3.0
+WS_OPCODE_TEXT = 0x1
+WS_OPCODE_CLOSE = 0x8
+WS_OPCODE_PING = 0x9
+WS_OPCODE_PONG = 0xA
+WS_FIN_MASK = 0x80
+WS_OP_MASK = 0x0F
+WS_MASK_BIT = 0x80
+WS_LEN_MASK = 0x7F
+WS_LEN_EXT16 = 126
+WS_LEN_EXT64 = 127
+WS_EXT64_BYTES = 8
+WS_MASK_KEY_BYTES = 4
+WS_MASK_INDEX_MASK = 3
+WS_KEY_NONCE_BYTES = 16
+WS_HANDSHAKE_MAX_BYTES = 4096
+WS_HANDSHAKE_CHUNK_BYTES = 512
+WS_PONG_MAX_PAYLOAD = 125
+WS_DEFAULT_HTTP_PORT = 80
+WS_DEFAULT_HTTPS_PORT = 443
+WS_THREAD_JOIN_TIMEOUT_S = 2.0
+CANCEL_DRAIN_MAX_BYTES = 65536
+WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+HTTP_ACCEPTED = 202
+HTTP_CONFLICT = 409
+HTTP_GONE = 410
+HTTP_TOO_MANY_REQUESTS = 429
+COMFY_NODE_STAGES: dict[str, str] = {
+    "1": "Loading H3 Stack",
+    "4": "Encoding Conditioning",
+    "5": "Encoding Conditioning",
+    "6": "Preparing Sampler",
+    "7": "Denoising DiT",
+    "8": "Decoding Video & Audio",
+    "9": "Quality Gate",
+    "10": "Assembling Video",
+    "11": "Saving MP4",
+}
 GATE_SUBPROC_TIMEOUT_S = 120.0
 GATE_OUTPUT_PREVIEW_CHARS = 200
 DEFAULT_GATE_PYTHON_CANDIDATES = ()
@@ -785,6 +834,282 @@ def _derive_retry_seed(initial_seed: int, attempt_idx: int) -> int:
     return int((int(initial_seed) + attempt_idx * RETRY_SEED_STRIDE) % SEED_MODULUS)
 
 
+class _JobCancelledError(Exception):
+    """Raised when an async video job is cancelled by the client mid-render."""
+
+
+def _decode_ws_frame_from_bytes(buf: bytes) -> tuple[int, bytes]:
+    """Decode a single RFC 6455 WebSocket frame from raw bytes (server->client unmasked or masked)."""
+    if len(buf) < 2:
+        raise ValueError("Truncated WebSocket header")
+    b0, b1 = buf[0], buf[1]
+    opcode = b0 & WS_OP_MASK
+    masked = bool(b1 & WS_MASK_BIT)
+    plen = b1 & WS_LEN_MASK
+    off = 2
+    if plen == WS_LEN_EXT16:
+        if len(buf) < off + 2:
+            raise ValueError("Truncated WebSocket 16-bit length")
+        plen = struct.unpack("!H", buf[off : off + 2])[0]
+        off += 2
+    elif plen == WS_LEN_EXT64:
+        if len(buf) < off + WS_EXT64_BYTES:
+            raise ValueError("Truncated WebSocket 64-bit length")
+        plen = struct.unpack("!Q", buf[off : off + WS_EXT64_BYTES])[0]
+        off += WS_EXT64_BYTES
+    if plen > WS_MAX_FRAME_BYTES:
+        raise ValueError(f"WebSocket frame too large: {plen}")
+    mask_key = b""
+    if masked:
+        if len(buf) < off + WS_MASK_KEY_BYTES:
+            raise ValueError("Truncated WebSocket mask key")
+        mask_key = buf[off : off + WS_MASK_KEY_BYTES]
+        off += WS_MASK_KEY_BYTES
+    if len(buf) < off + plen:
+        raise ValueError("Truncated WebSocket payload")
+    payload = buf[off : off + plen]
+    if masked:
+        payload = bytes(b ^ mask_key[i & WS_MASK_INDEX_MASK] for i, b in enumerate(payload))
+    return opcode, payload
+
+
+def _ws_read_exact(
+    sock: socket.socket,
+    n: int,
+    stop_event: threading.Event,
+    rx_buf: bytearray | None = None,
+) -> bytes | None:
+    chunks: list[bytes] = []
+    got = 0
+    if rx_buf:
+        take = min(n, len(rx_buf))
+        chunks.append(bytes(rx_buf[:take]))
+        del rx_buf[:take]
+        got += take
+    while got < n:
+        if stop_event.is_set():
+            return None
+        try:
+            c = sock.recv(n - got)
+        except socket.timeout:
+            continue
+        except OSError:
+            return None
+        if not c:
+            return None
+        chunks.append(c)
+        got += len(c)
+    return b"".join(chunks)
+
+
+def _ws_read_frame(
+    sock: socket.socket,
+    stop_event: threading.Event,
+    rx_buf: bytearray | None = None,
+) -> tuple[int, bytes] | None:
+    hdr = _ws_read_exact(sock, 2, stop_event, rx_buf)
+    if hdr is None:
+        return None
+    b0, b1 = hdr[0], hdr[1]
+    opcode = b0 & WS_OP_MASK
+    masked = bool(b1 & WS_MASK_BIT)
+    plen = b1 & WS_LEN_MASK
+    if plen == WS_LEN_EXT16:
+        ext = _ws_read_exact(sock, 2, stop_event, rx_buf)
+        if ext is None:
+            return None
+        plen = struct.unpack("!H", ext)[0]
+    elif plen == WS_LEN_EXT64:
+        ext = _ws_read_exact(sock, WS_EXT64_BYTES, stop_event, rx_buf)
+        if ext is None:
+            return None
+        plen = struct.unpack("!Q", ext)[0]
+    if plen > WS_MAX_FRAME_BYTES:
+        return None
+    mask_key = b""
+    if masked:
+        mk = _ws_read_exact(sock, WS_MASK_KEY_BYTES, stop_event, rx_buf)
+        if mk is None:
+            return None
+        mask_key = mk
+    payload = _ws_read_exact(sock, plen, stop_event, rx_buf) if plen > 0 else b""
+    if payload is None:
+        return None
+    if masked:
+        payload = bytes(b ^ mask_key[i & WS_MASK_INDEX_MASK] for i, b in enumerate(payload))
+    return opcode, payload
+
+
+class _ComfyWsProgressMonitor:
+    """Pure-stdlib RFC 6455 WebSocket listener forwarding ComfyUI progress events for a single prompt_id."""
+
+    def __init__(
+        self,
+        comfy_url: str,
+        client_id: str,
+        on_progress: Callable[[int | None, int | None, str | None, bool], None],
+    ) -> None:
+        self._comfy_url = comfy_url
+        self._client_id = client_id
+        self._on_progress = on_progress
+        self._prompt_id: str | None = None
+        self._stop = threading.Event()
+        self._sock: socket.socket | None = None
+        self._rx_buf = bytearray()
+        self._thread: threading.Thread | None = None
+
+    def set_prompt_id(self, prompt_id: str) -> None:
+        self._prompt_id = str(prompt_id)
+
+    def start(self) -> None:
+        parsed = urllib.parse.urlparse(self._comfy_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (WS_DEFAULT_HTTPS_PORT if parsed.scheme == "https" else WS_DEFAULT_HTTP_PORT)
+        if parsed.scheme not in ("http", "ws"):
+            return
+        try:
+            sock = socket.create_connection((host, port), timeout=WS_CONNECT_TIMEOUT_S)
+            key = base64.b64encode(os.urandom(WS_KEY_NONCE_BYTES)).decode("ascii")
+            qs = urllib.parse.urlencode({"clientId": self._client_id})
+            req = (
+                f"GET /ws?{qs} HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(req)
+            resp = b""
+            while b"\r\n\r\n" not in resp and len(resp) < WS_HANDSHAKE_MAX_BYTES:
+                c = sock.recv(WS_HANDSHAKE_CHUNK_BYTES)
+                if not c:
+                    break
+                resp += c
+            if b"\r\n\r\n" not in resp:
+                sock.close()
+                return
+            hdr_bytes, leftover = resp.split(b"\r\n\r\n", 1)
+            expected_accept = base64.b64encode(
+                hashlib.sha1((key + WS_MAGIC_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+            if b" 101 " not in hdr_bytes.split(b"\r\n", 1)[0] or expected_accept.encode("ascii") not in hdr_bytes:
+                sock.close()
+                return
+            self._rx_buf = bytearray(leftover)
+            sock.settimeout(WS_READ_TIMEOUT_S)
+            self._sock = sock
+            self._thread = threading.Thread(target=self._loop, name=f"h3-ws-{self._client_id[:8]}", daemon=True)
+            self._thread.start()
+        except Exception:
+            if self._sock is not None:
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
+                self._sock = None
+
+    def _loop(self) -> None:
+        sock = self._sock
+        if sock is None:
+            return
+        try:
+            while not self._stop.is_set():
+                frame = _ws_read_frame(sock, self._stop, self._rx_buf)
+                if frame is None:
+                    break
+                opcode, payload = frame
+                if opcode == WS_OPCODE_CLOSE:
+                    break
+                if opcode == WS_OPCODE_PING:
+                    # Send masked PONG per RFC 6455 client rule
+                    mk = os.urandom(WS_MASK_KEY_BYTES)
+                    pl = payload[:WS_PONG_MAX_PAYLOAD]
+                    masked_pl = bytes(b ^ mk[i & WS_MASK_INDEX_MASK] for i, b in enumerate(pl))
+                    try:
+                        sock.sendall(bytes([WS_FIN_MASK | WS_OPCODE_PONG, WS_MASK_BIT | len(pl)]) + mk + masked_pl)
+                    except OSError:
+                        break
+                    continue
+                if opcode != WS_OPCODE_TEXT:
+                    continue
+                try:
+                    ev = json.loads(payload.decode("utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                etype = ev.get("type")
+                data = ev.get("data") or {}
+                if not isinstance(data, dict):
+                    continue
+                target_pid = self._prompt_id
+                ev_pid = data.get("prompt_id")
+                if target_pid is not None and ev_pid is not None and str(ev_pid) != target_pid:
+                    continue
+                if etype == "progress":
+                    try:
+                        v = int(data.get("value", 0))
+                        m = int(data.get("max", 0))
+                    except (TypeError, ValueError):
+                        continue
+                    self._on_progress(v, m, None, False)
+                elif etype == "executing":
+                    node_id = data.get("node")
+                    if node_id is not None:
+                        stage = COMFY_NODE_STAGES.get(str(node_id), f"Node {node_id}")
+                        self._on_progress(None, None, stage, False)
+                elif etype == "execution_interrupted":
+                    self._on_progress(None, None, "Cancelled", True)
+                    break
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=WS_THREAD_JOIN_TIMEOUT_S)
+
+
+def _cancel_comfy_prompt(base_url: str, prompt_id: str, *, interrupt_if_queue_unavailable: bool = False) -> None:
+    """Safely cancel a specific ComfyUI prompt: delete from pending queue and ONLY interrupt if THIS prompt is running."""
+    pid = str(prompt_id or "").strip()
+    if not pid:
+        return
+    base = base_url.rstrip("/")
+    try:
+        _http_post_json(f"{base}/queue", {"delete": [pid]}, HTTP_CLIENT_TIMEOUT_S)
+    except Exception:
+        pass
+    should_interrupt = False
+    try:
+        q = _http_get_json(f"{base}/queue", HEALTH_TIMEOUT_S)
+        running = q.get("queue_running") or []
+        should_interrupt = any(
+            isinstance(item, (list, tuple)) and len(item) >= 2 and str(item[1]) == pid
+            for item in running
+        )
+    except Exception:
+        should_interrupt = bool(interrupt_if_queue_unavailable)
+    if should_interrupt:
+        try:
+            _http_post_json(f"{base}/interrupt", {}, HTTP_CLIENT_TIMEOUT_S)
+        except Exception:
+            pass
+
+
 def _run_comfy_attempt(
     cfg: GatewayConfig,
     req: GenerateRequest,
@@ -792,11 +1117,19 @@ def _run_comfy_attempt(
     job_id: str,
     seed: int,
     attempt_idx: int,
+    *,
+    cancel_event: threading.Event | None = None,
+    on_prompt_id: Callable[[str], None] | None = None,
+    on_progress: Callable[[int | None, int | None, str | None], None] | None = None,
 ) -> bytes:
     """Dispatch one ComfyUI render attempt, read MP4 bytes safely, and unlink its temp output immediately."""
     out_subfolder = ""
     out_filename = ""
+    ws_mon: _ComfyWsProgressMonitor | None = None
+    prompt_id: str | None = None
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _JobCancelledError("Job cancelled before ComfyUI submission")
         att_req = (
             req
             if int(seed) == int(req.seed)
@@ -832,33 +1165,47 @@ def _run_comfy_attempt(
         output_prefix = f"video/{TEMP_PREFIX}{job_id}{suffix}"
         graph = build_comfy_graph(att_req, staged_names, output_prefix, cfg.allow_ckpt_switch)
         base = cfg.comfy_url.rstrip("/")
-        queued = _http_post_json(f"{base}/prompt", {"prompt": graph}, HTTP_CLIENT_TIMEOUT_S)
-        prompt_id = queued.get("prompt_id")
+        client_id = f"h3api_{job_id}_{attempt_idx}"
+        ws_interrupted = [False]
+        if on_progress is not None:
+            def _ws_cb(val: int | None, mx: int | None, stg: str | None, intr: bool) -> None:
+                if intr:
+                    ws_interrupted[0] = True
+                on_progress(val, mx, stg)
+
+            ws_mon = _ComfyWsProgressMonitor(base, client_id, _ws_cb)
+            ws_mon.start()
+        queued = _http_post_json(f"{base}/prompt", {"prompt": graph, "client_id": client_id}, HTTP_CLIENT_TIMEOUT_S)
+        prompt_id = str(queued.get("prompt_id") or "")
         if not prompt_id:
             raise RuntimeError(f"ComfyUI rejected prompt: {queued}")
+        if ws_mon is not None:
+            ws_mon.set_prompt_id(prompt_id)
+        if on_prompt_id is not None:
+            on_prompt_id(prompt_id)
 
         deadline = time.perf_counter() + cfg.job_timeout_s
         entry: dict[str, Any] | None = None
         while time.perf_counter() < deadline:
-            hist = _http_get_json(f"{base}/history/{urllib.parse.quote(str(prompt_id))}", HTTP_CLIENT_TIMEOUT_S)
+            if cancel_event is not None and cancel_event.is_set():
+                _cancel_comfy_prompt(base, prompt_id)
+                raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
+            if ws_interrupted[0]:
+                raise _JobCancelledError(f"MiniMax H3 render interrupted on ComfyUI (prompt_id={prompt_id})")
+            hist = _http_get_json(f"{base}/history/{urllib.parse.quote(prompt_id)}", HTTP_CLIENT_TIMEOUT_S)
             if prompt_id in hist:
                 entry = hist[prompt_id]
                 break
             time.sleep(cfg.poll_interval_s)
 
         if entry is None:
-            try:
-                _http_post_json(f"{base}/queue", {"delete": [str(prompt_id)]}, HTTP_CLIENT_TIMEOUT_S)
-            except Exception:
-                pass
-            try:
-                _http_post_json(f"{base}/interrupt", {}, HTTP_CLIENT_TIMEOUT_S)
-            except Exception:
-                pass
+            _cancel_comfy_prompt(base, prompt_id, interrupt_if_queue_unavailable=True)
             raise TimeoutError(f"MiniMax H3 render timed out after {cfg.job_timeout_s:.0f}s (prompt_id={prompt_id})")
 
         status = entry.get("status", {})
         if status.get("status_str") != "success":
+            if cancel_event is not None and cancel_event.is_set():
+                raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
             raise RuntimeError(f"ComfyUI H3 execution failed: {status.get('messages')}")
 
         save_out = entry.get("outputs", {}).get("11", {})
@@ -877,13 +1224,23 @@ def _run_comfy_attempt(
                 mp4_bytes = r.read()
         return mp4_bytes
     finally:
+        if ws_mon is not None:
+            ws_mon.stop()
         if out_filename:
             _safe_unlink_under(cfg.comfy_output_dir, out_subfolder, out_filename)
 
 
-def execute_generate(cfg: GatewayConfig, req: GenerateRequest) -> tuple[bytes, dict[str, Any]]:
+def execute_generate(
+    cfg: GatewayConfig,
+    req: GenerateRequest,
+    *,
+    job_id: str | None = None,
+    cancel_event: threading.Event | None = None,
+    on_prompt_id: Callable[[str], None] | None = None,
+    on_progress: Callable[[int | None, int | None, str | None, int], None] | None = None,
+) -> tuple[bytes, dict[str, Any]]:
     t0 = time.perf_counter()
-    job_id = uuid.uuid4().hex[:JOB_ID_HEX_CHARS]
+    job_id = job_id if job_id and SAFE_JOB_ID_RE.match(job_id) else uuid.uuid4().hex[:JOB_ID_HEX_CHARS]
     staged_paths: list[Path] = []
     staged_names: dict[str, Any] = {
         "first_frame": None,
@@ -915,8 +1272,23 @@ def execute_generate(cfg: GatewayConfig, req: GenerateRequest) -> tuple[bytes, d
             staged_paths.append(_safe_write_staged(cfg.comfy_input_dir, fn, blob))
             staged_names["ref_audios"].append(fn)
 
+        def _att_prog(att_num: int):
+            if on_progress is None:
+                return None
+            return lambda v, m, s: on_progress(v, m, s, att_num)
+
         if not req.quality_gate:
-            mp4_bytes = _run_comfy_attempt(cfg, req, staged_names, job_id, req.seed, 0)
+            mp4_bytes = _run_comfy_attempt(
+                cfg,
+                req,
+                staged_names,
+                job_id,
+                req.seed,
+                0,
+                cancel_event=cancel_event,
+                on_prompt_id=on_prompt_id,
+                on_progress=_att_prog(1),
+            )
             elapsed_s = round(time.perf_counter() - t0, METRICS_ROUND_DIGITS)
             metrics = {
                 "ok": True,
@@ -941,8 +1313,22 @@ def execute_generate(cfg: GatewayConfig, req: GenerateRequest) -> tuple[bytes, d
         best_seed = req.seed
         best_att: dict[str, Any] | None = None
         for idx in range(req.max_retries + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise _JobCancelledError("Job cancelled before retry attempt")
             seed_i = _derive_retry_seed(req.seed, idx)
-            mp4_i = _run_comfy_attempt(cfg, req, staged_names, job_id, seed_i, idx)
+            mp4_i = _run_comfy_attempt(
+                cfg,
+                req,
+                staged_names,
+                job_id,
+                seed_i,
+                idx,
+                cancel_event=cancel_event,
+                on_prompt_id=on_prompt_id,
+                on_progress=_att_prog(idx + 1),
+            )
+            if on_progress is not None:
+                on_progress(None, None, "Quality Gate", idx + 1)
             rep = eval_fn(mp4_i)
             passed = bool(rep.get("passed", False))
             p16 = float(rep.get("max_p16", DEFAULT_FAIL_P16_SENTINEL))
@@ -1058,7 +1444,214 @@ def get_health_info(cfg: GatewayConfig) -> dict[str, Any]:
     }
 
 
+class _AsyncJobStore:
+    """Bounded thread-safe async job registry for live ComfyUI progress streaming and safe targeted cancellation."""
+
+    def __init__(self, cfg: GatewayConfig) -> None:
+        self._cfg = cfg
+        self._lock = threading.Lock()
+        self._jobs: dict[str, dict[str, Any]] = {}
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [
+            jid
+            for jid, rec in self._jobs.items()
+            if rec["status"] in ("done", "cancelled", "failed")
+            and (now - float(rec.get("finished_at") or rec["created_at"])) > JOB_TTL_S
+        ]
+        for jid in expired:
+            self._jobs.pop(jid, None)
+        for rec in self._jobs.values():
+            if rec.get("mp4_bytes") is not None and rec.get("finished_at") is not None:
+                if (now - float(rec["finished_at"])) > JOB_RESULT_TTL_S:
+                    rec["mp4_bytes"] = None
+        if len(self._jobs) > MAX_STORED_JOBS:
+            done_ids = sorted(
+                (jid for jid, rec in self._jobs.items() if rec["status"] in ("done", "cancelled", "failed")),
+                key=lambda jid: float(self._jobs[jid]["created_at"]),
+            )
+            for jid in done_ids[: max(0, len(self._jobs) - MAX_STORED_JOBS)]:
+                self._jobs.pop(jid, None)
+
+    def submit(self, req: GenerateRequest) -> tuple[str, dict[str, Any]]:
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            active = sum(1 for rec in self._jobs.values() if rec["status"] in ("queued", "running", "cancelling"))
+            if active >= MAX_ACTIVE_JOBS:
+                raise RuntimeError(f"Too many active jobs ({active} >= {MAX_ACTIVE_JOBS})")
+            job_id = uuid.uuid4().hex[:JOB_ID_HEX_CHARS]
+            cancel_ev = threading.Event()
+            rec: dict[str, Any] = {
+                "job_id": job_id,
+                "status": "queued",
+                "step": 0,
+                "max_steps": 1,
+                "stage": "Queued",
+                "attempt": 1,
+                "max_attempts": (req.max_retries + 1) if req.quality_gate else 1,
+                "prompt_id": None,
+                "created_at": now,
+                "finished_at": None,
+                "error": None,
+                "error_code": None,
+                "metrics": None,
+                "mp4_bytes": None,
+                "cancel_event": cancel_ev,
+            }
+            self._jobs[job_id] = rec
+
+        def _worker() -> None:
+            def _on_pid(pid: str) -> None:
+                with self._lock:
+                    r = self._jobs.get(job_id)
+                    if r is not None:
+                        r["prompt_id"] = pid
+                        if r["status"] == "queued":
+                            r["status"] = "running"
+
+            def _on_prog(v: int | None, m: int | None, s: str | None, att: int) -> None:
+                with self._lock:
+                    r = self._jobs.get(job_id)
+                    if r is None:
+                        return
+                    if r["status"] == "queued":
+                        r["status"] = "running"
+                    if v is not None:
+                        r["step"] = int(v)
+                    if m is not None and int(m) > 0:
+                        r["max_steps"] = int(m)
+                    if s is not None:
+                        r["stage"] = str(s)
+                    r["attempt"] = int(att)
+
+            with self._lock:
+                r0 = self._jobs.get(job_id)
+                if r0 is not None and r0["status"] == "queued":
+                    r0["status"] = "running"
+            try:
+                mp4_bytes, metrics = execute_generate(
+                    self._cfg,
+                    req,
+                    job_id=job_id,
+                    cancel_event=cancel_ev,
+                    on_prompt_id=_on_pid,
+                    on_progress=_on_prog,
+                )
+                with self._lock:
+                    r = self._jobs.get(job_id)
+                    if r is not None:
+                        if cancel_ev.is_set():
+                            r["status"] = "cancelled"
+                            r["stage"] = "Cancelled"
+                            r["mp4_bytes"] = None
+                        else:
+                            r["status"] = "done"
+                            r["stage"] = "Complete"
+                            r["step"] = max(int(r["step"]), int(r["max_steps"]))
+                            r["metrics"] = metrics
+                            r["mp4_bytes"] = mp4_bytes
+                        r["finished_at"] = time.monotonic()
+            except _JobCancelledError:
+                with self._lock:
+                    r = self._jobs.get(job_id)
+                    if r is not None:
+                        r["status"] = "cancelled"
+                        r["stage"] = "Cancelled"
+                        r["mp4_bytes"] = None
+                        r["finished_at"] = time.monotonic()
+            except QualityGateFailedError as exc:
+                with self._lock:
+                    r = self._jobs.get(job_id)
+                    if r is not None:
+                        r["status"] = "failed"
+                        r["stage"] = "Quality Gate Failed"
+                        r["error"] = str(exc)
+                        r["error_code"] = HTTP_UNPROCESSABLE
+                        r["metrics"] = exc.metrics
+                        r["finished_at"] = time.monotonic()
+            except Exception as exc:
+                print(f"[h3-video-api] async job {job_id} ERROR: {exc}", flush=True)
+                with self._lock:
+                    r = self._jobs.get(job_id)
+                    if r is not None:
+                        r["status"] = "cancelled" if cancel_ev.is_set() else "failed"
+                        r["error"] = str(exc)
+                        r["error_code"] = HTTP_GATEWAY_TIMEOUT if isinstance(exc, TimeoutError) else HTTP_INTERNAL_ERROR
+                        r["finished_at"] = time.monotonic()
+
+        th = threading.Thread(target=_worker, name=f"h3-job-{job_id}", daemon=True)
+        th.start()
+        return job_id, self.status(job_id) or {"ok": True, "job_id": job_id, "status": "queued"}
+
+    def status(self, job_id: str) -> dict[str, Any] | None:
+        if not SAFE_JOB_ID_RE.match(job_id):
+            return None
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            r = self._jobs.get(job_id)
+            if r is None:
+                return None
+            elapsed = round((float(r["finished_at"]) if r["finished_at"] is not None else now) - float(r["created_at"]), METRICS_ROUND_DIGITS)
+            return {
+                "ok": True,
+                "job_id": job_id,
+                "status": r["status"],
+                "step": int(r["step"]),
+                "max_steps": int(r["max_steps"]),
+                "stage": str(r["stage"]),
+                "attempt": int(r["attempt"]),
+                "max_attempts": int(r["max_attempts"]),
+                "elapsed_s": elapsed,
+                "error": r["error"],
+                "metrics": r["metrics"],
+            }
+
+    def cancel(self, job_id: str) -> dict[str, Any] | None:
+        if not SAFE_JOB_ID_RE.match(job_id):
+            return None
+        pid_to_cancel: str | None = None
+        with self._lock:
+            r = self._jobs.get(job_id)
+            if r is None:
+                return None
+            r["cancel_event"].set()
+            pid_to_cancel = r.get("prompt_id")
+            if r["status"] in ("queued", "running"):
+                r["status"] = "cancelling"
+                r["stage"] = "Cancelling"
+            r["mp4_bytes"] = None
+        if pid_to_cancel:
+            _cancel_comfy_prompt(self._cfg.comfy_url, pid_to_cancel)
+        return self.status(job_id)
+
+    def pop_result(self, job_id: str) -> tuple[int, bytes | None, dict[str, Any]]:
+        if not SAFE_JOB_ID_RE.match(job_id):
+            return HTTP_BAD_REQUEST, None, {"ok": False, "error": "invalid job_id"}
+        with self._lock:
+            r = self._jobs.get(job_id)
+            if r is None:
+                return HTTP_NOT_FOUND, None, {"ok": False, "error": "job not found"}
+            st = r["status"]
+            if st in ("queued", "running", "cancelling"):
+                return HTTP_CONFLICT, None, {"ok": False, "error": f"job still {st}", "status": st}
+            if st == "cancelled":
+                return HTTP_GONE, None, {"ok": False, "error": "job was cancelled", "status": st}
+            if st == "failed":
+                code = int(r.get("error_code") or HTTP_INTERNAL_ERROR)
+                return code, None, {"ok": False, "error": r.get("error") or "job failed", "metrics": r.get("metrics")}
+            mp4 = r.get("mp4_bytes")
+            metrics = r.get("metrics") or {"ok": True, "job_id": job_id}
+            if mp4 is None:
+                return HTTP_GONE, None, {"ok": False, "error": "result already consumed or expired"}
+            r["mp4_bytes"] = None
+            return HTTP_OK, mp4, metrics
+
+
 def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer:
+    job_store = _AsyncJobStore(cfg)
+
     class _Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -1073,37 +1666,100 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
             self.end_headers()
             self.wfile.write(raw)
 
-        def do_GET(self) -> None:
-            if self.path == "/health":
-                info = get_health_info(cfg)
-                self._send_json(HTTP_OK if info["ok"] else HTTP_BAD_GATEWAY, info)
-                return
-            self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
-
-        def do_POST(self) -> None:
-            if self.path != "/generate":
-                self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
-                return
+        def _parse_generate_request(self) -> GenerateRequest | None:
             try:
                 content_len = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid Content-Length"})
-                return
+                return None
             if content_len <= 0 or content_len > MAX_REQUEST_BYTES:
                 self._send_json(
                     HTTP_PAYLOAD_TOO_LARGE,
                     {"ok": False, "error": f"payload size {content_len} out of bounds (max {MAX_REQUEST_BYTES})"},
                 )
-                return
+                return None
             try:
                 raw_body = self.rfile.read(content_len)
                 payload = json.loads(raw_body.decode("utf-8"))
-                req = validate_generate_payload(payload)
+                return validate_generate_payload(payload)
             except BadRequestError as exc:
                 self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
-                return
+                return None
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid JSON: {exc}"})
+                return None
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                info = get_health_info(cfg)
+                self._send_json(HTTP_OK if info["ok"] else HTTP_BAD_GATEWAY, info)
+                return
+            if self.path.startswith("/jobs/"):
+                rest = self.path[len("/jobs/") :]
+                if rest.endswith("/result"):
+                    jid = rest[: -len("/result")]
+                    if not SAFE_JOB_ID_RE.match(jid):
+                        self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"})
+                        return
+                    code, mp4_bytes, meta = job_store.pop_result(jid)
+                    if code != HTTP_OK or mp4_bytes is None:
+                        self._send_json(code, meta)
+                        return
+                    self.send_response(HTTP_OK)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(len(mp4_bytes)))
+                    self.send_header("X-H3-Metrics", json.dumps(meta, separators=(",", ":")))
+                    self.end_headers()
+                    self.wfile.write(mp4_bytes)
+                    return
+                if not SAFE_JOB_ID_RE.match(rest):
+                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"})
+                    return
+                st = job_store.status(rest)
+                if st is None:
+                    self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "job not found"})
+                    return
+                self._send_json(HTTP_OK, st)
+                return
+            self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
+
+        def do_POST(self) -> None:
+            if self.path == "/jobs":
+                req = self._parse_generate_request()
+                if req is None:
+                    return
+                try:
+                    _jid, st = job_store.submit(req)
+                except RuntimeError as exc:
+                    self._send_json(HTTP_TOO_MANY_REQUESTS, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTP_ACCEPTED, st)
+                return
+            if self.path.startswith("/jobs/") and self.path.endswith("/cancel"):
+                jid = self.path[len("/jobs/") : -len("/cancel")]
+                if not SAFE_JOB_ID_RE.match(jid):
+                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"})
+                    return
+                # Drain any small request body cleanly for HTTP/1.1 keep-alive safety
+                try:
+                    clen = int(self.headers.get("Content-Length", "0"))
+                    if 0 < clen <= CANCEL_DRAIN_MAX_BYTES:
+                        self.rfile.read(clen)
+                    elif clen > CANCEL_DRAIN_MAX_BYTES:
+                        self.close_connection = True
+                except ValueError:
+                    self.close_connection = True
+                st = job_store.cancel(jid)
+                if st is None:
+                    self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "job not found"})
+                    return
+                self._send_json(HTTP_OK, st)
+                return
+            if self.path != "/generate":
+                self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
+                return
+            req = self._parse_generate_request()
+            if req is None:
                 return
 
             try:

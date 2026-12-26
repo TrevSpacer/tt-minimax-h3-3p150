@@ -25,7 +25,7 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## MiniMax-H3-Image 4x P150 \u2014 Full 16-Reference Composition (Picture 1 .. Picture 16)\n\n- All 16 reference slots (`ref_image_1..16`) are pre-wired! Press **`Ctrl+B`** on Refs 5..16 to enable up to all 16 simultaneously.\n- Refer to each reference by `Picture 1`, `Picture 2`, ... `Picture 16` in your prompt.\n- Backed by 24-segment multi-ref sparse routing + batched DP=4 VAE encoder + 64-entry BLAKE2b ViT/latent LRU."
+        "## MiniMax-H3-Image 4x P150 K4 \u2014 16-Reference 4 MP Hero Editor (Picture 1 .. Picture 16)\n\n- All 16 reference slots (`ref_image_1..16`) are pre-wired! Press **`Ctrl+B`** on Refs 5..16 to enable up to all 16 simultaneously.\n- **Floor 9 verified speed (`100% HiFi2`, all 16 refs crisp):** **`~15.9\u201318.9 s` warm** at `2048x2048` (4 MP default) \u00b7 **`~21.5 s`** at `2560x1600` \u00b7 **`~36.2 s`** at `4096x4096` (4K).\n- Refer to each reference by `Picture 1`, `Picture 2`, ... `Picture 16` in your prompt."
       ],
       "title": "07 \u00b7 MiniMax-H3-Image 16-Ref Multi-Reference Edit"
     },
@@ -844,7 +844,8 @@
         "http://127.0.0.1:8199",
         300,
         false,
-        3
+        3,
+        1
       ],
       "title": "MiniMax-H3-Image (4x P150 \u00b7 16-Ref \u00b7 4-16 MP)"
     },

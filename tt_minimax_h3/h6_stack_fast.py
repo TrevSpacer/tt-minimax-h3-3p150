@@ -639,6 +639,16 @@ def should_use_dense_early(
     return float(sigma_v) >= float(dense_sigma)
 
 
+WARMUP_IMG_16REF_NUM_REFS = 16
+WARMUP_IMG_16REF_TOKENS_PER_REF = 900
+WARMUP_IMG_TARGET_TOKENS = 4096
+WARMUP_VID_TARGET_TOKENS = 38016
+WARMUP_VID_AUDIO_TOKENS = 189
+WARMUP_ROPE_MAT_DIM = 2
+WARMUP_SIGMA_VAL = 0.5
+WARMUP_MOD_ROWS_PER_T = 3
+
+
 def _align_up(n: int, m: int) -> int:
     return ((n + m - 1) // m) * m
 
@@ -1418,12 +1428,136 @@ class H3FastStack:
         ttnn.deallocate(dev_t)
         return ht
 
+    def _try_load_host_bundle_from_weight_cache(self, alt_path: str, st_alt: SafetensorsMmap) -> dict | None:
+        """Fast-path host bundle load from NVMe pre-tilized flatbuffers (~0.02s vs ~35s safetensors CPU tilize)."""
+        if self.lora is not None or not hasattr(ttnn, "load_tensor"):
+            return None
+        try:
+            import h3_weight_cache as wc
+        except Exception:
+            return None
+        if not wc.weight_cache_enabled():
+            return None
+        want_tr = bool(self.tr_w)
+        t0 = time.perf_counter()
+        sig, files = self._dit_weight_cache_spec(want_tr=want_tr, ckpt_path=alt_path)
+        try:
+            cdir = wc.resolve_cache_dir(wc.get_weight_cache_root(), alt_path, component="dit", sig=sig)
+        except Exception:
+            return None
+        if not wc.validate_cache_dir(cdir, alt_path, expected_files=files, sig=sig):
+            return None
+
+        def _ld_host(fname: str):
+            return ttnn.load_tensor(str(wc.safe_tensor_path(cdir, fname)), device=None)
+
+        try:
+            hdata = self._load_host_side_weights_from_st(st_alt)
+            include_lofi = bool(sig["include_lofi"])
+            w_host: list[dict] = []
+            for i in range(self.nblocks):
+                blk = {k: _ld_host(f"b{i}_{k}.tensorbin") for k in ("n1", "n2", "qn", "kn", "qn32", "kn32", "qkv", "out", "fc1", "fc2")}
+                if include_lofi and self.lofi_sdpa_start <= i <= self.lofi_sdpa_end:
+                    blk["out_lofi"] = _ld_host(f"b{i}_out_lofi.tensorbin")
+                w_host.append(blk)
+            oc_host: dict = {}
+            if self.oc_level != "off":
+                oc_host = {"nw": _ld_host("oc_nw.tensorbin"), "wcat": _ld_host("oc_wcat.tensorbin")}
+                if self.pdd_steps > 1:
+                    vw_pdd = [_ld_host(f"oc_vw_pdd_{k}.tensorbin") for k in range(self.pdd_steps)]
+                    vb_pdd = [_ld_host(f"oc_vb_pdd_{k}.tensorbin") for k in range(self.pdd_steps)]
+                    oc_host["vw_pdd"] = vw_pdd
+                    oc_host["vb_pdd"] = vb_pdd
+                    oc_host["vw"] = vw_pdd[0]
+                    oc_host["vb"] = vb_pdd[0]
+                else:
+                    oc_host["vw"] = _ld_host("oc_vw.tensorbin")
+                    oc_host["vb"] = _ld_host("oc_vb.tensorbin")
+                if self.audio_enabled:
+                    oc_host["aw"] = _ld_host("oc_aw.tensorbin")
+                    oc_host["ab"] = _ld_host("oc_ab.tensorbin")
+            tr_host: dict = {}
+            if want_tr:
+                tr_blocks = [
+                    {k: _ld_host(f"tr_b{bi}_{k}.tensorbin") for k in ("n1", "n2", "qn", "kn", "qkv", "out", "fc1", "fc2")}
+                    for bi in range(TOKEN_REFINER_NUM_LAYERS)
+                ]
+                tr_host = {
+                    "cond_w": _ld_host("tr_cond_w.tensorbin"),
+                    "cond_b": _ld_host("tr_cond_b.tensorbin"),
+                    "final_n": _ld_host("tr_final_n.tensorbin"),
+                    "blocks": tr_blocks,
+                }
+            print(
+                f"[h3-fast] NVMe flatbuffer HOST cache HIT ({os.path.basename(alt_path)}, {len(files)} tensors) "
+                f"in {time.perf_counter() - t0:.2f}s",
+                flush=True,
+            )
+            return {"W": w_host, "oc_dev": oc_host, "tr_w": tr_host, **hdata}
+        except Exception as exc:
+            print(f"[h3-fast] NVMe flatbuffer HOST cache load failed ({exc}); falling back to safetensors", flush=True)
+            wc.invalidate_manifest(cdir)
+            return None
+
+    def _save_host_bundle_to_weight_cache(self, alt_path: str, bundle: dict, *, want_tr: bool) -> None:
+        if self.lora is not None or not hasattr(ttnn, "dump_tensor"):
+            return
+        try:
+            import h3_weight_cache as wc
+        except Exception:
+            return
+        if not wc.weight_cache_enabled():
+            return
+        t0 = time.perf_counter()
+        sig, files = self._dit_weight_cache_spec(want_tr=want_tr, ckpt_path=alt_path)
+        cdir = None
+        try:
+            cdir = wc.resolve_cache_dir(wc.get_weight_cache_root(), alt_path, component="dit", sig=sig)
+            cdir.mkdir(parents=True, exist_ok=True, mode=wc.CACHE_DIR_MODE)
+            for i, blk in enumerate(bundle["W"]):
+                for k, t in blk.items():
+                    ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, f"b{i}_{k}.tensorbin")), t)
+            if self.oc_level != "off" and bundle.get("oc_dev"):
+                oc_h = bundle["oc_dev"]
+                ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, "oc_nw.tensorbin")), oc_h["nw"])
+                ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, "oc_wcat.tensorbin")), oc_h["wcat"])
+                if self.pdd_steps > 1:
+                    for k in range(self.pdd_steps):
+                        ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, f"oc_vw_pdd_{k}.tensorbin")), oc_h["vw_pdd"][k])
+                        ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, f"oc_vb_pdd_{k}.tensorbin")), oc_h["vb_pdd"][k])
+                else:
+                    ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, "oc_vw.tensorbin")), oc_h["vw"])
+                    ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, "oc_vb.tensorbin")), oc_h["vb"])
+                if self.audio_enabled:
+                    ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, "oc_aw.tensorbin")), oc_h["aw"])
+                    ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, "oc_ab.tensorbin")), oc_h["ab"])
+            if want_tr and bundle.get("tr_w"):
+                tr_h = bundle["tr_w"]
+                ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, "tr_cond_w.tensorbin")), tr_h["cond_w"])
+                ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, "tr_cond_b.tensorbin")), tr_h["cond_b"])
+                ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, "tr_final_n.tensorbin")), tr_h["final_n"])
+                for bi, tb in enumerate(tr_h["blocks"]):
+                    for k, t in tb.items():
+                        ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, f"tr_b{bi}_{k}.tensorbin")), t)
+            wc.write_manifest_atomic(cdir, alt_path, files=files, sig=sig)
+            print(
+                f"[h3-fast] saved NVMe flatbuffer HOST cache ({os.path.basename(alt_path)}, {len(files)} tensors) "
+                f"in {time.perf_counter() - t0:.2f}s",
+                flush=True,
+            )
+        except Exception as exc:
+            if cdir is not None:
+                try:
+                    wc.invalidate_manifest(cdir)
+                except Exception:
+                    pass
+            print(f"[h3-fast] NVMe flatbuffer HOST cache save skipped ({exc})", flush=True)
+
     def _build_host_bundle_from_ckpt(self, alt_path: str) -> dict:
-        """Validate and convert an alternate checkpoint into a pinned host bundle (~20 MiB peak transient DRAM)."""
+        """Validate and convert an alternate checkpoint into a pinned host bundle (~0.02s NVMe HIT or ~20 MiB peak transient DRAM)."""
         import gc
 
         def _extract(st_alt: SafetensorsMmap) -> dict:
-            self._validate_alt_ckpt_compat(st_alt)
             hdata = self._load_host_side_weights_from_st(st_alt)
             perm = rope_channel_permutation(HDIM, ROT)
             if getattr(self, "use_halfsplit_rope", False):
@@ -1551,7 +1685,13 @@ class H3FastStack:
 
         st_alt = SafetensorsMmap(alt_path)
         try:
-            return _extract(st_alt)
+            self._validate_alt_ckpt_compat(st_alt)
+            cached = self._try_load_host_bundle_from_weight_cache(alt_path, st_alt)
+            if cached is not None:
+                return cached
+            bundle = _extract(st_alt)
+            self._save_host_bundle_to_weight_cache(alt_path, bundle, want_tr=bool(self.tr_w))
+            return bundle
         finally:
             gc.collect()
             st_alt.close()
@@ -1900,10 +2040,12 @@ class H3FastStack:
         self._route_cache_key = None
 
     def _free_route_cache(self) -> None:
-        for t in self._route_cache.values():
-            if t is not None and hasattr(t, "is_allocated"):
-                ttnn.deallocate(t)
-        self._route_cache.clear()
+        rc = getattr(self, "_route_cache", None)
+        if isinstance(rc, dict):
+            for t in rc.values():
+                if t is not None and hasattr(t, "is_allocated"):
+                    ttnn.deallocate(t)
+            rc.clear()
         for slot in getattr(self, "_route_caches", {}).values():
             for t in slot.get("routes", {}).values():
                 if t is not None and hasattr(t, "is_allocated"):
@@ -2641,6 +2783,116 @@ class H3FastStack:
             route_caches.clear()
         self._route_cache = {}
         self._route_cache_key = None
+
+    def warmup_synthetic_step(self, seq_len: int, *, image_mode: bool = False) -> float:
+        """Run one zero-input synthetic step to hydrate ttnn ProgramCache for a hero shape, then free all synthetic device state."""
+        t0 = time.perf_counter()
+        s_tot = int(seq_len)
+        rope = torch.zeros(1, s_tot, 1, HALF, WARMUP_ROPE_MAT_DIM, WARMUP_ROPE_MAT_DIM, dtype=torch.float32)
+        rope[..., 0, 0] = 1.0
+        rope[..., 1, 1] = 1.0
+        t_dim = int(self.adaln[0][0].shape[1])
+        warmup_sig = None
+        try:
+            if image_mode:
+                ref_tot = WARMUP_IMG_16REF_NUM_REFS * WARMUP_IMG_16REF_TOKENS_PER_REF
+                n_vid = WARMUP_IMG_TARGET_TOKENS
+                n_txt = max(TILE, s_tot - ref_tot - n_vid)
+                s_tot = n_txt + ref_tot + n_vid
+                if int(rope.shape[1]) != s_tot:
+                    rope = torch.zeros(1, s_tot, 1, HALF, WARMUP_ROPE_MAT_DIM, WARMUP_ROPE_MAT_DIM, dtype=torch.float32)
+                    rope[..., 0, 0] = 1.0
+                    rope[..., 1, 1] = 1.0
+                kinds: list[tuple[int, int, str]] = [(0, n_txt, "text")]
+                pos = n_txt
+                for _ in range(WARMUP_IMG_16REF_NUM_REFS):
+                    kinds.append((pos, pos + WARMUP_IMG_16REF_TOKENS_PER_REF, "ref_img"))
+                    pos += WARMUP_IMG_16REF_TOKENS_PER_REF
+                va, vb = pos, pos + n_vid
+                kinds.append((va, vb, "video"))
+                mod_segs = [(0, n_txt, 0), (n_txt, va, WARMUP_MOD_ROWS_PER_T), (va, vb, 0)]
+                n_rows = 2 * WARMUP_MOD_ROWS_PER_T
+                t_emb = torch.zeros(2, t_dim, dtype=torch.float32)
+                self.set_context(rope, mod_segs, n_rows, s_tot, rope_hash=f"warmup_img_{s_tot}")
+                warmup_sig = getattr(self, "_sig", None)
+                self.set_oncard({"kinds": kinds, "final": [[va, vb, 0]]}, s_tot)
+                io_d = {
+                    "txt": torch.zeros(n_txt, HID, dtype=torch.bfloat16),
+                    "v": torch.zeros(ref_tot + n_vid, VIDEO_PATCH_DIM, dtype=torch.bfloat16),
+                    "t_emb": t_emb,
+                }
+                self.run_io(io_d, "both", sigma_v=WARMUP_SIGMA_VAL, txt_key=f"warmup_img_{s_tot}")
+            else:
+                n_aud = WARMUP_VID_AUDIO_TOKENS if self.audio_enabled else 0
+                n_vid = min(WARMUP_VID_TARGET_TOKENS, max(TILE, s_tot - n_aud - TILE))
+                n_txt = max(TILE, s_tot - n_vid - n_aud)
+                s_tot = n_txt + n_vid + n_aud
+                if int(rope.shape[1]) != s_tot:
+                    rope = torch.zeros(1, s_tot, 1, HALF, WARMUP_ROPE_MAT_DIM, WARMUP_ROPE_MAT_DIM, dtype=torch.float32)
+                    rope[..., 0, 0] = 1.0
+                    rope[..., 1, 1] = 1.0
+                if n_aud > 0:
+                    aa, ab = n_txt, n_txt + n_aud
+                    va, vb = ab, ab + n_vid
+                    kinds = [(0, n_txt, "text"), (aa, ab, "audio"), (va, vb, "video")]
+                    final_segs = [[va, vb, 0], [aa, ab, 0]]
+                else:
+                    va, vb = n_txt, n_txt + n_vid
+                    kinds = [(0, n_txt, "text"), (va, vb, "video")]
+                    final_segs = [[va, vb, 0]]
+                mod_segs = [(0, s_tot, 0)]
+                n_rows = WARMUP_MOD_ROWS_PER_T
+                t_emb = torch.zeros(1, t_dim, dtype=torch.float32)
+                self.set_context(rope, mod_segs, n_rows, s_tot, rope_hash=f"warmup_vid_{s_tot}")
+                warmup_sig = getattr(self, "_sig", None)
+                self.set_oncard({"kinds": kinds, "final": final_segs}, s_tot)
+                io_d = {
+                    "txt": torch.zeros(n_txt, HID, dtype=torch.bfloat16),
+                    "v": torch.zeros(n_vid, VIDEO_PATCH_DIM, dtype=torch.bfloat16),
+                    "t_emb": t_emb,
+                }
+                if n_aud > 0:
+                    pa_dim = int(self.oc_w["pa_w"].shape[1]) if "pa_w" in self.oc_w else VIDEO_PATCH_DIM
+                    io_d["a"] = torch.zeros(n_aud, pa_dim, dtype=torch.bfloat16)
+                self.run_io(io_d, "both", sigma_v=WARMUP_SIGMA_VAL, txt_key=f"warmup_vid_{s_tot}")
+        finally:
+            self.evict_large_ccl_bufs()
+            if callable(getattr(self, "_free_route_cache", None)):
+                self._free_route_cache()
+            for cache_attr in ("_txt_sp_cache", "_mod_dev_cache", "_mod_rm_dev_cache"):
+                cache_d = getattr(self, cache_attr, None)
+                if isinstance(cache_d, dict):
+                    for t in cache_d.values():
+                        if t is not None and hasattr(t, "is_allocated"):
+                            ttnn.deallocate(t)
+                    cache_d.clear()
+            ctx_cache = getattr(self, "_ctx_cache", None)
+            if isinstance(ctx_cache, dict):
+                dead_keys = [
+                    k for k in list(ctx_cache.keys())
+                    if k == warmup_sig
+                    or (isinstance(k, tuple) and any(isinstance(x, str) and x.startswith("warmup_") for x in k))
+                ]
+                for k in dead_keys:
+                    entry = ctx_cache.pop(k, None)
+                    if entry is not None and callable(getattr(self, "_free_ctx_entry", None)):
+                        self._free_ctx_entry(entry)
+            if warmup_sig is not None and getattr(self, "_sig", None) == warmup_sig:
+                self._sig = None
+                for attr in (
+                    "exp_onehot_sp",
+                    "tmap_tt",
+                    "mix_rows_tt",
+                    "rle_pair",
+                    "sel_sp",
+                    "cos_tt",
+                    "sin_tt",
+                    "cos_pad_tt",
+                    "sin_pad_tt",
+                    "bookend_zeros_at",
+                ):
+                    setattr(self, attr, None)
+        return time.perf_counter() - t0
 
     def _alloc_rs_slots(self, x_ref: ttnn.Tensor, out_shape: tuple[int, ...], dtype) -> list[tuple]:
         """Atomically allocate RS ping-pong triplets; synchronously deallocates any partial buffers on mid-loop OOM."""

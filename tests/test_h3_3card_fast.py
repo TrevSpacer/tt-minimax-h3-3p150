@@ -5718,3 +5718,222 @@ def test_saudit_floor9_vuln3_weight_cache_rejects_manifest_symlink_and_enforces_
     (cdir / wc.MANIFEST_FILENAME).unlink()
     (cdir / wc.MANIFEST_FILENAME).symlink_to(real_m)
     assert wc.validate_cache_dir(cdir, src, expected_files=("b0_qkv.tensorbin",), sig={"tp": 4}) is False
+
+
+def test_floor10_alt_ckpt_loads_from_nvme_flatbuffer_cache_and_warmup_flag(monkeypatch, tmp_path) -> None:
+    """Refinement #2+#4 red-first: _build_host_bundle_from_ckpt loads host tensors from NVMe flatbuffer cache; --warmup-h3-shapes."""
+    import importlib
+    from pathlib import Path
+    import types
+    import h3_weight_cache as wc
+    import test_h3_image_floor6 as f6
+
+    smod = f6._load_mod_with_stubs("_h6_st_f10_nvme", Path(ENGINE_DIR) / "h6_stack_fast.py")
+    monkeypatch.setenv("H3_WEIGHT_CACHE", "1")
+    monkeypatch.setenv("H3_WEIGHT_CACHE_DIR", str(tmp_path / "cache"))
+
+    alt_ckpt = tmp_path / "minimax_h3_ref2va_pruned_bf16.safetensors"
+    alt_ckpt.write_bytes(b"FAKE_ALT_CKPT_HEADER")
+
+    eng = object.__new__(smod.H3FastStack)
+    eng.tp = 4
+    eng.nblocks = 1
+    eng.w_dt = "bfp8"
+    eng.is_bfp8 = True
+    eng.profile = "bfp8_sparse"
+    eng.use_halfsplit_rope = True
+    eng.oc_level = "both"
+    eng.audio_enabled = True
+    eng.pdd_steps = 1
+    eng.lora = None
+    eng.lofi_sdpa_start = 2
+    eng.lofi_sdpa_end = 47
+    eng._out_lofi_loaded = False
+    eng.tr_w = {"cond_w": "X"}
+    eng.mesh = "MESH"
+
+    sig, files = eng._dit_weight_cache_spec(want_tr=True, ckpt_path=str(alt_ckpt))
+    cdir = wc.resolve_cache_dir(tmp_path / "cache", alt_ckpt, component="dit", sig=sig)
+    cdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for fn in files:
+        (cdir / fn).write_bytes(b"TENSORBIN_PAYLOAD")
+    wc.write_manifest_atomic(cdir, alt_ckpt, files=files, sig=sig)
+
+    load_calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        smod.ttnn,
+        "load_tensor",
+        lambda path, device=None: (load_calls.append((Path(path).name, device)), f"HOST:{Path(path).name}")[1],
+        raising=False,
+    )
+    monkeypatch.setattr(eng, "_validate_alt_ckpt_compat", lambda _st: None)
+    monkeypatch.setattr(
+        eng,
+        "_load_host_side_weights_from_st",
+        lambda _st: {
+            "adaln": [],
+            "norm1_host": [],
+            "norm2_host": [],
+            "adaln_t_table": None,
+            "rope_inv_freq": None,
+            "oc_w": {},
+            "adaln_w_all": None,
+            "adaln_b_all": None,
+            "adaln_wb_fold_t": None,
+            "norm1_stack": None,
+            "norm2_stack": None,
+        },
+    )
+
+    class _DummySt:
+        def __init__(self, _p):
+            self.h = {}
+
+        def get(self, k):
+            raise AssertionError(f"Should NOT read raw safetensors block weight {k!r} on NVMe cache HIT!")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(smod, "SafetensorsMmap", _DummySt)
+
+    bundle = eng._build_host_bundle_from_ckpt(str(alt_ckpt))
+    assert len(load_calls) == len(files)
+    assert all(dev is None for _, dev in load_calls), "Alt-ckpt host load MUST pass device=None!"
+    assert bundle["W"][0]["qkv"] == "HOST:b0_qkv.tensorbin"
+    assert bundle["oc_dev"]["nw"] == "HOST:oc_nw.tensorbin"
+    assert bundle["tr_w"]["cond_w"] == "HOST:tr_cond_w.tensorbin"
+
+    # Refinement #4: h6_server_fast defines PRIO_WARMUP > PRIO_IMAGE and --warmup-h3-shapes helper
+    fake_stack = types.ModuleType("h6_stack_fast")
+    fake_stack.PROFILES = ("bfp8_sparse", "pristine", "pristine_bf16")
+    fake_stack.ONCARD_MODES = ("off", "io", "both")
+    fake_stack.CTX_CACHE_MAX = 2
+    fake_stack.DEFAULT_RS_NUM_LINKS = 2
+    fake_stack.H3FastStack = object
+    fake_vae = types.ModuleType("h7_vae_fast")
+    fake_vae.H3FastVAEDecoder = object
+    fake_enc = types.ModuleType("h7_vae_enc_fast")
+    fake_enc.H3FastVAEEncoder = object
+    monkeypatch.setitem(sys.modules, "h6_stack_fast", fake_stack)
+    monkeypatch.setitem(sys.modules, "h7_vae_fast", fake_vae)
+    monkeypatch.setitem(sys.modules, "h7_vae_enc_fast", fake_enc)
+    monkeypatch.delitem(sys.modules, "h6_server_fast", raising=False)
+    srv = importlib.import_module("h6_server_fast")
+    assert srv.PRIO_WARMUP > srv.PRIO_IMAGE > srv.PRIO_MINIMAX
+    assert callable(getattr(srv, "_run_h3_background_warmup", None))
+
+
+def test_saudit_floor10_warmup_cleans_ctx_cache_and_skips_offloaded_mode_b(monkeypatch) -> None:
+    """/saudit VULN-2 red-first: warmup_synthetic_step frees synthetic ctx_cache entry; bg warmup skips offloaded Mode B."""
+    import contextlib
+    import importlib
+    from pathlib import Path
+    import types
+    import torch
+    import test_h3_image_floor6 as f6
+
+    smod = f6._load_mod_with_stubs("_h6_st_f10_saudit", Path(ENGINE_DIR) / "h6_stack_fast.py")
+    eng = object.__new__(smod.H3FastStack)
+    eng.audio_enabled = False
+    eng.adaln = [(torch.zeros(6, 512), torch.zeros(6))]
+    eng.oc_w = {}
+    eng._ctx_cache = {}
+    eng._txt_sp_cache = {"k": "v"}
+    eng._sig = None
+    freed_entries: list = []
+
+    def _fake_set_ctx(rope, mod_segs, n_rows, s_tot, rope_hash=""):
+        sig = (s_tot, n_rows, tuple(mod_segs), rope_hash)
+        eng._sig = sig
+        eng._ctx_cache[sig] = {"cos_tt": "DEV_COS"}
+
+    eng.set_context = _fake_set_ctx
+    eng.oc_level = "both"
+    eng.S = 0
+    eng._rebuild_sparse_plan = lambda: None
+    eng.set_oncard = lambda d, s: smod.H3FastStack.set_oncard(eng, d, s)
+    eng.run_io = lambda *a, **kw: {}
+    eng.evict_large_ccl_bufs = lambda: None
+    eng._free_ctx_entry = lambda e: freed_entries.append(e)
+
+    eng.warmup_synthetic_step(33217, image_mode=True)
+    assert eng._ctx_cache == {}, f"VULN-2: warmup left synthetic context pinned in _ctx_cache: {eng._ctx_cache}"
+    assert len(freed_entries) == 1, "VULN-2: warmup did not deallocate synthetic context entry!"
+    assert eng._sig is None
+
+    # Video warmup (audio_enabled=True) must also pass real set_oncard ordering ([text, audio, video]) and clean up
+    eng.audio_enabled = True
+    eng.oc_w = {"pa_w": torch.zeros(3072, 128)}
+    eng.warmup_synthetic_step(39488, image_mode=False)
+    assert eng._ctx_cache == {}
+    assert len(freed_entries) == 2
+    assert eng._sig is None
+
+    # Mode B guard: _run_h3_background_warmup must NOT invoke offloaded img_eng (_blocks_on_device=False)
+    fake_stack = types.ModuleType("h6_stack_fast")
+    fake_stack.PROFILES = ("bfp8_sparse", "pristine", "pristine_bf16")
+    fake_stack.ONCARD_MODES = ("off", "io", "both")
+    fake_stack.CTX_CACHE_MAX = 2
+    fake_stack.DEFAULT_RS_NUM_LINKS = 2
+    fake_stack.H3FastStack = object
+    fake_vae = types.ModuleType("h7_vae_fast")
+    fake_vae.H3FastVAEDecoder = object
+    fake_enc = types.ModuleType("h7_vae_enc_fast")
+    fake_enc.H3FastVAEEncoder = object
+    monkeypatch.setitem(sys.modules, "h6_stack_fast", fake_stack)
+    monkeypatch.setitem(sys.modules, "h7_vae_fast", fake_vae)
+    monkeypatch.setitem(sys.modules, "h7_vae_enc_fast", fake_enc)
+    monkeypatch.delitem(sys.modules, "h6_server_fast", raising=False)
+    srv = importlib.import_module("h6_server_fast")
+    monkeypatch.setattr(srv, "WARMUP_START_DELAY_S", 0.0)
+
+    img_called = [0]
+
+    class _OffloadedImgEng:
+        _stats = {"requests": 0}
+        dit = types.SimpleNamespace(
+            _blocks_on_device=False,
+            warmup_synthetic_step=lambda *a, **kw: img_called.__setitem__(0, img_called[0] + 1),
+        )
+
+        def generate(self, *a, **kw):
+            img_called[0] += 1
+            return b"", {}
+
+    class _DummyLock:
+        @contextlib.contextmanager
+        def acquire(self, _prio, run_hooks=True):
+            yield
+
+    vid_eng = types.SimpleNamespace(
+        _blocks_on_device=True,
+        warmup_synthetic_step=lambda *a, **kw: 0.01,
+        dram_free_mib=lambda: 10500.0,
+    )
+    srv._run_h3_background_warmup(vid_eng, _OffloadedImgEng(), _DummyLock(), [False], "/tmp/_unused_ready.json", {})
+    assert img_called[0] == 0, f"VULN-2: warmup ran on offloaded Mode B Image DiT ({img_called[0]} calls)!"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

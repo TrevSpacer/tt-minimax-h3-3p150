@@ -1,0 +1,370 @@
+{
+  "last_node_id": 7,
+  "last_link_id": 6,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        40,
+        20
+      ],
+      "size": [
+        1260,
+        150
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "## 11 MASTER PIPELINE \u2014 MiniMax-H3-Image 4 MP (`127.0.0.1:8199`) -> MiniMax-H3-Video (`127.0.0.1:8197`)\n\n1. **Stage 1 (MiniMax-H3-Image on `127.0.0.1:8199`, `~1.8\u20134 s`):** Generates a cinema 16:9 4 MP keyframe (`2752x1536`, 6-step PDD, 100% `HiFi2`). Select **Optional Ref 1 (`Picture 1`)** and press **`Ctrl+B`** to anchor an existing character/scene.\n2. **Stage 2 (MiniMax-H3-Video on `127.0.0.1:8197`, `~48\u201352 s`):** Automatically animates the generated keyframe at `1280x704 x 141f` (24fps + 32 kHz stereo `256 kbps` AAC, `cfg_audio=2.5` APG, optional `-16 LUFS`) and saves directly to your ComfyUI output folder.\n- **Works LIVE right now on `h3-stack h3image` (`h6-card-h3family.service`)!**"
+      ],
+      "title": "11 \u00b7 MiniMax-H3-Image -> MiniMax-H3-Video Master Pipeline",
+      "color": "#1b3b4b",
+      "bgcolor": "#102530"
+    },
+    {
+      "id": 2,
+      "type": "LoadImage",
+      "pos": [
+        40,
+        210
+      ],
+      "size": [
+        320,
+        320
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            1
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "example.png",
+        "image"
+      ],
+      "title": "Optional H3-Image Ref 1 (Picture 1 \u2014 Ctrl+B)"
+    },
+    {
+      "id": 3,
+      "type": "TTMiniMaxH3ImageGenerate",
+      "pos": [
+        400,
+        210
+      ],
+      "size": [
+        440,
+        440
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "ref_image_1",
+          "type": "IMAGE",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "links": [
+            2,
+            3
+          ]
+        },
+        {
+          "name": "metrics_json",
+          "type": "STRING",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3ImageGenerate"
+      },
+      "widgets_values": [
+        "A cinematic widescreen 35mm anamorphic still of a traveler in a dark wool coat standing on a wet basalt cliff overlooking a misty Atlantic cove at blue hour, distant warm harbor lantern glow, tack-sharp skin, stone, and fabric texture.",
+        "2752x1536 \u00b7 4 MP Cinema 16:9",
+        7919,
+        "fixed",
+        6,
+        2048,
+        2048,
+        "4 MP (2048x2048) [Default]",
+        "http://127.0.0.1:8199",
+        300,
+        false,
+        3,
+        1
+      ],
+      "title": "Stage 1 \u00b7 MiniMax-H3-Image Hero Keyframe (127.0.0.1:8199)"
+    },
+    {
+      "id": 4,
+      "type": "SaveImage",
+      "pos": [
+        400,
+        690
+      ],
+      "size": [
+        340,
+        280
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 2
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "H3_IMAGE_HERO_KEYFRAME"
+      ],
+      "title": "Save 4 MP Hero Keyframe"
+    },
+    {
+      "id": 5,
+      "type": "TTMiniMaxH3PromptBuilder",
+      "pos": [
+        890,
+        210
+      ],
+      "size": [
+        420,
+        430
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "positive_prompt",
+          "type": "STRING",
+          "links": [
+            4
+          ]
+        },
+        {
+          "name": "negative_prompt",
+          "type": "STRING",
+          "links": [
+            5
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3PromptBuilder"
+      },
+      "widgets_values": [
+        "From 0.0 to 2.5 seconds, the traveler in <Picture 1> strides smoothly along the wet basalt cliff as coastal wind lifts his wool coat and hair.\nFrom 2.5 to 5.9 seconds, he pauses at the cliff edge and gazes across the stormy Atlantic cove as sea mist drifts past the warm harbor glow.",
+        "The camera tracks smoothly alongside him in a low cinematic arc on 35mm anamorphic film, shallow depth of field, authentic rain droplets and fine film grain. Nobody speaks. No readable text.",
+        "Rushing Atlantic coastal wind, heavy wool coat rippling, wet boots on dark stone, distant surf breaking below. No voices, no speech.",
+        "N/A",
+        true,
+        true,
+        false,
+        "Cinema Default (Anti-Artifact + Anti-Freeze)",
+        ""
+      ],
+      "title": "Stage 2 \u00b7 H3 Cinema Prompt Builder"
+    },
+    {
+      "id": 6,
+      "type": "TTMiniMaxH3GenerateRemote",
+      "pos": [
+        1360,
+        210
+      ],
+      "size": [
+        460,
+        560
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "positive_prompt",
+          "type": "STRING",
+          "link": 4
+        },
+        {
+          "name": "negative_prompt",
+          "type": "STRING",
+          "link": 5
+        },
+        {
+          "name": "first_frame",
+          "type": "IMAGE",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "links": [
+            6
+          ]
+        },
+        {
+          "name": "metrics_json",
+          "type": "STRING",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3GenerateRemote"
+      },
+      "widgets_values": [
+        "fl2va \u2014 First / Last Frame to Video (Sub-90s) [Default]",
+        "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
+        "Fast-48s Pristine (10st res_2m, sh=8.0, APG [0.75,0.96] stride=1) [Default]",
+        "HD Widescreen 16:9 (1280x704) [Default]",
+        "5.9s Standard Cinema (141 frames, ~90s) [Default]",
+        7919,
+        "fixed",
+        "",
+        "",
+        "match",
+        1280,
+        704,
+        141,
+        0,
+        0.0,
+        -1.0,
+        "http://127.0.0.1:8197",
+        900,
+        true,
+        3,
+        -1.0,
+        "inherit",
+        0.0
+      ],
+      "title": "Stage 2 \u00b7 MiniMax-H3-Video Generator (127.0.0.1:8197)"
+    },
+    {
+      "id": 7,
+      "type": "SaveVideo",
+      "pos": [
+        1870,
+        210
+      ],
+      "size": [
+        340,
+        260
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 6
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "widgets_values": [
+        "video/master_h3_image_to_h3_video",
+        "auto",
+        "auto"
+      ],
+      "title": "Save 24fps Cinema Video + Audio"
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      3,
+      0,
+      "IMAGE"
+    ],
+    [
+      2,
+      3,
+      0,
+      4,
+      0,
+      "IMAGE"
+    ],
+    [
+      3,
+      3,
+      0,
+      6,
+      2,
+      "IMAGE"
+    ],
+    [
+      4,
+      5,
+      0,
+      6,
+      0,
+      "STRING"
+    ],
+    [
+      5,
+      5,
+      1,
+      6,
+      1,
+      "STRING"
+    ],
+    [
+      6,
+      6,
+      0,
+      7,
+      0,
+      "VIDEO"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.65,
+      "offset": [
+        0,
+        0
+      ]
+    }
+  },
+  "version": 0.4
+}

@@ -25,7 +25,7 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## MiniMax H3 v3 (3x Blackhole P150) \u2014 Text to Video + Synced Audio (Sub-90s)\n\n- **Speed (`bfp8_sparse` v3):** **`~89 s`** for `1280x704x141f` (5.9s @ 24fps + audio) \u00b7 **`~166 s`** for `243f` (10.1s).\n- **Spoken dialogue tip:** Wrap spoken words in `<d>[English] Your line here.</d>` inside `action_and_scene` and mention the voice tone in `soundscape`."
+        "## MiniMax H3 Video (4x Blackhole P150 K4) \u2014 Text to Video + Audio (~48 s)\n\n- **Floor 9 speed (`bfp8_sparse`, `fast48_pristine`):** **`~48\u201352 s`** for `1280x704x141f` (5.9s @ 24fps + synced stereo audio) \u00b7 **`~185 s`** for `243f` (10.1s).\n- **Audio & LUFS:** `cfg_audio_override = -1.0` uses `2.5` APG; set `normalize_lufs = -16.0` for broadcast loudness.\n- **Tip:** Keep `auto_mid_motion = true` so frame 0 starts moving immediately, and write concrete foley cues in `soundscape` (or wrap speech in `<d>[English] ...</d>`)."
       ],
       "title": "05 \u00b7 MiniMax H3 v3 T2VA Guide"
     },
@@ -149,7 +149,10 @@
         "http://127.0.0.1:8197",
         900,
         true,
-        3
+        3,
+        -1.0,
+        "inherit",
+        0.0
       ],
       "title": "2. MiniMax H3 v3 Generator (T2VA \u00b7 Sub-90s)"
     },

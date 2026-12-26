@@ -50,6 +50,13 @@ SERVER_QWEN_CPU_THREADS = 32
 PRIO_MINIMAX = 0
 PRIO_FLUX3 = 1
 PRIO_IMAGE = 1
+PRIO_WARMUP = 10
+WARMUP_START_DELAY_S = 1.0
+WARMUP_IMG_4MP_SIZE = "2048x2048"
+WARMUP_IMG_SEED = 7919
+WARMUP_IMG_STEPS = 1
+WARMUP_IMG_16REF_S = 33217
+WARMUP_VID_141F_S = 39488
 DEFAULT_QWEN3VL_HOST = "127.0.0.1"
 DEFAULT_QWEN3VL_PORT = 8198
 DEFAULT_QWEN3VL_TOKENIZER_DIR = os.environ.get("H3_QWEN_TOKENIZER_DIR", "models/qwen25_tokenizer")
@@ -387,6 +394,81 @@ def _resolve_image_coresidency(
     return use_swap, ("ram_swap" if use_swap else "all_resident"), profile
 
 
+def _run_h3_background_warmup(
+    eng: Any,
+    img_eng: Any,
+    dev_lock: Any,
+    stop_flag: list[bool],
+    ready_path: str,
+    ready_info: dict[str, Any],
+) -> None:
+    """Non-blocking lowest-priority ProgramCache hydration for hero 4 MP / 16-Ref / 141f shapes after h6.ready."""
+    time.sleep(WARMUP_START_DELAY_S)
+    warmed: list[str] = []
+    t_all = time.perf_counter()
+
+    img_on_dev = img_eng is not None and bool(getattr(getattr(img_eng, "dit", None), "_blocks_on_device", True))
+    if img_on_dev and not stop_flag[0]:
+        try:
+            with dev_lock.acquire(PRIO_WARMUP):
+                if not stop_flag[0] and bool(getattr(getattr(img_eng, "dit", None), "_blocks_on_device", True)):
+                    t0 = time.perf_counter()
+                    stats_ref = getattr(img_eng, "_stats", None)
+                    saved_stats = dict(stats_ref) if isinstance(stats_ref, dict) else None
+                    try:
+                        img_eng.generate(
+                            "Warmup benchmark still frame.",
+                            size=WARMUP_IMG_4MP_SIZE,
+                            seed=WARMUP_IMG_SEED,
+                            steps=WARMUP_IMG_STEPS,
+                        )
+                    finally:
+                        if saved_stats is not None and isinstance(stats_ref, dict):
+                            stats_ref.clear()
+                            stats_ref.update(saved_stats)
+                        if hasattr(img_eng.dit, "evict_large_ccl_bufs"):
+                            img_eng.dit.evict_large_ccl_bufs()
+                    warmed.append("img_2048_4mp")
+                    print(f"[h6-fast] warmup img_2048_4mp done in {time.perf_counter() - t0:.2f}s", flush=True)
+        except Exception as exc:
+            print(f"[h6-fast] warmup img_2048_4mp skipped ({exc})", flush=True)
+
+    if img_on_dev and not stop_flag[0] and callable(getattr(img_eng.dit, "warmup_synthetic_step", None)):
+        try:
+            with dev_lock.acquire(PRIO_WARMUP):
+                if not stop_flag[0] and bool(getattr(getattr(img_eng, "dit", None), "_blocks_on_device", True)):
+                    dt = img_eng.dit.warmup_synthetic_step(WARMUP_IMG_16REF_S, image_mode=True)
+                    warmed.append("img_16ref_4mp")
+                    print(f"[h6-fast] warmup img_16ref_4mp (S={WARMUP_IMG_16REF_S}) done in {dt:.2f}s", flush=True)
+        except Exception as exc:
+            print(f"[h6-fast] warmup img_16ref_4mp skipped ({exc})", flush=True)
+
+    if bool(getattr(eng, "_blocks_on_device", True)) and not stop_flag[0] and callable(getattr(eng, "warmup_synthetic_step", None)):
+        try:
+            with dev_lock.acquire(PRIO_WARMUP):
+                if not stop_flag[0] and bool(getattr(eng, "_blocks_on_device", True)):
+                    dt = eng.warmup_synthetic_step(WARMUP_VID_141F_S, image_mode=False)
+                    warmed.append("vid_fl2va_141f")
+                    print(f"[h6-fast] warmup vid_fl2va_141f (S={WARMUP_VID_141F_S}) done in {dt:.2f}s", flush=True)
+        except Exception as exc:
+            print(f"[h6-fast] warmup vid_fl2va_141f skipped ({exc})", flush=True)
+
+    if warmed and not stop_flag[0]:
+        try:
+            with dev_lock.acquire(PRIO_WARMUP, run_hooks=False):
+                dram_free = round(eng.dram_free_mib(), 1)
+            ready_info["warmed_shapes"] = warmed
+            ready_info["dram_free_mib_per_card"] = dram_free
+            _atomic_write_json(ready_path, ready_info)
+            print(
+                f"[h6-fast] background warmup complete ({warmed}) in {time.perf_counter() - t_all:.2f}s | "
+                f"DRAM free/card={dram_free:.1f} MiB",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[h6-fast] warmup ready_info update skipped ({exc})", flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="MiniMax H3 native ttnn 0.81.1 Blackhole P150 card server")
     ap.add_argument("--ckpt", default=os.environ.get("H3_DIT_CKPT", "models/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors"))
@@ -436,6 +518,7 @@ def main() -> None:
     ap.add_argument("--image-host", default=DEFAULT_IMAGE_HOST)
     ap.add_argument("--image-port", type=int, default=0, help="MiniMax-H3-Image HTTP port (default 8199 when --image-ckpt is set)")
     ap.add_argument("--dit-ram-swap", action="store_true", help="Mode B: swap inactive Video/Image DiT BFP8 blocks to pinned host RAM")
+    ap.add_argument("--warmup-h3-shapes", action="store_true", help="Background post-ready ProgramCache warmup for 4MP, 16-Ref 4MP, and 141f Video")
     ap.add_argument("--lora", default=None, help="Optional Turbo LoRA safetensors folded into Video DiT at load time")
     ap.add_argument("--lora-scale", type=float, default=DEFAULT_LORA_SCALE, help="Scale for --lora (default 1.0)")
     ap.add_argument("--trace-region-bytes", type=int, default=0)
@@ -689,6 +772,13 @@ def main() -> None:
         }
         _atomic_write_json(a.ready, ready_info)
         print(f"[h6-fast] listening on {a.sock}", flush=True)
+        if a.warmup_h3_shapes:
+            threading.Thread(
+                target=_run_h3_background_warmup,
+                args=(eng, img_eng, dev_lock, stop_flag, a.ready, ready_info),
+                name="h6-bg-warmup",
+                daemon=True,
+            ).start()
 
         stem = os.path.splitext(a.sock)[0]
         stop_file = stem + ".stop"

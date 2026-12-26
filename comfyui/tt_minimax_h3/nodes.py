@@ -29,6 +29,7 @@ import subprocess
 import base64
 import io
 import sys
+import time
 from typing import Any, Callable
 import urllib.error
 import urllib.parse
@@ -611,6 +612,21 @@ STACK_SHELL_CACHE_MAX = 2
 CFG_AUDIO_OVERRIDE_DISABLE = -1.0
 AUDIO_MODE_OPTIONS = ["inherit", "apg", "cfg"]
 VALID_AUDIO_MODES = frozenset(AUDIO_MODE_OPTIONS)
+REMOTE_DEFAULT_LUFS = 0.0
+REMOTE_MIN_LUFS = -30.0
+REMOTE_MAX_LUFS = 0.0
+REMOTE_LUFS_STEP = 1.0
+REMOTE_MAX_VIDEOS = 3
+REMOTE_MAX_AUDIOS = 3
+REMOTE_ASYNC_POLL_S = 0.4
+REMOTE_HTTP_OP_TIMEOUT_S = 30
+REMOTE_HTTP_CANCEL_TIMEOUT_S = 10
+HTTP_STATUS_OK = 200
+HTTP_STATUS_ACCEPTED = 202
+HTTP_STATUS_NOT_FOUND = 404
+IMAGE_MIN_BATCH_COUNT = 1
+IMAGE_MAX_BATCH_COUNT = 4
+IMAGE_DEFAULT_BATCH_COUNT = 1
 PNG_B64_WORKERS = 8
 
 
@@ -1193,8 +1209,79 @@ def _mp4_bytes_to_comfy_video(mp4_bytes: bytes) -> Any:
     return VideoFromFile(io.BytesIO(mp4_bytes))
 
 
-def _default_remote_post(url: str, payload: dict[str, Any], timeout_s: int) -> tuple[bytes, str]:
-    endpoint = url.strip().rstrip("/") + "/generate"
+def _std_http_call(method: str, url: str, body: bytes | None = None, timeout_s: int = REMOTE_HTTP_OP_TIMEOUT_S) -> tuple[int, bytes, dict[str, str]]:
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=int(timeout_s)) as resp:
+            return int(resp.status), resp.read(), {k.lower(): v for k, v in resp.headers.items()}
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), exc.read(), {k.lower(): v for k, v in (exc.headers.items() if exc.headers else ())}
+
+
+def _remote_post_via_async_jobs(
+    url: str,
+    payload: dict[str, Any],
+    timeout_s: int,
+    *,
+    http_fn: Callable[[str, str, bytes | None, int], tuple[int, bytes, dict[str, str]]] | None = None,
+    progress_fn: Callable[[int, int], None] | None = None,
+    interrupt_check_fn: Callable[[], None] | None = None,
+    poll_interval_s: float = REMOTE_ASYNC_POLL_S,
+) -> tuple[bytes, str]:
+    """Submit via async /jobs with live ComfyUI ProgressBar + safe interrupt->/cancel forwarding (falls back to /generate)."""
+    base = url.strip().rstrip("/")
+    call = http_fn if http_fn is not None else _std_http_call
+    code, raw, _hdrs = call("POST", f"{base}/jobs", json.dumps(payload).encode("utf-8"), REMOTE_HTTP_OP_TIMEOUT_S)
+    if code == HTTP_STATUS_NOT_FOUND:
+        return _sync_remote_post(base, payload, timeout_s)
+    if code not in (HTTP_STATUS_OK, HTTP_STATUS_ACCEPTED):
+        raise RuntimeError(f"MiniMax H3 Video API HTTP {code} at {base}/jobs: {raw.decode('utf-8', errors='replace')}")
+    job_id = str(json.loads(raw.decode("utf-8")).get("job_id") or "")
+    if not job_id:
+        raise RuntimeError(f"MiniMax H3 Video API /jobs missing job_id: {raw.decode('utf-8', errors='replace')}")
+
+    deadline = time.monotonic() + float(timeout_s)
+    last_step = -1
+    last_max = 0
+    try:
+        while time.monotonic() < deadline:
+            if interrupt_check_fn is not None:
+                interrupt_check_fn()
+            sc, sraw, _sh = call("GET", f"{base}/jobs/{job_id}", None, REMOTE_HTTP_OP_TIMEOUT_S)
+            if sc != HTTP_STATUS_OK:
+                raise RuntimeError(f"MiniMax H3 Video API HTTP {sc} polling /jobs/{job_id}: {sraw.decode('utf-8', errors='replace')}")
+            st_obj = json.loads(sraw.decode("utf-8"))
+            status = str(st_obj.get("status") or "")
+            step = int(st_obj.get("step") or 0)
+            max_steps = max(1, int(st_obj.get("max_steps") or 1))
+            if progress_fn is not None and (step != last_step or max_steps != last_max):
+                progress_fn(step, max_steps)
+                last_step, last_max = step, max_steps
+            if status == "done":
+                rc, mp4_bytes, rhdrs = call("GET", f"{base}/jobs/{job_id}/result", None, max(REMOTE_HTTP_OP_TIMEOUT_S, int(timeout_s)))
+                if rc != HTTP_STATUS_OK:
+                    raise RuntimeError(
+                        f"MiniMax H3 Video API HTTP {rc} fetching /jobs/{job_id}/result: {mp4_bytes.decode('utf-8', errors='replace')}"
+                    )
+                return mp4_bytes, rhdrs.get("x-h3-metrics") or "{}"
+            if status == "cancelled":
+                raise RuntimeError(f"MiniMax H3 Video job {job_id} was cancelled.")
+            if status == "failed":
+                raise RuntimeError(f"MiniMax H3 Video job {job_id} failed: {st_obj.get('error')}")
+            if poll_interval_s > 0.0:
+                time.sleep(poll_interval_s)
+        raise RuntimeError(f"MiniMax H3 Video job {job_id} timed out after {timeout_s}s")
+    except BaseException:
+        try:
+            call("POST", f"{base}/jobs/{job_id}/cancel", b"{}", REMOTE_HTTP_CANCEL_TIMEOUT_S)
+        except Exception:
+            pass
+        raise
+
+
+def _sync_remote_post(base: str, payload: dict[str, Any], timeout_s: int) -> tuple[bytes, str]:
+    endpoint = base + "/generate"
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(payload).encode("utf-8"),
@@ -1210,6 +1297,40 @@ def _default_remote_post(url: str, payload: dict[str, Any], timeout_s: int) -> t
         raise RuntimeError(f"MiniMax H3 Video API HTTP {exc.code} at {endpoint}: {body}") from exc
     except Exception as exc:
         raise RuntimeError(f"MiniMax H3 Video API request failed at {endpoint}: {exc}") from exc
+
+
+def _default_remote_post(url: str, payload: dict[str, Any], timeout_s: int) -> tuple[bytes, str]:
+    pbar_box: list[Any] = [None]
+    pbar_max: list[int] = [0]
+
+    def _prog(step: int, max_steps: int) -> None:
+        try:
+            import comfy.utils  # type: ignore
+
+            if pbar_box[0] is None or pbar_max[0] != max_steps:
+                pbar_box[0] = comfy.utils.ProgressBar(max_steps)
+                pbar_max[0] = max_steps
+            pbar_box[0].update_absolute(min(step, max_steps), max_steps)
+        except Exception:
+            pass
+
+    def _check_intr() -> None:
+        try:
+            import comfy.model_management as mm  # type: ignore
+
+            fn = getattr(mm, "throw_exception_if_processing_interrupted", None)
+            if callable(fn):
+                fn()
+        except ImportError:
+            pass
+
+    return _remote_post_via_async_jobs(
+        url,
+        payload,
+        timeout_s,
+        progress_fn=_prog,
+        interrupt_check_fn=_check_intr,
+    )
 
 
 _REMOTE_POST_FN: Callable[[str, dict[str, Any], int], tuple[bytes, str]] | None = None
@@ -1253,8 +1374,17 @@ class TTMiniMaxH3GenerateRemote:
                 "ref_image_2": ("IMAGE", {"tooltip": "Optional Ref 2 (<Picture 2>) for ref2va mode."}),
                 "ref_image_3": ("IMAGE", {"tooltip": "Optional Ref 3 (<Picture 3>) for ref2va mode."}),
                 "ref_image_4": ("IMAGE", {"tooltip": "Optional Ref 4 (<Picture 4>) for ref2va mode."}),
+                "ref_image_5": ("IMAGE", {"tooltip": "Optional Ref 5 (<Picture 5>) for ref2va mode."}),
+                "ref_image_6": ("IMAGE", {"tooltip": "Optional Ref 6 (<Picture 6>) for ref2va mode."}),
+                "ref_image_7": ("IMAGE", {"tooltip": "Optional Ref 7 (<Picture 7>) for ref2va mode."}),
+                "ref_image_8": ("IMAGE", {"tooltip": "Optional Ref 8 (<Picture 8>) for ref2va mode."}),
+                "ref_image_9": ("IMAGE", {"tooltip": "Optional Ref 9 (<Picture 9>) for ref2va mode."}),
                 "ref_video_1": ("VIDEO", {"tooltip": "Optional Blender/reference video (<Video 1>, 17k+5 frames) for ref2va."}),
+                "ref_video_2": ("VIDEO", {"tooltip": "Optional Blender/reference video (<Video 2>, 17k+5 frames) for ref2va."}),
+                "ref_video_3": ("VIDEO", {"tooltip": "Optional Blender/reference video (<Video 3>, 17k+5 frames) for ref2va."}),
                 "ref_audio_1": ("AUDIO", {"tooltip": "Optional reference audio (<Audio 1>) for ref2va."}),
+                "ref_audio_2": ("AUDIO", {"tooltip": "Optional reference audio (<Audio 2>) for ref2va."}),
+                "ref_audio_3": ("AUDIO", {"tooltip": "Optional reference audio (<Audio 3>) for ref2va."}),
                 "ref_image_size": (REF_IMAGE_SIZE_OPTIONS, {"default": "match"}),
                 "custom_width": (
                     "INT",
@@ -1303,6 +1433,33 @@ class TTMiniMaxH3GenerateRemote:
                         "tooltip": "Maximum new-seed retries when quality_gate detects a defect (0..3).",
                     },
                 ),
+                "cfg_audio_override": (
+                    "FLOAT",
+                    {
+                        "default": CFG_AUDIO_OVERRIDE_DISABLE,
+                        "min": CFG_AUDIO_OVERRIDE_DISABLE,
+                        "max": MAX_CFG,
+                        "step": CFG_STEP,
+                        "tooltip": "-1.0 (or 0.0) uses tier default (2.5 APG). Positive values override audio guidance scale.",
+                    },
+                ),
+                "audio_mode": (
+                    AUDIO_MODE_OPTIONS,
+                    {
+                        "default": AUDIO_MODE_OPTIONS[0],
+                        "tooltip": "inherit uses the video guider (APG default); apg or cfg overrides audio guidance mode.",
+                    },
+                ),
+                "normalize_lufs": (
+                    "FLOAT",
+                    {
+                        "default": REMOTE_DEFAULT_LUFS,
+                        "min": REMOTE_MIN_LUFS,
+                        "max": REMOTE_MAX_LUFS,
+                        "step": REMOTE_LUFS_STEP,
+                        "tooltip": "Optional ITU-R BS.1770-4 loudness normalization (0.0 = off, -16.0 = broadcast stereo with -1 dBTP ceiling).",
+                    },
+                ),
             },
         }
 
@@ -1327,8 +1484,17 @@ class TTMiniMaxH3GenerateRemote:
         ref_image_2=None,
         ref_image_3=None,
         ref_image_4=None,
+        ref_image_5=None,
+        ref_image_6=None,
+        ref_image_7=None,
+        ref_image_8=None,
+        ref_image_9=None,
         ref_video_1=None,
+        ref_video_2=None,
+        ref_video_3=None,
         ref_audio_1=None,
+        ref_audio_2=None,
+        ref_audio_3=None,
         ref_image_size: str = "match",
         custom_width: int = DEFAULT_CUSTOM_W,
         custom_height: int = DEFAULT_CUSTOM_H,
@@ -1340,12 +1506,29 @@ class TTMiniMaxH3GenerateRemote:
         timeout_s: int = DEFAULT_REMOTE_TIMEOUT_S,
         quality_gate: bool = True,
         max_retries: int = QUALITY_GATE_MAX_RETRIES,
+        cfg_audio_override: float = CFG_AUDIO_OVERRIDE_DISABLE,
+        audio_mode: str = "inherit",
+        normalize_lufs: float = REMOTE_DEFAULT_LUFS,
     ):
         mode_key = resolve_remote_mode_key(mode)
         profile_key = resolve_profile_key(profile)
         tier_spec = resolve_tier(tier)
         width, height = resolve_canvas(canvas, custom_width, custom_height)
         length = resolve_duration(duration, custom_frames)
+
+        ca_raw = float(cfg_audio_override)
+        if not math.isfinite(ca_raw) or ca_raw < CFG_AUDIO_OVERRIDE_DISABLE or ca_raw > MAX_CFG:
+            raise ValueError(
+                f"cfg_audio_override must be finite and in [{CFG_AUDIO_OVERRIDE_DISABLE}, {MAX_CFG}], got {cfg_audio_override!r}"
+            )
+        am = str(audio_mode).strip().lower()
+        if am not in VALID_AUDIO_MODES:
+            raise ValueError(f"audio_mode must be one of {sorted(VALID_AUDIO_MODES)}, got {audio_mode!r}")
+        lufs_val = float(normalize_lufs)
+        if not math.isfinite(lufs_val) or lufs_val < REMOTE_MIN_LUFS or lufs_val > REMOTE_MAX_LUFS:
+            raise ValueError(
+                f"normalize_lufs must be finite and in [{REMOTE_MIN_LUFS}, {REMOTE_MAX_LUFS}], got {normalize_lufs!r}"
+            )
 
         payload: dict[str, Any] = {
             "mode": mode_key,
@@ -1363,6 +1546,9 @@ class TTMiniMaxH3GenerateRemote:
             "eta_override": float(eta_override),
             "quality_gate": bool(quality_gate) if length >= QUALITY_GATE_REMOTE_MIN_FRAMES else False,
             "max_retries": max(0, min(QUALITY_GATE_MAX_RETRIES, int(max_retries))),
+            "cfg_audio_override": ca_raw,
+            "audio_mode": am,
+            "normalize_lufs": lufs_val,
         }
 
         if mode_key == "fl2va":
@@ -1372,15 +1558,27 @@ class TTMiniMaxH3GenerateRemote:
                 payload["last_frame_b64"] = _tensor_frames_to_png_b64_list(last_frame, max_items=1)[0]
         elif mode_key == "ref2va":
             ref_imgs: list[str] = []
-            for img in (ref_image_1, ref_image_2, ref_image_3, ref_image_4):
+            for img in (
+                ref_image_1,
+                ref_image_2,
+                ref_image_3,
+                ref_image_4,
+                ref_image_5,
+                ref_image_6,
+                ref_image_7,
+                ref_image_8,
+                ref_image_9,
+            ):
                 if img is not None and len(ref_imgs) < MAX_REMOTE_REFS:
                     ref_imgs.extend(_tensor_frames_to_png_b64_list(img, max_items=MAX_REMOTE_REFS - len(ref_imgs)))
             if ref_imgs:
                 payload["ref_images_b64"] = ref_imgs
-            if ref_video_1 is not None:
-                payload["ref_videos_b64"] = [_video_input_to_b64(ref_video_1)]
-            if ref_audio_1 is not None:
-                payload["ref_audios_b64"] = [_audio_input_to_wav_b64(ref_audio_1)]
+            ref_vids = [_video_input_to_b64(v) for v in (ref_video_1, ref_video_2, ref_video_3) if v is not None]
+            if ref_vids:
+                payload["ref_videos_b64"] = ref_vids[:REMOTE_MAX_VIDEOS]
+            ref_auds = [_audio_input_to_wav_b64(a) for a in (ref_audio_1, ref_audio_2, ref_audio_3) if a is not None]
+            if ref_auds:
+                payload["ref_audios_b64"] = ref_auds[:REMOTE_MAX_AUDIOS]
 
         post_fn = _REMOTE_POST_FN if _REMOTE_POST_FN is not None else _default_remote_post
         wrap_fn = _REMOTE_VIDEO_WRAP_FN if _REMOTE_VIDEO_WRAP_FN is not None else _mp4_bytes_to_comfy_video
@@ -1524,6 +1722,15 @@ class TTMiniMaxH3ImageGenerate:
                         "tooltip": "Maximum new-seed retries when quality_gate is enabled (0..3).",
                     },
                 ),
+                "batch_count": (
+                    "INT",
+                    {
+                        "default": IMAGE_DEFAULT_BATCH_COUNT,
+                        "min": IMAGE_MIN_BATCH_COUNT,
+                        "max": IMAGE_MAX_BATCH_COUNT,
+                        "tooltip": "Generate 1..4 sequential seeds (seed..seed+n-1) in one call reusing cached 16-ref encodings.",
+                    },
+                ),
             }
         )
         return {
@@ -1570,8 +1777,16 @@ class TTMiniMaxH3ImageGenerate:
         timeout_s: int = IMAGE_DEFAULT_TIMEOUT_S,
         quality_gate: bool = False,
         max_retries: int = QUALITY_GATE_MAX_RETRIES,
+        batch_count: int = IMAGE_DEFAULT_BATCH_COUNT,
         **ref_slots: Any,
     ):
+        import torch
+
+        if isinstance(batch_count, bool):
+            raise ValueError(f"batch_count must be an int in [{IMAGE_MIN_BATCH_COUNT}..{IMAGE_MAX_BATCH_COUNT}], got {batch_count!r}")
+        n_batch = int(batch_count)
+        if n_batch < IMAGE_MIN_BATCH_COUNT or n_batch > IMAGE_MAX_BATCH_COUNT:
+            raise ValueError(f"batch_count must be in [{IMAGE_MIN_BATCH_COUNT}..{IMAGE_MAX_BATCH_COUNT}], got {batch_count!r}")
         ref_b64s: list[str] = []
         ordered_inputs = [ref_images_batch] + [ref_slots.get(f"ref_image_{i}") for i in range(1, MAX_IMAGE_REFS + 1)]
         for img_t in ordered_inputs:
@@ -1592,6 +1807,8 @@ class TTMiniMaxH3ImageGenerate:
             "num_inference_steps": int(steps),
             "min_generation_area": int(min_area),
         }
+        if n_batch > 1:
+            payload["n"] = n_batch
         if quality_gate:
             payload["quality_gate"] = True
             payload["max_retries"] = max(0, min(QUALITY_GATE_MAX_RETRIES, int(max_retries)))
@@ -1609,7 +1826,8 @@ class TTMiniMaxH3ImageGenerate:
         data = resp.get("data") or []
         if not data or "b64_json" not in data[0]:
             raise RuntimeError(f"MiniMax-H3-Image response missing data[0].b64_json: {resp}")
-        img_out = _png_b64_to_comfy_image(str(data[0]["b64_json"]))
+        decoded = [_png_b64_to_comfy_image(str(item["b64_json"])) for item in data]
+        img_out = decoded[0] if len(decoded) == 1 else torch.cat(decoded, dim=0)
         metrics_json = json.dumps(resp.get("timing", {}))
         return (img_out, metrics_json)
 
@@ -1692,9 +1910,11 @@ class TTMiniMaxH3QualityGate:
         import numpy as np
         import torch
 
+        pack_dir = str(Path(__file__).resolve().parent)
         tools_root = str(Path(__file__).resolve().parent.parent)
-        if tools_root not in sys.path:
-            sys.path.insert(0, tools_root)
+        for cand in (pack_dir, tools_root):
+            if cand not in sys.path:
+                sys.path.insert(0, cand)
         pkg_dir = str(Path(__file__).resolve().parent.parent.parent / "tt_minimax_h3")
         extra_dir = os.environ.get("H3_3CARD_DIR", "").strip()
         for cand_dir in (pkg_dir, extra_dir):

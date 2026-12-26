@@ -189,7 +189,8 @@
         "http://127.0.0.1:8199",
         300,
         false,
-        3
+        3,
+        1
       ],
       "title": "MiniMax-H3-Image (4x P150 \u00b7 16-Ref \u00b7 4-16 MP)"
     },

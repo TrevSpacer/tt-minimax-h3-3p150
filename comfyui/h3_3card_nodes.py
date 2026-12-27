@@ -582,6 +582,10 @@ def _call_h6_raw(
             s, pooled = _H6SockPool.acquire(sock_path)
             try:
                 return _exchange(s)
+            except TimeoutError:
+                if pooled:
+                    _H6SockPool.drop(sock_path)
+                raise
             except (ConnectionError, BrokenPipeError, OSError):
                 if pooled:
                     _H6SockPool.drop(sock_path)
@@ -998,6 +1002,8 @@ def _card2_tokens_cache_key(url: str, tokens: dict) -> tuple:
 class _TTCard2CLIP:
     """Drop-in ComfyUI CLIP proxy backed by Card 2's resident Qwen3-VL-32B HTTP server."""
 
+    _h3_card2_clip = True
+
     def __init__(self, url: str, timeout_s: int = DEFAULT_HTTP_TIMEOUT_S) -> None:
         self.url = url.rstrip("/")
         self.timeout_s = int(timeout_s)
@@ -1057,22 +1063,50 @@ class _TTCard2CLIP:
                     method="POST",
                 )
                 done_ev = threading.Event()
+                abandoned_ev = threading.Event()
                 box: dict = {}
+
+                def _cleanup_abandoned_shm(ct_val: str, raw_val: Any) -> None:
+                    if QWEN_SHM_MIME not in str(ct_val) or not isinstance(raw_val, (bytes, bytearray)):
+                        return
+                    try:
+                        meta_a = json.loads(raw_val.decode("utf-8"))
+                        raw_p = str(meta_a.get("shm_path", ""))
+                        if not raw_p:
+                            return
+                        real_p = os.path.realpath(raw_p)
+                        shm_root = os.path.realpath("/dev/shm")
+                        if real_p.startswith(shm_root + os.sep) and os.path.basename(real_p).startswith("h3_qwen_"):
+                            st_a = os.lstat(real_p)
+                            if stat.S_ISREG(st_a.st_mode) and st_a.st_uid == os.getuid():
+                                os.unlink(real_p)
+                    except Exception:
+                        pass
 
                 def _fetch_card2() -> None:
                     try:
                         with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                            box["ct"] = resp.headers.get("Content-Type", "")
-                            box["raw"] = resp.read()
+                            ct_v = resp.headers.get("Content-Type", "")
+                            raw_v = resp.read()
+                            box["ct"] = ct_v
+                            box["raw"] = raw_v
                     except BaseException as exc:
                         box["exc"] = exc
                     finally:
                         done_ev.set()
+                        if abandoned_ev.is_set() and "raw" in box:
+                            _cleanup_abandoned_shm(str(box.get("ct", "")), box.get("raw"))
 
                 th = threading.Thread(target=_fetch_card2, name="h3-card2-http", daemon=True)
                 th.start()
-                while not done_ev.wait(timeout=CARD2_POLL_INTERVAL_S):
-                    _check_comfy_interrupted()
+                try:
+                    while not done_ev.wait(timeout=CARD2_POLL_INTERVAL_S):
+                        _check_comfy_interrupted()
+                except BaseException:
+                    abandoned_ev.set()
+                    if done_ev.is_set() and "raw" in box:
+                        _cleanup_abandoned_shm(str(box.get("ct", "")), box.get("raw"))
+                    raise
                 if "exc" in box:
                     exc = box["exc"]
                     if isinstance(exc, urllib.error.HTTPError):
@@ -1091,7 +1125,11 @@ class _TTCard2CLIP:
                 resp_ct = str(box.get("ct", ""))
                 raw = box.get("raw")
                 break
-            _check_comfy_interrupted()
+            try:
+                _check_comfy_interrupted()
+            except BaseException:
+                _cleanup_abandoned_shm(resp_ct, raw)
+                raise
             for mk in sent_keys:
                 _CARD2_SERVER_MEDIA_KEYS.put((self.url, mk), True)
             if QWEN_SHM_MIME in resp_ct:
@@ -1824,6 +1862,8 @@ STREAM_MP4_DIGEST_BYTES = 16
 STREAM_AUDIO_HASH_SLICE = 4096
 STREAM_AUDIO_HASH_SLICES = 3
 AUDIO_LAYOUT_BY_CH = {1: "mono", 2: "stereo", 6: "5.1"}
+AUDIO_WAVEFORM_BATCHED_NDIM = 3
+OUTPUT_MP4_FILE_MODE = 0o644
 VIDEO_LATENT_NDIM = 5
 
 _PREENCODED_VIDEO_LOCK = _SHARED_RT.preencoded_video_lock
@@ -3284,7 +3324,7 @@ def _run_ref2va_conditioning_parallel(
             return vid_auds, standalone_auds
 
     t0 = time.perf_counter()
-    can_parallel_qwen = isinstance(clip, _TTCard2CLIP)
+    can_parallel_qwen = isinstance(clip, _TTCard2CLIP) or bool(getattr(clip, "_h3_card2_clip", False))
     has_video_work = vae is not None and bool(img_specs or vid_specs)
     has_audio_work = audio_vae is not None and bool(
         aud_specs or (vae is not None and any(sp[VID_SPEC_SOUNDTRACK_IDX] is not None for sp in vid_specs))
@@ -3493,7 +3533,7 @@ def _install_parallel_ref_conditioning() -> bool:
                         with torch.inference_mode(in_inf_mode), torch.no_grad():
                             return _batch_encode_ref_images(vae, [kf["image"] for kf in keyframes])
 
-                    if keyframes and isinstance(clip, _TTCard2CLIP):
+                    if keyframes and (isinstance(clip, _TTCard2CLIP) or bool(getattr(clip, "_h3_card2_clip", False))):
                         with ThreadPoolExecutor(max_workers=2) as pool:
                             f_q = pool.submit(_run_qwen)
                             f_v = pool.submit(_run_kfs)
@@ -3591,11 +3631,26 @@ def _install_fast_video_save() -> bool:
         images = comps.images
         audio = comps.audio
         frame_rate = Fraction(round(float(comps.frame_rate) * 1000), 1000)
+        if int(images.shape[0]) <= 0 or float(frame_rate) <= 0.0:
+            return orig_save(self, path, format=format, codec=codec, metadata=metadata)
+        if audio:
+            wf_chk = audio.get("waveform")
+            sr_chk = int(audio.get("sample_rate", 0))
+            if (
+                wf_chk is None
+                or wf_chk.ndim != AUDIO_WAVEFORM_BATCHED_NDIM
+                or int(wf_chk.shape[0]) <= 0
+                or sr_chk <= 0
+                or int(wf_chk.shape[1]) not in AUDIO_LAYOUT_BY_CH
+                or int(wf_chk.shape[2]) <= 0
+            ):
+                return orig_save(self, path, format=format, codec=codec, metadata=metadata)
         preset = os.environ.get("H3_FAST_MP4_PRESET", FAST_MP4_PRESET).strip() or FAST_MP4_PRESET
         crf_val = os.environ.get("H3_FAST_MP4_CRF", str(FAST_MP4_CRF)).strip() or str(FAST_MP4_CRF)
 
         t0 = time.perf_counter()
         tmp_stage_path: str | None = None
+        sibling_tmp_path: str | None = None
         pre_path: str | None = None
         pre_audio_path: str | None = None
         stream_copied = False
@@ -3765,7 +3820,17 @@ def _install_fast_video_save() -> bool:
                     for packet in audio_stream.encode(None):
                         output.mux(packet)
             if tmp_stage_path is not None:
-                shutil.copyfile(tmp_stage_path, os.fspath(path))
+                dst_p = os.fspath(path)
+                dst_dir = os.path.dirname(dst_p) or "."
+                dst_base = os.path.basename(dst_p)
+                fd_s, sibling_tmp_path = tempfile.mkstemp(
+                    prefix=f".{dst_base}.", suffix=".tmp", dir=dst_dir
+                )
+                os.close(fd_s)
+                shutil.copyfile(tmp_stage_path, sibling_tmp_path)
+                os.chmod(sibling_tmp_path, OUTPUT_MP4_FILE_MODE)
+                os.replace(sibling_tmp_path, dst_p)
+                sibling_tmp_path = None
         finally:
             if pre_path is not None:
                 _unlink_quiet(pre_path)
@@ -3773,6 +3838,8 @@ def _install_fast_video_save() -> bool:
                 _unlink_quiet(pre_audio_path)
             if tmp_stage_path is not None:
                 _unlink_quiet(tmp_stage_path)
+            if sibling_tmp_path is not None:
+                _unlink_quiet(sibling_tmp_path)
 
         dt = time.perf_counter() - t0
         if stream_copied and audio_stream_copied:
@@ -3831,33 +3898,20 @@ def _patch_noise_generator_module(mod) -> bool:
                 _SHARED_RT.noise_gen_locks.move_to_end(gid)
             return lk
 
-    def _produce_one(size, dtype, layout, device, generator, gen_lock):
-        with gen_lock:
-            n = torch.randn(size, dtype=dtype, layout=layout, device=device, generator=generator)
-        return (n - n.mean()) / n.std()
+    def _produce_one_cloned(size, dtype, layout, device, pre_state):
+        tmp_gen = torch.Generator(device=device)
+        tmp_gen.set_state(pre_state)
+        n = torch.randn(size, dtype=dtype, layout=layout, device=device, generator=tmp_gen)
+        return (n - n.mean()) / n.std(), tmp_gen.get_state().clone()
 
-    def _produce_packed(stream_specs, b_sz, generator, gen_lock):
-        with gen_lock:
-            parts = []
-            for sz, dt, lay, dev in stream_specs:
-                n = torch.randn(sz, dtype=dt, layout=lay, device=dev, generator=generator)
-                parts.append(((n - n.mean()) / n.std()).reshape(b_sz, 1, -1))
-        return torch.cat(parts, dim=-1)
-
-    def _drain_and_restore_gen(pending, gen, gen_lock) -> None:
-        if pending is None:
-            return
-        _psig, fut, pre_state = pending
-        try:
-            fut.result()
-        except Exception as exc:
-            print(f"[h3-3card] WARN: stale noise prefetch drain failed ({exc})", flush=True)
-        if gen is not None and pre_state is not None:
-            with gen_lock:
-                try:
-                    gen.set_state(pre_state)
-                except Exception as exc:
-                    print(f"[h3-3card] WARN: generator state restore failed ({exc})", flush=True)
+    def _produce_packed_cloned(stream_specs, b_sz, device, pre_state):
+        tmp_gen = torch.Generator(device=device)
+        tmp_gen.set_state(pre_state)
+        parts = []
+        for sz, dt, lay, dev in stream_specs:
+            n = torch.randn(sz, dtype=dt, layout=lay, device=dev, generator=tmp_gen)
+            parts.append(((n - n.mean()) / n.std()).reshape(b_sz, 1, -1))
+        return torch.cat(parts, dim=-1), tmp_gen.get_state().clone()
 
     if not getattr(gng_cls.generate, "_h3_async_pf", False):
         orig_gen = gng_cls.generate
@@ -3878,18 +3932,23 @@ def _patch_noise_generator_module(mod) -> bool:
             pending = getattr(self, "_h3_pf_state", None)
             gen_lock = _get_noise_gen_lock(gen) if gen is not None else None
             if not can_pf:
-                if pending is not None:
-                    _drain_and_restore_gen(pending, gen, gen_lock)
-                    self._h3_pf_state = None
+                self._h3_pf_state = None
                 return orig_gen(self, mean=mean, std=std, **kwargs)
 
             sig = (tuple(self.size), self.dtype, self.layout, self.device, id(gen), int(self.last_seed))
+            hit = False
             if pending is not None and pending[0] == sig:
-                out = pending[1].result()
-                self.last_seed += 1
-            else:
-                if pending is not None:
-                    _drain_and_restore_gen(pending, gen, gen_lock)
+                with gen_lock:
+                    cur_state = gen.get_state()
+                if torch.equal(cur_state, pending[2]):
+                    out_cand, post_state = pending[1].result()
+                    with gen_lock:
+                        if torch.equal(gen.get_state(), pending[2]):
+                            gen.set_state(post_state)
+                            out = out_cand
+                            self.last_seed += 1
+                            hit = True
+            if not hit:
                 self._h3_pf_state = None
                 with gen_lock:
                     out = orig_gen(self, mean=mean, std=std, **kwargs)
@@ -3898,7 +3957,7 @@ def _patch_noise_generator_module(mod) -> bool:
             with gen_lock:
                 pre_state = gen.get_state().clone()
             fut = _get_noise_prefetch_pool().submit(
-                _produce_one, self.size, self.dtype, self.layout, self.device, gen, gen_lock
+                _produce_one_cloned, self.size, self.dtype, self.layout, self.device, pre_state
             )
             self._h3_pf_state = (next_sig, fut, pre_state)
             return out
@@ -3928,21 +3987,26 @@ def _patch_noise_generator_module(mod) -> bool:
             pending = getattr(self, "_h3_pf_state", None)
             gen_lock = _get_noise_gen_lock(gen) if gen is not None else None
             if not can_pf:
-                if pending is not None:
-                    _drain_and_restore_gen(pending, gen, gen_lock)
-                    self._h3_pf_state = None
+                self._h3_pf_state = None
                 return orig_packed_call(self, **kwargs)
 
             specs = tuple((tuple(s.size), s.dtype, s.layout, s.device) for s in streams)
             seeds = tuple(int(s.last_seed) for s in streams)
             sig = (specs, id(gen), seeds)
+            hit = False
             if pending is not None and pending[0] == sig:
-                out = pending[1].result()
-                for s in streams:
-                    s.last_seed += 1
-            else:
-                if pending is not None:
-                    _drain_and_restore_gen(pending, gen, gen_lock)
+                with gen_lock:
+                    cur_state = gen.get_state()
+                if torch.equal(cur_state, pending[2]):
+                    out_cand, post_state = pending[1].result()
+                    with gen_lock:
+                        if torch.equal(gen.get_state(), pending[2]):
+                            gen.set_state(post_state)
+                            out = out_cand
+                            for s in streams:
+                                s.last_seed += 1
+                            hit = True
+            if not hit:
                 self._h3_pf_state = None
                 with gen_lock:
                     out = orig_packed_call(self, **kwargs)
@@ -3950,7 +4014,9 @@ def _patch_noise_generator_module(mod) -> bool:
             next_sig = (specs, id(gen), tuple(int(s.last_seed) for s in streams))
             with gen_lock:
                 pre_state = gen.get_state().clone()
-            fut = _get_noise_prefetch_pool().submit(_produce_packed, specs, int(self.size[0]), gen, gen_lock)
+            fut = _get_noise_prefetch_pool().submit(
+                _produce_packed_cloned, specs, int(self.size[0]), dev, pre_state
+            )
             self._h3_pf_state = (next_sig, fut, pre_state)
             return out
 

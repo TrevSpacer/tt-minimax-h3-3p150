@@ -2151,3 +2151,45 @@ def test_floor15_image_sigmas_exif_corrupt_b64_and_seed_propagation() -> None:
 
 
 
+
+
+def test_floor16_image_engine_clamping_ranking_and_peek_consume() -> None:
+    """Floor 16 #16-#19: extreme aspect ratio size clamping, collapse-penalized gate rank, batch aggregation, peek+consume."""
+    ie = _load_mod_with_stubs("_ie_f16", TOOLS_DIR / "h3_image_engine.py")
+
+    # #16: extreme aspect ratios clamp strictly within MAX_SIDE_PX and MAX_GENERATION_AREA
+    w1, h1, _tw1, _th1 = ie.resolve_generation_size(None, fallback_size=(8192, 64), min_generation_area=2048 * 2048)
+    assert w1 <= ie.MAX_SIDE_PX and h1 <= ie.MAX_SIDE_PX and (w1 * h1) <= ie.MAX_GENERATION_AREA
+    w2, h2, _tw2, _th2 = ie.resolve_generation_size("2048x64")
+    assert w2 <= ie.MAX_SIDE_PX and h2 <= ie.MAX_SIDE_PX and (w2 * h2) <= ie.MAX_GENERATION_AREA
+
+    # #17: _image_gate_rank penalizes non-finite & flat collapse below valid noisy candidates
+    from types import SimpleNamespace
+    rk_clean = ie._image_gate_rank(SimpleNamespace(passed=True, max_p16=1.2, max_p8=1.4, failures=[]))
+    rk_noisy = ie._image_gate_rank(SimpleNamespace(passed=False, max_p16=2.5, max_p8=2.8, failures=["p16_dot_pattern"]))
+    rk_flat = ie._image_gate_rank(SimpleNamespace(passed=False, max_p16=0.5, max_p8=0.5, failures=["flat_frame_collapse"]))
+    rk_nan = ie._image_gate_rank(SimpleNamespace(passed=False, max_p16=float("nan"), max_p8=1.0, failures=["non_finite"]))
+    assert rk_clean < rk_noisy < rk_flat and rk_noisy < rk_nan
+
+    # #19: _AsyncImageJobStore peek_result does not destroy payload until consume_result is called
+    import contextlib as _cl
+    import json as _json
+    class _FakeImgEng:
+        def generate(self, *_a, **_kw):
+            return b"\x89PNG\r\n\x1a\n", {"total_s": 0.1}
+    store = ie._AsyncImageJobStore(_FakeImgEng(), lambda: _cl.nullcontext())
+    parsed_req = ie._parse_image_http_request("application/json", _json.dumps({"prompt": "test", "size": "1024x1024"}).encode("utf-8"), "/v1/images/jobs")
+    jid, _st = store.submit(parsed_req)
+    for _ in range(50):
+        cur = store.status(jid)
+        if cur and cur["status"] == "done":
+            break
+        import time as _t
+        _t.sleep(0.02)
+    c1, p1 = store.peek_result(jid)
+    c2, p2 = store.peek_result(jid)
+    assert c1 == 200 and c2 == 200 and p1 == p2
+    store.consume_result(jid)
+    c3, _p3 = store.peek_result(jid)
+    assert c3 == 410
+    store.close()

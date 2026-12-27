@@ -103,8 +103,13 @@ KWEIGHT_S2_F0_HZ = 38.13547087602444
 KWEIGHT_S2_Q = 0.5003270373238773
 LUFS_SILENCE_PEAK_EPS = 1e-6
 TRUE_PEAK_OVERSAMPLE = 4
+TRUE_PEAK_TAPS_PER_PHASE = 12
+TRUE_PEAK_KAISER_BETA = 6.8
 TRUE_PEAK_BLOCK_SAMPLES = 4096
 TRUE_PEAK_PAD_SAMPLES = 256
+INTERIOR_CLICK_QUIET_FLOOR = 0.50
+INTERIOR_CLICK_MEDIAN_MULT = 20.0
+PCM_F32_BYTES = 4
 DEFAULT_MIN_STEREO_CORR = -0.5
 INTERIOR_CLICK_WIN_SAMPLES = 256
 DEFAULT_MAX_INTERIOR_CLICK_STEP = 1.15
@@ -186,32 +191,55 @@ def measure_integrated_lufs(waveform: np.ndarray, sample_rate: int = EXPECTED_SA
     return float(LUFS_OFFSET_DB + DB_POWER_FACTOR * math.log10(final_pow))
 
 
+_TRUE_PEAK_POLYPHASE_PHASES: np.ndarray | None = None
+
+
+def _get_true_peak_polyphase_filters() -> np.ndarray:
+    """Build 4-phase x 12-tap Kaiser-windowed sinc polyphase bank (exact unit DC gain per phase, phase 0 = delta)."""
+    global _TRUE_PEAK_POLYPHASE_PHASES
+    if _TRUE_PEAK_POLYPHASE_PHASES is not None:
+        return _TRUE_PEAK_POLYPHASE_PHASES
+    os_fac = TRUE_PEAK_OVERSAMPLE
+    taps_per_phase = TRUE_PEAK_TAPS_PER_PHASE
+    half = taps_per_phase // 2
+    n_idx = np.arange(-half + 1, half + 1, dtype=np.float64)
+    phases = np.zeros((os_fac, taps_per_phase), dtype=np.float64)
+    # Phase 0 is exact input samples (0.000 dB error on sample-aligned peaks & flat DC)
+    phases[0, half - 1] = 1.0
+    win_half = float(half)
+    for ph in range(1, os_fac):
+        frac = float(ph) / float(os_fac)
+        x = n_idx - frac
+        t_norm = np.clip(x / win_half, -1.0, 1.0)
+        win = np.i0(TRUE_PEAK_KAISER_BETA * np.sqrt(np.maximum(0.0, 1.0 - t_norm * t_norm))) / np.i0(TRUE_PEAK_KAISER_BETA)
+        h = np.sinc(x) * win
+        h /= float(np.sum(h))
+        phases[ph] = h
+    _TRUE_PEAK_POLYPHASE_PHASES = phases
+    return phases
+
+
 def _measure_true_peak_4x(arr_2d: np.ndarray) -> float:
-    """Measure ITU-R BS.1770-4 4x oversampled inter-sample true peak (linear) via overlap-save FFT."""
+    """Measure ITU-R BS.1770-4 style 4x oversampled inter-sample true peak (linear) via 48-tap polyphase FIR."""
     if arr_2d.size and not bool(np.all(np.isfinite(arr_2d))):
         raise ValueError("waveform contains non-finite (NaN/Inf) samples")
     n = int(arr_2d.shape[1])
     sample_pk = float(np.max(np.abs(arr_2d))) if arr_2d.size else 0.0
     if n < MIN_WAVEFORM_SAMPLES or sample_pk <= LUFS_SILENCE_PEAK_EPS:
         return sample_pk
-    os_fac = TRUE_PEAK_OVERSAMPLE
+    phases = _get_true_peak_polyphase_filters()
+    taps = TRUE_PEAK_TAPS_PER_PHASE
+    pad_l = taps // 2 - 1
+    pad_r = taps - 1 - pad_l
+    padded = np.pad(arr_2d.astype(np.float64, copy=False), ((0, 0), (pad_l, pad_r)), mode="edge")
     best = sample_pk
-    step = TRUE_PEAK_BLOCK_SAMPLES
-    pad = TRUE_PEAK_PAD_SAMPLES
-    for s0 in range(0, n, step):
-        s1 = min(n, s0 + step)
-        w0 = max(0, s0 - pad)
-        w1 = min(n, s1 + pad)
-        seg = arr_2d[:, w0:w1]
-        m = int(seg.shape[1])
-        n_fft = 1 << (m - 1).bit_length()
-        spec = np.fft.rfft(seg, n=n_fft, axis=1)
-        up = np.fft.irfft(spec, n=n_fft * os_fac, axis=1) * float(os_fac)
-        v0 = (s0 - w0) * os_fac
-        v1 = (s1 - w0) * os_fac
-        blk_pk = float(np.max(np.abs(up[:, v0:v1])))
-        if blk_pk > best:
-            best = blk_pk
+    for ch in range(int(padded.shape[0])):
+        row = padded[ch]
+        for ph in range(1, TRUE_PEAK_OVERSAMPLE):
+            y_ph = np.convolve(row, phases[ph][::-1], mode="valid")
+            ph_pk = float(np.max(np.abs(y_ph)))
+            if ph_pk > best:
+                best = ph_pk
     return best
 
 
@@ -232,6 +260,12 @@ def normalize_waveform_lufs(
     tgt = float(target_lufs)
     if not math.isfinite(tgt):
         raise ValueError(f"target_lufs must be finite, got {target_lufs!r}")
+    pk_ceil = float(peak_ceiling_db)
+    if not math.isfinite(pk_ceil) or pk_ceil > 0.0:
+        raise ValueError(f"peak_ceiling_db must be finite and <= 0.0, got {peak_ceiling_db!r}")
+    mx_gain = float(max_gain_db)
+    if not math.isfinite(mx_gain) or mx_gain < 0.0:
+        raise ValueError(f"max_gain_db must be finite and >= 0.0, got {max_gain_db!r}")
     arr_2d = _normalize_waveform_2d(orig)
     in_lufs = measure_integrated_lufs(orig, sample_rate)
     pk = float(np.max(np.abs(arr_2d))) if arr_2d.size else 0.0
@@ -530,21 +564,26 @@ def evaluate_waveform(
                     f"stereo_phase_inversion: corr={stereo_corr:.3f} < {thresholds.min_stereo_corr:.2f}"
                 )
 
+    def _is_hf_hiss(hf_v: float, fl_v: float) -> bool:
+        return bool(
+            hf_v > thresholds.hard_hf8k_pct
+            or (hf_v > thresholds.max_hf8k_pct and fl_v > thresholds.hf_flatness_thresh)
+        )
+
     mono = wf.mean(axis=0)
     sub_pct, voice_pct, midhi_pct, hf8k_pct, hf_flatness = _spectral_summary(mono, sr)
     worst_hf8k_pct, worst_hf_flat = hf8k_pct, hf_flatness
+    worst_hf_fail = _is_hf_hiss(hf8k_pct, hf_flatness)
     if channels > 1:
         for ch_idx in range(channels):
             ch_rms = float(np.sqrt(np.mean(wf[ch_idx] ** 2)))
             if ch_rms <= SILENT_CHANNEL_RMS_EPS:
                 continue
             _, _, _, ch_hf, ch_flat = _spectral_summary(wf[ch_idx], sr)
-            if ch_hf > worst_hf8k_pct:
-                worst_hf8k_pct, worst_hf_flat = ch_hf, ch_flat
-    if rms_db >= thresholds.min_rms_db and (
-        worst_hf8k_pct > thresholds.hard_hf8k_pct
-        or (worst_hf8k_pct > thresholds.max_hf8k_pct and worst_hf_flat > thresholds.hf_flatness_thresh)
-    ):
+            ch_fail = _is_hf_hiss(ch_hf, ch_flat)
+            if (ch_fail and not worst_hf_fail) or (ch_fail == worst_hf_fail and ch_hf > worst_hf8k_pct):
+                worst_hf8k_pct, worst_hf_flat, worst_hf_fail = ch_hf, ch_flat, ch_fail
+    if rms_db >= thresholds.min_rms_db and worst_hf_fail:
         failures.append(
             f"hf_hiss_noise_floor: hf8k={worst_hf8k_pct:.1f}% (flatness={worst_hf_flat:.2f}) > "
             f"{thresholds.max_hf8k_pct:.1f}%"
@@ -562,25 +601,54 @@ def evaluate_waveform(
         failures.append(f"end_boundary_click: step={end_step:.3f} > {click_gate:.3f}")
 
     interior_click_max = 0.0
-    if n_samples > (2 * win_n + INTERIOR_CLICK_WIN_SAMPLES):
+    if n_samples > (2 * win_n + 2):
         in_diffs = diffs[:, win_n : n_samples - 1 - win_n]
-        n_blk = in_diffs.shape[1] // INTERIOR_CLICK_WIN_SAMPLES
+        in_wf = wf[:, win_n : n_samples - 1 - win_n]
+        n_in = int(in_diffs.shape[1])
+        n_blk = n_in // INTERIOR_CLICK_WIN_SAMPLES
+        worst_ex = 0.0
+        has_exceed = False
         if n_blk > 0:
             trim_n = n_blk * INTERIOR_CLICK_WIN_SAMPLES
-            blk_step = in_diffs[:, :trim_n].reshape(channels, n_blk, INTERIOR_CLICK_WIN_SAMPLES).max(axis=-1)
-            blk_sig = wf[:, win_n : win_n + trim_n].reshape(channels, n_blk, INTERIOR_CLICK_WIN_SAMPLES)
+            blk_d = in_diffs[:, :trim_n].reshape(channels, n_blk, INTERIOR_CLICK_WIN_SAMPLES)
+            blk_step = blk_d.max(axis=-1)
+            blk_med = np.median(blk_d, axis=-1)
+            blk_sig = in_wf[:, :trim_n].reshape(channels, n_blk, INTERIOR_CLICK_WIN_SAMPLES)
             blk_rms = np.sqrt(np.mean(blk_sig * blk_sig, axis=-1))
-            blk_gate = np.maximum(
+            hard_gate = np.maximum(
                 thresholds.max_interior_click_step,
                 blk_rms * thresholds.max_interior_click_rms_mult,
             )
-            interior_click_max = float(blk_step.max())
-            exceed = blk_step > blk_gate
+            quiet_gate = np.maximum(
+                INTERIOR_CLICK_QUIET_FLOOR,
+                blk_rms * thresholds.max_interior_click_rms_mult,
+            )
+            med_gate = np.maximum(blk_med, ZERO_DROPOUT_ABS_EPS) * INTERIOR_CLICK_MEDIAN_MULT
+            exceed = (blk_step > hard_gate) | ((blk_step > quiet_gate) & (blk_step > med_gate))
+            interior_click_max = max(interior_click_max, float(blk_step.max()))
             if np.any(exceed):
-                worst_ex = float(blk_step[exceed].max())
-                failures.append(
-                    f"interior_click_pop: step={worst_ex:.3f} > {thresholds.max_interior_click_step:.2f}"
-                )
+                has_exceed = True
+                worst_ex = max(worst_ex, float(blk_step[exceed].max()))
+        else:
+            trim_n = 0
+        if n_in > trim_n:
+            tail_d = in_diffs[:, trim_n:]
+            tail_sig = in_wf[:, trim_n:]
+            t_step = tail_d.max(axis=-1)
+            t_med = np.median(tail_d, axis=-1)
+            t_rms = np.sqrt(np.mean(tail_sig * tail_sig, axis=-1))
+            t_hard = np.maximum(thresholds.max_interior_click_step, t_rms * thresholds.max_interior_click_rms_mult)
+            t_quiet = np.maximum(INTERIOR_CLICK_QUIET_FLOOR, t_rms * thresholds.max_interior_click_rms_mult)
+            t_med_g = np.maximum(t_med, ZERO_DROPOUT_ABS_EPS) * INTERIOR_CLICK_MEDIAN_MULT
+            t_exceed = (t_step > t_hard) | ((t_step > t_quiet) & (t_step > t_med_g))
+            interior_click_max = max(interior_click_max, float(t_step.max()))
+            if np.any(t_exceed):
+                has_exceed = True
+                worst_ex = max(worst_ex, float(t_step[t_exceed].max()))
+        if has_exceed:
+            failures.append(
+                f"interior_click_pop: step={worst_ex:.3f} > {thresholds.max_interior_click_step:.2f}"
+            )
 
     int_lufs = measure_integrated_lufs(wf, sr)
 
@@ -624,6 +692,8 @@ def compare_waveforms(
     """Compute SI-SDR (dB), Log-Spectral Distance (dB), envelope PCC, and envelope lag (ms)."""
     ref = _normalize_waveform_2d(ref_waveform)
     cand = _normalize_waveform_2d(cand_waveform)
+    if (ref.size and not bool(np.all(np.isfinite(ref)))) or (cand.size and not bool(np.all(np.isfinite(cand)))):
+        raise ValueError("compare_waveforms received non-finite (NaN/Inf) samples")
     n = min(int(ref.shape[1]), int(cand.shape[1]))
     c = min(int(ref.shape[0]), int(cand.shape[0]))
     a = ref[:c, :n].reshape(-1)
@@ -772,7 +842,12 @@ def probe_media_audio(path: str | Path) -> tuple[np.ndarray, int, float | None, 
         stdin=subprocess.DEVNULL,
         timeout=SUBPROC_TIMEOUT_S,
     )
-    arr = np.frombuffer(raw_pcm, dtype=np.float32)
+    if len(raw_pcm) == 0:
+        raise ValueError(f"Decoded empty PCM audio stream from {p}")
+    aligned_n = (len(raw_pcm) // PCM_F32_BYTES) * PCM_F32_BYTES
+    if aligned_n < ch * PCM_F32_BYTES:
+        raise ValueError(f"Decoded truncated PCM audio stream ({len(raw_pcm)} B) from {p}")
+    arr = np.frombuffer(raw_pcm[:aligned_n], dtype=np.float32)
     usable = (arr.size // ch) * ch
     if usable < ch:
         raise ValueError(f"Decoded empty PCM audio stream from {p}")

@@ -27,7 +27,7 @@
       "widgets_values": [
         "## Remote 2-Shot Storyboard Continuity (Shot 1 -> ExtractVideoFrame -> Shot 2)\n\n- Uses `TTMiniMaxH3ExtractVideoFrame (mode='last')` to grab Shot 1's final frame directly from `VIDEO` via PyAV seek and wire it straight into Shot 2's `first_frame`."
       ],
-      "title": "04 \u00b7 MiniMax H3 v3 FL2VA Guide"
+      "title": "12 \u00b7 Remote 2-Shot Storyboard Continuity Guide"
     },
     {
       "id": 2,
@@ -297,8 +297,8 @@
       "id": 20,
       "type": "TTMiniMaxH3ExtractVideoFrame",
       "pos": [
-        1260,
-        120
+        1860,
+        290
       ],
       "size": [
         340,
@@ -335,8 +335,8 @@
       "id": 21,
       "type": "TTMiniMaxH3PromptBuilder",
       "pos": [
-        1260,
-        280
+        1860,
+        440
       ],
       "size": [
         420,
@@ -382,8 +382,8 @@
       "id": 22,
       "type": "TTMiniMaxH3GenerateRemote",
       "pos": [
-        1740,
-        120
+        2340,
+        290
       ],
       "size": [
         460,
@@ -463,8 +463,8 @@
       "id": 23,
       "type": "SaveVideo",
       "pos": [
-        2260,
-        120
+        2860,
+        290
       ],
       "size": [
         320,

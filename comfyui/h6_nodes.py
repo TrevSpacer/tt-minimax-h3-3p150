@@ -47,8 +47,12 @@ import struct
 import sys
 import time
 import types
+import weakref
 
 import torch
+
+SAFETENSORS_HDR_LEN_BYTES = 8
+SAFETENSORS_HDR_MAX_BYTES = 64 * 1024 * 1024
 
 
 # =============================================================================================
@@ -129,8 +133,16 @@ def _st_header(path):
     binding's dtype spelling AND gives the exact `data_offsets` the report quotes as evidence.
     """
     with open(path, "rb") as fh:
-        n = struct.unpack("<Q", fh.read(8))[0]
-        hdr = json.loads(fh.read(n))
+        raw_len = fh.read(SAFETENSORS_HDR_LEN_BYTES)
+        if len(raw_len) != SAFETENSORS_HDR_LEN_BYTES:
+            raise ValueError(f"Truncated safetensors header length in {path}")
+        n = struct.unpack("<Q", raw_len)[0]
+        if n == 0 or n > SAFETENSORS_HDR_MAX_BYTES:
+            raise ValueError(f"Invalid safetensors header size {n} B in {path} (max {SAFETENSORS_HDR_MAX_BYTES})")
+        raw_hdr = fh.read(n)
+        if len(raw_hdr) != n:
+            raise ValueError(f"Truncated safetensors header ({len(raw_hdr)}/{n} B) in {path}")
+        hdr = json.loads(raw_hdr)
     hdr.pop("__metadata__", None)
     return hdr
 
@@ -436,7 +448,7 @@ _H6_HOST_CACHES = _H6_SHARED.host_caches
 
 
 def purge_h6_host_caches() -> int:
-    """Clear all registered h6_nodes host-RAM LRU caches (preprocess_text_embeds, condition_proj, rope_freqs)."""
+    """Clear all registered h6_nodes host-RAM LRU caches (preprocess_text_embeds, condition_proj, rope_freqs, txt_hash)."""
     cleared = 0
     for c in list(_H6_HOST_CACHES):
         try:
@@ -444,6 +456,11 @@ def purge_h6_host_caches() -> int:
             c.clear()
         except Exception:
             pass
+    try:
+        cleared += len(_Card.txt_hash_cache)
+        _Card.txt_hash_cache.clear()
+    except Exception:
+        pass
     return cleared
 
 
@@ -464,15 +481,39 @@ def _install_comfy_unload_cache_hook() -> None:
             purge_h6_host_caches()
         except Exception:
             pass
-        for mod_name in ("h3_3card_nodes", "custom_nodes.h3_3card_nodes"):
-            m = sys.modules.get(mod_name)
-            fn = getattr(m, "clear_ref_conditioning_caches", None) if m is not None else None
-            if callable(fn):
-                try:
-                    fn()
-                except Exception:
-                    pass
-                break
+        seen_ids: set[int] = set()
+        for mod_name, m in list(sys.modules.items()):
+            if m is None or id(m) in seen_ids:
+                continue
+            mfile = str(getattr(m, "__file__", "") or "")
+            mbase = os.path.basename(mfile)
+            is_c3 = (
+                mod_name in ("h3_3card_nodes", "custom_nodes.h3_3card_nodes")
+                or mod_name.endswith(".h3_3card_nodes")
+                or mod_name.endswith("/h3_3card_nodes")
+                or mbase == "h3_3card_nodes.py"
+            )
+            is_tt_nodes = (
+                "tt_minimax_h3" in mod_name
+                or (mbase == "nodes.py" and "tt_minimax_h3" in mfile)
+            )
+            if is_c3:
+                seen_ids.add(id(m))
+                for fn_name in ("clear_ref_conditioning_caches", "discard_preencoded_streams"):
+                    fn = getattr(m, fn_name, None)
+                    if callable(fn):
+                        try:
+                            fn()
+                        except Exception:
+                            pass
+            elif is_tt_nodes:
+                seen_ids.add(id(m))
+                fn = getattr(m, "clear_stack_cache", None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
         return orig_unload(*a, **kw)
 
     _wrapped_unload_all_models._h6_cache_purge_wrapped = True
@@ -655,14 +696,24 @@ class _Card:
     @classmethod
     def txt_sig(cls, src_tensor, txt_bf16, t_rows):
         ptr = int(src_tensor.data_ptr())
-        for ref, r_ptr, r_t, dig in cls.txt_hash_cache:
-            if ref is src_tensor and r_ptr == ptr and r_t == t_rows:
-                return dig
+        ver = -1 if src_tensor.is_inference() else int(src_tensor._version)
+        alive = []
+        hit_dig = None
+        for ref, r_ptr, r_ver, r_t, dig in cls.txt_hash_cache:
+            obj = ref()
+            if obj is None:
+                continue
+            alive.append((ref, r_ptr, r_ver, r_t, dig))
+            if hit_dig is None and obj is src_tensor and r_ptr == ptr and r_ver == ver and r_t == t_rows:
+                hit_dig = dig
+        cls.txt_hash_cache = alive
+        if hit_dig is not None:
+            return hit_dig
         dig = hashlib.blake2b(
             memoryview(txt_bf16.contiguous().view(torch.uint8).numpy()),
             digest_size=cls.ROPE_SIG_DIGEST_BYTES,
         ).hexdigest()
-        cls.txt_hash_cache.append((src_tensor, ptr, t_rows, dig))
+        cls.txt_hash_cache.append((weakref.ref(src_tensor), ptr, ver, t_rows, dig))
         if len(cls.txt_hash_cache) > cls.TXT_KEY_LRU_MAX:
             cls.txt_hash_cache.pop(0)
         return dig
@@ -1056,6 +1107,7 @@ def _oc_install(dit):
         cap["S"] = S
         cap["rope_hash"] = rope_hash
         cap["sigma_v"] = float(sigma_v)
+        cap["make_rope"] = lambda: mod.rope_rotation_table(dit.rope_freqs(layout.position_ids, device), dtype)
         blk0(
             {
                 "img": text_states,
@@ -1082,34 +1134,40 @@ def _oc_install(dit):
         return [-video_out.to(video_x.dtype), -audio_out.to(audio_x.dtype)]
 
     def fwd(x, timestep, context, transformer_options={}, minimax_payload=None, **kw):
+        _check_comfy_interrupted()
         cap = _OC["cap"] = {}
         _OC["res"] = None
-        if timestep is not None and torch.is_tensor(timestep) and timestep.numel():
-            cap["sigma_v"] = float((timestep.flatten()[0] / 1000.0).float().clamp(min=1e-6))
-        if _OC["ok"] and _OC.get("sock"):
-            try:
-                _Card.connect(_OC["sock"])
-            except Exception:
-                pass
-        if _OC["ok"] and _Card.srv_oncard not in (None, "off") and _Card.oncard_pref() != "off":
-            kinds = _oc_kinds(dit, x, context, minimax_payload)
-            if kinds is not None:
-                cap["kinds"], cap["dtype"] = kinds, context.dtype
-                cap["ref_meta"] = _build_ref_meta(kinds, (minimax_payload or {}).get("refs"))
-                # Skip host patch_proj matmul on step 1+ whenever layout shape matches oncard contract!
-                if _OC["okinds"] == kinds or kinds in _OC["known_kinds"] or _oc_kinds_valid_shape(kinds):
-                    cap["mode"] = _Card.pick_oncard(_Card.srv_oncard)
-        has_masks = kw.get("denoise_mask") is not None or kw.get("audio_denoise_mask") is not None
-        if _OC["ok"] and not has_masks and cap.get("mode") == "both" and os.environ.get("H6_FAST_BOTH_FWD", "1").strip() != "0":
-            fast_out = _fast_both_fwd(x, timestep, context, transformer_options, minimax_payload, cap)
-            if fast_out is not None:
-                return fast_out
-            cap.pop("mode", None)
-            cap.pop("rope_hash", None)
-            cap.pop("v", None)
-            cap.pop("a", None)
-            cap.pop("S", None)
-        return orig_fwd(x, timestep, context, transformer_options, minimax_payload=minimax_payload, **kw)
+        try:
+            if timestep is not None and torch.is_tensor(timestep) and timestep.numel():
+                cap["sigma_v"] = float((timestep.flatten()[0] / 1000.0).float().clamp(min=1e-6))
+            if _OC["ok"] and _OC.get("sock"):
+                try:
+                    _Card.connect(_OC["sock"])
+                except Exception:
+                    pass
+            if _OC["ok"] and _Card.srv_oncard not in (None, "off") and _Card.oncard_pref() != "off":
+                kinds = _oc_kinds(dit, x, context, minimax_payload)
+                if kinds is not None:
+                    cap["kinds"], cap["dtype"] = kinds, context.dtype
+                    cap["ref_meta"] = _build_ref_meta(kinds, (minimax_payload or {}).get("refs"))
+                    # Skip host patch_proj matmul on step 1+ whenever layout shape matches oncard contract!
+                    if _OC["okinds"] == kinds or kinds in _OC["known_kinds"] or _oc_kinds_valid_shape(kinds):
+                        cap["mode"] = _Card.pick_oncard(_Card.srv_oncard)
+            has_masks = kw.get("denoise_mask") is not None or kw.get("audio_denoise_mask") is not None
+            if _OC["ok"] and not has_masks and cap.get("mode") == "both" and os.environ.get("H6_FAST_BOTH_FWD", "1").strip() != "0":
+                fast_out = _fast_both_fwd(x, timestep, context, transformer_options, minimax_payload, cap)
+                if fast_out is not None:
+                    return fast_out
+                cap.pop("mode", None)
+                cap.pop("rope_hash", None)
+                cap.pop("make_rope", None)
+                cap.pop("v", None)
+                cap.pop("a", None)
+                cap.pop("S", None)
+            return orig_fwd(x, timestep, context, transformer_options, minimax_payload=minimax_payload, **kw)
+        finally:
+            _OC["cap"] = {}
+            _OC["res"] = None
     dit._forward = fwd
 
     def hook_proj(mod, key):
@@ -1151,7 +1209,9 @@ def _oc_install(dit):
         def _fast_preprocess_text_embeds(text_states):
             if not torch.is_tensor(text_states) or text_states.shape[-1] == dit.hidden_size:
                 return text_states
-            x0 = text_states[0] if text_states.ndim == 3 else text_states
+            if text_states.ndim == _Card.TEXT_STATES_BATCHED_NDIM and int(text_states.shape[0]) != 1:
+                return orig_preproc(text_states)
+            x0 = text_states[0] if text_states.ndim == _Card.TEXT_STATES_BATCHED_NDIM else text_states
             x_bf = x0.detach().cpu().to(torch.bfloat16).contiguous()
             h_key = (
                 tuple(x_bf.shape),
@@ -1695,7 +1755,12 @@ class MiniMaxH3TTCard:
                     # RoPE table and the one-hot selector are per-GEOMETRY, not per-step; connection
                     # was refreshed above so server restarts or mid-render cancels always re-sync ctx.
                     use_fast_ctx = _Card.srv_ctx_lru >= _OC_LRU_MAX and sig in _Card.ctx_lru
-                    rope_pay = None if (use_fast_ctx or args["rope_freqs"] is None) else args["rope_freqs"].cpu()
+                    rf_use = args["rope_freqs"]
+                    if not use_fast_ctx and rf_use is None:
+                        mk_rope = _OC["cap"].get("make_rope")
+                        if callable(mk_rope):
+                            rf_use = mk_rope()
+                    rope_pay = None if (use_fast_ctx or rf_use is None) else rf_use.cpu()
                     ch, _ = _Card.call(sock, "ctx", {"rope": rope_pay, "segs": segs,
                                                      "n_rows": n_rows, "S": S, "rope_hash": rope_hash})
                     _Card.wire = ch.get("wire")        # h3-speed2: server `--wire bf16` -> send the step's x as bf16

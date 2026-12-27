@@ -437,3 +437,57 @@ def test_floor15_family_gate_pillars_fail_fast_and_ckpt_restore(tmp_path: Path, 
 
 
 
+
+
+def test_floor16_golden_regressions_strict_complete_and_public_audit_rules(tmp_path: Path) -> None:
+    """Floor 16 #46-#47: flicker/dark-dot/audio golden regression checks, missing_in_cand strict mode, and expanded public sync audit rules."""
+    import h3_golden_compare as gc
+    # 1. #46 + /saudit VULN-5: compare_against_golden catches real GateReport keys (max_luma_flicker, max_dark_dot_delta_pct) & audio regressions
+    base_g = {"passed": True, "max_p16": 1.1, "max_p8": 1.2, "min_detail_3f": 1.0, "max_luma_flicker": 2.0, "max_dark_dot_delta_pct": 0.10, "audio_passed": True}
+    bad_flick = dict(base_g, max_luma_flicker=9.0)
+    assert gc.compare_against_golden(bad_flick, base_g)["regressed"] is True
+    bad_dd = dict(base_g, max_dark_dot_delta_pct=0.50)
+    assert gc.compare_against_golden(bad_dd, base_g)["regressed"] is True
+    bad_aud = dict(base_g, audio_passed=False, audio_failures=["silence"])
+    assert gc.compare_against_golden(bad_aud, base_g)["regressed"] is True
+
+    # 2. #46: run_offline_compare reports missing_in_cand & fails under strict_complete=True
+    gdir = tmp_path / "gold"
+    cdir = tmp_path / "cand"
+    gdir.mkdir()
+    cdir.mkdir()
+    rng = np.random.default_rng(9)
+    arr = rng.integers(30, 225, size=(64, 64, 3), dtype=np.uint8)
+    from PIL import Image
+    Image.fromarray(arr).save(gdir / "a.png")
+    Image.fromarray(arr).save(gdir / "b.png")
+    Image.fromarray(arr).save(cdir / "a.png")
+    (gdir / "live_results.json").write_text(json.dumps({"a": {"path": "a.png", "wall_s": 100.0}}), encoding="utf-8")
+    (cdir / "live_results.json").write_text(json.dumps({"a": {"path": "a.png", "wall_s": 50.0}}), encoding="utf-8")
+    rc_lax, rep_lax = gc.run_offline_compare(gdir, cdir, tmp_path / "out_lax", strict_complete=False)
+    assert rc_lax == 0 and rep_lax["missing_in_cand"] == ["b.png"]
+    assert rep_lax["pairs"][0]["comparison"]["speedup_x"] == 2.0
+    rc_str, rep_str = gc.run_offline_compare(gdir, cdir, tmp_path / "out_str", strict_complete=True)
+    assert rc_str == 1 and rep_str["ok"] is False
+
+    # 3. #47: public sync audit scans non-standard text suffixes, symlinks, PEM/Tailscale/secret tokens, and compile() errors
+    audit_path = TOOLS_DIR / "h3_public_sync_audit.py"
+    if audit_path.is_file():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_psa_f16", audit_path)
+        assert spec and spec.loader
+        psa = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(psa)
+        repo = tmp_path / "pub_repo"
+        repo.mkdir()
+        (repo / "notes.txt").write_text(f"vpn=100.{77}.12.34\n", encoding="utf-8")
+        (repo / "key.cfg").write_text("-----BEGIN " + "PRIVATE KEY-----\n", encoding="utf-8")
+        (repo / "bad_compile.py").write_text("# SPDX-License-Identifier: Apache-2.0\nreturn 1\n", encoding="utf-8")
+        (repo / "link.txt").symlink_to(repo / "notes.txt")
+        hits = psa.scan_repo_private_hits(repo)
+        rules_hit = {h["rule"] for h in hits}
+        assert "private_tailscale_cgnat" in rules_hit and "private_pem_key" in rules_hit
+        _miss, syn_errs = psa.scan_repo_headers_and_syntax(repo)
+        assert any("bad_compile.py" in e for e in syn_errs)
+        arts = psa.scan_repo_artifacts(repo)
+        assert any(a["issue"] == "symlink" for a in arts)

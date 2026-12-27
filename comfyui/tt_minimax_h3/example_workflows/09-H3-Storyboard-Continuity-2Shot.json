@@ -1,8 +1,8 @@
 {
   "id": "00000000-0000-4000-8000-000000000000",
   "revision": 0,
-  "last_node_id": 27,
-  "last_link_id": 65,
+  "last_node_id": 29,
+  "last_link_id": 69,
   "nodes": [
     {
       "id": 1,
@@ -27,7 +27,7 @@
       "widgets_values": [
         "## MiniMax H3 4x P150 K4 \u2014 2-Shot Storyboard Continuity (Shot 1 -> Last Frame -> Shot 2)\n\n- **One-wire shot continuity:** `TTMiniMaxH3ExtractFrame (mode='last')` feeds Shot 1's final decoded frame directly into Shot 2's `first_frame` anchor with zero manual batch math.\n- **Single StackLoader:** Both shots share one `TTMiniMaxH3StackLoader` (`~46\u201348 s/shot` at `1280x704x141f`), saving both `shot1` and `shot2` MP4s after passing `TTMiniMaxH3QualityGate`."
       ],
-      "title": "01 \u00b7 H3 3-Card Sub-90s FL2VA Guide"
+      "title": "09 \u00b7 H3 2-Shot Storyboard Continuity Guide"
     },
     {
       "id": 2,
@@ -845,8 +845,8 @@
       "id": 20,
       "type": "TTMiniMaxH3ExtractFrame",
       "pos": [
-        2150,
-        120
+        520,
+        900
       ],
       "size": [
         320,
@@ -884,8 +884,8 @@
       "id": 21,
       "type": "TTMiniMaxH3PromptBuilder",
       "pos": [
-        2150,
-        300
+        520,
+        1040
       ],
       "size": [
         420,
@@ -931,12 +931,12 @@
       "id": 22,
       "type": "MiniMaxH3ImageToVideo",
       "pos": [
-        2640,
-        120
+        1030,
+        900
       ],
       "size": [
-        320,
-        220
+        340,
+        240
       ],
       "flags": {},
       "order": 15,
@@ -1013,20 +1013,19 @@
         "",
         1280,
         704,
-        141,
-        1
+        141
       ]
     },
     {
       "id": 23,
       "type": "MiniMaxH3ImageToVideo",
       "pos": [
-        2640,
-        400
+        1030,
+        1180
       ],
       "size": [
-        320,
-        220
+        340,
+        240
       ],
       "flags": {},
       "order": 16,
@@ -1101,20 +1100,19 @@
         "",
         1280,
         704,
-        141,
-        1
+        141
       ]
     },
     {
       "id": 24,
       "type": "TTMiniMaxH3CinemaSampler",
       "pos": [
-        3020,
-        120
+        1420,
+        900
       ],
       "size": [
-        360,
-        260
+        420,
+        270
       ],
       "flags": {},
       "order": 17,
@@ -1186,12 +1184,12 @@
       "id": 25,
       "type": "SamplerCustomAdvanced",
       "pos": [
-        3440,
-        120
+        1890,
+        900
       ],
       "size": [
-        260,
-        180
+        300,
+        146
       ],
       "flags": {},
       "order": 18,
@@ -1245,12 +1243,12 @@
       "id": 26,
       "type": "TTMiniMaxH3DecodeAV",
       "pos": [
-        3750,
-        120
+        2240,
+        900
       ],
       "size": [
-        300,
-        120
+        290,
+        122
       ],
       "flags": {},
       "order": 19,
@@ -1276,19 +1274,22 @@
         {
           "name": "video",
           "type": "VIDEO",
-          "links": [
-            65
-          ]
+          "links": []
         },
         {
           "name": "images",
           "type": "IMAGE",
-          "links": []
+          "links": [
+            66
+          ]
         },
         {
           "name": "audio",
           "type": "AUDIO",
-          "links": []
+          "links": [
+            67,
+            69
+          ]
         }
       ],
       "properties": {
@@ -1300,18 +1301,131 @@
       ]
     },
     {
-      "id": 27,
-      "type": "SaveVideo",
+      "id": 28,
+      "type": "TTMiniMaxH3QualityGate",
       "pos": [
-        4110,
-        120
+        2570,
+        900
       ],
       "size": [
-        320,
-        160
+        300,
+        180
       ],
       "flags": {},
       "order": 20,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 66
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 67
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            68
+          ]
+        },
+        {
+          "name": "passed",
+          "type": "BOOLEAN",
+          "slot_index": 1,
+          "links": []
+        },
+        {
+          "name": "report_json",
+          "type": "STRING",
+          "slot_index": 2,
+          "links": []
+        },
+        {
+          "name": "worst_frame",
+          "type": "IMAGE",
+          "slot_index": 3,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3QualityGate"
+      },
+      "widgets_values": [
+        2.2,
+        1.9,
+        false,
+        24.0
+      ],
+      "title": "Shot 2 · Video + Audio Quality Gate"
+    },
+    {
+      "id": 29,
+      "type": "CreateVideo",
+      "pos": [
+        2920,
+        900
+      ],
+      "size": [
+        260,
+        98
+      ],
+      "flags": {},
+      "order": 21,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 68
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 69
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "slot_index": 0,
+          "links": [
+            65
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CreateVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        24.0,
+        "auto",
+        "sRGB",
+        "auto",
+        "none"
+      ]
+    },
+    {
+      "id": 27,
+      "type": "SaveVideo",
+      "pos": [
+        2920,
+        1090
+      ],
+      "size": [
+        320,
+        122
+      ],
+      "flags": {},
+      "order": 22,
       "mode": 0,
       "inputs": [
         {
@@ -1798,11 +1912,43 @@
     ],
     [
       65,
-      26,
+      29,
       0,
       27,
       0,
       "VIDEO"
+    ],
+    [
+      66,
+      26,
+      1,
+      28,
+      0,
+      "IMAGE"
+    ],
+    [
+      67,
+      26,
+      2,
+      28,
+      1,
+      "AUDIO"
+    ],
+    [
+      68,
+      28,
+      0,
+      29,
+      0,
+      "IMAGE"
+    ],
+    [
+      69,
+      26,
+      2,
+      29,
+      1,
+      "AUDIO"
     ]
   ],
   "groups": [],

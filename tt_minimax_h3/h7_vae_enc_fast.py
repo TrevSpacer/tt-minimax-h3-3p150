@@ -14,6 +14,7 @@ Wraps Tenstorrent's tt_dit MiniMaxH3Encoder3d with:
 from __future__ import annotations
 
 import collections
+import os
 import re
 import sys
 import time
@@ -114,21 +115,36 @@ class H3FastVAEEncoder:
         # Bounded 2-slot pre-faulted host ping-pong buffers per (T_enc, H, W, out_c) shape -> 0 page-faults across waves
         self._prep_bufs: dict[tuple[int, int, int, int], list[torch.Tensor]] = {}
         self._d2h_host_bufs: dict[tuple[int, int, int, int], ttnn.Tensor] = {}
-        self._in_dev_cache: dict[tuple[int, int, int, int], ttnn.Tensor] = {}
+        self._in_dev_cache: collections.OrderedDict[tuple[int, int, int, int], ttnn.Tensor] = collections.OrderedDict()
 
         t0 = time.perf_counter()
         raw_sd = st.load_file(ckpt)
         enc_state = _translate_comfy_encoder_state(raw_sd)
         del raw_sd
 
-        # temporal_taps=1 has zero cross-frame coupling, so packing 4 tiles along T runs 8 tiles/DP=2 wave (2.5x faster)!
-        self.enc_1f = self._build(num_frames=IMAGE_BATCH_FRAMES, temporal_taps=IMAGE_TAPS)
-        self.enc_1f.load_torch_state_dict(dict(enc_state))
+        # Suppress harmless models.tt_dit.utils.conv3d fallback config chatter during encoder init (keeps errors loud).
+        _loguru_logger = None
+        if os.environ.get("H7_QUIET_CONV3D_FALLBACK", "1").strip() != "0":
+            try:
+                from loguru import logger as _loguru_logger
+                _loguru_logger.disable("models.tt_dit.utils.conv3d")
+            except Exception:
+                _loguru_logger = None
+        try:
+            # temporal_taps=1 has zero cross-frame coupling, so packing 4 tiles along T runs 8 tiles/DP=2 wave (2.5x faster)!
+            self.enc_1f = self._build(num_frames=IMAGE_BATCH_FRAMES, temporal_taps=IMAGE_TAPS)
+            self.enc_1f.load_torch_state_dict(dict(enc_state))
 
-        self.enc_17f = None
-        if load_video_encoder:
-            self.enc_17f = self._build(num_frames=VIDEO_CLIP_FRAMES, temporal_taps=VIDEO_TAPS)
-            self.enc_17f.load_torch_state_dict(dict(enc_state))
+            self.enc_17f = None
+            if load_video_encoder:
+                self.enc_17f = self._build(num_frames=VIDEO_CLIP_FRAMES, temporal_taps=VIDEO_TAPS)
+                self.enc_17f.load_torch_state_dict(dict(enc_state))
+        finally:
+            if _loguru_logger is not None:
+                try:
+                    _loguru_logger.enable("models.tt_dit.utils.conv3d")
+                except Exception:
+                    pass
 
         self.load_s = time.perf_counter() - t0
         if verbose:
@@ -182,25 +198,17 @@ class H3FastVAEEncoder:
     def _prep_wave_host(
         self, tiles_bcthw: list[torch.Tensor], in_c: int, frames_per_card: int, slot: int = 0
     ) -> tuple[torch.Tensor, int]:
-        """Prepare channel-padded [ndev, T_enc, H, W, in_c] BF16 wave in a pre-faulted host buffer (0 page-faults!)."""
+        """Prepare channel-padded [ndev, T_enc, H, W, in_c] BF16 wave in a pre-faulted host buffer (0 page-faults, 0 temp allocs!)."""
         n_real = len(tiles_bcthw)
         _, c_in, t_len, h_len, w_len = tiles_bcthw[0].shape
         out_c = max(c_in, in_c)
         if t_len == IMAGE_FRAMES and frames_per_card > 1:
             batch = self._get_prep_buf((self.ndev, frames_per_card, h_len, w_len, out_c), slot)
             wave_sz = self.ndev * frames_per_card
-            pool = getattr(self, "_d2h_pool", None)
-
-            def _stage_1f(k: int) -> None:
+            for k in range(n_real):
                 d_idx = k // frames_per_card
                 f_idx = k % frames_per_card
-                batch[d_idx, f_idx, :, :, :c_in] = tiles_bcthw[k][0, :, 0].permute(1, 2, 0).to(torch.bfloat16)
-
-            if pool is not None and n_real >= self.ndev:
-                list(pool.map(_stage_1f, range(n_real)))
-            else:
-                for k in range(n_real):
-                    _stage_1f(k)
+                batch[d_idx, f_idx, :, :, :c_in].copy_(tiles_bcthw[k][0, :, 0].permute(1, 2, 0))
             for k in range(n_real, wave_sz):
                 d_idx = k // frames_per_card
                 f_idx = k % frames_per_card
@@ -210,16 +218,8 @@ class H3FastVAEEncoder:
         while len(padded) < self.ndev:
             padded.append(padded[-1])
         batch = self._get_prep_buf((self.ndev, t_len, h_len, w_len, out_c), slot)
-        pool = getattr(self, "_d2h_pool", None)
-
-        def _copy_one(d_idx: int) -> None:
-            batch[d_idx, :, :, :, :c_in] = padded[d_idx][0].permute(*CTHW_TO_THWC).to(torch.bfloat16)
-
-        if pool is not None and self.ndev > 1 and t_len > 1:
-            list(pool.map(_copy_one, range(self.ndev)))
-        else:
-            for d_idx in range(self.ndev):
-                _copy_one(d_idx)
+        for d_idx in range(self.ndev):
+            batch[d_idx, :, :, :, :c_in].copy_(padded[d_idx][0].permute(*CTHW_TO_THWC))
         return batch, n_real
 
     def _run_wave_host_ready(
@@ -290,7 +290,7 @@ class H3FastVAEEncoder:
                 n_devs_used = min(self.ndev, (n_real + frames_per_card - 1) // frames_per_card)
 
                 def _fetch_1f(d_idx: int) -> torch.Tensor:
-                    return ttnn.to_torch(devs[d_idx]).float()[..., :MOMENT_CHANNELS].permute(*BTHWC_TO_BCTHW)
+                    return ttnn.to_torch(devs[d_idx])[..., :MOMENT_CHANNELS].permute(*BTHWC_TO_BCTHW).float()
 
                 if pool is not None and n_devs_used > 1:
                     host_devs = list(pool.map(_fetch_1f, range(n_devs_used)))
@@ -302,8 +302,8 @@ class H3FastVAEEncoder:
                     results.append(host_devs[d_idx][:, :, f_idx : f_idx + 1].contiguous())
             else:
                 def _fetch_17f(d_idx: int) -> torch.Tensor:
-                    t_bthwc = ttnn.to_torch(devs[d_idx]).float()
-                    return t_bthwc[..., :MOMENT_CHANNELS].permute(*BTHWC_TO_BCTHW).contiguous()
+                    t_bthwc = ttnn.to_torch(devs[d_idx])
+                    return t_bthwc[..., :MOMENT_CHANNELS].permute(*BTHWC_TO_BCTHW).float().contiguous()
 
                 if pool is not None and n_real > 1:
                     results = list(pool.map(_fetch_17f, range(n_real)))

@@ -67,15 +67,22 @@ MIN_FFT_SIDE = 32
 DEFAULT_VLM_TIMEOUT_S = 120
 PIXEL_U8_MAX = 255.0
 UNIT_FLOAT_MAX = 1.5
+UNIT_FLOAT_PCTL = 99.0
+SINGLE_FRAME_MIN_STD = 1.0
 LAP_CENTER_WEIGHT = 4.0
 NEIGHBOR8_COUNT = 8.0
 RANK_W_DETAIL = 2.5
 RANK_W_P16 = 1.4
 RANK_W_P8 = 1.2
 RANK_W_HFLK = 2.5
+RANK_W_CFLK = 0.25
+RANK_W_DOT = 2.0
 RANK_NORM_LFLK = 10.0
 RANK_NORM_JMP = 30.0
+RANK_NORM_CJMP = 25.0
+RANK_FLAT_COLLAPSE_SCORE = 50.0
 SAFE_PREFIX_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+UNSAFE_PREFIX_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 # Calibrated against 12 pristine_bf16 gold clips (PASS) vs broken Floor 6 V1/V2/V3 (FAIL)
 DEFAULT_MAX_P16_POWER = 2.05
@@ -280,27 +287,48 @@ def _measure_single_luma(lum: np.ndarray, frame_idx: int) -> FrameMetrics:
     )
 
 
-def _rank_worst_frames(metrics: Sequence[FrameMetrics], k: int = WORST_FRAME_COUNT) -> list[int]:
+def _rank_worst_frames(
+    metrics: Sequence[FrameMetrics],
+    k: int = WORST_FRAME_COUNT,
+    *,
+    dot0: float = 0.0,
+    brief_flash_indices: set[int] | None = None,
+    pinned_frames: Sequence[int] = (),
+) -> list[int]:
     if not metrics:
         return []
     n = len(metrics)
     take = min(k, n)
+    brief = brief_flash_indices or set()
     scores: list[tuple[float, int]] = []
     for fm in metrics:
-        is_flash = fm.luma_std < FLASH_MIN_STD or fm.luma_mean > FLASH_MAX_MEAN
-        det_pen = 0.0 if (fm.frame_idx == 0 or is_flash) else max(0.0, 1.0 - fm.detail_ratio) * RANK_W_DETAIL
+        is_flat = fm.luma_std < FLASH_MIN_STD or fm.luma_mean > FLASH_MAX_MEAN
+        is_brief_flash = is_flat and (fm.frame_idx in brief)
+        det_pen = 0.0 if (fm.frame_idx == 0 or is_brief_flash) else max(0.0, 1.0 - fm.detail_ratio) * RANK_W_DETAIL
+        flat_pen = RANK_FLAT_COLLAPSE_SCORE if (is_flat and not is_brief_flash and (n == 1 or fm.frame_idx > 0)) else 0.0
         sc = (
             max(0.0, fm.p16 - 1.0) * RANK_W_P16
             + max(0.0, fm.p8 - 1.0) * RANK_W_P8
             + max(0.0, fm.s16 - 1.0)
             + det_pen
+            + flat_pen
             + fm.luma_flicker / RANK_NORM_LFLK
             + fm.hf_flicker * RANK_W_HFLK
+            + fm.chroma_flicker * RANK_W_CFLK
+            + fm.chroma_jump / RANK_NORM_CJMP
             + fm.jump_mad / RANK_NORM_JMP
+            + max(0.0, fm.dark_dot_pct - dot0) * RANK_W_DOT
         )
         scores.append((sc, fm.frame_idx))
     scores.sort(key=lambda item: (-item[0], item[1]))
-    chosen = [idx for _, idx in scores[:take]]
+    chosen: list[int] = []
+    for pf in pinned_frames:
+        pi = int(pf)
+        if 0 <= pi < n and pi not in chosen and len(chosen) < take:
+            chosen.append(pi)
+    for _, idx in scores:
+        if idx not in chosen and len(chosen) < take:
+            chosen.append(idx)
     return chosen
 
 
@@ -322,7 +350,7 @@ def evaluate_frames(
     is_float = frames_rgb.dtype != np.uint8
     scale = 1.0
     if is_float:
-        max_val = float("-inf")
+        p99_max = float("-inf")
         bad_n = 0
         for t in range(n_frames):
             fr_t = frames_rgb[t]
@@ -330,9 +358,9 @@ def evaluate_frames(
             if not np.all(fin):
                 bad_n += int(np.count_nonzero(~fin))
             else:
-                v_max = float(fr_t.max())
-                if v_max > max_val:
-                    max_val = v_max
+                v_p99 = float(np.percentile(fr_t, UNIT_FLOAT_PCTL))
+                if v_p99 > p99_max:
+                    p99_max = v_p99
         if bad_n > 0:
             return GateReport(
                 passed=False,
@@ -363,10 +391,11 @@ def evaluate_frames(
                 failures=[f"non_finite_frames: {bad_n} NaN/Inf pixel value(s)"],
                 per_frame=[],
             )
-        if max_val <= UNIT_FLOAT_MAX:
+        if p99_max <= UNIT_FLOAT_MAX:
             scale = PIXEL_U8_MAX
 
     per_frame: list[FrameMetrics] = []
+    chroma_stds: list[float] = []
     prev_lum: np.ndarray | None = None
     prev_cb: np.ndarray | None = None
     prev_cr: np.ndarray | None = None
@@ -381,6 +410,7 @@ def evaluate_frames(
         fm = _measure_single_luma(cur_lum, t)
         fm.cb_mean = float(cur_cb.mean())
         fm.cr_mean = float(cur_cr.mean())
+        chroma_stds.append(float(max(cur_cb.std(), cur_cr.std())))
         if prev_lum is not None and prev_cb is not None and prev_cr is not None:
             fm.jump_mad = float(np.abs(cur_lum - prev_lum).mean())
             fm.chroma_jump = float(
@@ -389,9 +419,13 @@ def evaluate_frames(
         prev_lum, prev_cb, prev_cr = cur_lum, cur_cb, cur_cr
         per_frame.append(fm)
 
-    hf0 = max(per_frame[0].lap_hf, EPS)
-    nsh0 = max(per_frame[0].lap_hf / (per_frame[0].luma_std + NSH_STD_OFFSET), EPS)
-    dot0 = per_frame[0].dark_dot_pct
+    anchor_fm = next(
+        (m for m in per_frame if not (m.luma_std < FLASH_MIN_STD or m.luma_mean > FLASH_MAX_MEAN)),
+        per_frame[0],
+    )
+    hf0 = max(anchor_fm.lap_hf, EPS)
+    nsh0 = max(anchor_fm.lap_hf / (anchor_fm.luma_std + NSH_STD_OFFSET), EPS)
+    dot0 = anchor_fm.dark_dot_pct
 
     for t in range(n_frames):
         nsh_t = per_frame[t].lap_hf / (per_frame[t].luma_std + NSH_STD_OFFSET)
@@ -439,7 +473,15 @@ def evaluate_frames(
             brief_flash_indices.add(j + 1)
     flat_count = sum(1 for fl in flat_flags if fl)
     flat_frac = (float(flat_count) / float(len(flat_flags))) if flat_flags else 0.0
-    flat_collapse = (
+    single_frame_flat = (
+        n_frames == 1
+        and per_frame[0].luma_std < SINGLE_FRAME_MIN_STD
+        and chroma_stds[0] < SINGLE_FRAME_MIN_STD
+    )
+    all_frames_flat = n_frames > 1 and all(
+        (m.luma_std < FLASH_MIN_STD or m.luma_mean > FLASH_MAX_MEAN) for m in per_frame
+    )
+    flat_collapse = single_frame_flat or all_frames_flat or (
         n_frames > 1
         and (max_flat_run > MAX_FLASH_CONSECUTIVE_FRAMES or flat_frac > MAX_FLAT_POST_FRAME_FRAC)
     )
@@ -472,41 +514,59 @@ def evaluate_frames(
     max_jump_ratio = float(worst_jmp_fm.jump_mad / (med_jmp + JUMP_RATIO_FLOOR)) if n_frames >= 2 else 0.0
     max_dark_dot_delta = float(worst_dot_fm.dark_dot_pct - dot0)
 
-    worst_frames = _rank_worst_frames(per_frame, WORST_FRAME_COUNT)
     failures: list[str] = []
+    pinned_fail_frames: list[int] = []
 
     if worst_p16_fm.p16 > thresholds.max_p16:
         failures.append(
             f"p16_dot_pattern: {worst_p16_fm.p16:.2f} > {thresholds.max_p16:.2f} at frame {worst_p16_fm.frame_idx}"
         )
+        pinned_fail_frames.append(worst_p16_fm.frame_idx)
     if worst_p8_fm.p8 > thresholds.max_p8:
         failures.append(
             f"p8_dot_pattern: {worst_p8_fm.p8:.2f} > {thresholds.max_p8:.2f} at frame {worst_p8_fm.frame_idx}"
         )
+        pinned_fail_frames.append(worst_p8_fm.frame_idx)
     if flat_collapse:
-        failures.append(
-            f"flat_frame_collapse: max_run={max_flat_run} frames ({flat_count}/{len(flat_flags)} post-frames flat/blank)"
-        )
+        if single_frame_flat:
+            failures.append(
+                f"flat_frame_collapse: single frame solid/blank (luma_std={per_frame[0].luma_std:.2f}, chroma_std={chroma_stds[0]:.2f})"
+            )
+            pinned_fail_frames.append(0)
+        else:
+            failures.append(
+                f"flat_frame_collapse: max_run={max_flat_run} frames ({flat_count}/{len(flat_flags)} post-frames flat/blank)"
+            )
+            flat_first = next(
+                (m.frame_idx for m in per_frame if (m.luma_std < FLASH_MIN_STD or m.luma_mean > FLASH_MAX_MEAN) and m.frame_idx not in brief_flash_indices),
+                0,
+            )
+            pinned_fail_frames.append(flat_first)
     if n_frames > 1 and min_detail_ratio < thresholds.min_detail_ratio:
         failures.append(
             f"detail_loss: ratio={min_detail_ratio:.3f} < {thresholds.min_detail_ratio:.2f} at frame {worst_detail_frame}"
         )
+        pinned_fail_frames.append(worst_detail_frame)
     if n_frames >= MIN_INTERIOR_FRAMES and worst_lflk_fm.luma_flicker > thresholds.max_luma_flicker:
         failures.append(
             f"luma_flicker: {worst_lflk_fm.luma_flicker:.2f} > {thresholds.max_luma_flicker:.2f} at frame {worst_lflk_fm.frame_idx}"
         )
+        pinned_fail_frames.append(worst_lflk_fm.frame_idx)
     if n_frames >= MIN_INTERIOR_FRAMES and worst_hflk_fm.hf_flicker > thresholds.max_hf_flicker:
         failures.append(
             f"hf_texture_flicker: {worst_hflk_fm.hf_flicker:.3f} > {thresholds.max_hf_flicker:.2f} at frame {worst_hflk_fm.frame_idx}"
         )
+        pinned_fail_frames.append(worst_hflk_fm.frame_idx)
     if n_frames >= MIN_INTERIOR_FRAMES and worst_cflk_fm.chroma_flicker > thresholds.max_chroma_flicker:
         failures.append(
             f"chroma_flicker: {worst_cflk_fm.chroma_flicker:.2f} > {thresholds.max_chroma_flicker:.2f} at frame {worst_cflk_fm.frame_idx}"
         )
+        pinned_fail_frames.append(worst_cflk_fm.frame_idx)
     if n_frames >= 2 and worst_cjmp_fm.chroma_jump > thresholds.max_chroma_jump:
         failures.append(
             f"chroma_jump: {worst_cjmp_fm.chroma_jump:.2f} > {thresholds.max_chroma_jump:.2f} at frame {worst_cjmp_fm.frame_idx}"
         )
+        pinned_fail_frames.append(worst_cjmp_fm.frame_idx)
     if n_frames >= 2 and (
         worst_jmp_fm.jump_mad > thresholds.max_jump_mad
         or (worst_jmp_fm.jump_mad > JUMP_RATIO_MIN_MAD and max_jump_ratio > thresholds.max_jump_ratio)
@@ -514,10 +574,19 @@ def evaluate_frames(
         failures.append(
             f"sudden_jump: mad={worst_jmp_fm.jump_mad:.1f} (ratio={max_jump_ratio:.1f}x) at frame {worst_jmp_fm.frame_idx}"
         )
+        pinned_fail_frames.append(worst_jmp_fm.frame_idx)
     if n_frames > 1 and max_dark_dot_delta > thresholds.max_dark_dot_delta_pct:
         failures.append(
             f"dark_dot_scatter: +{max_dark_dot_delta:.2f}% > {thresholds.max_dark_dot_delta_pct:.2f}% at frame {worst_dot_fm.frame_idx}"
         )
+        pinned_fail_frames.append(worst_dot_fm.frame_idx)
+    worst_frames = _rank_worst_frames(
+        per_frame,
+        WORST_FRAME_COUNT,
+        dot0=dot0,
+        brief_flash_indices=brief_flash_indices,
+        pinned_frames=pinned_fail_frames,
+    )
     if visual_defect_fn is not None:
         v_issues = visual_defect_fn(frames_rgb, worst_frames)
         for msg in v_issues:
@@ -586,13 +655,21 @@ def load_media_frames_rgb(path: str | Path) -> np.ndarray:
                 timeout=MEDIA_SUBPROC_TIMEOUT_S,
             )
         )
-        w = int(probe["streams"][0]["width"])
-        h = int(probe["streams"][0]["height"])
+        streams = probe.get("streams") or []
+        if not streams:
+            raise ValueError(f"No video stream found in {p}")
+        w = int(streams[0].get("width", 0))
+        h = int(streams[0].get("height", 0))
+        if w <= 0 or h <= 0:
+            raise ValueError(f"Invalid video dimensions {w}x{h} in {p}")
         raw = subprocess.check_output(
             ["ffmpeg", "-nostdin", "-v", "error", "-i", str(p), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
             stdin=subprocess.DEVNULL,
             timeout=MEDIA_SUBPROC_TIMEOUT_S,
         )
+        frame_bytes = h * w * RGB_CHANNELS
+        if not raw or (len(raw) % frame_bytes) != 0:
+            raise ValueError(f"Decoded truncated or empty RGB24 stream ({len(raw)} B) from {p}")
         arr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, h, w, RGB_CHANNELS)
         return arr.copy()
 
@@ -627,10 +704,10 @@ def export_worst_frames(
             raise ValueError(f"Export path escapes output directory: {dst}")
         arr = frames_rgb[fidx]
         if arr.dtype != np.uint8:
-            clean = np.nan_to_num(arr, nan=0.0, posinf=PIXEL_U8_MAX, neginf=0.0)
-            arr = np.clip(
-                clean * (PIXEL_U8_MAX if float(clean.max()) <= UNIT_FLOAT_MAX else 1.0), 0, PIXEL_U8_MAX
-            ).astype(np.uint8)
+            fin_vals = arr[np.isfinite(arr)]
+            is_unit = bool(fin_vals.size > 0 and float(np.percentile(fin_vals, UNIT_FLOAT_PCTL)) <= UNIT_FLOAT_MAX)
+            clean = np.nan_to_num(arr, nan=0.0, posinf=(1.0 if is_unit else PIXEL_U8_MAX), neginf=0.0)
+            arr = np.clip(clean * (PIXEL_U8_MAX if is_unit else 1.0), 0.0, PIXEL_U8_MAX).astype(np.uint8)
         Image.fromarray(arr).save(dst)
         saved.append(dst)
     return saved
@@ -744,9 +821,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     all_ok = True
     out_records = []
-    for path in paths:
+    used_prefixes: set[str] = set()
+    for p_idx, path in enumerate(paths):
         try:
             rep, frames = evaluate_media_file(path)
+            if args.export_worst:
+                safe_stem = UNSAFE_PREFIX_CHARS_RE.sub("_", path.stem).strip("._-") or f"media_{p_idx:03d}"
+                pref = safe_stem if safe_stem not in used_prefixes else f"{safe_stem}_{p_idx:03d}"
+                used_prefixes.add(pref)
+                export_worst_frames(frames, rep, args.export_worst, prefix=pref)
         except Exception as exc:
             all_ok = False
             err_msg = f"decode_error: {type(exc).__name__}: {exc}"
@@ -757,8 +840,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"[FAIL] {path.name:38s} | {err_msg}")
             continue
         all_ok = all_ok and rep.passed
-        if args.export_worst:
-            export_worst_frames(frames, rep, args.export_worst, prefix=path.stem)
         rec = {"file": path.name, "path": str(path), **rep.to_summary_dict()}
         out_records.append(rec)
         if not args.as_json:

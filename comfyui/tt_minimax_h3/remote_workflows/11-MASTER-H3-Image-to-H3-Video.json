@@ -217,12 +217,18 @@
         {
           "name": "positive_prompt",
           "type": "STRING",
-          "link": 4
+          "link": 4,
+          "widget": {
+            "name": "positive_prompt"
+          }
         },
         {
           "name": "negative_prompt",
           "type": "STRING",
-          "link": 5
+          "link": 5,
+          "widget": {
+            "name": "negative_prompt"
+          }
         },
         {
           "name": "first_frame",

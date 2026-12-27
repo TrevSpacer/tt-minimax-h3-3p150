@@ -862,7 +862,6 @@ class H3FastStack:
         self.use_hbw_ag = (self.tp == 4) and (os.environ.get("H6_HBW_AG", "1").strip() != "0")
         self.use_fast_rs = (
             self.tp == 4
-            and self.is_bfp8
             and os.environ.get("H6_FAST_RS", "1").strip() != "0"
             and hasattr(ttnn.experimental, "reduce_scatter_minimal_async")
             and hasattr(ttnn.experimental, "reduce_scatter_minimal_async_create_intermediate_buffer")
@@ -870,6 +869,7 @@ class H3FastStack:
         self._ag_bufs: dict[tuple, ttnn.Tensor] = {}
         self._rs_bufs: dict[tuple, list[tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]]] = {}
         self._mod_dev_cache: dict[tuple, ttnn.Tensor] = {}
+        self._mod_blk0_dev: ttnn.Tensor | None = None
         self._mod_host_buf: torch.Tensor | None = None
         self._adaln_w_all: torch.Tensor | None = None
         self._adaln_b_all: torch.Tensor | None = None
@@ -2247,11 +2247,13 @@ class H3FastStack:
                 read_t = out_sp
             ttnn.synchronize_device(self.mesh)
             devs = ttnn.get_device_tensors(read_t)
+            n_need = min(len(devs), max(1, (seq_l + l_half - 1) // l_half))
+            need_devs = devs[:n_need]
             pool = getattr(self, "_d2h_pool", None)
-            if pool is not None and len(devs) > 1:
-                parts = list(pool.map(lambda dt: ttnn.to_torch(dt).reshape(l_half, HID), devs))
+            if pool is not None and len(need_devs) > 1:
+                parts = list(pool.map(lambda dt: ttnn.to_torch(dt).reshape(l_half, HID), need_devs))
             else:
-                parts = [ttnn.to_torch(d).reshape(l_half, HID) for d in devs]
+                parts = [ttnn.to_torch(d).reshape(l_half, HID) for d in need_devs]
             return torch.cat(parts, dim=0)[:seq_l].contiguous()
         finally:
             if h1 is not None:
@@ -2946,13 +2948,41 @@ class H3FastStack:
                 sc2 = sc2 * self.norm2_host[0].unsqueeze(0)
             buf_v[MOD_SC_MLP, :n_avail] = sc2.to(torch.bfloat16)
             buf_v[MOD_GM_MLP, :n_avail] = chunks[MOD_GM_MLP][:n_avail].to(torch.bfloat16)
+        want_shape = (1, 1, MOD_CHUNKS * eff, HID)
+        prev_blk0 = getattr(self, "_mod_blk0_dev", None)
+        can_reuse_blk0 = (
+            prev_blk0 is not None
+            and not getattr(self, "_step_traces", None)
+            and hasattr(ttnn, "copy_host_to_device_tensor")
+            and (not hasattr(prev_blk0, "is_allocated") or prev_blk0.is_allocated())
+            and tuple(int(v) for v in prev_blk0.shape) == want_shape
+            and getattr(prev_blk0, "dtype", None) == ttnn.bfloat16
+            and getattr(prev_blk0, "layout", None) == ttnn.ROW_MAJOR_LAYOUT
+        )
+        if can_reuse_blk0:
+            blk0_host = ttnn.from_torch(
+                blk0_buf.reshape(want_shape),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
+            ttnn.copy_host_to_device_tensor(blk0_host, prev_blk0)
+            return prev_blk0, False
+        if prev_blk0 is not None:
+            try:
+                if not hasattr(prev_blk0, "is_allocated") or prev_blk0.is_allocated():
+                    ttnn.deallocate(prev_blk0)
+            except Exception:
+                pass
+            self._mod_blk0_dev = None
         mod_blk0 = ttnn.from_torch(
-            blk0_buf.reshape(1, 1, MOD_CHUNKS * eff, HID),
+            blk0_buf.reshape(want_shape),
             dtype=ttnn.bfloat16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=self.mesh,
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
         )
+        self._mod_blk0_dev = mod_blk0
         return mod_blk0, False
 
     def _stage_step_mods_rm(self, t_emb: torch.Tensor) -> ttnn.Tensor:
@@ -2967,18 +2997,42 @@ class H3FastStack:
             cache[ckey] = mod_dev
             return mod_dev
         all_buf = self._compute_mod_host_buf(t_f, stride_rows=eff, rm_buf=True)
-        mod_dev = ttnn.from_torch(
-            all_buf.reshape(1, 1, nb * MOD_CHUNKS * eff, HID),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.mesh,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-        )
+        want_shape = (1, 1, nb * MOD_CHUNKS * eff, HID)
+        reused: ttnn.Tensor | None = None
         if cache is not None:
             while len(cache) >= MOD_DEV_CACHE_MAX:
                 _old_k, old_t = next(iter(cache.items()))
                 del cache[_old_k]
-                ttnn.deallocate(old_t)
+                if (
+                    reused is None
+                    and not getattr(self, "_step_traces", None)
+                    and hasattr(ttnn, "copy_host_to_device_tensor")
+                    and (not hasattr(old_t, "is_allocated") or old_t.is_allocated())
+                    and tuple(int(v) for v in old_t.shape) == want_shape
+                    and getattr(old_t, "dtype", None) == ttnn.bfloat16
+                    and getattr(old_t, "layout", None) == ttnn.ROW_MAJOR_LAYOUT
+                ):
+                    reused = old_t
+                else:
+                    ttnn.deallocate(old_t)
+        if reused is not None:
+            mod_host = ttnn.from_torch(
+                all_buf.reshape(want_shape),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
+            ttnn.copy_host_to_device_tensor(mod_host, reused)
+            mod_dev = reused
+        else:
+            mod_dev = ttnn.from_torch(
+                all_buf.reshape(want_shape),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
+        if cache is not None:
             cache[ckey] = mod_dev
         return mod_dev
 
@@ -3386,180 +3440,217 @@ class H3FastStack:
         c_fc2 = self.cfg_small if use_small else self.cfg_fc2
         ck_sdpa = self._sdpa_compute_cfg()
 
-        # 1. Pre-attention AdaLN + RMSNorm -> direct self.w_dt
-        r_sh1 = ttnn.slice(mod_dev, (0, 0, ba + MOD_SH_MSA * npad, 0), (1, 1, ba + (MOD_SH_MSA + 1) * npad, HID))
-        r_sc1 = ttnn.slice(mod_dev, (0, 0, ba + MOD_SC_MSA * npad, 0), (1, 1, ba + (MOD_SC_MSA + 1) * npad, HID))
-        if self.use_tilerow:
-            dw1 = ttnn.experimental.minimal_matmul(self.exp_onehot_sp, r_sc1, compute_kernel_config=self.ck_hifi2)
-            db1 = ttnn.experimental.minimal_matmul(self.exp_onehot_sp, r_sh1, compute_kernel_config=self.ck_hifi2)
-            ttnn.deallocate(r_sc1)
-            ttnn.deallocate(r_sh1)
-            h = ttnn.experimental.dit_fused_distributed_rmsnorm(
-                x_sp, None, self.mesh, [],
-                topology=ttnn.Topology.Linear, epsilon=EPS,
-                weight=dw1, bias=db1, affine_tile_row_map=self.tmap_tt,
-                dtype=self.w_dt, compute_kernel_config=self.ck_hifi4,
+        succeeded = False
+        r_sh1 = r_sc1 = dw1 = db1 = sc = sh = rn = h_m = h = hf_pad = hf = None
+        q_1 = k_1 = v_1 = q = k = v = v_h = at = at_in = at_p = at_pad = at_rs = None
+        r_ga = ga = y = r_sh2 = r_sc2 = dw2 = db2 = sc2 = sh2 = rn2 = h2_m = h2 = hf2 = None
+        f1 = f2 = f2_rs = r_gm = gm = None
+        try:
+            # 1. Pre-attention AdaLN + RMSNorm -> direct self.w_dt
+            r_sh1 = ttnn.slice(mod_dev, (0, 0, ba + MOD_SH_MSA * npad, 0), (1, 1, ba + (MOD_SH_MSA + 1) * npad, HID))
+            r_sc1 = ttnn.slice(mod_dev, (0, 0, ba + MOD_SC_MSA * npad, 0), (1, 1, ba + (MOD_SC_MSA + 1) * npad, HID))
+            if self.use_tilerow:
+                dw1 = ttnn.experimental.minimal_matmul(self.exp_onehot_sp, r_sc1, compute_kernel_config=self.ck_hifi2)
+                db1 = ttnn.experimental.minimal_matmul(self.exp_onehot_sp, r_sh1, compute_kernel_config=self.ck_hifi2)
+                ttnn.deallocate(r_sc1); r_sc1 = None
+                ttnn.deallocate(r_sh1); r_sh1 = None
+                h = ttnn.experimental.dit_fused_distributed_rmsnorm(
+                    x_sp, None, self.mesh, [],
+                    topology=ttnn.Topology.Linear, epsilon=EPS,
+                    weight=dw1, bias=db1, affine_tile_row_map=self.tmap_tt,
+                    dtype=self.w_dt, compute_kernel_config=self.ck_hifi4,
+                )
+                ttnn.deallocate(dw1); dw1 = None
+                ttnn.deallocate(db1); db1 = None
+            else:
+                sc = ttnn.experimental.minimal_matmul(self.sel_sp, r_sc1, config=self.cfg_mod, compute_kernel_config=self.ck_hifi2)
+                sh = ttnn.experimental.minimal_matmul(self.sel_sp, r_sh1, config=self.cfg_mod, compute_kernel_config=self.ck_hifi2)
+                ttnn.deallocate(r_sc1); r_sc1 = None
+                ttnn.deallocate(r_sh1); r_sh1 = None
+                rn = ttnn.rms_norm(x_sp, weight=w["n1"], epsilon=EPS)
+                h_m = ttnn.mul(rn, sc)
+                ttnn.deallocate(rn); rn = None
+                ttnn.deallocate(sc); sc = None
+                h = ttnn.add(h_m, sh, dtype=self.w_dt)
+                ttnn.deallocate(h_m); h_m = None
+                ttnn.deallocate(sh); sh = None
+
+            # 2. AG (BFP8 1.61ms / BF16 3.73ms) + exact S_tile slice (eliminates head-stride shift!)
+            hf_pad = self._all_gather_sp(h)
+            ttnn.deallocate(h); h = None
+            if S_pad > S_tile:
+                hf = ttnn.slice(hf_pad, (0, 0, 0, 0), (1, 1, S_tile, HID))
+                self._release_ag(hf_pad); hf_pad = None
+            else:
+                hf = hf_pad
+                hf_pad = None
+
+            # 3. Fused QKV split3 (emits BF16 for dit_fused_distributed_rmsnorm)
+            q_1, k_1, v_1 = ttnn.experimental.minimal_matmul_split(
+                hf, w["qkv"], chunks=QKV_CHUNKS, dim=-1, config=c_qkv,
+                dtype=ttnn.bfloat16, compute_kernel_config=self.ck_hifi2,
             )
-            ttnn.deallocate(dw1)
-            ttnn.deallocate(db1)
-        else:
-            sc = ttnn.experimental.minimal_matmul(self.sel_sp, r_sc1, config=self.cfg_mod, compute_kernel_config=self.ck_hifi2)
-            sh = ttnn.experimental.minimal_matmul(self.sel_sp, r_sh1, config=self.cfg_mod, compute_kernel_config=self.ck_hifi2)
-            ttnn.deallocate(r_sc1)
-            ttnn.deallocate(r_sh1)
-            rn = ttnn.rms_norm(x_sp, weight=w["n1"], epsilon=EPS)
-            h_m = ttnn.mul(rn, sc)
-            ttnn.deallocate(rn)
-            ttnn.deallocate(sc)
-            h = ttnn.add(h_m, sh, dtype=self.w_dt)
-            ttnn.deallocate(h_m)
-            ttnn.deallocate(sh)
+            self._release_ag(hf); hf = None
 
-        # 2. AG (BFP8 1.61ms / BF16 3.73ms) + exact S_tile slice (eliminates head-stride shift!)
-        hf_pad = self._all_gather_sp(h)
-        ttnn.deallocate(h)
-        if S_pad > S_tile:
-            hf = ttnn.slice(hf_pad, (0, 0, 0, 0), (1, 1, S_tile, HID))
-            self._release_ag(hf_pad)
-        else:
-            hf = hf_pad
+            # 4. Fused per-head QK-norm + head-split + RoPE -> direct BFP8!
+            if getattr(self, "use_halfsplit_rope", False) and self.bh_kernels is not None:
+                q, k, v = self.bh_kernels.qkv_nrs_halfsplit_bfp8(
+                    q_1, k_1, v_1, w["qn32"], w["kn32"], self.cos_tt, self.sin_tt, self.hc, hgrp=self.qkv_hgrp,
+                )
+                ttnn.deallocate(q_1); q_1 = None
+                ttnn.deallocate(k_1); k_1 = None
+                ttnn.deallocate(v_1); v_1 = None
+            else:
+                q = ttnn.experimental.dit_fused_distributed_rmsnorm(
+                    q_1, None, self.mesh, [],
+                    topology=ttnn.Topology.Linear, epsilon=EPS, weight=w["qn"],
+                    num_heads_per_device=self.hc, per_head_norm=True,
+                    transformation_mat=self.tmat_tt, rope_cos=self.cos_tt, rope_sin=self.sin_tt,
+                    dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+                )
+                k = ttnn.experimental.dit_fused_distributed_rmsnorm(
+                    k_1, None, self.mesh, [],
+                    topology=ttnn.Topology.Linear, epsilon=EPS, weight=w["kn"],
+                    num_heads_per_device=self.hc, per_head_norm=True,
+                    transformation_mat=self.tmat_tt, rope_cos=self.cos_tt, rope_sin=self.sin_tt,
+                    dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+                )
+                ttnn.deallocate(q_1); q_1 = None
+                ttnn.deallocate(k_1); k_1 = None
+                v_h, _, _ = ttnn.experimental.nlp_create_qkv_heads(
+                    v_1, num_heads=self.hc, num_kv_heads=0, transpose_k_heads=False,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                ttnn.deallocate(v_1); v_1 = None
+                v = ttnn.typecast(v_h, ttnn.bfloat8_b)
+                ttnn.deallocate(v_h); v_h = None
 
-        # 3. Fused QKV split3 (emits BF16 for dit_fused_distributed_rmsnorm)
-        q_1, k_1, v_1 = ttnn.experimental.minimal_matmul_split(
-            hf, w["qkv"], chunks=QKV_CHUNKS, dim=-1, config=c_qkv,
-            dtype=ttnn.bfloat16, compute_kernel_config=self.ck_hifi2,
-        )
-        self._release_ag(hf)
-
-        # 4. Fused per-head QK-norm + head-split + RoPE -> direct BFP8!
-        if getattr(self, "use_halfsplit_rope", False) and self.bh_kernels is not None:
-            q, k, v = self.bh_kernels.qkv_nrs_halfsplit_bfp8(
-                q_1, k_1, v_1, w["qn32"], w["kn32"], self.cos_tt, self.sin_tt, self.hc, hgrp=self.qkv_hgrp,
+            # 5. SDPA with exact logical S (padded == S_tile == ceil(S/32)*32) + output_concat_heads=True
+            if S < S_tile:
+                log_s = ttnn.Shape([1, self.hc, S, HDIM])
+                pad_s = ttnn.Shape([1, self.hc, S_tile, HDIM])
+                qv = ttnn.reshape(q, log_s, pad_s)
+                kv = ttnn.reshape(k, log_s, pad_s)
+                vv = ttnn.reshape(v, log_s, pad_s)
+            else:
+                qv, kv, vv = q, k, v
+            at = ttnn.transformer.scaled_dot_product_attention(
+                qv, kv, vv, is_causal=False, program_config=self.pc_sdpa,
+                compute_kernel_config=ck_sdpa, output_concat_heads=True,
             )
-            ttnn.deallocate(q_1)
-            ttnn.deallocate(k_1)
-            ttnn.deallocate(v_1)
-        else:
-            q = ttnn.experimental.dit_fused_distributed_rmsnorm(
-                q_1, None, self.mesh, [],
-                topology=ttnn.Topology.Linear, epsilon=EPS, weight=w["qn"],
-                num_heads_per_device=self.hc, per_head_norm=True,
-                transformation_mat=self.tmat_tt, rope_cos=self.cos_tt, rope_sin=self.sin_tt,
-                dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+            ttnn.deallocate(q); q = None
+            ttnn.deallocate(k); k = None
+            ttnn.deallocate(v); v = None
+            if at.dtype != self.w_dt:
+                at_in = ttnn.typecast(at, self.w_dt)
+                ttnn.deallocate(at); at = None
+            else:
+                at_in = at
+                at = None
+
+            # 6. to_out (emits BF16 directly -> BF16 RS -> BF16 residual, zero residual quantization noise!)
+            at_p = ttnn.experimental.minimal_matmul(
+                at_in, w["out"], config=c_out, dtype=ttnn.bfloat16, compute_kernel_config=self.ck_hifi2,
             )
-            k = ttnn.experimental.dit_fused_distributed_rmsnorm(
-                k_1, None, self.mesh, [],
-                topology=ttnn.Topology.Linear, epsilon=EPS, weight=w["kn"],
-                num_heads_per_device=self.hc, per_head_norm=True,
-                transformation_mat=self.tmat_tt, rope_cos=self.cos_tt, rope_sin=self.sin_tt,
-                dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+            ttnn.deallocate(at_in); at_in = None
+            if S_pad > S:
+                at_pad = ttnn.pad(at_p, padding=[(0, 0), (0, 0), (0, S_pad - S), (0, 0)], value=0.0)
+                if at_p.buffer_address() != at_pad.buffer_address():
+                    ttnn.deallocate(at_p)
+                at_p = None
+            else:
+                at_pad = at_p
+                at_p = None
+            at_rs = self._reduce_scatter_sp(at_pad, slot=0)
+            ttnn.deallocate(at_pad); at_pad = None
+
+            # 7. Residual addcmul (attention)
+            r_ga = ttnn.slice(mod_dev, (0, 0, ba + MOD_GA_MSA * npad, 0), (1, 1, ba + (MOD_GA_MSA + 1) * npad, HID))
+            ga = ttnn.experimental.minimal_matmul(self.sel_sp, r_ga, config=self.cfg_mod, compute_kernel_config=self.ck_hifi2)
+            ttnn.deallocate(r_ga); r_ga = None
+            y = ttnn.addcmul(x_sp, at_rs, ga)
+            self._release_rs(at_rs); at_rs = None
+            ttnn.deallocate(ga); ga = None
+
+            # 8. Pre-FFN AdaLN + RMSNorm -> direct self.w_dt
+            r_sh2 = ttnn.slice(mod_dev, (0, 0, ba + MOD_SH_MLP * npad, 0), (1, 1, ba + (MOD_SH_MLP + 1) * npad, HID))
+            r_sc2 = ttnn.slice(mod_dev, (0, 0, ba + MOD_SC_MLP * npad, 0), (1, 1, ba + (MOD_SC_MLP + 1) * npad, HID))
+            if self.use_tilerow:
+                dw2 = ttnn.experimental.minimal_matmul(self.exp_onehot_sp, r_sc2, compute_kernel_config=self.ck_hifi2)
+                db2 = ttnn.experimental.minimal_matmul(self.exp_onehot_sp, r_sh2, compute_kernel_config=self.ck_hifi2)
+                ttnn.deallocate(r_sc2); r_sc2 = None
+                ttnn.deallocate(r_sh2); r_sh2 = None
+                h2 = ttnn.experimental.dit_fused_distributed_rmsnorm(
+                    y, None, self.mesh, [],
+                    topology=ttnn.Topology.Linear, epsilon=EPS,
+                    weight=dw2, bias=db2, affine_tile_row_map=self.tmap_tt,
+                    dtype=self.w_dt, compute_kernel_config=self.ck_hifi4,
+                )
+                ttnn.deallocate(dw2); dw2 = None
+                ttnn.deallocate(db2); db2 = None
+            else:
+                sc2 = ttnn.experimental.minimal_matmul(self.sel_sp, r_sc2, config=self.cfg_mod, compute_kernel_config=self.ck_hifi2)
+                sh2 = ttnn.experimental.minimal_matmul(self.sel_sp, r_sh2, config=self.cfg_mod, compute_kernel_config=self.ck_hifi2)
+                ttnn.deallocate(r_sc2); r_sc2 = None
+                ttnn.deallocate(r_sh2); r_sh2 = None
+                rn2 = ttnn.rms_norm(y, weight=w["n2"], epsilon=EPS)
+                h2_m = ttnn.mul(rn2, sc2)
+                ttnn.deallocate(rn2); rn2 = None
+                ttnn.deallocate(sc2); sc2 = None
+                h2 = ttnn.add(h2_m, sh2, dtype=self.w_dt)
+                ttnn.deallocate(h2_m); h2_m = None
+                ttnn.deallocate(sh2); sh2 = None
+
+            # 9. AG -> Fused SwiGLU fc1 -> fc2 (BF16 out) -> RS (BF16) -> addcmul
+            hf2 = self._all_gather_sp(h2)
+            ttnn.deallocate(h2); h2 = None
+            f1 = ttnn.experimental.minimal_matmul(
+                hf2, w["fc1"], config=c_fc1, dtype=self.w_dt,
+                compute_kernel_config=self.ck_hifi2, fuse_swiglu=True,
             )
-            ttnn.deallocate(q_1)
-            ttnn.deallocate(k_1)
-            v_h, _, _ = ttnn.experimental.nlp_create_qkv_heads(
-                v_1, num_heads=self.hc, num_kv_heads=0, transpose_k_heads=False,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            self._release_ag(hf2); hf2 = None
+            f2 = ttnn.experimental.minimal_matmul(
+                f1, w["fc2"], config=c_fc2, dtype=ttnn.bfloat16, compute_kernel_config=self.ck_hifi2,
             )
-            ttnn.deallocate(v_1)
-            v = ttnn.typecast(v_h, ttnn.bfloat8_b)
-            ttnn.deallocate(v_h)
+            ttnn.deallocate(f1); f1 = None
+            f2_rs = self._reduce_scatter_sp(f2, slot=1)
+            ttnn.deallocate(f2); f2 = None
 
-        # 5. SDPA with exact logical S (padded == S_tile == ceil(S/32)*32) + output_concat_heads=True
-        if S < S_tile:
-            log_s = ttnn.Shape([1, self.hc, S, HDIM])
-            pad_s = ttnn.Shape([1, self.hc, S_tile, HDIM])
-            qv = ttnn.reshape(q, log_s, pad_s)
-            kv = ttnn.reshape(k, log_s, pad_s)
-            vv = ttnn.reshape(v, log_s, pad_s)
-        else:
-            qv, kv, vv = q, k, v
-        at = ttnn.transformer.scaled_dot_product_attention(
-            qv, kv, vv, is_causal=False, program_config=self.pc_sdpa,
-            compute_kernel_config=ck_sdpa, output_concat_heads=True,
-        )
-        ttnn.deallocate(q)
-        ttnn.deallocate(k)
-        ttnn.deallocate(v)
-        if at.dtype != self.w_dt:
-            at_in = ttnn.typecast(at, self.w_dt)
-            ttnn.deallocate(at)
-        else:
-            at_in = at
-
-        # 6. to_out (emits BF16 directly -> BF16 RS -> BF16 residual, zero residual quantization noise!)
-        at_p = ttnn.experimental.minimal_matmul(
-            at_in, w["out"], config=c_out, dtype=ttnn.bfloat16, compute_kernel_config=self.ck_hifi2,
-        )
-        ttnn.deallocate(at_in)
-        if S_pad > S:
-            at_pad = ttnn.pad(at_p, padding=[(0, 0), (0, 0), (0, S_pad - S), (0, 0)], value=0.0)
-            if at_p.buffer_address() != at_pad.buffer_address():
-                ttnn.deallocate(at_p)
-        else:
-            at_pad = at_p
-        at_rs = ttnn.reduce_scatter(at_pad, 2, cluster_axis=1, num_links=self.rs_num_links)
-        ttnn.deallocate(at_pad)
-
-        # 7. Residual addcmul (attention)
-        r_ga = ttnn.slice(mod_dev, (0, 0, ba + MOD_GA_MSA * npad, 0), (1, 1, ba + (MOD_GA_MSA + 1) * npad, HID))
-        ga = ttnn.experimental.minimal_matmul(self.sel_sp, r_ga, config=self.cfg_mod, compute_kernel_config=self.ck_hifi2)
-        ttnn.deallocate(r_ga)
-        y = ttnn.addcmul(x_sp, at_rs, ga)
-        ttnn.deallocate(at_rs)
-        ttnn.deallocate(ga)
-
-        # 8. Pre-FFN AdaLN + RMSNorm -> direct self.w_dt
-        r_sh2 = ttnn.slice(mod_dev, (0, 0, ba + MOD_SH_MLP * npad, 0), (1, 1, ba + (MOD_SH_MLP + 1) * npad, HID))
-        r_sc2 = ttnn.slice(mod_dev, (0, 0, ba + MOD_SC_MLP * npad, 0), (1, 1, ba + (MOD_SC_MLP + 1) * npad, HID))
-        if self.use_tilerow:
-            dw2 = ttnn.experimental.minimal_matmul(self.exp_onehot_sp, r_sc2, compute_kernel_config=self.ck_hifi2)
-            db2 = ttnn.experimental.minimal_matmul(self.exp_onehot_sp, r_sh2, compute_kernel_config=self.ck_hifi2)
-            ttnn.deallocate(r_sc2)
-            ttnn.deallocate(r_sh2)
-            h2 = ttnn.experimental.dit_fused_distributed_rmsnorm(
-                y, None, self.mesh, [],
-                topology=ttnn.Topology.Linear, epsilon=EPS,
-                weight=dw2, bias=db2, affine_tile_row_map=self.tmap_tt,
-                dtype=self.w_dt, compute_kernel_config=self.ck_hifi4,
-            )
-            ttnn.deallocate(dw2)
-            ttnn.deallocate(db2)
-        else:
-            sc2 = ttnn.experimental.minimal_matmul(self.sel_sp, r_sc2, config=self.cfg_mod, compute_kernel_config=self.ck_hifi2)
-            sh2 = ttnn.experimental.minimal_matmul(self.sel_sp, r_sh2, config=self.cfg_mod, compute_kernel_config=self.ck_hifi2)
-            ttnn.deallocate(r_sc2)
-            ttnn.deallocate(r_sh2)
-            rn2 = ttnn.rms_norm(y, weight=w["n2"], epsilon=EPS)
-            h2_m = ttnn.mul(rn2, sc2)
-            ttnn.deallocate(rn2)
-            ttnn.deallocate(sc2)
-            h2 = ttnn.add(h2_m, sh2, dtype=self.w_dt)
-            ttnn.deallocate(h2_m)
-            ttnn.deallocate(sh2)
-
-        # 9. AG -> Fused SwiGLU fc1 -> fc2 (BF16 out) -> RS (BF16) -> addcmul
-        hf2 = self._all_gather_sp(h2)
-        ttnn.deallocate(h2)
-        f1 = ttnn.experimental.minimal_matmul(
-            hf2, w["fc1"], config=c_fc1, dtype=self.w_dt,
-            compute_kernel_config=self.ck_hifi2, fuse_swiglu=True,
-        )
-        self._release_ag(hf2)
-        f2 = ttnn.experimental.minimal_matmul(
-            f1, w["fc2"], config=c_fc2, dtype=ttnn.bfloat16, compute_kernel_config=self.ck_hifi2,
-        )
-        ttnn.deallocate(f1)
-        f2_rs = ttnn.reduce_scatter(f2, 2, cluster_axis=1, num_links=self.rs_num_links)
-        ttnn.deallocate(f2)
-
-        r_gm = ttnn.slice(mod_dev, (0, 0, ba + MOD_GM_MLP * npad, 0), (1, 1, ba + (MOD_GM_MLP + 1) * npad, HID))
-        gm = ttnn.experimental.minimal_matmul(self.sel_sp, r_gm, config=self.cfg_mod, compute_kernel_config=self.ck_hifi2)
-        ttnn.deallocate(r_gm)
-        z = ttnn.addcmul(y, f2_rs, gm)
-        ttnn.deallocate(f2_rs)
-        ttnn.deallocate(gm)
-        ttnn.deallocate(y)
-        return z
+            r_gm = ttnn.slice(mod_dev, (0, 0, ba + MOD_GM_MLP * npad, 0), (1, 1, ba + (MOD_GM_MLP + 1) * npad, HID))
+            gm = ttnn.experimental.minimal_matmul(self.sel_sp, r_gm, config=self.cfg_mod, compute_kernel_config=self.ck_hifi2)
+            ttnn.deallocate(r_gm); r_gm = None
+            z = ttnn.addcmul(y, f2_rs, gm)
+            self._release_rs(f2_rs); f2_rs = None
+            ttnn.deallocate(gm); gm = None
+            ttnn.deallocate(y); y = None
+            succeeded = True
+            return z
+        finally:
+            if not succeeded:
+                for _ag in (hf_pad, hf, hf2):
+                    if _ag is not None:
+                        try:
+                            self._release_ag(_ag)
+                        except Exception:
+                            pass
+                for _rs in (at_rs, f2_rs):
+                    if _rs is not None:
+                        try:
+                            self._release_rs(_rs)
+                        except Exception:
+                            pass
+                for _t in (
+                    r_sh1, r_sc1, dw1, db1, sc, sh, rn, h_m, h,
+                    q_1, k_1, v_1, q, k, v, v_h, at, at_in, at_p, at_pad,
+                    r_ga, ga, y, r_sh2, r_sc2, dw2, db2, sc2, sh2, rn2, h2_m, h2,
+                    f1, f2, r_gm, gm,
+                ):
+                    if _t is not None:
+                        try:
+                            if not hasattr(_t, "is_allocated") or _t.is_allocated():
+                                ttnn.deallocate(_t)
+                        except Exception:
+                            pass
 
     def _expand_mod_row(self, mod_dev: ttnn.Tensor, block_idx: int, slot: int) -> ttnn.Tensor:
         npad = self.npad
@@ -3709,13 +3800,19 @@ class H3FastStack:
             pre_ok = True
         finally:
             if not pre_ok:
-                for _t in (dw1, db1, h, mod_blk0, x_sp):
+                for _t in (dw1, db1, h, x_sp):
                     if _t is not None:
                         try:
                             if not hasattr(_t, "is_allocated") or _t.is_allocated():
                                 ttnn.deallocate(_t)
                         except Exception:
                             pass
+                if mod_blk0 is not None and mod_blk0 is not getattr(self, "_mod_blk0_dev", None):
+                    try:
+                        if not hasattr(mod_blk0, "is_allocated") or mod_blk0.is_allocated():
+                            ttnn.deallocate(mod_blk0)
+                    except Exception:
+                        pass
 
         sq_bt = plan.get("sq_blk_tiles") if plan is not None else None
         g_max = plan.get("group_max") if plan is not None else None
@@ -3735,6 +3832,8 @@ class H3FastStack:
         )
 
         succeeded = False
+        hf_pad = hf = q_1 = k_1 = v_1 = q = k = v = at = at_in = at_p = at_rs = None
+        dg = dw2 = db2 = h2 = hf2 = f1 = f2 = f2_rs = dgm = dw1_n = db1_n = None
         try:
             for i in range(self.nblocks):
                 w = self.W[i]
@@ -3764,15 +3863,15 @@ class H3FastStack:
 
                 # 1. AG (BFP8); dense bookends skip 02_slice_S by letting qkv_nrs_bfp8 emit out_seq_len=S_tile!
                 hf_pad = self._all_gather_sp(h)
-                ttnn.deallocate(h)
-                h = None
+                ttnn.deallocate(h); h = None
                 skip_bookend_slice = (not keep_s_pad) and S_pad > S_tile and self.use_fused_qkv_nrs
                 if (not keep_s_pad) and (not skip_bookend_slice) and S_pad > S_tile:
                     hf = ttnn.slice(hf_pad, (0, 0, 0, 0), (1, 1, S_tile, HID))
-                    self._release_ag(hf_pad)
+                    self._release_ag(hf_pad); hf_pad = None
                     cos_use, sin_use = self.cos_tt, self.sin_tt
                 else:
                     hf = hf_pad
+                    hf_pad = None
                     cos_use, sin_use = (self.cos_pad_tt, self.sin_pad_tt) if keep_s_pad else (self.cos_tt, self.sin_tt)
 
                 # 2. QKV split3 (BF16 preserves audio/video PCC=1.0) + fused Q/K norm+RoPE -> BFP8 + V split
@@ -3780,7 +3879,7 @@ class H3FastStack:
                     hf, w["qkv"], chunks=QKV_CHUNKS, dim=-1, config=c_qkv,
                     dtype=ttnn.bfloat16, compute_kernel_config=ck_mm,
                 )
-                self._release_ag(hf)
+                self._release_ag(hf); hf = None
                 if self.use_fused_qkv_nrs:
                     if getattr(self, "use_halfsplit_rope", False):
                         q, k, v = bh.qkv_nrs_halfsplit_bfp8(
@@ -3793,9 +3892,9 @@ class H3FastStack:
                             q_1, k_1, v_1, w["qn32"], w["kn32"], cos_use, sin_use, self.tmat_tt, self.hc,
                             out_seq_len=S_tile if skip_bookend_slice else None,
                         )
-                    ttnn.deallocate(q_1)
-                    ttnn.deallocate(k_1)
-                    ttnn.deallocate(v_1)
+                    ttnn.deallocate(q_1); q_1 = None
+                    ttnn.deallocate(k_1); k_1 = None
+                    ttnn.deallocate(v_1); v_1 = None
                 else:
                     q = ttnn.experimental.dit_fused_distributed_rmsnorm(
                         q_1, None, self.mesh, [],
@@ -3811,10 +3910,10 @@ class H3FastStack:
                         transformation_mat=self.tmat_tt, rope_cos=cos_use, rope_sin=sin_use,
                         dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
                     )
-                    ttnn.deallocate(q_1)
-                    ttnn.deallocate(k_1)
+                    ttnn.deallocate(q_1); q_1 = None
+                    ttnn.deallocate(k_1); k_1 = None
                     v = bh.v_split_bfp8(v_1, self.hc)
-                    ttnn.deallocate(v_1)
+                    ttnn.deallocate(v_1); v_1 = None
 
                 # 3. Attention: crisp Sq=256 Sk=256 multi-ref sparse HiFi2 SDPA, 64-aligned LoFi SDPA, or dense HiFi2
                 if use_sparse_blk:
@@ -3852,9 +3951,11 @@ class H3FastStack:
                         else adaptive_delta_logit_for_plan(plan, self.adaptive_delta_logit)
                     )
                     ak_delta = (eff_delta * SPARSE_HDIM_SQRT) if use_adapt_blk else None
-                    eff_gmax, k_grp_ov, even_ku = bh._sparse_mcast_group_cfg(blk_k, use_adapt_blk, g_max)
-                    use_sparse_mm_lofi = use_lofi_mm and (os.environ.get("H6_SPARSE_MM_LOFI", "1").strip() != "0")
                     audio_q_rng = plan.get("audio_q_range")
+                    eff_gmax, k_grp_ov, even_ku = bh._sparse_mcast_group_cfg(
+                        blk_k, use_adapt_blk, g_max, n_k=n_k_chunks, dense_q_range=audio_q_rng
+                    )
+                    use_sparse_mm_lofi = use_lofi_mm and (os.environ.get("H6_SPARSE_MM_LOFI", "1").strip() != "0")
                     if reuse_routes and i in self._route_cache:
                         at_in = bh.sparse_sdpa_hifi2(
                             q, k, v, self._route_cache[i], s_logical=S, k_active=blk_k,
@@ -3886,9 +3987,9 @@ class H3FastStack:
                             adaptive_delta_raw=ak_delta,
                             mm_lofi=use_sparse_mm_lofi,
                         )
-                    ttnn.deallocate(q)
-                    ttnn.deallocate(k)
-                    ttnn.deallocate(v)
+                    ttnn.deallocate(q); q = None
+                    ttnn.deallocate(k); k = None
+                    ttnn.deallocate(v); v = None
                 else:
                     if (not use_lofi_sdpa) and S < S_tile:
                         log_s = ttnn.Shape([1, self.hc, S, HDIM])
@@ -3902,14 +4003,15 @@ class H3FastStack:
                         qv, kv, vv, is_causal=False, program_config=self.pc_sdpa,
                         compute_kernel_config=ck_sdpa, output_concat_heads=True,
                     )
-                    ttnn.deallocate(q)
-                    ttnn.deallocate(k)
-                    ttnn.deallocate(v)
+                    ttnn.deallocate(q); q = None
+                    ttnn.deallocate(k); k = None
+                    ttnn.deallocate(v); v = None
                     if at.dtype != ttnn.bfloat8_b:
                         at_in = ttnn.typecast(at, ttnn.bfloat8_b)
-                        ttnn.deallocate(at)
+                        ttnn.deallocate(at); at = None
                     else:
                         at_in = at
+                        at = None
 
                 # 4. Pad at_in BEFORE bias-free to_out (0.43ms zero-copy reshape+concat vs 3.06ms pad, bit-exact!)
                 if (not keep_s_pad) and S_pad > int(at_in.shape[-2]):
@@ -3928,9 +4030,9 @@ class H3FastStack:
                 at_p = ttnn.experimental.minimal_matmul(
                     at_in, w_out, config=c_out, dtype=ttnn.bfloat8_b, compute_kernel_config=ck_mm,
                 )
-                ttnn.deallocate(at_in)
+                ttnn.deallocate(at_in); at_in = None
                 at_rs = self._reduce_scatter_sp(at_p, slot=0)
-                ttnn.deallocate(at_p)
+                ttnn.deallocate(at_p); at_p = None
 
                 # While Block 0 attn+SDPA+OUT+RS runs async on silicon, compute & upload Blocks 0..49 AdaLN on CPU!
                 # Keep mod_blk0 alive until finally: so async Block-0 expand_mod_rows can never UAF its DRAM buffer.
@@ -3953,27 +4055,27 @@ class H3FastStack:
                     dw2 = self._expand_mod_row(mod_dev, i, MOD_SC_MLP)
                     db2 = self._expand_mod_row(mod_dev, i, MOD_SH_MLP)
                 y, h2 = bh.addcmul_rmsnorm_tilerow(x_sp, at_rs, dg, dw2, db2, rle, ttnn.bfloat8_b)
-                self._release_rs(at_rs)
-                ttnn.deallocate(dg)
-                ttnn.deallocate(dw2)
-                ttnn.deallocate(db2)
+                self._release_rs(at_rs); at_rs = None
+                ttnn.deallocate(dg); dg = None
+                ttnn.deallocate(dw2); dw2 = None
+                ttnn.deallocate(db2); db2 = None
                 ttnn.deallocate(x_sp)
                 x_sp = y
 
                 # 6. AG(BFP8) -> fused SwiGLU fc1 -> fc2 (BFP8) -> BFP8 RS
                 hf2 = self._all_gather_sp(h2)
-                ttnn.deallocate(h2)
+                ttnn.deallocate(h2); h2 = None
                 f1 = ttnn.experimental.minimal_matmul(
                     hf2, w["fc1"], config=c_fc1, dtype=ttnn.bfloat8_b,
                     compute_kernel_config=ck_mm, fuse_swiglu=True,
                 )
-                self._release_ag(hf2)
+                self._release_ag(hf2); hf2 = None
                 f2 = ttnn.experimental.minimal_matmul(
                     f1, w["fc2"], config=c_fc2, dtype=ttnn.bfloat8_b, compute_kernel_config=ck_mm,
                 )
-                ttnn.deallocate(f1)
+                ttnn.deallocate(f1); f1 = None
                 f2_rs = self._reduce_scatter_sp(f2, slot=1)
-                ttnn.deallocate(f2)
+                ttnn.deallocate(f2); f2 = None
 
                 # 7. Cross-block fused L1 SRAM addcmul + next block pre-attn RMSNorm (or final addcmul)
                 if i + 1 < self.nblocks:
@@ -3990,10 +4092,10 @@ class H3FastStack:
                         dw1_n = self._expand_mod_row(mod_dev, i + 1, MOD_SC_MSA)
                         db1_n = self._expand_mod_row(mod_dev, i + 1, MOD_SH_MSA)
                     z, h = bh.addcmul_rmsnorm_tilerow(x_sp, f2_rs, dgm, dw1_n, db1_n, rle, ttnn.bfloat8_b)
-                    ttnn.deallocate(dw1_n)
-                    ttnn.deallocate(db1_n)
-                    self._release_rs(f2_rs)
-                    ttnn.deallocate(dgm)
+                    ttnn.deallocate(dw1_n); dw1_n = None
+                    ttnn.deallocate(db1_n); db1_n = None
+                    self._release_rs(f2_rs); f2_rs = None
+                    ttnn.deallocate(dgm); dgm = None
                     ttnn.deallocate(x_sp)
                     x_sp = z
                 else:
@@ -4007,25 +4109,42 @@ class H3FastStack:
                         dgm = self._expand_mod_row(mod_dev, i, MOD_GM_MLP)
                     z = bh.addcmul_tilerow(x_sp, f2_rs, dgm, rle)
                     h = None
-                    self._release_rs(f2_rs)
-                    ttnn.deallocate(dgm)
+                    self._release_rs(f2_rs); f2_rs = None
+                    ttnn.deallocate(dgm); dgm = None
                     ttnn.deallocate(x_sp)
                     x_sp = z
             succeeded = True
         finally:
-            if not succeeded and x_sp is not None:
-                try:
-                    if not hasattr(x_sp, "is_allocated") or x_sp.is_allocated():
-                        ttnn.deallocate(x_sp)
-                except Exception:
-                    pass
+            if not succeeded:
+                for _ag in (hf_pad, hf, hf2):
+                    if _ag is not None:
+                        try:
+                            self._release_ag(_ag)
+                        except Exception:
+                            pass
+                for _rs in (at_rs, f2_rs):
+                    if _rs is not None:
+                        try:
+                            self._release_rs(_rs)
+                        except Exception:
+                            pass
+                for _t in (
+                    x_sp, q_1, k_1, v_1, q, k, v, at, at_in, at_p,
+                    dg, dw2, db2, h2, f1, f2, dgm, dw1_n, db1_n,
+                ):
+                    if _t is not None:
+                        try:
+                            if not hasattr(_t, "is_allocated") or _t.is_allocated():
+                                ttnn.deallocate(_t)
+                        except Exception:
+                            pass
             if h is not None:
                 try:
                     if not hasattr(h, "is_allocated") or h.is_allocated():
                         ttnn.deallocate(h)
                 except Exception:
                     pass
-            if mod_blk0 is not None:
+            if mod_blk0 is not None and mod_blk0 is not getattr(self, "_mod_blk0_dev", None):
                 try:
                     if not hasattr(mod_blk0, "is_allocated") or mod_blk0.is_allocated():
                         ttnn.deallocate(mod_blk0)
@@ -4149,25 +4268,49 @@ class H3FastStack:
                 and os.environ.get("H6_FINAL_FOLD", "1").strip() != "0"
             )
 
-            xs = ttnn.typecast(x_sp, f32)
+            c_v0 = va // s_half
+            c_v1 = (vb - 1) // s_half
+            v_la_t = 0
+            v_slice_rows = s_half
+            x_v_in = x_sp
+            x_v_tmp: ttnn.Tensor | None = None
+            if can_fold_final and self.audio_enabled and self.oc_aseg is not None:
+                aa, ab, _ar = self.oc_aseg
+                c_a0 = aa // s_half
+                c_a1 = (ab - 1) // s_half
+                for c_idx in range(c_a0, c_a1 + 1):
+                    la = max(0, aa - c_idx * s_half)
+                    lb = min(s_half, ab - c_idx * s_half)
+                    la_t = (la // TILE) * TILE
+                    lb_t = _align_up(lb, TILE)
+                    xa_bf = ttnn.slice(x_sp, (0, 0, la_t, 0), (1, 1, lb_t, HID))
+                    try:
+                        xa_c = ttnn.typecast(xa_bf, f32)
+                    finally:
+                        ttnn.deallocate(xa_bf)
+                    a_slices.append((c_idx, la - la_t, lb - la_t, xa_c))
+            if c_v0 == c_v1 and (can_fold_final or not self.audio_enabled):
+                v_la = max(0, va - c_v0 * s_half)
+                v_lb = min(s_half, vb - c_v0 * s_half)
+                v_la_t = (v_la // TILE) * TILE
+                v_lb_t = _align_up(v_lb, TILE)
+                if v_la_t > 0 or v_lb_t < s_half:
+                    x_v_tmp = ttnn.slice(x_sp, (0, 0, v_la_t, 0), (1, 1, v_lb_t, HID))
+                    x_v_in = x_v_tmp
+                    v_slice_rows = v_lb_t - v_la_t
+
+            try:
+                xs = ttnn.typecast(x_v_in, f32)
+            finally:
+                if x_v_tmp is not None:
+                    ttnn.deallocate(x_v_tmp)
+                    x_v_tmp = None
             if x_owned is not None:
                 ttnn.deallocate(x_owned)
                 x_owned = None
 
             if can_fold_final:
                 assert norm_w_cpu is not None and w_v_cpu is not None and b_v_cpu is not None
-                # Slice tiny audio segment directly from xs BEFORE rms_norm + free (~357-442 MiB/card saved!)
-                if self.audio_enabled and self.oc_aseg is not None:
-                    aa, ab, _ar = self.oc_aseg
-                    c_a0 = aa // s_half
-                    c_a1 = (ab - 1) // s_half
-                    for c_idx in range(c_a0, c_a1 + 1):
-                        la = max(0, aa - c_idx * s_half)
-                        lb = min(s_half, ab - c_idx * s_half)
-                        la_t = (la // TILE) * TILE
-                        lb_t = _align_up(lb, TILE)
-                        xa_c = ttnn.slice(xs, (0, 0, la_t, 0), (1, 1, lb_t, HID))
-                        a_slices.append((c_idx, la - la_t, lb - la_t, xa_c))
                 nw_v_eff = (norm_w_cpu.double() * (1.0 + scale[vr].double())).float().reshape(1, 1, 1, HID)
                 bv_eff = (w_v_cpu.double() @ shift[vr].double() + b_v_cpu.double()).float().reshape(1, 1, 1, vw_c)
                 wv_eff_dev = self._rep(nw_v_eff, f32)
@@ -4291,16 +4434,14 @@ class H3FastStack:
                 yv = None
 
             v_devs = ttnn.get_device_tensors(yv_src)
-            c_v0 = va // s_half
-            c_v1 = (vb - 1) // s_half
             need_devs = v_devs[c_v0 : c_v1 + 1]
             pool = getattr(self, "_d2h_pool", None)
             if pool is not None and len(need_devs) > 1:
-                v_parts = list(pool.map(lambda dt: ttnn.to_torch(dt).reshape(s_half, vw_c), need_devs))
+                v_parts = list(pool.map(lambda dt: ttnn.to_torch(dt).reshape(v_slice_rows, vw_c), need_devs))
             else:
-                v_parts = [ttnn.to_torch(dt).reshape(s_half, vw_c) for dt in need_devs]
-            v_lo = va - c_v0 * s_half
-            v_hi = vb - c_v0 * s_half
+                v_parts = [ttnn.to_torch(dt).reshape(v_slice_rows, vw_c) for dt in need_devs]
+            v_lo = va - c_v0 * s_half - v_la_t
+            v_hi = vb - c_v0 * s_half - v_la_t
             v_out = torch.cat(v_parts, dim=0)[v_lo:v_hi].float().contiguous()
 
             if self.audio_enabled:
@@ -5072,6 +5213,13 @@ class H3FastStack:
     def close(self) -> None:
         self.release_traces()
         self._free_ctx_tensors()
+        if getattr(self, "_mod_blk0_dev", None) is not None:
+            try:
+                if not hasattr(self._mod_blk0_dev, "is_allocated") or self._mod_blk0_dev.is_allocated():
+                    ttnn.deallocate(self._mod_blk0_dev)
+            except Exception:
+                pass
+            self._mod_blk0_dev = None
         if hasattr(self, "tmat_tt") and self.tmat_tt is not None:
             ttnn.deallocate(self.tmat_tt)
             self.tmat_tt = None

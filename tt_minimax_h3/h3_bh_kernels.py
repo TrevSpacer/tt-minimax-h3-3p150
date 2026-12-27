@@ -556,10 +556,11 @@ void kernel_main() {
                 }
             }
         }
-        noc_async_write_barrier();
+        noc_async_writes_flushed();
         cb_pop_front(cb_out, n);
         done += n;
     }
+    noc_async_write_barrier();
 }
 """
 
@@ -1151,6 +1152,9 @@ _FUSED_ACMRMS_PIN_READER_CPP = _FUSED_ACMRMS_READER_CPP.replace(
         cb_push_back(cb_w, W_t);
         cb_push_back(cb_b, PIN_T);""",
 ).replace(
+    "        r_cur = run_end;\n    }\n}",
+    "        r_cur = run_end;\n    }\n    noc_async_atomic_barrier();\n}",
+).replace(
     """            // Phase 3: stream db[seg] double-buffered overlapped with RMSNorm compute
             for (uint32_t c = 0; c < W_t; c += BATCH) {
                 cb_reserve_back(cb_b, BATCH);
@@ -1416,6 +1420,9 @@ _FUSED_ACMRMS_PIN_MCAST_READER_CPP = _FUSED_ACMRMS_PIN_READER_CPP.replace(
         cb_push_back(cb_g, W_t);
         cb_push_back(cb_w, W_t);
         cb_push_back(cb_b, PIN_T);""",
+).replace(
+    "        r_cur = run_end;\n    }\n}",
+    "        r_cur = run_end;\n    }\n    noc_async_atomic_barrier();\n}",
 )
 
 _KV_GATHER_READER_CPP = r"""
@@ -4639,17 +4646,21 @@ void kernel_main() {
             cb_push_back(cb_q, TGRP);
 
             cb_reserve_back(cb_k, TGRP);
-            cb_reserve_back(cb_v, TGRP);
             uint32_t lk = get_write_ptr(cb_k);
-            uint32_t lv = get_write_ptr(cb_v);
             for (uint32_t i = 0; i < TGRP; ++i) {
                 noc_async_read_page(gb + i, k_acc, lk);
-                noc_async_read_page(gb + i, v_acc, lv);
                 lk += tb_in;
-                lv += tb_in;
             }
             noc_async_read_barrier();
             cb_push_back(cb_k, TGRP);
+
+            cb_reserve_back(cb_v, TGRP);
+            uint32_t lv = get_write_ptr(cb_v);
+            for (uint32_t i = 0; i < TGRP; ++i) {
+                noc_async_read_page(gb + i, v_acc, lv);
+                lv += tb_in;
+            }
+            noc_async_read_barrier();
             cb_push_back(cb_v, TGRP);
         }
     }
@@ -5477,10 +5488,11 @@ void kernel_main() {
             noc_async_write_tile(idx++, out_acc, l1);
             l1 += tb;
         }
-        noc_async_write_barrier();
+        noc_async_writes_flushed();
         cb_pop_front(cb_out, n);
         done += n;
     }
+    noc_async_write_barrier();
 }
 """
 
@@ -6997,6 +7009,7 @@ void kernel_main() {
     const auto vl_acc = TensorAccessor(vl_args, get_common_arg_val<uint32_t>(5), tb);
     const uint32_t N_BH = get_common_arg_val<uint32_t>(6);
     const uint32_t S_T = get_common_arg_val<uint32_t>(7);
+    const uint32_t S_T_K = get_common_arg_val<uint32_t>(8);
 
     const uint32_t bh_stride = S_T * D_T;
     constexpr uint32_t Q_CAP_TILES = BQ_T * D_T;
@@ -7024,8 +7037,8 @@ void kernel_main() {
         cb_push_back(cb_qh, Q_CAP_TILES);
         cb_push_back(cb_ql, Q_CAP_TILES);
 
-        for (uint32_t kt0 = 0; kt0 < S_T; kt0 += BK_T) {
-            const uint32_t k_cnt = (S_T - kt0 < BK_T) ? (S_T - kt0) : BK_T;
+        for (uint32_t kt0 = 0; kt0 < S_T_K; kt0 += BK_T) {
+            const uint32_t k_cnt = (S_T_K - kt0 < BK_T) ? (S_T_K - kt0) : BK_T;
             const uint32_t kv_tiles = k_cnt * D_T;
             const uint32_t k_off = bh_base + kt0 * D_T;
 
@@ -7105,6 +7118,7 @@ void kernel_main() {
     const uint32_t N_BH = get_common_arg_val<uint32_t>(0);
     const uint32_t S_T = get_common_arg_val<uint32_t>(1);
     const uint32_t TAIL_COLS = get_common_arg_val<uint32_t>(2);
+    const uint32_t S_T_K = get_common_arg_val<uint32_t>(3);
 
     constexpr uint32_t Q_CAP_TILES = BQ_T * D_T;
     constexpr uint32_t KV_CAP_TILES = BK_T * D_T;
@@ -7144,8 +7158,8 @@ void kernel_main() {
         cb_wait_front(cb_qh, Q_CAP_TILES);
         cb_wait_front(cb_ql, Q_CAP_TILES);
 
-        for (uint32_t kt0 = 0; kt0 < S_T; kt0 += BK_T) {
-            const uint32_t k_cnt = (S_T - kt0 < BK_T) ? (S_T - kt0) : BK_T;
+        for (uint32_t kt0 = 0; kt0 < S_T_K; kt0 += BK_T) {
+            const uint32_t k_cnt = (S_T_K - kt0 < BK_T) ? (S_T_K - kt0) : BK_T;
             cb_wait_front(cb_kh, KV_CAP_TILES);
             cb_wait_front(cb_kl, KV_CAP_TILES);
 
@@ -7201,7 +7215,7 @@ void kernel_main() {
                     copy_init(cb_do);
                     copy_tile(cb_do, 0, 0);
                     if (TAIL_COLS < 32u) {
-                        if (n_sub == 1u && (kt0 + ks == S_T - 1u)) {
+                        if (n_sub == 1u && (kt0 + ks == S_T_K - 1u)) {
                             copy_init(cb_kmask);
                             copy_tile(cb_kmask, 0, 1);
                             add_binary_tile_init();
@@ -7212,7 +7226,7 @@ void kernel_main() {
                         copy_init(cb_do);
                         copy_tile(cb_do, j, 1);
                         if (TAIL_COLS < 32u) {
-                            if (kt0 + ks + j == S_T - 1u) {
+                            if (kt0 + ks + j == S_T_K - 1u) {
                                 copy_init(cb_kmask);
                                 copy_tile(cb_kmask, 0, 2);
                                 add_binary_tile_init();
@@ -7270,7 +7284,7 @@ void kernel_main() {
                     copy_tile(cb_mnew, 0, 2);
                     if (TAIL_COLS < 32u) {
                         for (uint32_t j = 0; j < n2; ++j) {
-                            if (kt0 + k + j == S_T - 1u) {
+                            if (kt0 + k + j == S_T_K - 1u) {
                                 copy_init(cb_kmask);
                                 copy_tile(cb_kmask, 0, 3);
                                 add_binary_tile_init();
@@ -7644,6 +7658,7 @@ void kernel_main() {
     const uint32_t N_BH = get_common_arg_val<uint32_t>(2);
     const uint32_t S_T = get_common_arg_val<uint32_t>(3);
     const uint32_t TAIL_COLS = get_common_arg_val<uint32_t>(4);
+    const uint32_t S_T_K = get_common_arg_val<uint32_t>(5);
 
     if (TAIL_COLS < 32u) {
         cb_reserve_back(cb_kmask, 1);
@@ -7673,13 +7688,13 @@ void kernel_main() {
         const uint32_t qt0 = qb * BQ_T;
         const uint32_t q_cnt = (S_T - qt0 < BQ_T) ? (S_T - qt0) : BQ_T;
 
-        for (uint32_t kt0 = 0; kt0 < S_T; kt0 += BK_T) {
-            const uint32_t k_cnt = (S_T - kt0 < BK_T) ? (S_T - kt0) : BK_T;
+        for (uint32_t kt0 = 0; kt0 < S_T_K; kt0 += BK_T) {
+            const uint32_t k_cnt = (S_T_K - kt0 < BK_T) ? (S_T_K - kt0) : BK_T;
             // Phase 1+2: row-max over 1 SFPU-reduced tile per q (8x less BRISC work!)
             for (uint32_t q = 0; q < q_cnt; ++q) {
                 cb_wait_front(cb_sc, 1);
                 const uint32_t* p = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_sc));
-                const uint32_t valid_c = ((TAIL_COLS < 32u) && (k_cnt == 1u) && (kt0 == S_T - 1u)) ? TAIL_COLS : 32u;
+                const uint32_t valid_c = ((TAIL_COLS < 32u) && (k_cnt == 1u) && (kt0 == S_T_K - 1u)) ? TAIL_COLS : 32u;
                 const uint32_t c0_lim = (valid_c < 16u) ? valid_c : 16u;
                 const uint32_t c1_lim = (valid_c > 16u) ? (valid_c - 16u) : 0u;
                 for (uint32_t r = 0; r < 16u; ++r) {
@@ -7822,16 +7837,17 @@ void kernel_main() {
     uint32_t buf_idx = 0;
     uint32_t written = 0;
 
+    const uint32_t r_read = (tr_hi <= eff_rows) ? tr_hi : eff_rows;
     for (uint32_t s = 0; s < N_SLOTS; ++s) {
         const uint32_t sbase = bases[s];
-        for (uint32_t r = 0; r < eff_rows; ++r) {
+        for (uint32_t r = 0; r < r_read; ++r) {
             noc_async_read(mod_acc.get_noc_addr(sbase + r, col_off), rm_l1 + r * read_bytes, read_bytes);
         }
         noc_async_read_barrier();
 
         for (uint32_t tr = tr_lo; tr < tr_hi; ++tr) {
             for (uint32_t ci = 0; ci < c_count; ++ci) {
-                if (written >= BUF_PAGES) {
+                if (written >= BUF_PAGES && buf_idx == 0) {
                     noc_async_writes_flushed();
                 }
                 const uint32_t cur_l1 = tile_l1_base + buf_idx * tb_out;
@@ -9184,6 +9200,9 @@ class H3BlackholeKernels:
                 self._cb(FUSED_CB_ACC, ttnn.float32, FP32_TILE_BYTES, 1),
                 self._cb(FUSED_CB_ACC2, ttnn.float32, FP32_TILE_BYTES, 1),
                 self._cb(FUSED_CB_XNEW, ttnn.bfloat16, BF16_TILE_BYTES, w_t),
+                # Blackhole L1 SRAM physics invariant (L1_SMALL_BYTES=16384 -> buffer base 1,554,432 B):
+                # full-pin (pin_t==w_t==168) uses 1,550,464 B (3,968 B headroom) at FUSED_BATCH=4;
+                # raising CB_OUT_X to io_pages=8 adds +8,192 B and clashes at 1,558,656 B.
                 self._cb(FUSED_CB_OUT_X, ttnn.bfloat16, BF16_TILE_BYTES, FUSED_BATCH if pin_t >= w_t else io_pages),
                 self._cb(FUSED_CB_OUT_H, out_dtype, out_tb, io_pages),
             ]
@@ -9192,7 +9211,7 @@ class H3BlackholeKernels:
                     self._cb(FUSED_CB_TMP, ttnn.float32, FP32_TILE_BYTES, FUSED_BATCH),
                     self._cb(FUSED_CB_NORM, ttnn.float32, FP32_TILE_BYTES, FUSED_BATCH),
                 ])
-            prog_hash = _stable_prog_hash(("acmrms_v6", pad_runs, w_t, p_bit, o_bit, pin_t, use_mcast))
+            prog_hash = _stable_prog_hash(("acmrms_v7", pad_runs, w_t, p_bit, o_bit, pin_t, use_mcast))
             comp_cfg = ttnn.ComputeConfigDescriptor(
                 math_fidelity=ttnn.MathFidelity.HiFi4,
                 math_approx_mode=False,
@@ -9521,6 +9540,9 @@ class H3BlackholeKernels:
         spans: list[tuple[int, int]],
     ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """Pure DMA tile-aligned gather of (K, V) [1, H, S_in, 128] BFP8 over tile-row spans [(src_r0, n_rows), ...]."""
+        b_sz = int(k_4d.shape[0])
+        if b_sz != 1:
+            raise ValueError(f"gather_kv_spans_bfp8 requires batch size 1, got b_sz={b_sz}")
         nh = int(k_4d.shape[1])
         s_in = int(k_4d.shape[2])
         hd = int(k_4d.shape[-1])
@@ -10014,14 +10036,14 @@ class H3BlackholeKernels:
                 "convert scores_rm to ROW_MAJOR_LAYOUT first"
             )
         if is_tiled and n_k_t <= TOPK_TILED_MAX_NKT:
-            rt = self._tile_rt(nh * q_num_chunks)
+            rt = self._tile_rt(b_sz * nh * q_num_chunks)
             rt_r = []
             rt_w = []
             for coord, (start, cnt) in rt:
                 half = (cnt + 1) // 2
                 rt_r.append((coord, [start, half]))
                 rt_w.append((coord, [start + half, cnt - half]))
-            key = ("topk_mr_tiled_v2", nh, q_per_group, k_active, use_adapt, k_group)
+            key = ("topk_mr_tiled_v2", b_sz, nh, q_per_group, k_active, use_adapt, k_group)
             cached = self._meta_get(key)
             if cached is None:
                 ta_args = (
@@ -10067,7 +10089,7 @@ class H3BlackholeKernels:
                 seg_payload.extend([0] * pad_slots)
 
             s_a, o_a = _dev_addrs(scores_rm), _dev_addrs(out)
-            kd_key = ("topk_tiled_kd", key, q_num_chunks)
+            kd_key = ("topk_tiled_kd", b_sz, key, q_num_chunks)
             kd_pair = self._kd_get(kd_key)
             if kd_pair is None:
                 rks, wks = [], []
@@ -10108,10 +10130,10 @@ class H3BlackholeKernels:
                 mpd[rngs[d]] = prog
             return ttnn.generic_op([scores_rm, out], mpd)
 
-        key = ("topk_mr_v5_dual", nh, q_num_chunks, q_per_group, n_k, n_k_pad, k_active, f_lo, f_hi, use_adapt, k_group)
+        key = ("topk_mr_v5_dual", b_sz, nh, q_num_chunks, q_per_group, n_k, n_k_pad, k_active, f_lo, f_hi, use_adapt, k_group)
         cached = self._meta_get(key)
         if cached is None:
-            rt = self._tile_rt(nh * q_num_chunks)
+            rt = self._tile_rt(b_sz * nh * q_num_chunks)
             rt_r = []
             rt_w = []
             for coord, (start, cnt) in rt:
@@ -10764,19 +10786,56 @@ class H3BlackholeKernels:
             mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
         return ttnn.generic_op([q, k, v, out], mpd)
 
-    def _sparse_mcast_group_cfg(self, k_active: int, use_adapt: bool, g_max: int | None) -> tuple[int | None, int | None, bool]:
+    def _sparse_mcast_group_cfg(
+        self,
+        k_active: int,
+        use_adapt: bool,
+        g_max: int | None,
+        *,
+        n_k: int | None = None,
+        dense_q_range: tuple[int, int] | None = None,
+    ) -> tuple[int | None, int | None, bool]:
         if os.environ.get("H3_SPARSE_SDPA_MCAST", "1").strip() == "0":
             return g_max, None, False
         adapt_g4 = os.environ.get("H3_SPARSE_ADAPT_GROUP4", "1").strip() != "0"
+        eff_gmax = g_max
+        k_grp_ov: int | None = None
+        even_ku = False
         if g_max is None or g_max == 1:
             if (not use_adapt) and (k_active % SPARSE_MCAST_GROUP_FIXED) == 0:
                 return SPARSE_MCAST_GROUP_FIXED, None, False
             if use_adapt:
                 if adapt_g4 and (k_active % (DOUBLE_BUF * SPARSE_MCAST_GROUP_ADAPT_G4)) == 0:
-                    return SPARSE_MCAST_GROUP_ADAPT_G4, DOUBLE_BUF * SPARSE_MCAST_GROUP_ADAPT_G4, True
-                if (k_active % (DOUBLE_BUF * SPARSE_MCAST_GROUP_ADAPT)) == 0:
-                    return SPARSE_MCAST_GROUP_ADAPT, DOUBLE_BUF * SPARSE_MCAST_GROUP_ADAPT, True
-        return g_max, None, False
+                    eff_gmax = SPARSE_MCAST_GROUP_ADAPT_G4
+                    k_grp_ov = DOUBLE_BUF * SPARSE_MCAST_GROUP_ADAPT_G4
+                    even_ku = True
+                elif (k_active % (DOUBLE_BUF * SPARSE_MCAST_GROUP_ADAPT)) == 0:
+                    eff_gmax = SPARSE_MCAST_GROUP_ADAPT
+                    k_grp_ov = DOUBLE_BUF * SPARSE_MCAST_GROUP_ADAPT
+                    even_ku = True
+        if (
+            use_adapt
+            and dense_q_range is not None
+            and n_k is not None
+            and n_k > 0
+            and os.environ.get("H3_SPARSE_DENSE_AUDIO_Q", "1").strip() != "0"
+        ):
+            g_cap = eff_gmax if eff_gmax is not None else SPARSE_GROUP_MAX
+            common = math.gcd(int(k_active), int(n_k))
+            best_g = 1
+            for cand_g in (SPARSE_MCAST_GROUP_ADAPT_G4, SPARSE_MCAST_GROUP_ADAPT, 1):
+                if cand_g <= g_cap and (common % cand_g) == 0:
+                    best_g = cand_g
+                    break
+            eff_gmax = best_g
+            need_k_grp = DOUBLE_BUF * best_g
+            if (int(k_active) % need_k_grp) == 0:
+                k_grp_ov = need_k_grp
+                even_ku = True
+            else:
+                k_grp_ov = None
+                even_ku = False
+        return eff_gmax, k_grp_ov, even_ku
 
     def route_sparse_indices(
         self,
@@ -10834,8 +10893,10 @@ class H3BlackholeKernels:
                 plan["text_tail_force"] = max(n_pref, TEXT_TAIL_FORCE_DEFAULT)
         use_adapt = (adaptive_k_min is not None and adaptive_delta_raw is not None)
         sq_bt = plan.get("sq_blk_tiles")
-        eff_gmax, k_grp_ov, even_ku = self._sparse_mcast_group_cfg(k_active, use_adapt, plan.get("group_max"))
         audio_q_rng = plan.get("audio_q_range")
+        eff_gmax, k_grp_ov, even_ku = self._sparse_mcast_group_cfg(
+            k_active, use_adapt, plan.get("group_max"), n_k=int(plan["n_k"]), dense_q_range=audio_q_rng
+        )
         if cached_idx is not None:
             return self.sparse_sdpa_hifi2(
                 q, k, v, cached_idx, s_logical=s_logical, k_active=k_active,
@@ -12157,15 +12218,10 @@ class H3BlackholeKernels:
         n_real_i = int(n_real)
         if n_real_i <= 0 or n_real_i > s_pad:
             raise ValueError(f"vit_flash_attn_fp32_split: n_real={n_real_i} out of bounds for s_pad={s_pad}")
-        s_t_valid = (n_real_i + TILE_SIZE - 1) // TILE_SIZE
+        s_t_k = (n_real_i + TILE_SIZE - 1) // TILE_SIZE
         s_t = (s_pad + TILE_SIZE - 1) // TILE_SIZE
-        if s_t > s_t_valid:
-            raise ValueError(
-                f"vit_flash_attn_fp32_split: s_pad={s_pad} ({s_t} tiles) exceeds valid n_real={n_real_i} ({s_t_valid} tiles) "
-                "by >=1 full tile, which cannot be tail-masked safely"
-            )
         d_t = hd_pad // TILE_SIZE
-        tail_cols = n_real_i - (s_t - 1) * TILE_SIZE
+        tail_cols = n_real_i - (s_t_k - 1) * TILE_SIZE
         n_bh = bsz * nh_local
         # Pick smallest bq_t <= VIT_FA_MAX_BQ_T so total Q-tiles / core is minimized across all ncores
         bq_t = min(VIT_FA_MAX_BQ_T, max(1, (s_t * n_bh + self.ncores - 1) // self.ncores))
@@ -12176,7 +12232,7 @@ class H3BlackholeKernels:
         oh = ttnn.empty(out_shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ol = ttnn.empty(out_shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
-        key = ("vit_flash_attn_fp32_v4", nh_local, bq_t, d_t)
+        key = ("vit_flash_attn_fp32_v5", nh_local, bq_t, d_t)
         cached = self._meta_get(key)
         if cached is None:
             r_ct = (
@@ -12303,7 +12359,7 @@ class H3BlackholeKernels:
             kd_tup = (rks, wks, comp)
             self._kd_put(kd_key, kd_tup)
         rks, wks, comp = kd_tup
-        comp.common_runtime_args = [n_bh, s_t, tail_cols]
+        comp.common_runtime_args = [n_bh, s_t, tail_cols, s_t_k]
         qha, qla, kha, kla, vha, vla = (
             _dev_addrs(qh), _dev_addrs(ql), _dev_addrs(kh), _dev_addrs(kl), _dev_addrs(vh), _dev_addrs(vl)
         )
@@ -12311,8 +12367,8 @@ class H3BlackholeKernels:
         dev_ranges = self._get_dev_ranges()
         mpd = ttnn.MeshProgramDescriptor()
         for d in range(self.mesh_cols):
-            rks[d].common_runtime_args = [qha[d], qla[d], kha[d], kla[d], vha[d], vla[d], n_bh, s_t]
-            wks[d].common_runtime_args = [oha[d], ola[d], n_bh, s_t, tail_cols]
+            rks[d].common_runtime_args = [qha[d], qla[d], kha[d], kla[d], vha[d], vla[d], n_bh, s_t, s_t_k]
+            wks[d].common_runtime_args = [oha[d], ola[d], n_bh, s_t, tail_cols, s_t_k]
             prog = ttnn.ProgramDescriptor(kernels=[rks[d], wks[d], comp], semaphores=[], cbs=cbs)
             prog.custom_program_hash = prog_hash
             mpd[dev_ranges[d]] = prog

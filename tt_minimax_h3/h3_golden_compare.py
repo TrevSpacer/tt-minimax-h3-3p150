@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import base64
 from dataclasses import dataclass
+import datetime
 import glob
 import io
 import json
@@ -38,6 +39,8 @@ import h3_frame_gate as fg  # noqa: E402
 
 DEFAULT_MAX_P16_REGRESSION = 0.25
 DEFAULT_MAX_P8_REGRESSION = 0.25
+DEFAULT_MAX_FLICKER_REGRESSION = 5.0
+DEFAULT_MAX_DARK_DOT_REGRESSION = 0.25
 DEFAULT_MIN_DETAIL_RATIO = 0.90
 DEFAULT_CROP_PX = 192
 DEFAULT_ZOOM_FACTOR = 3
@@ -47,6 +50,7 @@ STRIP_LABEL_PAD_Y = 5
 STRIP_BG_RGB = (16, 16, 16)
 STRIP_FG_RGB = (240, 240, 240)
 ROUND_DIGITS = 3
+DARK_DOT_ROUND_DIGITS = 5
 MEDIA_EXTENSIONS = frozenset({".mp4", ".png", ".jpg", ".jpeg", ".webp"})
 DEFAULT_COMFY_URL = "http://127.0.0.1:8188"
 DEFAULT_COMFY_OUTPUT_DIR = "./output"
@@ -213,6 +217,8 @@ def compare_against_golden(
     *,
     max_p16_regression: float = DEFAULT_MAX_P16_REGRESSION,
     max_p8_regression: float = DEFAULT_MAX_P8_REGRESSION,
+    max_flicker_regression: float = DEFAULT_MAX_FLICKER_REGRESSION,
+    max_dark_dot_regression: float = DEFAULT_MAX_DARK_DOT_REGRESSION,
     min_detail_ratio: float = DEFAULT_MIN_DETAIL_RATIO,
 ) -> dict[str, Any]:
     """Compare candidate per-frame metrics against its long-generation golden baseline (pure logic)."""
@@ -224,9 +230,23 @@ def compare_against_golden(
     g_det = float(golden.get("min_detail_3f", 1.0))
     c_wall = float(cand.get("wall_s", 0.0) or 0.0)
     g_wall = float(golden.get("wall_s", 0.0) or 0.0)
+    c_flick = cand.get("max_luma_flicker") if "max_luma_flicker" in cand else cand.get("max_flicker")
+    g_flick = golden.get("max_luma_flicker") if "max_luma_flicker" in golden else golden.get("max_flicker")
+    c_dd = cand.get("max_dark_dot_delta_pct") if "max_dark_dot_delta_pct" in cand else cand.get("max_dark_dot")
+    g_dd = golden.get("max_dark_dot_delta_pct") if "max_dark_dot_delta_pct" in golden else golden.get("max_dark_dot")
 
     delta_p16 = c_p16 - g_p16
     delta_p8 = c_p8 - g_p8
+    delta_flicker = (
+        float(c_flick) - float(g_flick)
+        if (c_flick is not None and g_flick is not None)
+        else None
+    )
+    delta_dark_dot = (
+        float(c_dd) - float(g_dd)
+        if (c_dd is not None and g_dd is not None)
+        else None
+    )
     detail_ratio = (c_det / g_det) if g_det > 0.0 else 1.0
     speedup_x = (g_wall / c_wall) if (c_wall > 0.0 and g_wall > 0.0) else None
 
@@ -244,10 +264,23 @@ def compare_against_golden(
             reasons.append(f"dot_gate_fail({'; '.join(c_dot_fails)})")
         elif c_new_fails:
             reasons.append(f"new_gate_fail({'; '.join(c_new_fails)})")
+    if cand.get("audio_passed") is False and golden.get("audio_passed") is not False:
+        a_fails = [str(x) for x in (cand.get("audio_failures") or ())]
+        reasons.append(f"audio_gate_fail({'; '.join(a_fails or ['audio_failed'])})")
     if delta_p16 > float(max_p16_regression):
         reasons.append(f"p16_regression(+{delta_p16:.3f} > +{max_p16_regression:.2f}: {g_p16:.2f} -> {c_p16:.2f})")
     if delta_p8 > float(max_p8_regression):
         reasons.append(f"p8_regression(+{delta_p8:.3f} > +{max_p8_regression:.2f}: {g_p8:.2f} -> {c_p8:.2f})")
+    if delta_flicker is not None and delta_flicker > float(max_flicker_regression):
+        reasons.append(
+            f"flicker_regression(+{delta_flicker:.3f} > +{max_flicker_regression:.2f}: "
+            f"{float(g_flick):.2f} -> {float(c_flick):.2f})"
+        )
+    if delta_dark_dot is not None and delta_dark_dot > float(max_dark_dot_regression):
+        reasons.append(
+            f"dark_dot_regression(+{delta_dark_dot:.4f} > +{max_dark_dot_regression:.4f}: "
+            f"{float(g_dd):.4f} -> {float(c_dd):.4f})"
+        )
     if detail_ratio < float(min_detail_ratio):
         reasons.append(f"detail_regression(ratio={detail_ratio:.3f} < {min_detail_ratio:.2f}: {g_det:.3f} -> {c_det:.3f})")
 
@@ -256,6 +289,8 @@ def compare_against_golden(
         "regression_reasons": reasons,
         "delta_p16": round(delta_p16, ROUND_DIGITS),
         "delta_p8": round(delta_p8, ROUND_DIGITS),
+        "delta_flicker": round(delta_flicker, ROUND_DIGITS) if delta_flicker is not None else None,
+        "delta_dark_dot": round(delta_dark_dot, DARK_DOT_ROUND_DIGITS) if delta_dark_dot is not None else None,
         "detail_ratio": round(detail_ratio, ROUND_DIGITS),
         "speedup_x": round(speedup_x, ROUND_DIGITS) if speedup_x is not None else None,
     }
@@ -350,7 +385,43 @@ def format_markdown_report(pairs: Sequence[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def run_offline_compare(golden_dir: Path, cand_dir: Path, out_dir: Path) -> tuple[int, dict[str, Any]]:
+def _load_wall_s_by_filename(media_dir: Path) -> dict[str, float]:
+    lr_path = media_dir / "live_results.json"
+    if not lr_path.is_file():
+        return {}
+    try:
+        raw = json.loads(lr_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, float] = {}
+    for key, rec in raw.items():
+        if not isinstance(rec, dict):
+            continue
+        w = rec.get("wall_s")
+        if w is None or isinstance(w, bool):
+            continue
+        try:
+            wf = float(w)
+        except (TypeError, ValueError):
+            continue
+        if wf <= 0.0:
+            continue
+        p_str = str(rec.get("path") or "")
+        if p_str:
+            out[Path(p_str).name] = wf
+        out[str(key)] = wf
+    return out
+
+
+def run_offline_compare(
+    golden_dir: Path,
+    cand_dir: Path,
+    out_dir: Path,
+    *,
+    strict_complete: bool = False,
+) -> tuple[int, dict[str, Any]]:
     """Evaluate every matching media file across golden_dir & cand_dir, writing JSON, MD, and 3x strips."""
     out_dir.mkdir(parents=True, exist_ok=True)
     strips_dir = out_dir / "strips_3x"
@@ -362,17 +433,45 @@ def run_offline_compare(golden_dir: Path, cand_dir: Path, out_dir: Path) -> tupl
     cand_map = {
         p.name: p for p in sorted(cand_dir.iterdir()) if p.is_file() and p.suffix.lower() in MEDIA_EXTENSIONS
     }
+    missing_in_cand = sorted(set(gold_map.keys()) - set(cand_map.keys()))
     common = sorted(set(gold_map.keys()) & set(cand_map.keys()))
     if not common:
         raise ValueError(f"No matching media files found between {golden_dir} and {cand_dir}")
 
+    g_walls = _load_wall_s_by_filename(golden_dir)
+    c_walls = _load_wall_s_by_filename(cand_dir)
+    ag_mod = None
+    try:
+        import h3_audio_gate as ag_mod  # type: ignore[no-redef]
+    except Exception:
+        ag_mod = None
+
     pairs: list[dict[str, Any]] = []
-    any_regressed = False
+    any_regressed = bool(strict_complete and missing_in_cand)
     for fname in common:
         g_rep, g_fr = fg.evaluate_media_file(gold_map[fname])
         c_rep, c_fr = fg.evaluate_media_file(cand_map[fname])
         g_sum = g_rep.to_summary_dict()
         c_sum = c_rep.to_summary_dict()
+        if fname in g_walls:
+            g_sum["wall_s"] = g_walls[fname]
+        if fname in c_walls:
+            c_sum["wall_s"] = c_walls[fname]
+        if ag_mod is not None and gold_map[fname].suffix.lower() == ".mp4":
+            try:
+                ga_rep, _ = ag_mod.evaluate_media_file(gold_map[fname])
+                g_sum["audio_passed"] = bool(ga_rep.passed)
+                g_sum["audio_failures"] = list(ga_rep.failures)
+                g_sum["audio_rms_db"] = ga_rep.rms_db
+            except Exception:
+                pass
+            try:
+                ca_rep, _ = ag_mod.evaluate_media_file(cand_map[fname])
+                c_sum["audio_passed"] = bool(ca_rep.passed)
+                c_sum["audio_failures"] = list(ca_rep.failures)
+                c_sum["audio_rms_db"] = ca_rep.rms_db
+            except Exception:
+                pass
         cmp = compare_against_golden(c_sum, g_sum)
         any_regressed = any_regressed or bool(cmp["regressed"])
 
@@ -380,7 +479,20 @@ def run_offline_compare(golden_dir: Path, cand_dir: Path, out_dir: Path) -> tupl
         if n_fr <= 1:
             idxs = [0]
         else:
-            idxs = sorted({int(round(frac * (n_fr - 1))) for frac in BEAT_FRACTIONS} | {int(c_rep.worst_p16_frame)})
+            worst_set = {
+                int(getattr(c_rep, attr, -1))
+                for attr in (
+                    "worst_p16_frame",
+                    "worst_p8_frame",
+                    "worst_luma_flicker_frame",
+                    "worst_hf_flicker_frame",
+                    "worst_chroma_flicker_frame",
+                    "worst_dark_dot_frame",
+                    "worst_detail_frame",
+                )
+                if int(getattr(c_rep, attr, -1)) >= 0
+            }
+            idxs = sorted({int(round(frac * (n_fr - 1))) for frac in BEAT_FRACTIONS} | worst_set)
         focus = (0.5, 0.5)
         for s_key, spec in CANONICAL_SCENES.items():
             if s_key in fname:
@@ -401,7 +513,12 @@ def run_offline_compare(golden_dir: Path, cand_dir: Path, out_dir: Path) -> tupl
             "strip_3x": str(strip_path),
         })
 
-    report = {"ok": not any_regressed, "count": len(pairs), "pairs": pairs}
+    report = {
+        "ok": not any_regressed,
+        "count": len(pairs),
+        "missing_in_cand": missing_in_cand,
+        "pairs": pairs,
+    }
     (out_dir / "golden_compare.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     (out_dir / "GOLDEN_COMPARE.md").write_text(format_markdown_report(pairs), encoding="utf-8")
     return (1 if any_regressed else 0), report
@@ -488,7 +605,11 @@ def run_live_suite(
         wall = time.perf_counter() - t0
         if entry.get("status", {}).get("status_str") != "success":
             raise RuntimeError(f"Live golden render failed for {sc_name}: {entry.get('status')}")
-        meta = (entry["outputs"]["11"].get("images") or entry["outputs"]["11"].get("videos"))[0]
+        out_n11 = (entry.get("outputs") or {}).get("11") or {}
+        out_items = out_n11.get("images") or out_n11.get("videos") or []
+        if not out_items:
+            raise RuntimeError(f"Live golden render produced no SaveVideo output on node 11 for {sc_name}")
+        meta = out_items[0]
         base_out = comfy_output_dir.resolve()
         src = (base_out / str(meta.get("subfolder") or "") / str(meta["filename"])).resolve()
         if not src.is_relative_to(base_out):
@@ -501,6 +622,20 @@ def run_live_suite(
             pass
         rep, _fr = fg.evaluate_media_file(dst)
         rec = rep.to_summary_dict()
+        try:
+            import h3_audio_gate as ag
+
+            a_rep, _ = ag.evaluate_media_file(dst)
+            rec["audio_passed"] = bool(a_rep.passed)
+            rec["audio_rms_db"] = a_rep.rms_db
+            rec["av_duration_diff_s"] = a_rep.av_duration_diff_s
+            if not a_rep.passed:
+                rec["passed"] = False
+                rec["failures"] = list(rec.get("failures") or ()) + [f"audio:{f}" for f in a_rep.failures]
+        except Exception as exc:
+            rec["audio_passed"] = False
+            rec["passed"] = False
+            rec["failures"] = list(rec.get("failures") or ()) + [f"audio:probe_error:{exc}"]
         rec["wall_s"] = round(wall, ROUND_DIGITS)
         rec["path"] = str(dst)
         rendered[sc_name] = rec
@@ -513,7 +648,7 @@ def _edac_ue_total() -> int:
     for p in glob.glob("/sys/devices/system/edac/mc/mc*/ue_count"):
         try:
             total += int(Path(p).read_text(encoding="utf-8").strip())
-        except OSError:
+        except (OSError, ValueError):
             pass
     return total
 
@@ -583,6 +718,7 @@ def evaluate_hw_safety(
     pcie: dict[str, Any] | None = None,
     prev_pcie: dict[str, Any] | None = None,
     aer_baseline: dict[str, Any] | None = None,
+    edac_ce_delta: int = 0,
     expected_cards: int = 0,
     max_temp_c: float = DEFAULT_HW_MAX_TEMP_C,
 ) -> dict[str, Any]:
@@ -628,6 +764,7 @@ def evaluate_hw_safety(
             pcie_info,
             prev_telemetry=prev_pcie,
             edac_ue=0,
+            edac_ce_delta=int(edac_ce_delta),
             max_temp_c=max_temp_c,
             aer_baseline=aer_baseline,
             expected_cards=int(expected_cards),
@@ -644,6 +781,7 @@ def evaluate_hw_safety(
         "passed": not failures,
         "max_temp_c": round(float(temp_c), 1),
         "edac_ue": int(ue),
+        "edac_ce_delta": int(edac_ce_delta),
         "allocator_142_hits": int(a142),
         "leaked_stream_tmp": int(leaked),
         "degraded_links": degraded,
@@ -670,6 +808,7 @@ def _default_family_gate_hooks(
     frames: int,
     ref2va_frames: int,
     seed: int,
+    gate_started_since: str | None = None,
 ) -> FamilyGateHooks:
     import h3_audio_gate as ag
     import h3_video_api as api
@@ -711,7 +850,11 @@ def _default_family_gate_hooks(
         wall = time.perf_counter() - t0
         if entry.get("status", {}).get("status_str") != "success":
             raise RuntimeError(f"Family gate ComfyUI render failed ({scene_tag}): {entry.get('status')}")
-        meta = (entry["outputs"]["11"].get("images") or entry["outputs"]["11"].get("videos"))[0]
+        out_n11 = (entry.get("outputs") or {}).get("11") or {}
+        out_items = out_n11.get("images") or out_n11.get("videos") or []
+        if not out_items:
+            raise RuntimeError(f"Family gate ComfyUI render produced no SaveVideo output on node 11 ({scene_tag})")
+        meta = out_items[0]
         base_out = comfy_output_dir.resolve()
         src = (base_out / str(meta.get("subfolder") or "") / str(meta["filename"])).resolve()
         if not src.is_relative_to(base_out):
@@ -1070,15 +1213,21 @@ def _default_family_gate_hooks(
             p1 = p0
             prev_p = None
         aer_base = _load_aer_baseline(h6_sock)
+        edac_info = wc.collect_edac_counts()
+        ce_total = int(edac_info.get("ce_total", 0) or 0)
+        base_ce = int(aer_base.get("edac_ce_total", ce_total) or 0) if isinstance(aer_base, dict) else ce_total
+        ce_delta = max(0, ce_total - base_ce) if ce_total >= base_ce else ce_total
         exp_cards = DEFAULT_EXPECTED_CARDS if os.path.isdir("/sys/class/tenstorrent") else 0
+        since_arg = gate_started_since or "15 minutes ago"
         return evaluate_hw_safety(
             temp_c=_max_bh_temp_c(),
             ue=_edac_ue_total(),
-            a142=_journal_allocator_142_hits(),
+            a142=_journal_allocator_142_hits(since=since_arg),
             leaked=len(glob.glob(DEFAULT_STREAM_TMP_GLOB)),
             pcie=p1,
             prev_pcie=prev_p,
             aer_baseline=aer_base,
+            edac_ce_delta=ce_delta,
             expected_cards=exp_cards,
         )
 
@@ -1156,6 +1305,7 @@ def run_h3_family_gate(
             raise ValueError(f"Unknown family gate pillar(s): {unknown}; valid: {list(FAMILY_GATE_PILLARS)}")
         selected_set = set(cleaned)
 
+    gate_started_since = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     active = hooks or _default_family_gate_hooks(
         out_dir=out_dir,
         comfy_url=comfy_url,
@@ -1168,6 +1318,7 @@ def run_h3_family_gate(
         frames=frames,
         ref2va_frames=ref2va_frames,
         seed=seed,
+        gate_started_since=gate_started_since,
     )
     pillar_fns: list[tuple[str, Callable[[], dict[str, Any]]]] = [
         ("fl2va", active.fl2va),
@@ -1198,6 +1349,7 @@ def run_h3_family_gate(
     results: dict[str, dict[str, Any]] = {}
     failed: list[str] = []
     t0 = time.perf_counter()
+    ckpt_restore_ok: bool | None = None
     try:
         for pname, fn in pillar_fns:
             try:
@@ -1217,13 +1369,20 @@ def run_h3_family_gate(
                 st_end, _ = c3._call_h6_pickle(h6_sock, "stat")
                 cur_mode = _detect_ckpt_mode_from_stat(st_end)
                 if cur_mode != initial_ckpt_mode:
-                    c3._call_h6_pickle(h6_sock, "switch_ckpt", extra_hdr={"target": initial_ckpt_mode})
+                    sw_res, _ = c3._call_h6_pickle(h6_sock, "switch_ckpt", extra_hdr={"target": initial_ckpt_mode})
+                    ckpt_restore_ok = bool(sw_res.get("ok"))
+                else:
+                    ckpt_restore_ok = True
             except Exception as exc:
+                ckpt_restore_ok = False
                 print(f"[h3-family-gate] WARN: failed to restore initial ckpt {initial_ckpt_mode}: {exc}", flush=True)
+            if ckpt_restore_ok is False:
+                failed.append("ckpt_restore")
 
     report = {
         "passed": not failed,
         "failed_pillars": failed,
+        "ckpt_restore_ok": ckpt_restore_ok,
         "total_wall_s": round(time.perf_counter() - t0, ROUND_DIGITS),
         "pillars": results,
     }
@@ -1235,6 +1394,7 @@ def run_h3_family_gate(
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Permanent golden regression harness for MiniMax H3 Video + Image")
     ap.add_argument("--offline-compare", nargs=2, metavar=("GOLDEN_DIR", "CAND_DIR"), help="Compare matching files offline")
+    ap.add_argument("--strict-complete", action="store_true", help="Fail --offline-compare when golden clips are missing in CAND_DIR")
     ap.add_argument("--live", action="store_true", help="Render canonical scenes live on ComfyUI")
     ap.add_argument("--h3-family-gate", action="store_true", help="Run 1-command H3-Family hardware regression gate")
     ap.add_argument("--pillars", default="", help="Optional comma-separated subset of --h3-family-gate pillars to run")
@@ -1255,7 +1415,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     out_dir = Path(args.out)
     if args.offline_compare:
-        rc, rep = run_offline_compare(Path(args.offline_compare[0]), Path(args.offline_compare[1]), out_dir)
+        rc, rep = run_offline_compare(
+            Path(args.offline_compare[0]),
+            Path(args.offline_compare[1]),
+            out_dir,
+            strict_complete=bool(args.strict_complete),
+        )
         print(format_markdown_report(rep["pairs"]))
         return rc
     if args.h3_family_gate:

@@ -12,6 +12,7 @@ use pyo3::types::PyBytes;
 use rayon::prelude::*;
 
 const MEDIA_POOL_THREADS: usize = 4;
+const MEDIA_POOL_MAX_THREADS: usize = 12;
 const RGB_CHANNELS: usize = 3;
 const PNG_INIT_BUF_DIV: usize = 2;
 const PIXEL_U8_SCALE: f32 = 255.0;
@@ -21,10 +22,19 @@ const PNG_MAX_TEXT_VALUE_BYTES: usize = 65536;
 
 static POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
 
+fn configured_media_threads() -> usize {
+    std::env::var("H3_MEDIA_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .map(|n| n.min(MEDIA_POOL_MAX_THREADS))
+        .unwrap_or(MEDIA_POOL_THREADS)
+}
+
 fn media_pool() -> Result<&'static rayon::ThreadPool, String> {
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(MEDIA_POOL_THREADS)
+            .num_threads(configured_media_threads())
             .thread_name(|i| format!("h3-media-{i}"))
             .build()
             .map_err(|e| format!("h3_fast_media rayon pool init failed: {e}"))
@@ -37,17 +47,6 @@ fn media_pool() -> Result<&'static rayon::ThreadPool, String> {
 fn bf16_le_to_f32(lo: u8, hi: u8) -> f32 {
     let bits = u32::from(u16::from_le_bytes([lo, hi])) << 16;
     f32::from_bits(bits)
-}
-
-#[inline(always)]
-fn read_elem_f32(raw: &[u8], idx: usize, is_bf16: bool) -> f32 {
-    if is_bf16 {
-        let off = idx * 2;
-        bf16_le_to_f32(raw[off], raw[off + 1])
-    } else {
-        let off = idx * 4;
-        f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
-    }
 }
 
 fn ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool {
@@ -169,9 +168,8 @@ fn encode_png_rgb_impl(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn unpack_tile_plane(
+fn unpack_tile_plane_typed<const IS_BF16: bool>(
     raw: &[u8],
-    is_bf16: bool,
     tile_idx: usize,
     n_tokens: usize,
     patch_dim: usize,
@@ -189,6 +187,8 @@ fn unpack_tile_plane(
     let tile_base_elem = tile_idx * n_tokens * patch_dim;
     let inner_ct_off = (c * pt + t_rem) * (ph * pw);
     let patch_t_base = t_idx * (lh * lw);
+    let elem_bytes = if IS_BF16 { 2 } else { 4 };
+    let row_bytes = pw * elem_bytes;
     for hy in 0..lh {
         let patch_row_base = patch_t_base + hy * lw;
         let y_base = hy * ph;
@@ -198,12 +198,48 @@ fn unpack_tile_plane(
             let x_base = wx * pw;
             for py in 0..ph {
                 let row_dst = (y_base + py) * tw + x_base;
-                let row_src = src_base + py * pw;
-                for px in 0..pw {
-                    dst_tile[row_dst + px] = read_elem_f32(raw, row_src + px, is_bf16);
+                let row_src_byte = (src_base + py * pw) * elem_bytes;
+                let dst_row = &mut dst_tile[row_dst..row_dst + pw];
+                let src_row = &raw[row_src_byte..row_src_byte + row_bytes];
+                if IS_BF16 {
+                    for (d, b) in dst_row.iter_mut().zip(src_row.as_chunks::<2>().0) {
+                        *d = bf16_le_to_f32(b[0], b[1]);
+                    }
+                } else {
+                    for (d, b) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
+                        *d = f32::from_le_bytes(*b);
+                    }
                 }
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unpack_tile_plane(
+    raw: &[u8],
+    is_bf16: bool,
+    tile_idx: usize,
+    n_tokens: usize,
+    patch_dim: usize,
+    lh: usize,
+    lw: usize,
+    pt: usize,
+    ph: usize,
+    pw: usize,
+    c: usize,
+    t_idx: usize,
+    t_rem: usize,
+    dst_tile: &mut [f32],
+) {
+    if is_bf16 {
+        unpack_tile_plane_typed::<true>(
+            raw, tile_idx, n_tokens, patch_dim, lh, lw, pt, ph, pw, c, t_idx, t_rem, dst_tile,
+        );
+    } else {
+        unpack_tile_plane_typed::<false>(
+            raw, tile_idx, n_tokens, patch_dim, lh, lw, pt, ph, pw, c, t_idx, t_rem, dst_tile,
+        );
     }
 }
 
@@ -390,6 +426,13 @@ fn unpatchify_and_stitch_impl(
                         for j in 0..n_cols {
                             let (ox, eff_w) = col_specs[j];
                             let tile_idx = i * n_cols + j;
+                            if n_cols == 1 && eff_w == width && tw == width {
+                                unpack_tile_plane(
+                                    raw, is_bf16, tile_idx, n_tokens, patch_dim, lh, lw, pt, ph, pw,
+                                    c, t_idx, t_rem, cur_strip,
+                                );
+                                continue;
+                            }
                             unpack_tile_plane(
                                 raw,
                                 is_bf16,
@@ -406,26 +449,36 @@ fn unpatchify_and_stitch_impl(
                                 t_rem,
                                 cur_tile,
                             );
-                            for r in 0..th {
-                                let d_off = r * width + ox;
-                                let s_off = r * tw;
-                                cur_strip[d_off..d_off + eff_w]
-                                    .copy_from_slice(&cur_tile[s_off..s_off + eff_w]);
-                            }
-                            if j > 0 && x_overlap[j - 1] > 0 {
-                                let ov_raw = x_overlap[j - 1];
-                                let ov_x = ov_raw.min(eff_w).min(tw);
-                                let x0 = tw - ov_raw;
+                            let ov_x = if j > 0 && x_overlap[j - 1] > 0 {
+                                x_overlap[j - 1].min(eff_w).min(tw)
+                            } else {
+                                0
+                            };
+                            if ov_x > 0 {
+                                let x0 = tw - x_overlap[j - 1];
                                 let inv_ov = 1.0f32 / (ov_x as f32);
                                 for r in 0..th {
                                     let d_off = r * width + ox;
-                                    let p_off = r * tw + x0;
+                                    let s_off = r * tw;
+                                    let p_off = s_off + x0;
+                                    let dst_ov = &mut cur_strip[d_off..d_off + ov_x];
+                                    let cur_ov = &cur_tile[s_off..s_off + ov_x];
+                                    let prev_ov = &prev_x_tile[p_off..p_off + ov_x];
                                     for col in 0..ov_x {
                                         let wx = (col as f32) * inv_ov;
-                                        let omw = 1.0f32 - wx;
-                                        cur_strip[d_off + col] =
-                                            cur_strip[d_off + col] * wx + prev_x_tile[p_off + col] * omw;
+                                        dst_ov[col] = cur_ov[col] * wx + prev_ov[col] * (1.0f32 - wx);
                                     }
+                                    if eff_w > ov_x {
+                                        cur_strip[d_off + ov_x..d_off + eff_w]
+                                            .copy_from_slice(&cur_tile[s_off + ov_x..s_off + eff_w]);
+                                    }
+                                }
+                            } else {
+                                for r in 0..th {
+                                    let d_off = r * width + ox;
+                                    let s_off = r * tw;
+                                    cur_strip[d_off..d_off + eff_w]
+                                        .copy_from_slice(&cur_tile[s_off..s_off + eff_w]);
                                 }
                             }
                             std::mem::swap(prev_x_tile, cur_tile);
@@ -608,52 +661,78 @@ fn unpatchify_stitch_image_rgb_u8_impl(
     let (mr, mg, mb) = (pixel_mean[0], pixel_mean[1], pixel_mean[2]);
     let (sr, sg, sb) = (pixel_std[0], pixel_std[1], pixel_std[2]);
 
+    let direct_single_col = n_cols == 1 && col_specs[0].1 == width && tw == width;
+    let scratch_len = if direct_single_col { 0 } else { tile_px };
+    let mut cur_tiles: [Vec<f32>; RGB_CHANNELS] = [
+        vec![0.0f32; scratch_len],
+        vec![0.0f32; scratch_len],
+        vec![0.0f32; scratch_len],
+    ];
+    let mut prev_x_tiles: [Vec<f32>; RGB_CHANNELS] = [
+        vec![0.0f32; scratch_len],
+        vec![0.0f32; scratch_len],
+        vec![0.0f32; scratch_len],
+    ];
+
     media_pool()?.install(|| {
         for i in 0..n_rows {
             let (oy, eff_h) = row_specs[i];
             // Pass 1: Horizontally stitch R, G, B strips for tile-row i in parallel across 3 channels.
-            cur_strips.par_iter_mut().enumerate().for_each(|(c, cur_strip)| {
-                let mut cur_tile = vec![0.0f32; tile_px];
-                let mut prev_x_tile = vec![0.0f32; tile_px];
-                for j in 0..n_cols {
-                    let (ox, eff_w) = col_specs[j];
-                    let tile_idx = i * n_cols + j;
-                    if n_cols == 1 && eff_w == width && tw == width {
+            cur_strips
+                .par_iter_mut()
+                .zip(cur_tiles.par_iter_mut())
+                .zip(prev_x_tiles.par_iter_mut())
+                .enumerate()
+                .for_each(|(c, ((cur_strip, cur_tile), prev_x_tile))| {
+                    for j in 0..n_cols {
+                        let (ox, eff_w) = col_specs[j];
+                        let tile_idx = i * n_cols + j;
+                        if direct_single_col {
+                            unpack_tile_plane(
+                                raw, is_bf16, tile_idx, n_tokens, patch_dim, lh, lw, 1, ph, pw, c, 0, 0,
+                                cur_strip,
+                            );
+                            continue;
+                        }
                         unpack_tile_plane(
                             raw, is_bf16, tile_idx, n_tokens, patch_dim, lh, lw, 1, ph, pw, c, 0, 0,
-                            cur_strip,
+                            cur_tile,
                         );
-                        continue;
-                    }
-                    unpack_tile_plane(
-                        raw, is_bf16, tile_idx, n_tokens, patch_dim, lh, lw, 1, ph, pw, c, 0, 0,
-                        &mut cur_tile,
-                    );
-                    for r in 0..th {
-                        let d_off = r * width + ox;
-                        let s_off = r * tw;
-                        cur_strip[d_off..d_off + eff_w]
-                            .copy_from_slice(&cur_tile[s_off..s_off + eff_w]);
-                    }
-                    if j > 0 && x_overlap[j - 1] > 0 {
-                        let ov_raw = x_overlap[j - 1];
-                        let ov_x = ov_raw.min(eff_w).min(tw);
-                        let x0 = tw - ov_raw;
-                        let inv_ov = 1.0f32 / (ov_x as f32);
-                        for r in 0..th {
-                            let d_off = r * width + ox;
-                            let p_off = r * tw + x0;
-                            for col in 0..ov_x {
-                                let wx = (col as f32) * inv_ov;
-                                let omw = 1.0f32 - wx;
-                                cur_strip[d_off + col] =
-                                    cur_strip[d_off + col] * wx + prev_x_tile[p_off + col] * omw;
+                        let ov_x = if j > 0 && x_overlap[j - 1] > 0 {
+                            x_overlap[j - 1].min(eff_w).min(tw)
+                        } else {
+                            0
+                        };
+                        if ov_x > 0 {
+                            let x0 = tw - x_overlap[j - 1];
+                            let inv_ov = 1.0f32 / (ov_x as f32);
+                            for r in 0..th {
+                                let d_off = r * width + ox;
+                                let s_off = r * tw;
+                                let p_off = s_off + x0;
+                                let dst_ov = &mut cur_strip[d_off..d_off + ov_x];
+                                let cur_ov = &cur_tile[s_off..s_off + ov_x];
+                                let prev_ov = &prev_x_tile[p_off..p_off + ov_x];
+                                for col in 0..ov_x {
+                                    let wx = (col as f32) * inv_ov;
+                                    dst_ov[col] = cur_ov[col] * wx + prev_ov[col] * (1.0f32 - wx);
+                                }
+                                if eff_w > ov_x {
+                                    cur_strip[d_off + ov_x..d_off + eff_w]
+                                        .copy_from_slice(&cur_tile[s_off + ov_x..s_off + eff_w]);
+                                }
+                            }
+                        } else {
+                            for r in 0..th {
+                                let d_off = r * width + ox;
+                                let s_off = r * tw;
+                                cur_strip[d_off..d_off + eff_w]
+                                    .copy_from_slice(&cur_tile[s_off..s_off + eff_w]);
                             }
                         }
+                        std::mem::swap(prev_x_tile, cur_tile);
                     }
-                    std::mem::swap(&mut prev_x_tile, &mut cur_tile);
-                }
-            });
+                });
 
             // Pass 2: Vertically blend strip i directly into rgb_out[oy..oy+eff_h] with denorm + u8 pack.
             let ov_y = if i > 0 && y_overlap[i - 1] > 0 {
@@ -838,34 +917,56 @@ fn frames_f32_to_yuv420p_into_slice(
                     let y0 = (2 * uy) * w;
                     let y1 = y0 + w;
                     let urow = uy * uv_w;
-                    for ux in 0..uv_w {
-                        let x0 = 2 * ux;
-                        let p00 = y0 + x0;
-                        let p01 = p00 + 1;
-                        let p10 = y1 + x0;
-                        let p11 = p10 + 1;
-                        let r00 = src[r_off + p00].clamp(0.0, 1.0);
-                        let g00 = src[g_off + p00].clamp(0.0, 1.0);
-                        let b00 = src[b_off + p00].clamp(0.0, 1.0);
-                        let r01 = src[r_off + p01].clamp(0.0, 1.0);
-                        let g01 = src[g_off + p01].clamp(0.0, 1.0);
-                        let b01 = src[b_off + p01].clamp(0.0, 1.0);
-                        let r10 = src[r_off + p10].clamp(0.0, 1.0);
-                        let g10 = src[g_off + p10].clamp(0.0, 1.0);
-                        let b10 = src[b_off + p10].clamp(0.0, 1.0);
-                        let r11 = src[r_off + p11].clamp(0.0, 1.0);
-                        let g11 = src[g_off + p11].clamp(0.0, 1.0);
-                        let b11 = src[b_off + p11].clamp(0.0, 1.0);
-                        y_dst[p00] = clamp_u8(16.0 + 219.0 * (kr * r00 + kg * g00 + kb * b00));
-                        y_dst[p01] = clamp_u8(16.0 + 219.0 * (kr * r01 + kg * g01 + kb * b01));
-                        y_dst[p10] = clamp_u8(16.0 + 219.0 * (kr * r10 + kg * g10 + kb * b10));
-                        y_dst[p11] = clamp_u8(16.0 + 219.0 * (kr * r11 + kg * g11 + kb * b11));
+                    let r0 = &src[r_off + y0..r_off + y0 + w];
+                    let r1 = &src[r_off + y1..r_off + y1 + w];
+                    let g0 = &src[g_off + y0..g_off + y0 + w];
+                    let g1 = &src[g_off + y1..g_off + y1 + w];
+                    let b0 = &src[b_off + y0..b_off + y0 + w];
+                    let b1 = &src[b_off + y1..b_off + y1 + w];
+                    let (y0_dst, y1_dst) = y_dst[y0..y0 + 2 * w].split_at_mut(w);
+                    let u_row = &mut u_dst[urow..urow + uv_w];
+                    let v_row = &mut v_dst[urow..urow + uv_w];
+                    for ((((((((rp0, rp1), gp0), gp1), bp0), bp1), (yp0, yp1)), u_out), v_out) in r0
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .zip(r1.as_chunks::<2>().0.iter())
+                        .zip(g0.as_chunks::<2>().0.iter())
+                        .zip(g1.as_chunks::<2>().0.iter())
+                        .zip(b0.as_chunks::<2>().0.iter())
+                        .zip(b1.as_chunks::<2>().0.iter())
+                        .zip(
+                            y0_dst
+                                .as_chunks_mut::<2>()
+                                .0
+                                .iter_mut()
+                                .zip(y1_dst.as_chunks_mut::<2>().0.iter_mut()),
+                        )
+                        .zip(u_row.iter_mut())
+                        .zip(v_row.iter_mut())
+                    {
+                        let r00 = rp0[0].clamp(0.0, 1.0);
+                        let r01 = rp0[1].clamp(0.0, 1.0);
+                        let r10 = rp1[0].clamp(0.0, 1.0);
+                        let r11 = rp1[1].clamp(0.0, 1.0);
+                        let g00 = gp0[0].clamp(0.0, 1.0);
+                        let g01 = gp0[1].clamp(0.0, 1.0);
+                        let g10 = gp1[0].clamp(0.0, 1.0);
+                        let g11 = gp1[1].clamp(0.0, 1.0);
+                        let b00 = bp0[0].clamp(0.0, 1.0);
+                        let b01 = bp0[1].clamp(0.0, 1.0);
+                        let b10 = bp1[0].clamp(0.0, 1.0);
+                        let b11 = bp1[1].clamp(0.0, 1.0);
+                        yp0[0] = clamp_u8(16.0 + 219.0 * (kr * r00 + kg * g00 + kb * b00));
+                        yp0[1] = clamp_u8(16.0 + 219.0 * (kr * r01 + kg * g01 + kb * b01));
+                        yp1[0] = clamp_u8(16.0 + 219.0 * (kr * r10 + kg * g10 + kb * b10));
+                        yp1[1] = clamp_u8(16.0 + 219.0 * (kr * r11 + kg * g11 + kb * b11));
                         let r = 0.25 * (r00 + r01 + r10 + r11);
                         let g = 0.25 * (g00 + g01 + g10 + g11);
                         let b = 0.25 * (b00 + b01 + b10 + b11);
                         let y = kr * r + kg * g + kb * b;
-                        u_dst[urow + ux] = clamp_u8(128.0 + 224.0 * ((b - y) * u_scale));
-                        v_dst[urow + ux] = clamp_u8(128.0 + 224.0 * ((r - y) * v_scale));
+                        *u_out = clamp_u8(128.0 + 224.0 * ((b - y) * u_scale));
+                        *v_out = clamp_u8(128.0 + 224.0 * ((r - y) * v_scale));
                     }
                 }
             });
@@ -873,6 +974,7 @@ fn frames_f32_to_yuv420p_into_slice(
     Ok(())
 }
 
+#[cfg(test)]
 fn frames_f32_to_yuv420p_impl(
     src: &[f32],
     t: usize,
@@ -925,6 +1027,9 @@ fn encode_png_rgb_ptr<'py>(
         return Err(PyValueError::new_err(format!(
             "rgb_nbytes {rgb_nbytes} != expected {expected}"
         )));
+    }
+    if rgb_ptr.checked_add(rgb_nbytes).is_none() {
+        return Err(PyValueError::new_err("rgb_ptr + rgb_nbytes wraps address space"));
     }
     let encoded = py
         .allow_threads(|| {
@@ -1098,14 +1203,36 @@ fn frames_f32_to_yuv420p_ptr<'py>(
     if src_bytes > (isize::MAX as usize) {
         return Err(PyValueError::new_err("src buffer exceeds isize::MAX"));
     }
-    let yuv = py
-        .allow_threads(|| {
+    if src_ptr.checked_add(src_bytes).is_none() {
+        return Err(PyValueError::new_err("src_ptr + src_bytes wraps address space"));
+    }
+    if layout > LAYOUT_NHWC {
+        return Err(PyValueError::new_err(format!("unsupported layout {layout}")));
+    }
+    let (hw, _fb, total_out) = yuv420p_expected_bytes(t, h, w).map_err(PyValueError::new_err)?;
+    let expected_elems = t
+        .checked_mul(RGB_CHANNELS)
+        .and_then(|v| v.checked_mul(hw))
+        .ok_or_else(|| PyValueError::new_err("src expected_elems overflow"))?;
+    if src_elems != expected_elems {
+        return Err(PyValueError::new_err(format!(
+            "src_elems={src_elems} != expected {expected_elems}"
+        )));
+    }
+    PyBytes::new_with(py, total_out, |dst| {
+        py.allow_threads(|| {
             // SAFETY: Caller passes a live C-contiguous float32 tensor pinned on the calling thread.
             let src = unsafe { std::slice::from_raw_parts(src_ptr as *const f32, src_elems) };
-            frames_f32_to_yuv420p_impl(src, t, h, w, layout, bt709)
+            frames_f32_to_yuv420p_into_slice(src, dst, t, h, w, layout, bt709)
         })
-        .map_err(PyValueError::new_err)?;
-    Ok(PyBytes::new(py, &yuv))
+        .map_err(|e| {
+            if e.contains("rayon pool init failed") {
+                PyRuntimeError::new_err(e)
+            } else {
+                PyValueError::new_err(e)
+            }
+        })
+    })
 }
 
 #[pyfunction]
@@ -1144,7 +1271,13 @@ fn frames_f32_to_yuv420p_into_ptr(
         let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_nbytes) };
         frames_f32_to_yuv420p_into_slice(src, dst, t, h, w, layout, bt709)
     })
-    .map_err(PyValueError::new_err)
+    .map_err(|e| {
+        if e.contains("rayon pool init failed") {
+            PyRuntimeError::new_err(e)
+        } else {
+            PyValueError::new_err(e)
+        }
+    })
 }
 
 #[pymodule]

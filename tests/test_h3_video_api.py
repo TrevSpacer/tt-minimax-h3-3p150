@@ -1997,3 +1997,94 @@ def test_floor15_video_api_magic_modes_unguided_shift_idempotency_range_and_sse(
 
 
 
+
+
+def test_floor16_api_idempotency_digest_head_sse_version_and_range_consume(tmp_path: Path, monkeypatch) -> None:
+    """Floor 16 #25-#29: Idempotency-Key payload digest 409, HEAD read routes, atomic SSE version, Range+consume=1 safety, denoise ETA."""
+    import http.client
+    import threading
+    import time
+
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url="http://127.0.0.1:1",
+        comfy_input_dir=tmp_path / "in",
+        comfy_output_dir=tmp_path / "out",
+        ready_file=tmp_path / "h6.ready",
+        image_backend_url="http://127.0.0.1:1",
+        stack_lock_file=tmp_path / "stack.lock",
+        owner_token_file=tmp_path / "owner.tok",
+    )
+    cfg.comfy_input_dir.mkdir(parents=True, exist_ok=True)
+    cfg.comfy_output_dir.mkdir(parents=True, exist_ok=True)
+    cfg.ready_file.write_text(json.dumps({"ckpt": "fl2va"}), encoding="utf-8")
+
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + (b"Z" * 1024)
+    monkeypatch.setattr(
+        api,
+        "execute_generate",
+        lambda _cfg, _req, **kw: (fake_mp4, {"ok": True, "wall_s": 12.0}),
+    )
+
+    srv = api.create_gateway_server(cfg)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    th.start()
+    try:
+        # 1. HEAD /capabilities
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("HEAD", "/capabilities")
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 200
+        assert int(resp.getheader("Content-Length") or "0") > 0
+
+        # 2. Idempotency-Key with same payload returns same job_id; different payload -> 409
+        body_a = json.dumps({"mode": "t2va", "positive_prompt": "Prompt A", "seed": 1}).encode("utf-8")
+        body_b = json.dumps({"mode": "t2va", "positive_prompt": "Prompt B", "seed": 2}).encode("utf-8")
+        conn.request("POST", "/jobs", body=body_a, headers={"Content-Type": "application/json", "Idempotency-Key": "idem-f16-1"})
+        r1 = conn.getresponse()
+        j1 = json.loads(r1.read().decode("utf-8"))
+        assert r1.status == 202
+        jid = j1["job_id"]
+
+        conn.request("POST", "/jobs", body=body_a, headers={"Content-Type": "application/json", "Idempotency-Key": "idem-f16-1"})
+        r2 = conn.getresponse()
+        j2 = json.loads(r2.read().decode("utf-8"))
+        assert r2.status == 202 and j2["job_id"] == jid
+
+        conn.request("POST", "/jobs", body=body_b, headers={"Content-Type": "application/json", "Idempotency-Key": "idem-f16-1"})
+        r3 = conn.getresponse()
+        r3.read()
+        assert r3.status == 409
+
+        # Wait for job completion via GET /jobs/{jid}
+        for _ in range(100):
+            conn.request("GET", f"/jobs/{jid}")
+            rs = conn.getresponse()
+            st = json.loads(rs.read().decode("utf-8"))
+            if st.get("status") == "done":
+                break
+            time.sleep(0.02)
+
+        # 3. Partial Range request with ?consume=1 must NOT consume the result!
+        conn.request("GET", f"/jobs/{jid}/result?consume=1", headers={"Range": "bytes=0-15"})
+        r_rng = conn.getresponse()
+        part = r_rng.read()
+        assert r_rng.status == 206 and len(part) == 16
+
+        # Full body GET with ?consume=1 succeeds and THEN consumes it
+        conn.request("GET", f"/jobs/{jid}/result?consume=1")
+        r_full = conn.getresponse()
+        full_b = r_full.read()
+        assert r_full.status == 200 and full_b == fake_mp4
+
+        conn.request("GET", f"/jobs/{jid}/result")
+        r_gone = conn.getresponse()
+        r_gone.read()
+        assert r_gone.status == 410
+        conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()

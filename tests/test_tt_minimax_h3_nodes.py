@@ -868,9 +868,11 @@ def test_all_workflows_match_comfyui_050_widget_counts_autogrow_and_quality_gate
             assert "TTMiniMaxH3DecodeAV" in node_types, f"{path.name}: missing TTMiniMaxH3DecodeAV"
             assert "TTMiniMaxH3QualityGate" in node_types, f"{path.name}: missing TTMiniMaxH3QualityGate"
             qg_nodes = [n for n in nodes if n["type"] == "TTMiniMaxH3QualityGate"]
-            assert len(qg_nodes) == 1
-            qg_in = {inp["name"] for inp in qg_nodes[0].get("inputs", []) if inp.get("link") is not None}
-            assert {"images", "audio"}.issubset(qg_in), f"{path.name}: QualityGate missing images/audio links: {qg_in}"
+            dec_nodes = [n for n in nodes if n["type"] == "TTMiniMaxH3DecodeAV"]
+            assert len(qg_nodes) == len(dec_nodes), f"{path.name}: expected {len(dec_nodes)} QualityGate nodes, got {len(qg_nodes)}"
+            for qg_n in qg_nodes:
+                qg_in = {inp["name"] for inp in qg_n.get("inputs", []) if inp.get("link") is not None}
+                assert {"images", "audio"}.issubset(qg_in), f"{path.name}: QualityGate missing images/audio links: {qg_in}"
 
     # Workflow 03 must have non-empty LoadVideo default; Workflow 08 must not reuse FL2VA SaveVideo prefix
     wf03 = json.loads((ex_dir / "03-H3-3Card-Ref2VA-MultiRef-and-Blender.json").read_text(encoding="utf-8"))
@@ -1759,6 +1761,11 @@ def test_stack_switch_client_timeout_margin_and_remote_client_template_verify_de
     (friend_dir / "custom_nodes" / "tt_minimax_h3" / "example_workflows" / "04-Remote.json").write_text(remote_wf, encoding="utf-8")
     (friend_dir / "user" / "default" / "workflows" / "04-Remote.json").write_text(remote_wf, encoding="utf-8")
 
+    import struct as _st
+    (comfy_dir / "input" / "bakeoff_demo.png").write_bytes(
+        b"\x89PNG\r\n\x1a\n" + _st.pack(">I4sII", 13, b"IHDR", 1280, 704)
+    )
+
     env = dict(os.environ, H3_DIR=str(h3_dir), H3_COMFY_DIR=str(comfy_dir), H3_COMFYFRIEND_DIR=str(friend_dir))
     ok_res = subprocess.run([str(h3_stack_bin), "verify-deploy"], env=env, capture_output=True, text=True, timeout=15)
     assert ok_res.returncode == 0, f"Expected verify-deploy PASS:\n{ok_res.stdout}\n{ok_res.stderr}"
@@ -1936,3 +1943,176 @@ def test_floor15_nodes_extract_video_frame_last_anchor_mode_guard_and_handoff(tm
 
 
 
+
+
+def test_floor16_prompt_guard_position_workflows_and_verify_deploy_json(tmp_path: Path) -> None:
+    """Floor 16 #30-#35, #44, #49b: anti-clay guard placement, zero-overlap workflow fixes, verify-deploy --json + 0-anchor fail + manager check."""
+    import struct as _st
+    import subprocess
+
+    # 1. #32: BLENDER_ANTI_CLAY_GUARD inserts BEFORE overall_soundscape on raw structured prompts
+    pb = h3_pack.TTMiniMaxH3PromptBuilder()
+    raw_structured = (
+        "integrated_multimodal_description:\n[Shot 1] Hero walks.\n\n"
+        "overall_soundscape:\nWind.\n\nnon_diegetic_music:\nN/A"
+    )
+    pos, _neg = pb.build(raw_structured, blender_anti_clay=True)
+    assert pos.index("Do NOT render grey clay") < pos.index("\n\noverall_soundscape:")
+
+    # 2. #35: workflow 11 widget descriptors, workflow 09 widget count + Shot-2 QualityGate, zero-overlap layout
+    ex_dir = TOOLS_DIR / "tt_minimax_h3" / "example_workflows"
+    rem_dir = TOOLS_DIR / "tt_minimax_h3" / "remote_workflows"
+    wf11 = json.loads((rem_dir / "11-MASTER-H3-Image-to-H3-Video.json").read_text(encoding="utf-8"))
+    n6 = next(n for n in wf11["nodes"] if n["id"] == 6)
+    inp_by_name = {i["name"]: i for i in n6["inputs"]}
+    assert inp_by_name["positive_prompt"].get("widget", {}).get("name") == "positive_prompt"
+    assert inp_by_name["negative_prompt"].get("widget", {}).get("name") == "negative_prompt"
+
+    wf09 = json.loads((ex_dir / "09-H3-Storyboard-Continuity-2Shot.json").read_text(encoding="utf-8"))
+    n22 = next(n for n in wf09["nodes"] if n["id"] == 22)
+    n23 = next(n for n in wf09["nodes"] if n["id"] == 23)
+    assert len(n22["widgets_values"]) == 4 and len(n23["widgets_values"]) == 4
+    assert len([n for n in wf09["nodes"] if n["type"] == "TTMiniMaxH3QualityGate"]) == 2
+    assert "09" in wf09["nodes"][0]["title"]
+
+    wf12 = json.loads((rem_dir / "12-H3-Storyboard-Continuity-2Shot-Remote.json").read_text(encoding="utf-8"))
+    assert "12" in wf12["nodes"][0]["title"]
+
+    # Check non-overlap on all 5 fixed workflow JSONs
+    for p in (
+        ex_dir / "07-H3-Image-16Ref-MultiRef-Edit.json",
+        ex_dir / "09-H3-Storyboard-Continuity-2Shot.json",
+        rem_dir / "10-H3-Image-16Ref-4MP-Edit.json",
+        rem_dir / "12-H3-Storyboard-Continuity-2Shot-Remote.json",
+    ):
+        nodes_j = json.loads(p.read_text(encoding="utf-8"))["nodes"]
+        for i in range(len(nodes_j)):
+            x1, y1 = nodes_j[i]["pos"]
+            w1, h1 = nodes_j[i]["size"]
+            for j in range(i + 1, len(nodes_j)):
+                x2, y2 = nodes_j[j]["pos"]
+                w2, h2 = nodes_j[j]["size"]
+                overlap = (x1 < x2 + w2) and (x2 < x1 + w1) and (y1 < y2 + h2) and (y2 < y1 + h1)
+                assert not overlap, f"{p.name}: nodes {nodes_j[i]['id']} and {nodes_j[j]['id']} overlap!"
+
+    # 3. #44 + #49b: h3-stack verify-deploy --json catches 0 anchors & online ComfyUI-Manager config
+    h3_stack_bin = TOOLS_DIR / "h3-stack"
+    if not h3_stack_bin.is_file():
+        h3_stack_bin = TOOLS_DIR.parent / "scripts" / "h3-stack.sh"
+    h3_dir = tmp_path / "h3"
+    comfy_dir = tmp_path / "comfy"
+    friend_dir = tmp_path / "friend"
+    for d in (
+        h3_dir,
+        comfy_dir / "custom_nodes" / "tt_minimax_h3" / "remote_workflows",
+        comfy_dir / "input",
+        friend_dir / "custom_nodes" / "tt_minimax_h3" / "example_workflows",
+        friend_dir / "user" / "__manager",
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+    for fn in ("h3_3card_nodes.py", "h6_nodes.py"):
+        (h3_dir / fn).write_text("# ok\n", encoding="utf-8")
+        (comfy_dir / "custom_nodes" / fn).write_text("# ok\n", encoding="utf-8")
+    (h3_dir / "h3_fast_media.abi3.so").write_bytes(b"ELF")
+    for fn in ("nodes.py", "__init__.py"):
+        (comfy_dir / "custom_nodes" / "tt_minimax_h3" / fn).write_text("# ok\n", encoding="utf-8")
+        (friend_dir / "custom_nodes" / "tt_minimax_h3" / fn).write_text("# ok\n", encoding="utf-8")
+    rwf = json.dumps({"nodes": [{"id": 1, "type": "TTMiniMaxH3GenerateRemote"}]})
+    (comfy_dir / "custom_nodes" / "tt_minimax_h3" / "remote_workflows" / "04-Remote.json").write_text(rwf, encoding="utf-8")
+    (friend_dir / "custom_nodes" / "tt_minimax_h3" / "example_workflows" / "04-Remote.json").write_text(rwf, encoding="utf-8")
+    (friend_dir / "user" / "__manager" / "config.ini").write_text("[default]\nnetwork_mode = public\ndb_mode = remote\n", encoding="utf-8")
+    env = dict(os.environ, H3_DIR=str(h3_dir), H3_COMFY_DIR=str(comfy_dir), H3_COMFYFRIEND_DIR=str(friend_dir))
+
+    # Fails on both 0 anchors and public network_mode
+    r_bad = subprocess.run([str(h3_stack_bin), "verify-deploy", "--json"], env=env, capture_output=True, text=True, timeout=15)
+    assert r_bad.returncode == 1
+    obj_bad = json.loads(r_bad.stdout)
+    assert obj_bad["ok"] is False
+    failed_labels = {c["label"] for c in obj_bad["checks"] if not c["ok"]}
+    assert "anchors" in failed_labels and "remote-client/manager_config" in failed_labels
+
+    # Fix both -> verify-deploy --json PASSES!
+    (comfy_dir / "input" / "bakeoff_ok.png").write_bytes(b"\x89PNG\r\n\x1a\n" + _st.pack(">I4sII", 13, b"IHDR", 1280, 704))
+    (friend_dir / "user" / "__manager" / "config.ini").write_text("[default]\nnetwork_mode = offline\ndb_mode = cache\n", encoding="utf-8")
+    r_ok = subprocess.run([str(h3_stack_bin), "verify-deploy", "--json"], env=env, capture_output=True, text=True, timeout=15)
+    assert r_ok.returncode == 0
+    assert json.loads(r_ok.stdout)["ok"] is True
+
+
+def test_floor16_h3_stack_embedded_python_and_metal_cache_prune(tmp_path):
+    """Compile every embedded <<'PY' block in h3-stack & h3_switch_ckpt.sh and exercise 3-level metal-cache prune."""
+    import json
+    import os
+    import re
+    import subprocess
+    import time
+
+    h3_stack_bin = TOOLS_DIR / "h3-stack"
+    if not h3_stack_bin.is_file():
+        h3_stack_bin = TOOLS_DIR.parent / "scripts" / "h3-stack.sh"
+    ckpt_bin = TOOLS_DIR / "h3_switch_ckpt.sh"
+    if not ckpt_bin.is_file():
+        ckpt_bin = TOOLS_DIR.parent / "scripts" / "h3-ckpt.sh"
+
+    for script_path in (h3_stack_bin, ckpt_bin):
+        if not script_path.is_file():
+            continue
+        txt = script_path.read_text(encoding="utf-8")
+        blocks = list(re.finditer(r"<<'PY'\n(.*?)\nPY\b", txt, re.S))
+        assert blocks, f"expected embedded PY blocks in {script_path}"
+        for idx, m in enumerate(blocks, 1):
+            line_no = txt[: m.start()].count("\n") + 2
+            compile(m.group(1), f"{script_path.name}:block{idx}@L{line_no}", "exec")
+
+    # Exercise h3-stack cache --prune-metal-cache --force --json on a 3-level <build>/kernels/<op>/<hash> tree
+    metal_dir = tmp_path / "tt-metal-cache"
+    old_leaf = metal_dir / "9306116277277556189" / "kernels" / "matmul_op" / "deadbeef01"
+    fresh_leaf = metal_dir / "9306116277277556189" / "kernels" / "matmul_op" / "cafebabe02"
+    old_leaf.mkdir(parents=True)
+    fresh_leaf.mkdir(parents=True)
+    old_file = old_leaf / "kernel.elf"
+    fresh_file = fresh_leaf / "kernel.elf"
+    old_file.write_bytes(b"A" * 4096)
+    fresh_file.write_bytes(b"B" * 2048)
+    old_t = time.time() - 5 * 86400
+    os.utime(old_file, (old_t, old_t))
+    os.utime(old_leaf, (old_t, old_t))
+
+    h3_dir = tmp_path / "h3"
+    h3_dir.mkdir()
+    # Copy h3_weight_cache.py or point H3_DIR to TOOLS_DIR; use a stub h3_weight_cache.py so test is 100% isolated
+    (h3_dir / "h3_weight_cache.py").write_text(
+        "def inspect_and_prune_weight_caches(prune_stale=False):\n"
+        "    return {'entries': [], 'total_bytes': 0, 'stale_bytes': 0, 'pruned': []}\n",
+        encoding="utf-8",
+    )
+    lock_file = tmp_path / "op.lock"
+    comfy_dir = tmp_path / "comfy"
+    (comfy_dir / "input").mkdir(parents=True)
+    uv_dir = tmp_path / "uv"
+    uv_dir.mkdir()
+
+    env = dict(
+        os.environ,
+        H3_DIR=str(h3_dir),
+        H3_COMFY_DIR=str(comfy_dir),
+        H3_METAL_CACHE_DIR=str(metal_dir),
+        H3_UV_CACHE_DIR=str(uv_dir),
+        H3_STACK_OP_FLOCK=str(lock_file),
+        H3_METAL_CACHE_MAX_AGE_DAYS="3",
+        H3_METAL_CACHE_MAX_GIB="20",
+    )
+    res = subprocess.run(
+        [str(h3_stack_bin), "cache", "--prune-metal-cache", "--force", "--json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
+    data = json.loads(res.stdout)
+    mc = data["tt_metal_cache"]
+    assert mc["pruned_entries"] == 1
+    assert mc["reclaimed_bytes"] >= 4096
+    assert not old_leaf.exists()
+    assert fresh_leaf.exists()

@@ -330,7 +330,9 @@ class H3FastVAEDecoder:
         self._d2h_pool: concurrent.futures.ThreadPoolExecutor | None = (
             concurrent.futures.ThreadPoolExecutor(max_workers=self.tp) if self.tp >= 2 else None
         )
-        self._d2h_host_bufs: OrderedDict[tuple[int, int, int], ttnn.Tensor] = OrderedDict()
+        self._d2h_host_bufs: OrderedDict[tuple[int, int, int, int], ttnn.Tensor] = OrderedDict()
+        self._d2h_host_tensors: dict[tuple[int, int, int, int], torch.Tensor] = {}
+        self._shard_mapper = ttnn.ShardTensorToMesh(self.mesh, dim=0) if hasattr(ttnn, "ShardTensorToMesh") else None
         self.z_ext_w_f32: ttnn.Tensor | None = None
 
         self.W: list[dict[str, ttnn.Tensor]] = []
@@ -670,6 +672,7 @@ class H3FastVAEDecoder:
         use_lofi_sdpa = getattr(self, "use_lofi_sdpa", False) and ((b_card * S_pad) % VAE_LOFI_SDPA_ALIGN == 0)
         succeeded = False
         ln = None
+        q_1 = k_1 = v_1 = q = k = v = v_h = at = at_in = o_p = h2 = f1 = f2 = None
         try:
             h = ttnn.experimental.dit_fused_distributed_rmsnorm(
                 x_cur, None, self.mesh, [], topology=ttnn.Topology.Linear, epsilon=VAE_EPS,
@@ -690,9 +693,9 @@ class H3FastVAEDecoder:
                         q_1, k_1, v_1, self.ones_qk32, self.ones_qk32, cos_use, sin_use,
                         heads, hgrp=getattr(self, "hs_hgrp", VAE_HS_HGRP_VIDEO),
                     )
-                    ttnn.deallocate(q_1)
-                    ttnn.deallocate(k_1)
-                    ttnn.deallocate(v_1)
+                    ttnn.deallocate(q_1); q_1 = None
+                    ttnn.deallocate(k_1); k_1 = None
+                    ttnn.deallocate(v_1); v_1 = None
                 else:
                     q = ttnn.experimental.dit_fused_distributed_rmsnorm(
                         q_1, None, self.mesh, [], topology=ttnn.Topology.Linear, epsilon=VAE_EPS,
@@ -706,19 +709,19 @@ class H3FastVAEDecoder:
                         transformation_mat=self.tmat_tt, rope_cos=cos_use, rope_sin=sin_use,
                         dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
                     )
-                    ttnn.deallocate(q_1)
-                    ttnn.deallocate(k_1)
-                    if hasattr(ttnn.experimental, "nlp_create_qkv_heads"):
+                    ttnn.deallocate(q_1); q_1 = None
+                    ttnn.deallocate(k_1); k_1 = None
+                    if getattr(self, "bh_kernels", None) is not None and hasattr(self.bh_kernels, "v_split_bfp8"):
+                        v = self.bh_kernels.v_split_bfp8(v_1, heads)
+                        ttnn.deallocate(v_1); v_1 = None
+                    else:
                         v_h, _, _ = ttnn.experimental.nlp_create_qkv_heads(
                             v_1, num_heads=heads, num_kv_heads=0, transpose_k_heads=False,
                             memory_config=ttnn.DRAM_MEMORY_CONFIG,
                         )
-                        ttnn.deallocate(v_1)
+                        ttnn.deallocate(v_1); v_1 = None
                         v = ttnn.typecast(v_h, ttnn.bfloat8_b)
-                        ttnn.deallocate(v_h)
-                    else:
-                        v = self.bh_kernels.v_split_bfp8(v_1, heads)
-                        ttnn.deallocate(v_1)
+                        ttnn.deallocate(v_h); v_h = None
 
                 if b_card > 1:
                     at = ttnn.transformer.scaled_dot_product_attention(
@@ -738,12 +741,12 @@ class H3FastVAEDecoder:
                         compute_kernel_config=ck_sdpa, output_concat_heads=True,
                     )
                     at_f = ttnn.reshape(at, full_s, full_s) if S < S_pad else at
-                ttnn.deallocate(q)
-                ttnn.deallocate(k)
-                ttnn.deallocate(v)
+                ttnn.deallocate(q); q = None
+                ttnn.deallocate(k); k = None
+                ttnn.deallocate(v); v = None
                 if at_f.dtype != ttnn.bfloat8_b:
                     at_in = ttnn.typecast(at_f, ttnn.bfloat8_b)
-                    ttnn.deallocate(at)
+                    ttnn.deallocate(at); at = None
                 else:
                     at_in = at_f
                 o_p = ttnn.experimental.minimal_matmul(
@@ -751,13 +754,13 @@ class H3FastVAEDecoder:
                     config=mm_qkv, dtype=ttnn.bfloat16, compute_kernel_config=ck_mm,
                 )
                 if at_in is at_f:
-                    ttnn.deallocate(at)
+                    ttnn.deallocate(at); at = None; at_in = None
                 else:
-                    ttnn.deallocate(at_in)
+                    ttnn.deallocate(at_in); at_in = None
 
                 # L1-resident fused add + RMSNorm -> BFP8 (zero DRAM bounce of y!)
                 y, h2 = self.bh_kernels.add_rmsnorm_bfp8(x_cur, o_p, b["n2"])
-                ttnn.deallocate(o_p)
+                ttnn.deallocate(o_p); o_p = None
                 if own_x_cur or idx > 0:
                     ttnn.deallocate(x_cur)
                 x_cur = y
@@ -767,17 +770,17 @@ class H3FastVAEDecoder:
                     h2, b["ff1_w"], bias_tensor=b["ff1_b"], config=mm_ff1,
                     dtype=ttnn.bfloat8_b, compute_kernel_config=ck_mm, fuse_swiglu=True,
                 )
-                ttnn.deallocate(h2)
+                ttnn.deallocate(h2); h2 = None
                 f2 = ttnn.experimental.minimal_matmul(
                     f1, b["ff2_w"], bias_tensor=b["ff2_b"],
                     config=mm_cfg, dtype=ttnn.bfloat16, compute_kernel_config=ck_mm,
                 )
-                ttnn.deallocate(f1)
+                ttnn.deallocate(f1); f1 = None
                 if idx + 1 < len(self.W):
                     z, h = self.bh_kernels.add_rmsnorm_bfp8(x_cur, f2, self.W[idx + 1]["n1"])
                 else:
                     z = ttnn.add(x_cur, f2)
-                ttnn.deallocate(f2)
+                ttnn.deallocate(f2); f2 = None
                 ttnn.deallocate(x_cur)
                 x_cur = z
             ln = ttnn.layer_norm(x_cur, weight=self.no_w, bias=self.no_b, epsilon=VAE_EPS)
@@ -786,16 +789,26 @@ class H3FastVAEDecoder:
                 x_cur = None
             succeeded = True
         finally:
-            if h is not None:
+            if not succeeded:
+                seen_ids: set[int] = set()
+                for _t in (h, q_1, k_1, v_1, q, k, v, v_h, at, at_in, o_p, h2, f1, f2):
+                    if _t is not None and id(_t) not in seen_ids:
+                        seen_ids.add(id(_t))
+                        try:
+                            if not hasattr(_t, "is_allocated") or _t.is_allocated():
+                                ttnn.deallocate(_t)
+                        except Exception:
+                            pass
+                if x_cur is not None and own_x_cur and id(x_cur) not in seen_ids:
+                    try:
+                        if not hasattr(x_cur, "is_allocated") or x_cur.is_allocated():
+                            ttnn.deallocate(x_cur)
+                    except Exception:
+                        pass
+            elif h is not None:
                 try:
                     if not hasattr(h, "is_allocated") or h.is_allocated():
                         ttnn.deallocate(h)
-                except Exception:
-                    pass
-            if not succeeded and x_cur is not None and own_x_cur:
-                try:
-                    if not hasattr(x_cur, "is_allocated") or x_cur.is_allocated():
-                        ttnn.deallocate(x_cur)
                 except Exception:
                     pass
 
@@ -815,9 +828,16 @@ class H3FastVAEDecoder:
         return out
 
     def _embed_z_from_dev(self, z_tt: ttnn.Tensor, *, dealloc_z: bool = True) -> ttnn.Tensor:
-        xf = ttnn.linear(z_tt, self.z_ext_w_f32, compute_kernel_config=self.ck_hifi4)
-        if dealloc_z:
-            ttnn.deallocate(z_tt)
+        z_in = z_tt
+        dealloc_in = dealloc_z
+        if getattr(z_tt, "layout", None) == ttnn.ROW_MAJOR_LAYOUT and hasattr(ttnn, "tilize"):
+            z_in = ttnn.tilize(z_tt, use_multicore=True)
+            if dealloc_z:
+                ttnn.deallocate(z_tt)
+            dealloc_in = True
+        xf = ttnn.linear(z_in, self.z_ext_w_f32, compute_kernel_config=self.ck_hifi4)
+        if dealloc_in:
+            ttnn.deallocate(z_in)
         xb = ttnn.typecast(xf, ttnn.bfloat16)
         ttnn.deallocate(xf)
         return xb
@@ -825,7 +845,7 @@ class H3FastVAEDecoder:
     def _run_z_wave_traced(
         self, z_slice: torch.Tensor, b_card: int, n_patch: int, n_active: int
     ) -> tuple[ttnn.Tensor, bool, bool]:
-        """Zero-allocation hot path: copy_host_to_device_tensor -> traced (z_embed + 36 blocks + untilize)."""
+        """Zero-allocation hot path: copy_host_to_device_tensor -> traced (tilize + z_embed + 36 blocks + untilize)."""
         tmpl = self._get_z_tmpl(b_card, n_patch)
         if n_active == self.tp:
             tmpl[:, :, :n_patch, :VAE_Z_CHANNELS] = z_slice.view(self.tp, b_card, n_patch, VAE_Z_CHANNELS).float()
@@ -844,6 +864,8 @@ class H3FastVAEDecoder:
         if not can_trace:
             x_tt = self._dev_embed_z(z_slice, b_card, n_patch, n_active)
             return self._run_mesh_tensor(x_tt, b_card=b_card), True, False
+        mapper = getattr(self, "_shard_mapper", None) or ttnn.ShardTensorToMesh(self.mesh, dim=0)
+        stage_layout = ttnn.ROW_MAJOR_LAYOUT if hasattr(ttnn, "tilize") else ttnn.TILE_LAYOUT
         tkey = (self._ctx_sig, b_card, n_patch)
         rec = self._traces.get(tkey)
         if rec is None:
@@ -853,9 +875,9 @@ class H3FastVAEDecoder:
                 z_tt = ttnn.from_torch(
                     z_4d,
                     dtype=ttnn.float32,
-                    layout=ttnn.TILE_LAYOUT,
+                    layout=stage_layout,
                     device=self.mesh,
-                    mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+                    mesh_mapper=mapper,
                 )
                 x_tt = self._embed_z_from_dev(z_tt, dealloc_z=True)
                 out_warm = self._run_mesh_tensor(x_tt, b_card=b_card, own_x=True, untilize_out=True)
@@ -865,9 +887,9 @@ class H3FastVAEDecoder:
             in_z = ttnn.from_torch(
                 z_4d,
                 dtype=ttnn.float32,
-                layout=ttnn.TILE_LAYOUT,
+                layout=stage_layout,
                 device=self.mesh,
-                mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+                mesh_mapper=mapper,
             )
             ttnn.synchronize_device(self.mesh)
             tid = None
@@ -900,8 +922,8 @@ class H3FastVAEDecoder:
         z_host = ttnn.from_torch(
             z_4d,
             dtype=ttnn.float32,
-            layout=ttnn.TILE_LAYOUT,
-            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+            layout=stage_layout,
+            mesh_mapper=mapper,
         )
         ttnn.copy_host_to_device_tensor(z_host, in_z)
         ttnn.execute_trace(self.mesh, tid, cq_id=0, blocking=False)
@@ -916,9 +938,10 @@ class H3FastVAEDecoder:
         x_pad[0, 0, :S] = x_embedded.to(torch.bfloat16)
         x_tt = self._rep(x_pad)
         out_tt = self._run_mesh_tensor(x_tt)
-        out = ttnn.to_torch(ttnn.get_device_tensors(out_tt)[0]).reshape(-1, self.out_dim)[:S].contiguous()
-        ttnn.deallocate(out_tt)
-        return out
+        try:
+            return ttnn.to_torch(ttnn.get_device_tensors(out_tt)[0]).reshape(-1, self.out_dim)[:S].contiguous()
+        finally:
+            ttnn.deallocate(out_tt)
 
     def run_group_dp(
         self,
@@ -941,21 +964,24 @@ class H3FastVAEDecoder:
                 if int(xs_per_card[c][bi].shape[0]) != S:
                     raise ValueError(f"run_group_dp length mismatch: {xs_per_card[c][bi].shape[0]} vs {S}")
                 x_all[c, 0, bi * self.S_pad : bi * self.S_pad + S] = xs_per_card[c][bi].to(torch.bfloat16)
+        mapper = getattr(self, "_shard_mapper", None) or ttnn.ShardTensorToMesh(self.mesh, dim=0)
         x_tt = ttnn.from_torch(
             x_all,
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             device=self.mesh,
-            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+            mesh_mapper=mapper,
         )
         out_tt = self._run_mesh_tensor(x_tt, b_card=b_card)
-        devs = ttnn.get_device_tensors(out_tt)
-        results: list[list[torch.Tensor]] = []
-        for c in range(n_active):
-            oc_all = ttnn.to_torch(devs[c]).reshape(b_card, self.S_pad, self.out_dim)
-            results.append([oc_all[bi, :S].contiguous() for bi in range(b_card)])
-        ttnn.deallocate(out_tt)
-        return results
+        try:
+            devs = ttnn.get_device_tensors(out_tt)
+            results: list[list[torch.Tensor]] = []
+            for c in range(n_active):
+                oc_all = ttnn.to_torch(devs[c]).reshape(b_card, self.S_pad, self.out_dim)
+                results.append([oc_all[bi, :S].contiguous() for bi in range(b_card)])
+            return results
+        finally:
+            ttnn.deallocate(out_tt)
 
     def run_pair(
         self,
@@ -1059,20 +1085,28 @@ class H3FastVAEDecoder:
         if bufs is None:
             bufs = OrderedDict()
             self._d2h_host_bufs = bufs
+        backings = getattr(self, "_d2h_host_tensors", None)
+        if backings is None:
+            backings = {}
+            self._d2h_host_tensors = backings
         key = (int(b_card), int(self.S_pad), int(self.out_dim), int(slot) & 1)
         hb = bufs.get(key)
         if hb is not None:
             bufs.move_to_end(key)
             return hb
         while len(bufs) >= VAE_D2H_HOST_BUF_CACHE_MAX:
-            bufs.popitem(last=False)
+            old_k, _ = bufs.popitem(last=False)
+            backings.pop(old_k, None)
+        mapper = getattr(self, "_shard_mapper", None) or ttnn.ShardTensorToMesh(self.mesh, dim=0)
+        backing = torch.empty((self.tp, 1, int(b_card) * int(self.S_pad), int(self.out_dim)), dtype=torch.bfloat16)
         hb = ttnn.from_torch(
-            torch.empty((self.tp, 1, int(b_card) * int(self.S_pad), int(self.out_dim)), dtype=torch.bfloat16),
+            backing,
             dtype=ttnn.bfloat16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+            mesh_mapper=mapper,
         )
         bufs[key] = hb
+        backings[key] = backing
         return hb
 
     def _read_mesh_shards(
@@ -1287,6 +1321,13 @@ class H3FastVAEDecoder:
                 already_rm=already_rm, own_out=own_out,
             )
         elif rem == 1:
+            if use_dev_emb and self.tp >= 2:
+                out_tt, own_out, already_rm = self._run_z_wave_traced(z_packed[pos : pos + 1], 1, n_patch, 1)
+                self._read_mesh_shards(
+                    out_tt, 1, 1, n_patch, out_packed=out_packed, pos=pos,
+                    already_rm=already_rm, own_out=own_out,
+                )
+                return out_packed
             self.release_traces()
             if use_dev_emb:
                 z1 = torch.zeros(1, 1, self.S_pad, VAE_Z_EMBED_K, dtype=torch.float32)
@@ -1326,6 +1367,8 @@ class H3FastVAEDecoder:
             self._d2h_pool = None
         if getattr(self, "_d2h_host_bufs", None) is not None:
             self._d2h_host_bufs.clear()
+        if getattr(self, "_d2h_host_tensors", None) is not None:
+            self._d2h_host_tensors.clear()
         self._z_tmpl_cache.clear()
         for attr in ("cos_tt", "sin_tt", "tmat_tt", "ones_gate", "ones_qk32", "no_w", "no_b", "po_w", "po_b", "z_ext_w_f32"):
             t = getattr(self, attr, None)

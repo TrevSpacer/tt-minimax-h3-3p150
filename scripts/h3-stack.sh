@@ -38,6 +38,8 @@ EDAC_CE_STATE_FILE="${H3_EDAC_CE_STATE_FILE:-${H3_DIR}/.h3_edac_ce_state.json}"
 METAL_CACHE_DIR="${H3_METAL_CACHE_DIR:-${HOME}/.cache/tt-metal-cache}"
 UV_CACHE_DIR="${H3_UV_CACHE_DIR:-${HOME}/.cache/uv}"
 METAL_CACHE_MAX_AGE_DAYS="${H3_METAL_CACHE_MAX_AGE_DAYS:-3}"
+METAL_CACHE_MAX_GIB="${H3_METAL_CACHE_MAX_GIB:-20}"
+CKPT_BIN="${H3_CKPT_BIN:-h3-ckpt}"
 REFCNT_FILE="/sys/module/tenstorrent/refcnt"
 TT_RESET_BIN="${TT_RESET_BIN:-./scripts/tt-reset-all}"
 SYSFS_TT_DIR="${H3_SYSFS_TT_DIR:-/sys/class/tenstorrent}"
@@ -397,7 +399,7 @@ if deep:
         for p in glob.glob(edac_glob):
             try:
                 edac_ue += int(open(p, encoding="utf-8").read().strip())
-            except OSError:
+            except (OSError, ValueError):
                 pass
         edac_info = wc.collect_edac_counts(edac_dir) if os.path.isdir(edac_dir) else {"ce_total": 0, "ue_total": edac_ue}
         ce_total = int(edac_info.get("ce_total", 0) or 0)
@@ -637,6 +639,7 @@ switch_to() {
   local other_unit="$2"
   local label="$3"
   local expected_svc="$4"
+  local skip_prechecks="${5:-0}"
 
   acquire_stack_op_lock
 
@@ -646,12 +649,17 @@ switch_to() {
     exit 0
   fi
 
-  check_stack_lock
-  check_comfy_idle
+  if [ "$skip_prechecks" != "1" ]; then
+    check_stack_lock
+    check_comfy_idle
+  fi
 
   stop_unit_unconditional "$other_unit"
   stop_unit_unconditional "$target_unit"
   wait_refcnt_zero
+  if [ -f "$READY" ] && [ ! -L "$READY" ]; then
+    rm -f "$READY"
+  fi
 
   if [ "$target_unit" = "$UNIT_H3IMG" ]; then
     save_last_stack "h3image"
@@ -662,15 +670,16 @@ switch_to() {
   systemctl --user daemon-reload
   systemctl --user start "$target_unit"
 
-  local i
+  local i st_u
   for i in $(seq 1 210); do
-    if [ -f "$READY" ] && systemctl --user is-active --quiet "$target_unit" && is_8199_matching "$expected_svc"; then
+    st_u="$(systemctl --user is-active "$target_unit" 2>/dev/null || true)"
+    if [ -f "$READY" ] && [ "$st_u" = "active" ] && is_8199_matching "$expected_svc"; then
       echo "[h3-stack] READY (${i}x2s): ${label} (${target_unit}) is live!"
       show_status
       exit 0
     fi
-    if ! systemctl --user is-active --quiet "$target_unit"; then
-      echo "ERROR: ${target_unit} failed to start!" >&2
+    if [ "$st_u" != "active" ] && [ "$st_u" != "activating" ] && [ "$st_u" != "reloading" ]; then
+      echo "ERROR: ${target_unit} failed to start (state=${st_u:-unknown})!" >&2
       journalctl --user -u "$target_unit" -n 50 --no-pager >&2
       exit 1
     fi
@@ -697,22 +706,38 @@ cmd_cache() {
     acquire_stack_op_lock
     check_comfy_idle
   fi
-  python3 - "$H3_DIR" "$prune" "$prune_metal" "$as_json" "$METAL_CACHE_DIR" "$UV_CACHE_DIR" "${COMFY_DIR}/input" "$METAL_CACHE_MAX_AGE_DAYS" <<'PY'
-import fnmatch, json, os, shutil, stat, sys, time
+  python3 - "$H3_DIR" "$prune" "$prune_metal" "$as_json" "$METAL_CACHE_DIR" "$UV_CACHE_DIR" "${COMFY_DIR}/input" "$METAL_CACHE_MAX_AGE_DAYS" "$METAL_CACHE_MAX_GIB" <<'PY'
+import fnmatch, json, math, os, shutil, stat, sys, time
 sys.path.insert(0, sys.argv[1])
 import h3_weight_cache as wc
 prune = sys.argv[2] == "1"
 prune_metal = sys.argv[3] == "1"
 as_json = sys.argv[4] == "1"
 metal_dir, uv_dir, comfy_in = sys.argv[5], sys.argv[6], sys.argv[7]
-max_age_days = max(0.0, float(sys.argv[8]))
+try:
+    max_age_days = float(sys.argv[8])
+    max_gib = float(sys.argv[9])
+except ValueError as exc:
+    print(f"ERROR: invalid metal cache limit: {exc}", file=sys.stderr)
+    sys.exit(2)
+if not math.isfinite(max_age_days) or max_age_days < 0.0:
+    print(f"ERROR: H3_METAL_CACHE_MAX_AGE_DAYS must be finite >= 0, got {sys.argv[8]!r}", file=sys.stderr)
+    sys.exit(2)
+if not math.isfinite(max_gib) or max_gib < 0.0:
+    print(f"ERROR: H3_METAL_CACHE_MAX_GIB must be finite >= 0, got {sys.argv[9]!r}", file=sys.stderr)
+    sys.exit(2)
 rep = wc.inspect_and_prune_weight_caches(prune_stale=prune)
 
-def _tree_bytes(root):
+def _tree_bytes_and_mtime(root):
     total = 0
     count = 0
+    newest = 0.0
     if not os.path.isdir(root) or os.path.islink(root):
-        return 0, 0
+        return 0, 0, 0.0
+    try:
+        newest = float(os.lstat(root).st_mtime)
+    except OSError:
+        newest = 0.0
     for dp, _dn, fns in os.walk(root, followlinks=False):
         for fn in fns:
             fp = os.path.join(dp, fn)
@@ -721,15 +746,57 @@ def _tree_bytes(root):
                 if stat.S_ISREG(st.st_mode):
                     total += int(st.st_size)
                     count += 1
+                    mt = float(st.st_mtime)
+                    if mt > newest:
+                        newest = mt
             except OSError:
                 pass
+    return total, count, newest
+
+def _tree_bytes(root):
+    total, count, _newest = _tree_bytes_and_mtime(root)
     return total, count
 
 metal_pruned_dirs = 0
 metal_reclaimed_bytes = 0
 if prune_metal and os.path.isdir(metal_dir) and not os.path.islink(metal_dir):
-    cutoff = time.time() - max_age_days * 86400.0
+    now_s = time.time()
+    cutoff = now_s - max_age_days * 86400.0
+    protect_cutoff = now_s - 3600.0
     my_uid = os.getuid()
+    candidates = []
+    def _collect_cands(cur_dir, depth):
+        try:
+            names = sorted(os.listdir(cur_dir))
+        except OSError:
+            return
+        sub_dirs = []
+        has_reg = False
+        for nm in names:
+            cp = os.path.join(cur_dir, nm)
+            try:
+                cst = os.lstat(cp)
+            except OSError:
+                continue
+            if cst.st_uid != my_uid:
+                continue
+            if stat.S_ISREG(cst.st_mode):
+                has_reg = True
+                if depth == 0:
+                    candidates.append((float(cst.st_mtime), int(cst.st_size), cp, False, cur_dir))
+            elif stat.S_ISDIR(cst.st_mode):
+                sub_dirs.append(cp)
+        if depth == 0:
+            for sd in sub_dirs:
+                _collect_cands(sd, 1)
+            return
+        if sub_dirs and not has_reg and depth < 3:
+            for sd in sub_dirs:
+                _collect_cands(sd, depth + 1)
+            return
+        sz, _cnt, newest = _tree_bytes_and_mtime(cur_dir)
+        candidates.append((newest, sz, cur_dir, True, os.path.dirname(cur_dir)))
+
     for top in sorted(os.listdir(metal_dir)):
         top_p = os.path.join(metal_dir, top)
         try:
@@ -738,29 +805,51 @@ if prune_metal and os.path.isdir(metal_dir) and not os.path.islink(metal_dir):
             continue
         if not stat.S_ISDIR(tst.st_mode) or tst.st_uid != my_uid:
             continue
-        for sub in sorted(os.listdir(top_p)):
-            sub_p = os.path.join(top_p, sub)
-            try:
-                sst = os.lstat(sub_p)
-            except OSError:
-                continue
-            if sst.st_uid != my_uid or float(sst.st_mtime) >= cutoff:
-                continue
-            if stat.S_ISDIR(sst.st_mode):
-                sz, _cnt = _tree_bytes(sub_p)
+        _collect_cands(top_p, 0)
+
+    def _delete_cand(entry):
+        _mt, sz, path_c, is_dir, parent_c = entry
+        try:
+            if is_dir:
+                shutil.rmtree(path_c)
+            else:
+                os.unlink(path_c)
+            if parent_c != metal_dir and os.path.dirname(parent_c) != metal_dir:
                 try:
-                    shutil.rmtree(sub_p)
-                    metal_pruned_dirs += 1
-                    metal_reclaimed_bytes += sz
+                    if not os.listdir(parent_c):
+                        os.rmdir(parent_c)
                 except OSError:
                     pass
-            elif stat.S_ISREG(sst.st_mode):
-                try:
-                    os.unlink(sub_p)
+            return sz
+        except OSError:
+            return None
+
+    remaining = []
+    for cand in candidates:
+        if cand[0] < cutoff:
+            reclaimed = _delete_cand(cand)
+            if reclaimed is not None:
+                metal_pruned_dirs += 1
+                metal_reclaimed_bytes += reclaimed
+            else:
+                remaining.append(cand)
+        else:
+            remaining.append(cand)
+
+    if max_gib > 0.0:
+        budget_b = int(max_gib * (1024 ** 3))
+        rem_bytes = sum(c[1] for c in remaining)
+        if rem_bytes > budget_b:
+            for cand in sorted(remaining, key=lambda c: c[0]):
+                if rem_bytes <= budget_b:
+                    break
+                if cand[0] >= protect_cutoff:
+                    continue
+                reclaimed = _delete_cand(cand)
+                if reclaimed is not None:
                     metal_pruned_dirs += 1
-                    metal_reclaimed_bytes += int(sst.st_size)
-                except OSError:
-                    pass
+                    metal_reclaimed_bytes += reclaimed
+                    rem_bytes -= reclaimed
 
 metal_bytes, metal_files = _tree_bytes(metal_dir)
 uv_bytes, uv_files = _tree_bytes(uv_dir)
@@ -810,20 +899,49 @@ PY
 }
 
 cmd_verify_deploy() {
+  local as_json="0"
+  shift || true
+  for arg in "$@"; do
+    case "$arg" in
+      --json) as_json="1" ;;
+      "") ;;
+      *) echo "ERROR: unknown verify-deploy flag '$arg' (want --json)" >&2; exit 2 ;;
+    esac
+  done
   local fail=0
+  local _v_log
+  _v_log="$(mktemp "${TMPDIR:-/tmp}/.h3_verify_deploy_XXXXXX.jsonl")"
+  trap 'rm -f "$_v_log"' RETURN
+
+  _record_chk() {
+    local status="$1" label="$2" msg="$3"
+    python3 - "$_v_log" "$status" "$label" "$msg" <<'PY'
+import json, sys
+with open(sys.argv[1], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"ok": sys.argv[2] == "OK", "label": sys.argv[3], "detail": sys.argv[4]}) + "\n")
+PY
+    if [ "$as_json" != "1" ]; then
+      if [ "$status" = "OK" ]; then
+        echo "[OK]   ${label}: ${msg}"
+      else
+        echo "[FAIL] ${label}: ${msg}"
+      fi
+    fi
+  }
+
   _cmp_pair() {
     local a="$1" b="$2" label="$3"
     if [ ! -f "$a" ]; then
-      echo "[FAIL] ${label}: missing $a"
+      _record_chk "FAIL" "$label" "missing $a"
       fail=1
       return
     fi
     if cmp -s "$a" "$b" 2>/dev/null; then
-      echo "[OK]   ${label}: byte-identical"
+      _record_chk "OK" "$label" "byte-identical"
     elif sudo -n cmp -s "$a" "$b" 2>/dev/null; then
-      echo "[OK]   ${label}: byte-identical (sudo)"
+      _record_chk "OK" "$label" "byte-identical (sudo)"
     else
-      echo "[FAIL] ${label}: MISMATCH or missing ($a vs $b)"
+      _record_chk "FAIL" "$label" "MISMATCH or missing ($a vs $b)"
       fail=1
     fi
   }
@@ -834,6 +952,14 @@ cmd_verify_deploy() {
   _cmp_pair "${COMFY_DIR}/custom_nodes/tt_minimax_h3/__init__.py" "${FRIEND_DIR}/custom_nodes/tt_minimax_h3/__init__.py" "tt_minimax_h3/__init__.py"
   if [ -f "${COMFY_DIR}/custom_nodes/tt_flux3_ultra/nodes.py" ]; then
     _cmp_pair "${COMFY_DIR}/custom_nodes/tt_flux3_ultra/nodes.py" "${FRIEND_DIR}/custom_nodes/tt_flux3_ultra/nodes.py" "tt_flux3_ultra/nodes.py"
+  fi
+  if [ "$H3_DIR" = "./tt_minimax_h3" ] || [ -n "${H3_CKPT_BIN:-}" ]; then
+    if [ -x "$CKPT_BIN" ]; then
+      _record_chk "OK" "h3-ckpt" "present & executable (${CKPT_BIN})"
+    else
+      _record_chk "FAIL" "h3-ckpt" "missing or not executable (${CKPT_BIN})"
+      fail=1
+    fi
   fi
 
   if [ -d "${COMFY_DIR}/custom_nodes/tt_minimax_h3/remote_workflows" ]; then
@@ -855,7 +981,8 @@ cmd_verify_deploy() {
     _py_cmd=(sudo -n python3)
   fi
   if [ -d "$_friend_ex" ] || sudo -n test -d "$_friend_ex" 2>/dev/null; then
-    if ! "${_py_cmd[@]}" - "$_friend_ex" "$_friend_user_wf" <<'PY'
+    local _wf_msg
+    if _wf_msg="$("${_py_cmd[@]}" - "$_friend_ex" "$_friend_user_wf" <<'PY'
 import glob, json, os, sys
 ex_dir, user_dir = sys.argv[1], sys.argv[2]
 forbidden = {"TTMiniMaxH3StackLoader", "TTMiniMaxH3CinemaSampler", "TTMiniMaxH3DecodeAV"}
@@ -879,22 +1006,49 @@ for label, scan_dir in (("example_workflows", ex_dir), ("user/default/workflows"
         if found:
             bad.append((f"{label}/{os.path.basename(p)}", ",".join(found)))
 if checked_ex == 0:
-    print(f"[FAIL] remote-client/example_workflows: 0 remote template(s) found in {ex_dir}")
+    print(f"0 remote template(s) found in {ex_dir}")
     sys.exit(1)
 if bad:
-    for name, reason in bad:
-        print(f"[FAIL] remote-client/{name}: direct-card node(s) forbidden on remote client ({reason})")
+    print("; ".join(f"{name}({reason})" for name, reason in bad))
     sys.exit(1)
-print(
-    f"[OK]   remote-client workflows ({checked_ex} example + {checked_user} user template(s), 0 direct-card nodes)"
-)
+print(f"{checked_ex} example + {checked_user} user template(s), 0 direct-card nodes")
 PY
-    then
+    )"; then
+      _record_chk "OK" "remote-client/workflows" "$_wf_msg"
+    else
+      _record_chk "FAIL" "remote-client/workflows" "$_wf_msg"
       fail=1
     fi
   else
-    echo "[FAIL] remote-client/example_workflows missing: ${_friend_ex}"
+    _record_chk "FAIL" "remote-client/workflows" "missing ${_friend_ex}"
     fail=1
+  fi
+
+  local _friend_mgr="${FRIEND_DIR}/user/__manager/config.ini"
+  local _mgr_py=(python3)
+  if [ ! -r "$_friend_mgr" ] && sudo -n test -f "$_friend_mgr" 2>/dev/null; then
+    _mgr_py=(sudo -n python3)
+  fi
+  if [ -f "$_friend_mgr" ] || sudo -n test -f "$_friend_mgr" 2>/dev/null; then
+    local _mgr_msg
+    if _mgr_msg="$("${_mgr_py[@]}" - "$_friend_mgr" <<'PY'
+import configparser, sys
+cp = configparser.ConfigParser()
+cp.read(sys.argv[1], encoding="utf-8")
+sec = cp["default"] if "default" in cp else (cp[cp.sections()[0]] if cp.sections() else {})
+nm = str(sec.get("network_mode", "")).strip().lower()
+db = str(sec.get("db_mode", "")).strip().lower()
+if nm != "offline" or db != "cache":
+    print(f"expected network_mode=offline, db_mode=cache; got network_mode={nm!r}, db_mode={db!r}")
+    sys.exit(1)
+print("network_mode=offline, db_mode=cache")
+PY
+    )"; then
+      _record_chk "OK" "remote-client/manager_config" "$_mgr_msg"
+    else
+      _record_chk "FAIL" "remote-client/manager_config" "$_mgr_msg"
+      fail=1
+    fi
   fi
 
   if [ -f "${H3_DIR}/h3_fast_media.abi3.so" ]; then
@@ -902,20 +1056,21 @@ PY
       local _fm_py="python3"
       [ -x "$_fm_py" ] || _fm_py="python3"
       if "$_fm_py" -c 'import sys; sys.path.insert(0, sys.argv[1]); import h3_fast_media' "${H3_DIR}" 2>/dev/null; then
-        echo "[OK]   h3_fast_media.abi3.so present & importable"
+        _record_chk "OK" "h3_fast_media.abi3.so" "present & importable"
       else
-        echo "[FAIL] h3_fast_media.abi3.so failed import check in ${H3_DIR}"
+        _record_chk "FAIL" "h3_fast_media.abi3.so" "failed import check in ${H3_DIR}"
         fail=1
       fi
     else
-      echo "[OK]   h3_fast_media.abi3.so present"
+      _record_chk "OK" "h3_fast_media.abi3.so" "present"
     fi
   else
-    echo "[FAIL] h3_fast_media.abi3.so missing in ${H3_DIR}"
+    _record_chk "FAIL" "h3_fast_media.abi3.so" "missing in ${H3_DIR}"
     fail=1
   fi
 
-  if ! python3 - "${COMFY_DIR}/input" <<'PY'
+  local _anc_msg
+  if _anc_msg="$(python3 - "${COMFY_DIR}/input" <<'PY'
 import glob, os, struct, sys
 in_dir = sys.argv[1]
 patterns = ("bakeoff_*.png", "h3anchor_*.png", "c4_flux3_harbour_anchor.png", "c6_cand2_deck_clean_s12712.png", "rope_closeup_cand3_s303.png")
@@ -932,21 +1087,39 @@ for pat in patterns:
         checked += 1
         if (w, h) != (1280, 704):
             bad.append((os.path.basename(p), f"{w}x{h}"))
-if bad:
-    for name, dim in bad:
-        print(f"[FAIL] anchor {name}: expected 1280x704, got {dim}")
+if checked == 0:
+    print(f"0 canonical anchor PNGs found in {in_dir}")
     sys.exit(1)
-print(f"[OK]   anchors ({checked} canonical PNGs verified 1280x704)")
+if bad:
+    print("; ".join(f"{name}={dim}" for name, dim in bad))
+    sys.exit(1)
+print(f"{checked} canonical PNGs verified 1280x704")
 PY
-  then
+  )"; then
+    _record_chk "OK" "anchors" "$_anc_msg"
+  else
+    _record_chk "FAIL" "anchors" "$_anc_msg"
     fail=1
   fi
 
+  if [ "$as_json" = "1" ]; then
+    python3 - "$_v_log" "$fail" <<'PY'
+import json, sys
+rows = [json.loads(ln) for ln in open(sys.argv[1], encoding="utf-8") if ln.strip()]
+print(json.dumps({"ok": sys.argv[2] == "0", "checks": rows}, indent=2))
+PY
+  fi
   if [ "$fail" -ne 0 ]; then
-    echo "[h3-stack] verify-deploy FAILED" >&2
+    rm -f "$_v_log"
+    if [ "$as_json" != "1" ]; then
+      echo "[h3-stack] verify-deploy FAILED" >&2
+    fi
     exit 1
   fi
-  echo "[h3-stack] verify-deploy PASSED"
+  rm -f "$_v_log"
+  if [ "$as_json" != "1" ]; then
+    echo "[h3-stack] verify-deploy PASSED"
+  fi
 }
 
 cmd_clean_tmp() {
@@ -1078,9 +1251,9 @@ reset_cards_safely() {
   write_aer_baseline
 
   if [ "$prev_stack" = "h3image" ]; then
-    switch_to "$UNIT_H3IMG" "$UNIT_FLUX3" "h3image (Video + MiniMax-H3-Image)" "minimax-h3-image-4p150"
+    switch_to "$UNIT_H3IMG" "$UNIT_FLUX3" "h3image (Video + MiniMax-H3-Image)" "minimax-h3-image-4p150" "1"
   elif [ "$prev_stack" = "flux3" ]; then
-    switch_to "$UNIT_FLUX3" "$UNIT_H3IMG" "flux3 (Video + FLUX 3)" "h3-flux3-tp4-coresident"
+    switch_to "$UNIT_FLUX3" "$UNIT_H3IMG" "flux3 (Video + FLUX 3)" "h3-flux3-tp4-coresident" "1"
   fi
 }
 
@@ -1171,6 +1344,10 @@ cmd_check_cards() {
     esac
   done
 
+  if [ "$auto_reset" = "1" ]; then
+    acquire_stack_op_lock
+  fi
+
   local rc=0
   local out_json=""
   out_json="$(python3 - "$H3_DIR" "$SYSFS_TT_DIR" "$HEARTBEAT_SAMPLE_S" "$EDAC_GLOB" "$EXPECTED_CARDS" "$EDAC_SYSFS_DIR" "$AER_BASELINE_FILE" "$EDAC_CE_STATE_FILE" <<'PY'
@@ -1199,7 +1376,7 @@ edac_ue = 0
 for p in glob.glob(edac_glob):
     try:
         edac_ue += int(open(p, encoding="utf-8").read().strip())
-    except OSError:
+    except (OSError, ValueError):
         pass
 edac_info = wc.collect_edac_counts(edac_dir) if os.path.isdir(edac_dir) else {"ce_total": 0, "ue_total": edac_ue}
 aer_baseline = None
@@ -1360,22 +1537,43 @@ case "$CMD" in
     cmd_reset_cards "$@"
     ;;
   flux3)
+    shift || true
+    for arg in "$@"; do
+      case "$arg" in
+        --force) FLAG="--force" ;;
+        "") ;;
+        *) echo "ERROR: unknown flux3 flag '$arg' (want --force)" >&2; exit 2 ;;
+      esac
+    done
     switch_to "$UNIT_FLUX3" "$UNIT_H3IMG" "flux3 (Video + FLUX 3)" "h3-flux3-tp4-coresident"
     ;;
   h3image)
+    shift || true
+    for arg in "$@"; do
+      case "$arg" in
+        --force) FLAG="--force" ;;
+        "") ;;
+        *) echo "ERROR: unknown h3image flag '$arg' (want --force)" >&2; exit 2 ;;
+      esac
+    done
     switch_to "$UNIT_H3IMG" "$UNIT_FLUX3" "h3image (Video + MiniMax-H3-Image)" "minimax-h3-image-4p150"
     ;;
   lock)
     cmd_lock "$@"
     ;;
   unlock)
+    shift || true
+    if [ "$#" -gt 0 ]; then
+      echo "ERROR: unlock takes no arguments (got '$*')" >&2
+      exit 2
+    fi
     cmd_unlock
     ;;
   cache)
     cmd_cache "$@"
     ;;
   verify-deploy)
-    cmd_verify_deploy
+    cmd_verify_deploy "$@"
     ;;
   clean-tmp)
     cmd_clean_tmp "$@"

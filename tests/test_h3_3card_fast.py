@@ -7171,3 +7171,104 @@ def test_floor15_core_engine_cache_kernels_singleton_and_audit(tmp_path: Path, m
 
 
 
+
+
+def test_floor16_wave1_wave2_kernels_stack_vae_qwen_and_cache(tmp_path) -> None:
+    """Floor 16 #1-#11, #13-#15, #20-#21, #50a: kernel barriers, gcd mcast, stack/VAE cleanup, Qwen warm trace, NVMe cache hardening."""
+    import hashlib
+    import inspect
+    from pathlib import Path
+    import torch
+    import h3_weight_cache as wc
+
+    eng_dir = Path(ENGINE_DIR if "ENGINE_DIR" in globals() else TOOLS_DIR)
+    bhk_src = (eng_dir / "h3_bh_kernels.py").read_text(encoding="utf-8")
+    stk_src = (eng_dir / "h6_stack_fast.py").read_text(encoding="utf-8")
+    vae_src = (eng_dir / "h7_vae_fast.py").read_text(encoding="utf-8")
+    enc_src = (eng_dir / "h7_vae_enc_fast.py").read_text(encoding="utf-8")
+    srv_src = (eng_dir / "h6_server_fast.py").read_text(encoding="utf-8")
+    qwn_src = (eng_dir / "h3_qwen3vl_card2.py").read_text(encoding="utf-8")
+
+    # Wave 1 kernel & engine invariants
+    assert "noc_async_writes_flushed();" in bhk_src
+    assert "noc_async_atomic_barrier();" in bhk_src
+    assert "acmrms_v7" in bhk_src
+    assert "FUSED_BATCH if pin_t >= w_t else io_pages" in bhk_src
+    assert "vit_flash_attn_fp32_v5" in bhk_src
+    assert "const uint32_t S_T_K = get_common_arg_val<uint32_t>(8);" in bhk_src
+    assert "tail_cols = n_real_i - (s_t_k - 1) * TILE_SIZE" in bhk_src
+    assert "b_sz = int(k_4d.shape[0])" in bhk_src
+    assert "math.gcd(" in bhk_src
+    assert "self._mod_blk0_dev" in stk_src
+    assert "n_need = min(" in stk_src
+    assert "self._d2h_host_tensors" in vae_src
+    assert "v_split_bfp8" in vae_src
+    assert "H7_QUIET_CONV3D_FALLBACK" in enc_src
+    assert "\nimport os\n" in enc_src
+    assert "OrderedDict()" in enc_src
+    assert "skip_priority=PRIO_FLUX3" in srv_src
+    assert '("topk_tiled_kd", b_sz, key, q_num_chunks)' in bhk_src
+    assert "gather_kv_spans_bfp8 requires batch size 1" in bhk_src
+    assert "add_trace_release" in srv_src
+    assert "VAE_SHM_DIR_SCAN_INTERVAL_S" in srv_src
+    assert "_deferred_mmaps" in srv_src
+
+    # Wave 2 Qwen invariants
+    assert "def _safe_free(" in qwn_src
+    assert "has_ram_miss" in qwn_src
+    assert "urlsplit" in qwn_src
+
+    # #20/#21 NvmeTensorDiskCache: namespace cap, mandatory payload_blake2b, exact LRU, schema_version_mismatch
+    c_img = wc.NvmeTensorDiskCache(tmp_path / "ref_cache", namespace="img_ref", max_total_bytes=16 * 1024 * 1024, max_entries=2)
+    assert c_img.max_entries == 2
+    assert wc.DISK_CACHE_NAMESPACE_DEFAULT_ENTRIES["qwen_vit"] == 1024
+    assert wc.DISK_CACHE_NAMESPACE_DEFAULT_ENTRIES["img_ref"] == 4096
+    k1 = hashlib.blake2b(b"k1", digest_size=16).hexdigest()
+    k2 = hashlib.blake2b(b"k2", digest_size=16).hexdigest()
+    k3 = hashlib.blake2b(b"k3", digest_size=16).hexdigest()
+    assert c_img.put(k1, {"t": torch.ones(4, dtype=torch.float32)}) is not None
+    assert c_img.put(k2, {"t": torch.full((4,), 2.0, dtype=torch.float32)}) is not None
+    # Touch k1 so k2 becomes LRU victim (even inside 60s utime throttle via in-memory _access_ts!)
+    got1 = c_img.get(k1)
+    assert got1 is not None and float(got1[0]["t"][0]) == 1.0
+    assert c_img.put(k3, {"t": torch.full((4,), 3.0, dtype=torch.float32)}) is not None
+    assert c_img.get(k2) is None
+    assert c_img.get(k1) is not None and c_img.get(k3) is not None
+
+    # Corrupt/missing payload_blake2b in .h3bin header must be rejected by get()
+    import struct as _st
+    k4 = hashlib.blake2b(b"k4", digest_size=16).hexdigest()
+    p4 = c_img.put(k4, {"t": torch.ones(2, dtype=torch.float32)})
+    assert p4 is not None
+    raw_b = p4.read_bytes()
+    h_off = len(wc.DISK_CACHE_MAGIC)
+    h_len = _st.unpack(wc.DISK_CACHE_HDR_STRUCT, raw_b[h_off : h_off + wc.DISK_CACHE_HDR_LEN_BYTES])[0]
+    b_off = h_off + wc.DISK_CACHE_HDR_LEN_BYTES + h_len
+    hdr_d = json.loads(raw_b[h_off + wc.DISK_CACHE_HDR_LEN_BYTES : b_off].decode("utf-8"))
+    hdr_d.pop("payload_blake2b", None)
+    new_hb = json.dumps(hdr_d, separators=(",", ":")).encode("utf-8")
+    p4.write_bytes(wc.DISK_CACHE_MAGIC + _st.pack(wc.DISK_CACHE_HDR_STRUCT, len(new_hb)) + new_hb + raw_b[b_off:])
+    assert c_img.get(k4) is None
+
+    # schema_version_mismatch flagged stale by inspect_and_prune_weight_caches
+    wroot = tmp_path / "wroot_f16"
+    cdir = wroot / "old_schema"
+    cdir.mkdir(parents=True)
+    src_f = tmp_path / "src.safetensors"
+    src_f.write_bytes(b"weights")
+    st_s = os.stat(src_f)
+    (cdir / wc.MANIFEST_FILENAME).write_text(
+        json.dumps({
+            "schema_version": wc.CACHE_SCHEMA_VERSION - 1,
+            "complete": True,
+            "source_real": str(src_f),
+            "source_size": st_s.st_size,
+            "source_mtime_ns": st_s.st_mtime_ns,
+            "files": {},
+        }),
+        encoding="utf-8",
+    )
+    insp = wc.inspect_and_prune_weight_caches(weight_root=wroot, ref_root=tmp_path / "r_empty")
+    assert len(insp["stale_weight_dirs"]) == 1
+    assert insp["stale_weight_dirs"][0]["reason"] == "schema_version_mismatch"
+    assert inspect.isfunction(wc.get_ref_nvme_max_entries)

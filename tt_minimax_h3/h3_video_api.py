@@ -2353,6 +2353,7 @@ class _StackSwitchManager:
         self._lock = threading.Lock()
         self._switching = False
         self._sync_generate_active = 0
+        self._submitting_jobs = 0
         self._last_switch_mono: float | None = None
 
     def _cooldown_remaining_locked(self, now: float) -> float:
@@ -2365,7 +2366,12 @@ class _StackSwitchManager:
         with self._lock:
             if self._switching:
                 raise _StackSwitchingConflictError("Stack switch in progress; retry shortly")
+            self._submitting_jobs += 1
+        try:
             return submit_fn()
+        finally:
+            with self._lock:
+                self._submitting_jobs = max(0, self._submitting_jobs - 1)
 
     def try_enter_sync_generate(self) -> None:
         with self._lock:
@@ -2390,7 +2396,11 @@ class _StackSwitchManager:
         with self._lock:
             switching = bool(self._switching)
             cooldown_rem = self._cooldown_remaining_locked(now)
-            video_busy = self._sync_generate_active > 0 or self._job_store.has_active_jobs()
+            video_busy = (
+                self._sync_generate_active > 0
+                or self._submitting_jobs > 0
+                or self._job_store.has_active_jobs()
+            )
         return {
             "ok": True,
             "active_stack": active_stack,
@@ -2473,7 +2483,11 @@ class _StackSwitchManager:
                         "retry_after_s": rem,
                     }
 
-            if self._sync_generate_active > 0 or self._job_store.has_active_jobs():
+            if (
+                self._sync_generate_active > 0
+                or self._submitting_jobs > 0
+                or self._job_store.has_active_jobs()
+            ):
                 return HTTP_CONFLICT, {"ok": False, "error": "Video API (:8197) has active or queued jobs"}
 
             self._switching = True
@@ -2568,6 +2582,57 @@ class _StackSwitchManager:
 
 class _StackSwitchingConflictError(RuntimeError):
     """Raised when /jobs or /generate arrives while a stack switch is in progress (HTTP 409)."""
+
+
+class _IdempotencyConflictError(RuntimeError):
+    """Raised when an Idempotency-Key is reused with a different request payload (HTTP 409)."""
+
+
+def _request_idempotency_digest(req: GenerateRequest) -> str:
+    """Compute a stable 128-bit BLAKE2b digest covering all scalar fields and media payloads of req."""
+    h = hashlib.blake2b(digest_size=16)
+    scalar_meta = {
+        "mode": req.mode,
+        "stack_mode": req.stack_mode,
+        "profile": req.profile,
+        "tier": req.tier,
+        "width": req.width,
+        "height": req.height,
+        "length": req.length,
+        "seed": req.seed,
+        "positive_prompt": req.positive_prompt,
+        "negative_prompt": req.negative_prompt,
+        "ref_image_size": req.ref_image_size,
+        "steps_override": req.steps_override,
+        "cfg_video_override": req.cfg_video_override,
+        "eta_override": req.eta_override,
+        "cfg_audio_override": req.cfg_audio_override,
+        "audio_mode": req.audio_mode,
+        "normalize_lufs": req.normalize_lufs,
+        "quality_gate": req.quality_gate,
+        "max_retries": req.max_retries,
+        "reject_on_gate_fail": req.reject_on_gate_fail,
+        "shift_video_override": req.shift_video_override,
+        "soundscape": req.soundscape,
+        "music": req.music,
+    }
+    h.update(json.dumps(scalar_meta, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+
+    def _feed_blob(tag: bytes, blob: bytes | None) -> None:
+        h.update(tag)
+        if blob is None:
+            h.update(b"N")
+        else:
+            h.update(f"B{len(blob)}:".encode("ascii"))
+            h.update(blob)
+
+    _feed_blob(b"|ff|", req.first_frame)
+    _feed_blob(b"|lf|", req.last_frame)
+    for tag, seq in ((b"|ri|", req.ref_images), (b"|rv|", req.ref_videos), (b"|ra|", req.ref_audios)):
+        h.update(tag + f"L{len(seq)}".encode("ascii"))
+        for item in seq:
+            _feed_blob(b":", item)
+    return h.hexdigest()
 
 
 def get_metrics_info(
@@ -2831,13 +2896,20 @@ class _AsyncJobStore:
                         for jid, rec in self._jobs.items()
                         if rec["status"] in ("queued", "running", "cancelling")
                     ]
+                    spool_prefixes = [
+                        f"{RESULT_SPOOL_PREFIX}{jid}_"
+                        for jid, rec in self._jobs.items()
+                        if rec.get("mp4_path") is not None
+                        or rec["status"] in ("queued", "running", "cancelling")
+                    ]
                     has_sync = bool(self._sync_jobs)
                 if not has_sync:
                     sweep_orphan_api_temps(
                         self._cfg.comfy_input_dir,
                         min_age_s=ORPHAN_TEMP_MIN_AGE_S,
                         comfy_output_dir=self._cfg.comfy_output_dir,
-                        skip_prefixes=active_prefixes,
+                        skip_prefixes=active_prefixes + spool_prefixes,
+                        include_spool_dir=True,
                     )
             except Exception:
                 pass
@@ -2882,6 +2954,7 @@ class _AsyncJobStore:
             if sid in self._sync_jobs:
                 self._sync_jobs.pop(sid, None)
                 self._sync_state_file_locked()
+                self._cond.notify_all()
 
     def close(self) -> None:
         self._reaper_stop.set()
@@ -2896,6 +2969,11 @@ class _AsyncJobStore:
             if th.is_alive():
                 th.join(timeout=rem)
         with self._lock:
+            while self._sync_jobs:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                self._cond.wait(timeout=rem)
             for rec in self._jobs.values():
                 self._clear_result_locked(rec)
             self._sync_state_file_locked()
@@ -2978,6 +3056,21 @@ class _AsyncJobStore:
             if jid not in self._jobs:
                 self._idempotency_map.pop(ik, None)
 
+    @staticmethod
+    def _running_eta_locked(r: dict[str, Any], now: float, avg_wall: float) -> float:
+        step = int(r["step"])
+        mx = max(1, int(r["max_steps"]))
+        started_at = float(r.get("started_at") or r["created_at"])
+        run_dt = max(0.0, now - started_at)
+        denoise_at = r.get("denoise_started_at")
+        base_step = int(r.get("denoise_base_step") or 0)
+        if denoise_at is not None and step > base_step and mx > 1 and step < mx:
+            denoise_dt = max(0.0, now - float(denoise_at))
+            steps_done = float(step - base_step)
+            if denoise_dt > 0.0 and steps_done > 0.0:
+                return round(max(1.0, (denoise_dt / steps_done) * float(mx - step)), METRICS_ROUND_DIGITS)
+        return round(max(1.0, avg_wall - run_dt), METRICS_ROUND_DIGITS)
+
     def _status_dict_locked(self, job_id: str, r: dict[str, Any], now: float) -> dict[str, Any]:
         elapsed = round(
             (float(r["finished_at"]) if r["finished_at"] is not None else now) - float(r["created_at"]),
@@ -3004,16 +3097,13 @@ class _AsyncJobStore:
         )
         eta_s: float | None = None
         if st == "queued":
-            eta_s = round(max(1.0, avg_wall * max(1, q_pos)), METRICS_ROUND_DIGITS)
+            running_rem = 0.0
+            for jid_o, rec_o in self._jobs.items():
+                if jid_o != job_id and rec_o["status"] == "running":
+                    running_rem += self._running_eta_locked(rec_o, now, avg_wall)
+            eta_s = round(max(1.0, running_rem + avg_wall * max(1, q_pos)), METRICS_ROUND_DIGITS)
         elif st == "running":
-            step = int(r["step"])
-            mx = max(1, int(r["max_steps"]))
-            started_at = float(r.get("started_at") or r["created_at"])
-            run_dt = max(0.0, now - started_at)
-            if step > 0 and mx > 1 and step < mx:
-                eta_s = round(max(1.0, (run_dt / float(step)) * float(mx - step)), METRICS_ROUND_DIGITS)
-            else:
-                eta_s = round(max(1.0, avg_wall - run_dt), METRICS_ROUND_DIGITS)
+            eta_s = self._running_eta_locked(r, now, avg_wall)
         return {
             "ok": True,
             "job_id": job_id,
@@ -3044,12 +3134,20 @@ class _AsyncJobStore:
                 raise BadRequestError("Invalid Idempotency-Key header format")
             clean_ikey = cand
 
+        req_digest = _request_idempotency_digest(req) if clean_ikey is not None else None
+
         with self._lock:
             self._prune_locked(now)
             if clean_ikey is not None:
                 existing_jid = self._idempotency_map.get(clean_ikey)
                 if existing_jid is not None and existing_jid in self._jobs:
-                    return existing_jid, self._status_dict_locked(existing_jid, self._jobs[existing_jid], now)
+                    existing_rec = self._jobs[existing_jid]
+                    prev_dig = str(existing_rec.get("idempotency_digest") or "")
+                    if req_digest is not None and prev_dig and not hmac.compare_digest(prev_dig, req_digest):
+                        raise _IdempotencyConflictError(
+                            "Idempotency-Key was already used with a different request payload"
+                        )
+                    return existing_jid, self._status_dict_locked(existing_jid, existing_rec, now)
             active = sum(1 for rec in self._jobs.values() if rec["status"] in ("queued", "running", "cancelling"))
             if active >= MAX_ACTIVE_JOBS:
                 raise RuntimeError(f"Too many active jobs ({active} >= {MAX_ACTIVE_JOBS})")
@@ -3068,7 +3166,13 @@ class _AsyncJobStore:
                             sp.unlink()
                         except OSError:
                             pass
-                    return existing_jid, self._status_dict_locked(existing_jid, self._jobs[existing_jid], now2)
+                    existing_rec = self._jobs[existing_jid]
+                    prev_dig = str(existing_rec.get("idempotency_digest") or "")
+                    if req_digest is not None and prev_dig and not hmac.compare_digest(prev_dig, req_digest):
+                        raise _IdempotencyConflictError(
+                            "Idempotency-Key was already used with a different request payload"
+                        )
+                    return existing_jid, self._status_dict_locked(existing_jid, existing_rec, now2)
             active = sum(1 for rec in self._jobs.values() if rec["status"] in ("queued", "running", "cancelling"))
             if active >= MAX_ACTIVE_JOBS:
                 for sp in staged_paths:
@@ -3089,6 +3193,8 @@ class _AsyncJobStore:
                 "prompt_id": None,
                 "created_at": now2,
                 "started_at": None,
+                "denoise_started_at": None,
+                "denoise_base_step": 0,
                 "finished_at": None,
                 "error": None,
                 "error_code": None,
@@ -3096,6 +3202,7 @@ class _AsyncJobStore:
                 "mp4_bytes": None,
                 "mp4_path": None,
                 "mp4_size": 0,
+                "idempotency_digest": req_digest,
                 "version": 1,
                 "cancel_event": cancel_ev,
             }
@@ -3120,16 +3227,30 @@ class _AsyncJobStore:
                     r = self._jobs.get(job_id)
                     if r is None or r["status"] in ("cancelling", "cancelled", "done", "failed"):
                         return
+                    now_p = time.monotonic()
                     if r["status"] == "queued":
                         r["status"] = "running"
-                        r["started_at"] = time.monotonic()
-                    if v is not None:
-                        r["step"] = int(v)
+                        r["started_at"] = now_p
+                    att_int = int(att)
+                    if att_int != int(r["attempt"]):
+                        r["attempt"] = att_int
+                        r["step"] = 0
+                        r["denoise_started_at"] = None
+                        r["denoise_base_step"] = 0
+                    if s is not None:
+                        s_str = str(s)
+                        r["stage"] = s_str
+                        if r["denoise_started_at"] is None and "denois" in s_str.lower():
+                            r["denoise_started_at"] = now_p
+                            r["denoise_base_step"] = 0
                     if m is not None and int(m) > 0:
                         r["max_steps"] = int(m)
-                    if s is not None:
-                        r["stage"] = str(s)
-                    r["attempt"] = int(att)
+                    if v is not None:
+                        v_int = int(v)
+                        if v_int > 0 and r["denoise_started_at"] is None:
+                            r["denoise_started_at"] = now_p
+                            r["denoise_base_step"] = v_int
+                        r["step"] = v_int
                     self._notify_locked(r)
 
             try:
@@ -3235,15 +3356,19 @@ class _AsyncJobStore:
             return [self._status_dict_locked(jid, rec, now) for jid, rec in ordered]
 
     def status(self, job_id: str) -> dict[str, Any] | None:
+        _ver, st = self.status_with_version(job_id)
+        return st
+
+    def status_with_version(self, job_id: str) -> tuple[int, dict[str, Any] | None]:
         if not SAFE_JOB_ID_RE.match(job_id):
-            return None
+            return -1, None
         now = time.monotonic()
         with self._lock:
             self._prune_locked(now)
             r = self._jobs.get(job_id)
             if r is None:
-                return None
-            return self._status_dict_locked(job_id, r, now)
+                return -1, None
+            return int(r.get("version", 0)), self._status_dict_locked(job_id, r, now)
 
     def wait_next_event(self, job_id: str, last_version: int, timeout_s: float = SSE_KEEPALIVE_S) -> tuple[int, dict[str, Any] | None]:
         """Block until job version changes, timeout expires (returns same version, None), or job disappears (-1, None)."""
@@ -3457,7 +3582,7 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
             job_id: str | None = None,
             head_only: bool = False,
             range_hdr: str | None = None,
-        ) -> bool:
+        ) -> tuple[bool, bool]:
             try:
                 rng = _parse_byte_range_header(range_hdr, total_size)
                 if rng == "invalid":
@@ -3469,15 +3594,17 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                         self.wfile.flush()
                     except OSError:
                         self.close_connection = True
-                    return False
+                    return False, False
                 if rng is not None:
                     start, end = rng
                     code = HTTP_PARTIAL_CONTENT
                     send_len = end - start + 1
+                    is_full_body = False
                 else:
                     start, end = 0, max(0, total_size - 1)
                     code = HTTP_OK
                     send_len = total_size
+                    is_full_body = not head_only
                 fname = f"h3_{job_id}.mp4" if (job_id and SAFE_JOB_ID_RE.match(job_id)) else "h3_video.mp4"
                 try:
                     self.send_response(code)
@@ -3491,7 +3618,7 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                     self.end_headers()
                     if head_only or send_len == 0:
                         self.wfile.flush()
-                        return True
+                        return True, is_full_body
                     if hasattr(src, "read"):
                         if start > 0:
                             src.seek(start)
@@ -3502,6 +3629,9 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                                 break
                             self.wfile.write(chunk)
                             rem -= len(chunk)
+                        if rem != 0:
+                            self.close_connection = True
+                            return False, False
                     elif isinstance(src, Path):
                         with open(src, "rb") as fh:
                             if start > 0:
@@ -3513,13 +3643,20 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                                     break
                                 self.wfile.write(chunk)
                                 rem -= len(chunk)
+                        if rem != 0:
+                            self.close_connection = True
+                            return False, False
                     else:
-                        self.wfile.write(src[start : start + send_len])
+                        body_slice = src[start : start + send_len]
+                        if len(body_slice) != send_len:
+                            self.close_connection = True
+                            return False, False
+                        self.wfile.write(body_slice)
                     self.wfile.flush()
-                    return True
+                    return True, is_full_body
                 except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
                     self.close_connection = True
-                    return False
+                    return False, False
             finally:
                 if hasattr(src, "close"):
                     try:
@@ -3528,10 +3665,17 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                         pass
 
         def _send_sse_events(self, jid: str) -> None:
-            st0 = job_store.status(jid)
+            ver0, st0 = job_store.status_with_version(jid)
             if st0 is None:
                 self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "job not found"})
                 return
+            client_last_id: int | None = None
+            raw_last_id = self.headers.get("Last-Event-ID")
+            if raw_last_id is not None:
+                try:
+                    client_last_id = int(str(raw_last_id).strip())
+                except ValueError:
+                    client_last_id = None
             self.close_connection = True
             try:
                 self.send_response(HTTP_OK)
@@ -3539,13 +3683,25 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
                 self.end_headers()
-                last_ver = 0
+                last_ver = ver0
+                last_emitted_ver: int | None = None
+                cur_ver: int = ver0
                 cur_st: dict[str, Any] | None = st0
+                if (
+                    client_last_id is not None
+                    and client_last_id >= ver0
+                    and st0.get("status") not in ("done", "failed", "cancelled")
+                ):
+                    cur_st = None
                 while True:
-                    if cur_st is not None:
-                        ev_bytes = f"event: status\ndata: {json.dumps(cur_st, separators=(',', ':'))}\n\n".encode("utf-8")
+                    if cur_st is not None and last_emitted_ver != cur_ver:
+                        ev_bytes = (
+                            f"id: {cur_ver}\nevent: status\n"
+                            f"data: {json.dumps(cur_st, separators=(',', ':'))}\n\n"
+                        ).encode("utf-8")
                         self.wfile.write(ev_bytes)
                         self.wfile.flush()
+                        last_emitted_ver = cur_ver
                         if cur_st.get("status") in ("done", "failed", "cancelled"):
                             break
                     next_ver, next_st = job_store.wait_next_event(jid, last_ver, timeout_s=SSE_KEEPALIVE_S)
@@ -3553,17 +3709,22 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                         break
                     last_ver = next_ver
                     if next_st is None:
-                        cur_check = job_store.status(jid)
+                        cur_v, cur_check = job_store.status_with_version(jid)
                         if cur_check is None or cur_check.get("status") in ("done", "failed", "cancelled"):
-                            if cur_check is not None:
-                                ev_bytes = f"event: status\ndata: {json.dumps(cur_check, separators=(',', ':'))}\n\n".encode("utf-8")
+                            if cur_check is not None and last_emitted_ver != cur_v:
+                                ev_bytes = (
+                                    f"id: {cur_v}\nevent: status\n"
+                                    f"data: {json.dumps(cur_check, separators=(',', ':'))}\n\n"
+                                ).encode("utf-8")
                                 self.wfile.write(ev_bytes)
                                 self.wfile.flush()
+                                last_emitted_ver = cur_v
                             break
                         self.wfile.write(b": keepalive\n\n")
                         self.wfile.flush()
                         cur_st = None
                     else:
+                        cur_ver = next_ver
                         cur_st = next_st
             except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
                 self.close_connection = True
@@ -3660,6 +3821,20 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
         def do_HEAD(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
             req_path = parsed.path
+            if req_path == "/health":
+                info = get_health_info(cfg)
+                self._send_json(HTTP_OK if info["ok"] else HTTP_BAD_GATEWAY, info, head_only=True)
+                return
+            if req_path == "/stack":
+                self._send_json(HTTP_OK, stack_manager.get_stack_status(), head_only=True)
+                return
+            if req_path == "/metrics":
+                info = get_metrics_info(cfg, job_store, stack_manager)
+                self._send_json(HTTP_OK, info, head_only=True)
+                return
+            if req_path == "/capabilities":
+                self._send_json(HTTP_OK, get_capabilities_info(cfg), head_only=True)
+                return
             if req_path.startswith("/jobs/") and req_path.endswith("/result"):
                 jid = req_path[len("/jobs/") : -len("/result")]
                 if not SAFE_JOB_ID_RE.match(jid):
@@ -3723,7 +3898,7 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                     if code != HTTP_OK or src is None:
                         self._send_json(code, meta)
                         return
-                    sent_ok = self._send_mp4(
+                    sent_ok, is_full_body = self._send_mp4(
                         src,
                         total_sz,
                         meta,
@@ -3731,7 +3906,7 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                         head_only=False,
                         range_hdr=self.headers.get("Range"),
                     )
-                    if sent_ok and want_consume:
+                    if sent_ok and is_full_body and want_consume:
                         job_store.mark_result_consumed(jid)
                     return
                 if not SAFE_JOB_ID_RE.match(rest):
@@ -3771,7 +3946,7 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 except BadRequestError as exc:
                     self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
-                except _StackSwitchingConflictError as exc:
+                except (_StackSwitchingConflictError, _IdempotencyConflictError) as exc:
                     self._send_json(HTTP_CONFLICT, {"ok": False, "error": str(exc)})
                     return
                 except RuntimeError as exc:

@@ -45,7 +45,11 @@ DISK_CACHE_HDR_STRUCT = "<I"
 DISK_CACHE_HDR_LEN_BYTES = 4
 DISK_CACHE_HDR_MAX_BYTES = 1 * 1024 * 1024
 DISK_CACHE_DEFAULT_MAX_ENTRY_BYTES = 256 * 1024 * 1024
-DISK_CACHE_DEFAULT_MAX_ENTRIES = 128
+DISK_CACHE_DEFAULT_MAX_ENTRIES = 1024
+DISK_CACHE_NAMESPACE_DEFAULT_ENTRIES: dict[str, int] = {
+    "qwen_vit": 1024,
+    "img_ref": 4096,
+}
 DISK_CACHE_DEFAULT_MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 DISK_CACHE_QWEN_VIT_DEFAULT_MAX_BYTES = 8 * 1024 * 1024 * 1024
 GIB_BYTES = 1024 * 1024 * 1024
@@ -92,6 +96,20 @@ def get_ref_nvme_cache_root() -> Path:
     if raw:
         return Path(os.path.expanduser(raw))
     return Path(DEFAULT_REF_NVME_CACHE_DIR)
+
+
+def get_ref_nvme_max_entries(namespace: str) -> int:
+    ns_key = f"H3_REF_NVME_MAX_ENTRIES_{namespace.upper()}"
+    for env_key in (ns_key, "H3_REF_NVME_MAX_ENTRIES"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            try:
+                val = int(raw)
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+    return int(DISK_CACHE_NAMESPACE_DEFAULT_ENTRIES.get(namespace, DISK_CACHE_DEFAULT_MAX_ENTRIES))
 
 
 def get_ref_nvme_max_bytes(namespace: str) -> int:
@@ -491,11 +509,29 @@ def write_manifest_atomic(
     fd, tmp_name = tempfile.mkstemp(prefix=".manifest_", suffix=".tmp", dir=str(cdir))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
             json.dump(manifest, fh, sort_keys=True, separators=(",", ":"))
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, dst)
+        dfd = -1
+        try:
+            dfd = os.open(str(cdir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+            os.fsync(dfd)
+        except OSError:
+            pass
+        finally:
+            if dfd >= 0:
+                try:
+                    os.close(dfd)
+                except OSError:
+                    pass
     except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_name)
         except OSError:
@@ -581,7 +617,7 @@ class NvmeTensorDiskCache:
         cache_dir: str | Path,
         *,
         namespace: str,
-        max_entries: int = DISK_CACHE_DEFAULT_MAX_ENTRIES,
+        max_entries: int | None = None,
         max_total_bytes: int | None = None,
         max_entry_bytes: int = DISK_CACHE_DEFAULT_MAX_ENTRY_BYTES,
     ) -> None:
@@ -589,11 +625,13 @@ class NvmeTensorDiskCache:
             raise ValueError(f"Unsafe NVMe cache namespace: {namespace!r}")
         self.namespace = namespace
         self.cache_dir = Path(os.path.expanduser(str(cache_dir)))
-        self.max_entries = max(1, int(max_entries))
+        eff_max_entries = get_ref_nvme_max_entries(namespace) if max_entries is None else int(max_entries)
+        self.max_entries = max(1, eff_max_entries)
         eff_max_bytes = get_ref_nvme_max_bytes(namespace) if max_total_bytes is None else int(max_total_bytes)
         self.max_total_bytes = max(1024, eff_max_bytes)
         self.max_entry_bytes = min(max(1024, int(max_entry_bytes)), self.max_total_bytes)
         self._lock = threading.Lock()
+        self._access_ts: dict[str, float] = {}
         self._hits = 0
         self._misses = 0
         self._writes = 0
@@ -661,48 +699,69 @@ class NvmeTensorDiskCache:
             raise ValueError(f"NVMe cache path escapes cache dir: {cand}")
         return cand
 
-    def _prune_locked(self, cdir: Path, *, protect_name: str | None = None) -> None:
+    def _prune_locked(self, cdir: Path, *, dir_fd: int | None = None, protect_name: str | None = None) -> None:
         prefix = f"{self.namespace}_"
         tmp_prefix = f".{self.namespace}_"
         now_s = time.time()
         my_uid = os.getuid()
-        entries: list[tuple[float, int, Path]] = []
+        entries: list[tuple[float, int, str]] = []
+        live_names: set[str] = set()
         total_bytes = 0
         try:
-            for p in cdir.iterdir():
-                if p.name.startswith(tmp_prefix) and p.name.endswith(DISK_CACHE_TMP_SUFFIX):
+            names = os.listdir(dir_fd) if dir_fd is not None else [p.name for p in cdir.iterdir()]
+            for name in names:
+                if name.startswith(tmp_prefix) and name.endswith(DISK_CACHE_TMP_SUFFIX):
                     try:
-                        tst = os.lstat(p)
+                        tst = (
+                            os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                            if dir_fd is not None
+                            else os.lstat(cdir / name)
+                        )
                         if (
                             stat.S_ISREG(tst.st_mode)
                             and tst.st_uid == my_uid
                             and (now_s - float(tst.st_mtime)) > DISK_CACHE_STALE_TMP_MAX_AGE_S
                         ):
-                            p.unlink()
+                            if dir_fd is not None:
+                                os.unlink(name, dir_fd=dir_fd)
+                            else:
+                                (cdir / name).unlink()
                     except OSError:
                         pass
                     continue
-                if not (p.name.startswith(prefix) and p.name.endswith(DISK_CACHE_SUFFIX)):
+                if not (name.startswith(prefix) and name.endswith(DISK_CACHE_SUFFIX)):
                     continue
                 try:
-                    st = os.lstat(p)
+                    st = (
+                        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                        if dir_fd is not None
+                        else os.lstat(cdir / name)
+                    )
                 except OSError:
                     continue
                 if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid:
                     continue
-                entries.append((float(st.st_mtime), int(st.st_size), p))
+                live_names.add(name)
+                eff_ts = max(float(st.st_mtime), float(self._access_ts.get(name, 0.0)))
+                entries.append((eff_ts, int(st.st_size), name))
                 total_bytes += int(st.st_size)
         except OSError:
             return
+        for stale_k in [k for k in self._access_ts if k not in live_names]:
+            self._access_ts.pop(stale_k, None)
         if len(entries) <= self.max_entries and total_bytes <= self.max_total_bytes:
             return
         entries.sort(key=lambda item: item[0])
-        victims = [item for item in entries if item[2].name != protect_name]
+        victims = [item for item in entries if item[2] != protect_name]
         cur_count = len(entries)
         while victims and (cur_count > self.max_entries or total_bytes > self.max_total_bytes):
-            _mt, sz, victim = victims.pop(0)
+            _mt, sz, victim_name = victims.pop(0)
             try:
-                victim.unlink()
+                if dir_fd is not None:
+                    os.unlink(victim_name, dir_fd=dir_fd)
+                else:
+                    (cdir / victim_name).unlink()
+                self._access_ts.pop(victim_name, None)
                 total_bytes -= sz
                 cur_count -= 1
             except OSError:
@@ -740,10 +799,10 @@ class NvmeTensorDiskCache:
                     _fail(unlink_corrupt=False)
                     return None
                 can_unlink = True
-                if (
-                    st.st_size <= len(DISK_CACHE_MAGIC) + DISK_CACHE_HDR_LEN_BYTES
-                    or st.st_size > self.max_entry_bytes
-                ):
+                if st.st_size > self.max_entry_bytes:
+                    _fail(unlink_corrupt=False)
+                    return None
+                if st.st_size <= len(DISK_CACHE_MAGIC) + DISK_CACHE_HDR_LEN_BYTES:
                     _fail(unlink_corrupt=True)
                     return None
                 with os.fdopen(fd, "rb") as fh:
@@ -767,20 +826,20 @@ class NvmeTensorDiskCache:
                     return None
                 specs = hdr.get("tensors")
                 meta = hdr.get("meta")
-                if not isinstance(specs, list) or not isinstance(meta, dict):
+                if not isinstance(specs, list) or not specs or not isinstance(meta, dict):
                     _fail(unlink_corrupt=True)
                     return None
                 payload = memoryview(raw)[body_off:]
                 exp_b2b = hdr.get("payload_blake2b")
-                if exp_b2b is not None:
-                    if not isinstance(exp_b2b, str):
-                        _fail(unlink_corrupt=True)
-                        return None
-                    got_b2b = hashlib.blake2b(payload, digest_size=DISK_CACHE_CHECKSUM_BYTES).hexdigest()
-                    if got_b2b != exp_b2b:
-                        _fail(unlink_corrupt=True)
-                        return None
+                if not isinstance(exp_b2b, str) or len(exp_b2b) != DISK_CACHE_CHECKSUM_BYTES * 2:
+                    _fail(unlink_corrupt=True)
+                    return None
+                got_b2b = hashlib.blake2b(payload, digest_size=DISK_CACHE_CHECKSUM_BYTES).hexdigest()
+                if got_b2b != exp_b2b:
+                    _fail(unlink_corrupt=True)
+                    return None
                 tensors: dict[str, Any] = {}
+                max_end = 0
                 for sp in specs:
                     if not isinstance(sp, dict):
                         _fail(unlink_corrupt=True)
@@ -798,6 +857,7 @@ class NvmeTensorDiskCache:
                     if (
                         not isinstance(name, str)
                         or not name
+                        or name in tensors
                         or dt_name not in DISK_CACHE_ALLOWED_DTYPES
                         or not isinstance(shape, list)
                         or len(shape) > DISK_CACHE_MAX_NDIM
@@ -821,7 +881,14 @@ class NvmeTensorDiskCache:
                         buf = bytearray(payload[off : off + nb])
                         t_out = torch.frombuffer(buf, dtype=dt).reshape(shape)
                     tensors[name] = t_out
-                if (time.time() - float(st.st_mtime)) > DISK_CACHE_UTIME_THROTTLE_S:
+                    if (off + nb) > max_end:
+                        max_end = off + nb
+                if max_end != len(payload):
+                    _fail(unlink_corrupt=True)
+                    return None
+                now_hit = time.time()
+                self._access_ts[ep_name] = now_hit
+                if (now_hit - float(st.st_mtime)) > DISK_CACHE_UTIME_THROTTLE_S:
                     try:
                         os.utime(ep_name, None, dir_fd=dir_fd, follow_symlinks=False)
                     except (OSError, NotImplementedError):
@@ -903,40 +970,52 @@ class NvmeTensorDiskCache:
             raise ValueError(f"NVMe cache entry {total_len} B exceeds max {self.max_entry_bytes} B")
 
         with self._lock:
-            cdir = self._ensure_dir_locked()
-            dst = self._entry_path(cdir, key_hex)
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{self.namespace}_", suffix=DISK_CACHE_TMP_SUFFIX, dir=str(cdir))
+            dir_fd, cdir = self._open_dir_fd(create=True)
             try:
-                os.fchmod(fd, CACHE_FILE_MODE)
-                with os.fdopen(fd, "wb") as fh:
-                    fd = -1
-                    fh.write(DISK_CACHE_MAGIC)
-                    fh.write(struct.pack(DISK_CACHE_HDR_STRUCT, len(hdr_bytes)))
-                    fh.write(hdr_bytes)
-                    for mv in views:
-                        if mv.nbytes:
-                            fh.write(mv)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp_name, dst)
-            except BaseException:
-                if fd >= 0:
+                dst = self._entry_path(cdir, key_hex)
+                fd, tmp_name = tempfile.mkstemp(prefix=f".{self.namespace}_", suffix=DISK_CACHE_TMP_SUFFIX, dir=str(cdir))
+                tmp_base = os.path.basename(tmp_name)
+                try:
+                    os.fchmod(fd, CACHE_FILE_MODE)
+                    with os.fdopen(fd, "wb") as fh:
+                        fd = -1
+                        fh.write(DISK_CACHE_MAGIC)
+                        fh.write(struct.pack(DISK_CACHE_HDR_STRUCT, len(hdr_bytes)))
+                        fh.write(hdr_bytes)
+                        for mv in views:
+                            if mv.nbytes:
+                                fh.write(mv)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp_base, dst.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                     try:
-                        os.close(fd)
+                        os.fsync(dir_fd)
                     except OSError:
                         pass
+                except BaseException:
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    try:
+                        os.unlink(tmp_base, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                    raise
+                finally:
+                    for mv in views:
+                        mv.release()
+                    keep_alive.clear()
+                self._writes += 1
+                self._access_ts[dst.name] = time.time()
+                self._prune_locked(cdir, dir_fd=dir_fd, protect_name=dst.name)
+                return dst
+            finally:
                 try:
-                    os.unlink(tmp_name)
+                    os.close(dir_fd)
                 except OSError:
                     pass
-                raise
-            finally:
-                for mv in views:
-                    mv.release()
-                keep_alive.clear()
-            self._writes += 1
-            self._prune_locked(cdir, protect_name=dst.name)
-            return dst
 
 
 def summarize_ref_nvme_cache(cache_root: str | Path | None = None) -> dict[str, Any]:
@@ -1112,13 +1191,26 @@ def inspect_and_prune_weight_caches(
                         manifest = json.load(fh)
                     if not isinstance(manifest, dict):
                         reason = "invalid_manifest"
+                        if stale_partial_min_age_s >= 0.0 and max(0.0, now_s - float(cst.st_mtime)) >= float(stale_partial_min_age_s):
+                            is_stale = True
                     else:
                         source_real = manifest.get("source_real")
                         exp_sz = manifest.get("source_size")
                         exp_mt = manifest.get("source_mtime_ns")
                         sig = manifest.get("sig") if isinstance(manifest.get("sig"), dict) else {}
                         man_ttnn = (sig.get("ttnn_ver") or sig.get("ttnn")) if isinstance(sig, dict) else None
-                        if not isinstance(source_real, str) or not source_real:
+                        if manifest.get("schema_version") != CACHE_SCHEMA_VERSION:
+                            is_stale = True
+                            reason = "schema_version_mismatch"
+                        elif ttnn_version and isinstance(man_ttnn, str) and man_ttnn and man_ttnn != str(ttnn_version):
+                            is_stale = True
+                            reason = "ttnn_version_mismatch"
+                        elif manifest.get("complete") is False:
+                            age_s = max(0.0, now_s - float(cst.st_mtime))
+                            if stale_partial_min_age_s >= 0.0 and age_s >= float(stale_partial_min_age_s):
+                                is_stale = True
+                            reason = "incomplete_manifest"
+                        elif not isinstance(source_real, str) or not source_real:
                             is_stale = True
                             reason = "missing_source_field"
                         elif (
@@ -1128,9 +1220,8 @@ def inspect_and_prune_weight_caches(
                             or not isinstance(exp_mt, int)
                         ):
                             reason = "invalid_manifest"
-                        elif ttnn_version and isinstance(man_ttnn, str) and man_ttnn and man_ttnn != str(ttnn_version):
-                            is_stale = True
-                            reason = "ttnn_version_mismatch"
+                            if stale_partial_min_age_s >= 0.0 and max(0.0, now_s - float(cst.st_mtime)) >= float(stale_partial_min_age_s):
+                                is_stale = True
                         elif not os.path.isfile(source_real):
                             if _source_mount_available(source_real):
                                 is_stale = True
@@ -1152,6 +1243,8 @@ def inspect_and_prune_weight_caches(
                     reason = "no_manifest"
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 reason = "unreadable_manifest"
+                if stale_partial_min_age_s >= 0.0 and max(0.0, now_s - float(cst.st_mtime)) >= float(stale_partial_min_age_s):
+                    is_stale = True
             finally:
                 if fd >= 0:
                     try:

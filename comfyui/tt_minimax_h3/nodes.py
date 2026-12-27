@@ -20,6 +20,7 @@ Provides three composable high-level nodes (zero duplication with h3_3card_nodes
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import contextlib
 import ipaddress
@@ -33,6 +34,7 @@ import subprocess
 import base64
 import io
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -693,33 +695,47 @@ IMAGE_DEFAULT_BATCH_COUNT = 1
 PNG_B64_WORKERS = 8
 
 
-def _reset_local_card_client_state(sock_path: str | None = None) -> None:
-    """Clear pooled Unix sockets, VAE SHM mappings, and Qwen delta state across loaded h3_3card_nodes modules."""
+def _iter_h3_3card_modules() -> list[Any]:
+    """Return all loaded h3_3card_nodes module objects (including full-path ComfyUI custom_nodes keys)."""
+    found: list[Any] = []
+    seen_ids: set[int] = set()
     for mod_name in ("h3_3card_nodes", "custom_nodes.h3_3card_nodes"):
         mod = sys.modules.get(mod_name)
-        fn = getattr(mod, "reset_all_card_client_state", None) if mod is not None else None
+        if mod is not None and id(mod) not in seen_ids:
+            seen_ids.add(id(mod))
+            found.append(mod)
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None or id(mod) in seen_ids:
+            continue
+        if (
+            mod_name.endswith(".h3_3card_nodes")
+            or mod_name.endswith("/h3_3card_nodes")
+            or os.path.basename(str(getattr(mod, "__file__", "") or "")) == "h3_3card_nodes.py"
+        ):
+            seen_ids.add(id(mod))
+            found.append(mod)
+    return found
+
+
+def _reset_local_card_client_state(sock_path: str | None = None) -> None:
+    """Clear pooled Unix sockets, VAE SHM mappings, and Qwen delta state across loaded h3_3card_nodes modules."""
+    for mod in _iter_h3_3card_modules():
+        fn = getattr(mod, "reset_all_card_client_state", None)
         if callable(fn):
             try:
                 fn(sock_path)
             except Exception as exc:
                 print(f"[tt-h3] WARN: card client state reset failed ({exc})", flush=True)
-            return
 
 
 @contextlib.contextmanager
 def _vae_weight_mode_scope(mode: str | None):
-    """Apply thread-local h3_3card_nodes.vae_weight_mode_override when loaded (no-op in isolated tests)."""
-    ctx = None
-    for mod_name in ("h3_3card_nodes", "custom_nodes.h3_3card_nodes"):
-        mod = sys.modules.get(mod_name)
-        fn = getattr(mod, "vae_weight_mode_override", None) if mod is not None else None
-        if callable(fn):
-            ctx = fn(mode)
-            break
-    if ctx is None:
-        yield
-        return
-    with ctx:
+    """Apply thread-local h3_3card_nodes.vae_weight_mode_override across all loaded copies (no-op in isolated tests)."""
+    with contextlib.ExitStack() as stack:
+        for mod in _iter_h3_3card_modules():
+            fn = getattr(mod, "vae_weight_mode_override", None)
+            if callable(fn):
+                stack.enter_context(fn(mode))
         yield
 
 
@@ -907,6 +923,15 @@ class TTMiniMaxH3StackLoader:
         model = hooks.sigma_shift(model, float(shift_video), float(shift_audio))
         fast_video_vae = hooks.wrap_vae(_STACK_SHELL_CACHE["video_vae"], sock_clean, int(vae_tile_size))
         audio_vae = _STACK_SHELL_CACHE["audio_vae"]
+        opts = getattr(model, "model_options", None)
+        if isinstance(opts, dict):
+            topts = opts.setdefault("transformer_options", {})
+            if isinstance(topts, dict):
+                topts["_h3_gate_vaes"] = (fast_video_vae, audio_vae)
+                if abs(float(shift_video) - DEFAULT_SHIFT_VIDEO) > SHIFT_DIFF_EPS:
+                    topts["_h3_explicit_shift_video"] = float(shift_video)
+                else:
+                    topts.pop("_h3_explicit_shift_video", None)
         inner_model = getattr(model, "model", None)
         if inner_model is not None:
             try:
@@ -1026,7 +1051,12 @@ class TTMiniMaxH3PromptBuilder:
         if "integrated_multimodal_description:" in body:
             pos = body
             if blender_anti_clay and "Do NOT render grey clay" not in pos:
-                pos = f"{pos}\n{BLENDER_ANTI_CLAY_GUARD}"
+                snd_marker = "\n\noverall_soundscape:"
+                if snd_marker in pos:
+                    head_p, tail_p = pos.split(snd_marker, 1)
+                    pos = f"{head_p}\n{BLENDER_ANTI_CLAY_GUARD}{snd_marker}{tail_p}"
+                else:
+                    pos = f"{pos}\n{BLENDER_ANTI_CLAY_GUARD}"
         else:
             shot_parts: list[str] = []
             if auto_mid_motion and "already in continuous motion" not in body.lower():
@@ -1122,7 +1152,25 @@ class _QualityGateRetryingGuider:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
+    @staticmethod
+    def _check_comfy_interrupted() -> None:
+        try:
+            import comfy.model_management as mm  # type: ignore
+
+            fn = getattr(mm, "throw_exception_if_processing_interrupted", None)
+            if callable(fn):
+                fn()
+        except ImportError:
+            pass
+
     def _get_gate_vaes(self) -> tuple[Any, Any] | None:
+        opts = getattr(self._model, "model_options", None)
+        if isinstance(opts, dict):
+            topts = opts.get("transformer_options")
+            if isinstance(topts, dict):
+                pair = topts.get("_h3_gate_vaes")
+                if isinstance(pair, tuple) and len(pair) == 2 and pair[0] is not None:
+                    return pair
         for obj in (getattr(self._model, "model", None), self._model):
             pair = getattr(obj, "_h3_gate_vaes", None)
             if isinstance(pair, tuple) and len(pair) == 2 and pair[0] is not None:
@@ -1145,11 +1193,14 @@ class _QualityGateRetryingGuider:
         _ensure_h3_tools_on_sys_path()
         import h3_frame_gate as fg
 
-        c3_mod = None
-        try:
-            import h3_3card_nodes as c3_mod  # type: ignore[no-redef]
-        except Exception:
-            c3_mod = None
+        c3_mods = _iter_h3_3card_modules()
+        if not c3_mods:
+            try:
+                import h3_3card_nodes as _c3_mod  # type: ignore[import-not-found]
+
+                c3_mods = [_c3_mod]
+            except Exception:
+                c3_mods = []
 
         v_lat = out_lat.unbind()[0] if getattr(out_lat, "is_nested", False) else out_lat
         a_lat = None
@@ -1184,19 +1235,21 @@ class _QualityGateRetryingGuider:
                     std_val = np.std(wf_np.astype(np.float64), axis=(1, 2), keepdims=True, ddof=1) * AUDIO_NORM_STD_SCALE
                     std_val = np.maximum(std_val, 1.0)
                     wf_np = (wf_np / std_val).astype(np.float32, copy=False)
-                sr = int(
-                    getattr(
-                        audio_vae,
-                        "audio_sample_rate_output",
-                        getattr(audio_vae, "audio_sample_rate", GATE_DEFAULT_SAMPLE_RATE),
-                    )
+                fsm = getattr(audio_vae, "first_stage_model", None)
+                sr_cand = (
+                    getattr(fsm, "output_sample_rate", None)
+                    or getattr(audio_vae, "audio_sample_rate_output", None)
+                    or getattr(audio_vae, "audio_sample_rate", None)
+                    or GATE_DEFAULT_SAMPLE_RATE
                 )
+                sr = int(sr_cand)
                 aud_dict = {"waveform": torch.from_numpy(wf_np.copy()), "sample_rate": sr}
                 return wf_np, aud_dict, sr
 
-        set_sup = getattr(c3_mod, "set_suppress_stream_pipe", None) if c3_mod is not None else None
-        if callable(set_sup):
-            set_sup(True)
+        for c3_m in c3_mods:
+            set_sup = getattr(c3_m, "set_suppress_stream_pipe", None)
+            if callable(set_sup):
+                set_sup(True)
         try:
             if audio_vae is not None and a_lat is not None:
                 with ThreadPoolExecutor(max_workers=GATE_CONCURRENT_WORKERS, thread_name_prefix="h3-qg-av") as pool:
@@ -1207,8 +1260,10 @@ class _QualityGateRetryingGuider:
                 imgs = _dec_video()
                 wf_np, aud_dict, sr = None, None, GATE_DEFAULT_SAMPLE_RATE
         finally:
-            if callable(set_sup):
-                set_sup(False)
+            for c3_m in c3_mods:
+                set_sup = getattr(c3_m, "set_suppress_stream_pipe", None)
+                if callable(set_sup):
+                    set_sup(False)
 
         arr = imgs.detach().cpu().numpy() if hasattr(imgs, "detach") else np.asarray(imgs)
         if arr.ndim == VIDEO_NDIM_BATCHED:
@@ -1229,13 +1284,14 @@ class _QualityGateRetryingGuider:
                 passed = False
                 failures.extend(f"audio:{f}" for f in a_rep.failures)
 
-        if not passed and c3_mod is not None:
-            discard_fn = getattr(c3_mod, "discard_preencoded_streams", None)
-            if callable(discard_fn):
-                try:
-                    discard_fn()
-                except Exception:
-                    pass
+        if not passed:
+            for c3_m in c3_mods:
+                discard_fn = getattr(c3_m, "discard_preencoded_streams", None)
+                if callable(discard_fn):
+                    try:
+                        discard_fn()
+                    except Exception:
+                        pass
         return passed, float(v_rep.max_p16), failures, imgs, aud_dict
 
     def sample(
@@ -1269,21 +1325,29 @@ class _QualityGateRetryingGuider:
         base_seed = int(self._base_seed if seed is None else seed)
         best_lat = None
         best_decoded: tuple[Any, dict[str, Any] | None] | None = None
-        best_rank: tuple[int, float] = (2, float("inf"))
+        best_rank: tuple[int, int, float] = (2, sys.maxsize, float("inf"))
 
         def _stash_if_ready(lat_val: Any, decoded_pair: tuple[Any, dict[str, Any] | None] | None) -> None:
             if decoded_pair is None or decoded_pair[0] is None or decoded_pair[1] is None:
                 return
-            try:
-                import h3_3card_nodes as c3
+            mods = _iter_h3_3card_modules()
+            if not mods:
+                try:
+                    import h3_3card_nodes as _c3
 
-                stash_fn = getattr(c3, "stash_decoded_av", None)
+                    mods = [_c3]
+                except Exception:
+                    mods = []
+            for c3_m in mods:
+                stash_fn = getattr(c3_m, "stash_decoded_av", None)
                 if callable(stash_fn):
-                    stash_fn(lat_val, decoded_pair[0], decoded_pair[1])
-            except Exception:
-                pass
+                    try:
+                        stash_fn(lat_val, decoded_pair[0], decoded_pair[1])
+                    except Exception:
+                        pass
 
         for idx in range(self._retries + 1):
+            self._check_comfy_interrupted()
             seed_i = base_seed if idx == 0 else fg.derive_retry_seed(base_seed, idx)
             if idx == 0:
                 cur_noise, cur_sampler = noise, sampler
@@ -1300,9 +1364,10 @@ class _QualityGateRetryingGuider:
                 disable_pbar=disable_pbar,
                 seed=seed_i,
             )
+            self._check_comfy_interrupted()
             passed, max_p16, failures, dec_imgs, dec_aud = self._evaluate_latent(out_lat, video_vae, audio_vae)
             audio_fail = 1 if any(f.startswith("audio:") for f in failures) else 0
-            rank = (audio_fail, max_p16)
+            rank = (audio_fail, len(failures), max_p16)
             if best_lat is None or rank < best_rank:
                 best_lat = out_lat
                 best_decoded = (dec_imgs, dec_aud)
@@ -1445,7 +1510,14 @@ class TTMiniMaxH3CinemaSampler:
         sv_raw = float(shift_video_override)
         if not math.isfinite(sv_raw) or sv_raw < 0.0 or sv_raw > MAX_SHIFT:
             raise ValueError(f"shift_video_override must be finite and in [0.0, {MAX_SHIFT}], got {shift_video_override!r}")
-        explicit_sv = getattr(getattr(model, "model", None), "_h3_explicit_shift_video", None)
+        explicit_sv = None
+        m_opts = getattr(model, "model_options", None)
+        if isinstance(m_opts, dict):
+            topts = m_opts.get("transformer_options")
+            if isinstance(topts, dict):
+                explicit_sv = topts.get("_h3_explicit_shift_video")
+        if explicit_sv is None:
+            explicit_sv = getattr(getattr(model, "model", None), "_h3_explicit_shift_video", None)
         if sv_raw > 0.0:
             eff_shift_v = sv_raw
         elif explicit_sv is not None and math.isfinite(float(explicit_sv)) and float(explicit_sv) > 0.0:
@@ -1679,13 +1751,24 @@ def _remote_post_via_async_jobs(
     progress_fn: Callable[[int, int], None] | None = None,
     interrupt_check_fn: Callable[[], None] | None = None,
     poll_interval_s: float = REMOTE_ASYNC_POLL_S,
+    payload_bytes: bytes | None = None,
 ) -> tuple[bytes, str]:
     """Submit via async /jobs with live ComfyUI ProgressBar + safe interrupt->/cancel forwarding (falls back to /generate)."""
     base = url.strip().rstrip("/")
     call = http_fn if http_fn is not None else _std_http_call
-    code, raw, _hdrs = call("POST", f"{base}/jobs", json.dumps(payload).encode("utf-8"), REMOTE_HTTP_OP_TIMEOUT_S)
+    if interrupt_check_fn is not None:
+        interrupt_check_fn()
+    body_bytes = payload_bytes if payload_bytes is not None else json.dumps(payload).encode("utf-8")
+    code, raw, _hdrs = call("POST", f"{base}/jobs", body_bytes, REMOTE_HTTP_OP_TIMEOUT_S)
     if code == HTTP_STATUS_NOT_FOUND:
-        return _sync_remote_post(base, payload, timeout_s)
+        if http_fn is not None:
+            sc, sraw, sh = call("POST", f"{base}/generate", body_bytes, int(timeout_s))
+            if sc != HTTP_STATUS_OK:
+                raise RuntimeError(
+                    f"MiniMax H3 Video API HTTP {sc} at {base}/generate: {sraw.decode('utf-8', errors='replace')}"
+                )
+            return sraw, sh.get("x-h3-metrics") or "{}"
+        return _sync_remote_post(base, payload, timeout_s, payload_bytes=body_bytes)
     if code not in (HTTP_STATUS_OK, HTTP_STATUS_ACCEPTED):
         raise RuntimeError(f"MiniMax H3 Video API HTTP {code} at {base}/jobs: {raw.decode('utf-8', errors='replace')}")
     job_id = str(json.loads(raw.decode("utf-8")).get("job_id") or "")
@@ -1759,11 +1842,18 @@ def _remote_post_via_async_jobs(
         raise
 
 
-def _sync_remote_post(base: str, payload: dict[str, Any], timeout_s: int) -> tuple[bytes, str]:
+def _sync_remote_post(
+    base: str,
+    payload: dict[str, Any],
+    timeout_s: int,
+    *,
+    payload_bytes: bytes | None = None,
+) -> tuple[bytes, str]:
     endpoint = base + "/generate"
+    body_bytes = payload_bytes if payload_bytes is not None else json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         endpoint,
-        data=json.dumps(payload).encode("utf-8"),
+        data=body_bytes,
         headers={"Content-Type": "application/json"},
     )
     try:
@@ -1778,7 +1868,13 @@ def _sync_remote_post(base: str, payload: dict[str, Any], timeout_s: int) -> tup
         raise RuntimeError(f"MiniMax H3 Video API request failed at {endpoint}: {exc}") from exc
 
 
-def _default_remote_post(url: str, payload: dict[str, Any], timeout_s: int) -> tuple[bytes, str]:
+def _default_remote_post(
+    url: str,
+    payload: dict[str, Any],
+    timeout_s: int,
+    *,
+    payload_bytes: bytes | None = None,
+) -> tuple[bytes, str]:
     pbar_box: list[Any] = [None]
     pbar_max: list[int] = [0]
 
@@ -1811,6 +1907,7 @@ def _default_remote_post(url: str, payload: dict[str, Any], timeout_s: int) -> t
         timeout_s,
         progress_fn=_prog,
         interrupt_check_fn=_check_intr,
+        payload_bytes=payload_bytes,
     )
 
 
@@ -2069,9 +2166,15 @@ class TTMiniMaxH3GenerateRemote:
 
         if mode_key == "fl2va":
             if first_frame is not None:
-                payload["first_frame_b64"] = _tensor_frames_to_png_b64_list(first_frame, max_items=1)[0]
+                ff_list = _tensor_frames_to_png_b64_list(first_frame, max_items=1)
+                if not ff_list:
+                    raise ValueError("first_frame IMAGE tensor batch is empty")
+                payload["first_frame_b64"] = ff_list[0]
             if last_frame is not None:
-                payload["last_frame_b64"] = _tensor_frames_to_png_b64_list(last_frame, max_items=1)[0]
+                lf_list = _tensor_frames_to_png_b64_list(last_frame, max_items=1)
+                if not lf_list:
+                    raise ValueError("last_frame IMAGE tensor batch is empty")
+                payload["last_frame_b64"] = lf_list[0]
         elif mode_key == "ref2va":
             ref_imgs: list[str] = []
             for img in (
@@ -2096,16 +2199,21 @@ class TTMiniMaxH3GenerateRemote:
             if ref_auds:
                 payload["ref_audios_b64"] = ref_auds[:REMOTE_MAX_AUDIOS]
 
-        est_bytes = len(json.dumps(payload).encode("utf-8"))
+        body_bytes = json.dumps(payload).encode("utf-8")
+        est_bytes = len(body_bytes)
         if est_bytes > REMOTE_MAX_PAYLOAD_BYTES:
             raise ValueError(
                 f"Encoded remote video payload ({est_bytes} B) exceeds gateway limit {REMOTE_MAX_PAYLOAD_BYTES} B; "
                 "trim reference video length or reduce ref image resolution."
             )
 
-        post_fn = _REMOTE_POST_FN if _REMOTE_POST_FN is not None else _default_remote_post
         wrap_fn = _REMOTE_VIDEO_WRAP_FN if _REMOTE_VIDEO_WRAP_FN is not None else _mp4_bytes_to_comfy_video
-        mp4_bytes, metrics_json = post_fn(server_url, payload, int(timeout_s))
+        if _REMOTE_POST_FN is not None:
+            mp4_bytes, metrics_json = _REMOTE_POST_FN(server_url, payload, int(timeout_s))
+        else:
+            mp4_bytes, metrics_json = _default_remote_post(
+                server_url, payload, int(timeout_s), payload_bytes=body_bytes
+            )
         return (wrap_fn(mp4_bytes), metrics_json)
 
 
@@ -3145,6 +3253,8 @@ class TTMiniMaxH3ExtractVideoFrame:
             source.seek(0)
         try:
             with av.open(source) as container:
+                if not container.streams.video:
+                    raise ValueError("VIDEO contains no video streams")
                 vstream = container.streams.video[0]
                 picked_rgb: np.ndarray | None = None
                 if mode_clean == "first":
@@ -3180,10 +3290,11 @@ class TTMiniMaxH3ExtractVideoFrame:
                         if picked_rgb is None:
                             picked_rgb = last_arr
                     else:
-                        all_fr = [frame.to_ndarray(format="rgb24") for frame in container.decode(vstream)]
-                        if all_fr:
-                            pos = max(0, min(len(all_fr) - 1, len(all_fr) + idx_req))
-                            picked_rgb = all_fr[pos]
+                        ring: deque[np.ndarray] = deque(maxlen=abs(idx_req))
+                        for frame in container.decode(vstream):
+                            ring.append(frame.to_ndarray(format="rgb24"))
+                        if ring:
+                            picked_rgb = ring[0]
                 if picked_rgb is None:
                     raise ValueError("VIDEO contains no decodable video frames")
                 arr_f = picked_rgb.astype(np.float32) / UINT8_MAX_F

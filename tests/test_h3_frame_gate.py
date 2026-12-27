@@ -269,3 +269,35 @@ def test_floor15_frame_gate_1080p_fft_chroma_flicker_nan_export_and_batch_resili
 
 
 
+
+
+def test_floor16_single_frame_collapse_flat_anchor_and_float_scale(tmp_path: Path) -> None:
+    """Floor 16 #22-#23: single-frame blank collapse detection, flat Frame-0 anchor fallback, float outlier scaling, worst-frame ranking."""
+    import math
+    # 1. Solid blank single image MUST fail single-frame collapse gate
+    solid_img = np.full((1, 128, 128, 3), 128, dtype=np.uint8)
+    rep_solid = fg.evaluate_frames(solid_img)
+    assert rep_solid.passed is False
+    assert any("flat" in f or "blank" in f or "collapse" in f for f in rep_solid.failures)
+
+    # 2. Multi-frame clip with black Frame 0 + textured Frames 1..30 must NOT divide-by-zero / miss detail collapse
+    rng = np.random.default_rng(7)
+    tex = rng.integers(40, 215, size=(12, 128, 128, 3), dtype=np.uint8)
+    tex[0] = 0
+    rep_f0 = fg.evaluate_frames(tex)
+    assert math.isfinite(rep_f0.min_detail_3f) and rep_f0.min_detail_3f > 0.0
+
+    # 3. Float [0, 1] frames with one >1.0 HDR overshoot pixel still scale as [0..1] -> [0..255] in export_worst_frames
+    from PIL import Image
+    f_arr = np.full((2, 64, 64, 3), 0.5, dtype=np.float32)
+    f_arr[0, 0, 0, 0] = 1.4
+    rep_fl = fg.evaluate_frames(f_arr)
+    out_fl = fg.export_worst_frames(f_arr, rep_fl, tmp_path / "worst_float", prefix="hdr")
+    assert out_fl
+    arr_saved = np.asarray(Image.open(out_fl[0]), dtype=np.uint8)
+    assert int(arr_saved[32, 32, 0]) in (127, 128)
+
+    # 4. export_worst_frames rejects traversal characters in prefix
+    import pytest
+    with pytest.raises(ValueError, match="Unsafe export prefix"):
+        fg.export_worst_frames(tex, rep_f0, tmp_path / "worst_out", prefix="../bad/name")

@@ -23,12 +23,16 @@ import json
 import math
 import mmap
 import os
+import pickle
 import signal
+import socket
 import stat
 import struct
 import tempfile
 import threading
 import time
+import urllib.parse
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -378,18 +382,24 @@ def read_qwen_shm_response(
             tags = torch.empty(tags_shape, dtype=torch.int64)
         else:
             with mmap.mmap(fd, total_nbytes, access=mmap.ACCESS_COPY) as mm:
-                cond = (
-                    torch.frombuffer(mm, dtype=torch.uint8, count=cond_nbytes, offset=0)
-                    .view(torch.bfloat16)
-                    .reshape(cond_shape)
-                    .clone()
-                )
-                tags = (
-                    torch.frombuffer(mm, dtype=torch.uint8, count=tags_nbytes, offset=cond_nbytes)
-                    .view(torch.int64)
-                    .reshape(tags_shape)
-                    .clone()
-                )
+                if cond_nbytes == 0:
+                    cond = torch.empty(cond_shape, dtype=torch.bfloat16)
+                else:
+                    cond = (
+                        torch.frombuffer(mm, dtype=torch.uint8, count=cond_nbytes, offset=0)
+                        .view(torch.bfloat16)
+                        .reshape(cond_shape)
+                        .clone()
+                    )
+                if tags_nbytes == 0:
+                    tags = torch.empty(tags_shape, dtype=torch.int64)
+                else:
+                    tags = (
+                        torch.frombuffer(mm, dtype=torch.uint8, count=tags_nbytes, offset=cond_nbytes)
+                        .view(torch.int64)
+                        .reshape(tags_shape)
+                        .clone()
+                    )
     finally:
         if fd >= 0:
             try:
@@ -2966,7 +2976,15 @@ class OnCardMiniMaxQwen3VL:
             return h
         finally:
             if not succeeded:
-                for _t in (pre_n, h2, h):
+                if pre_n is not None:
+                    try:
+                        if use_sp:
+                            self._release_ag(pre_n)
+                        elif not hasattr(pre_n, "is_allocated") or pre_n.is_allocated():
+                            ttnn.deallocate(pre_n)
+                    except Exception:
+                        pass
+                for _t in (h2, h):
                     if _t is not None:
                         try:
                             if not hasattr(_t, "is_allocated") or _t.is_allocated():
@@ -3001,12 +3019,17 @@ class OnCardMiniMaxQwen3VL:
         tensors, meta = hit
         if "merged" not in tensors:
             return None
+        merged = tensors["merged"]
         n_ds = int(meta.get("n_ds", 0))
+        if n_ds != len(VIT_DEEPSTACK_LAYERS):
+            return None
+        if merged.ndim != 2 or int(merged.shape[1]) != LM_DIM:
+            return None
         ds_list = [tensors[f"ds_{i}"] for i in range(n_ds) if f"ds_{i}" in tensors]
-        if len(ds_list) != n_ds:
+        if len(ds_list) != n_ds or any(tuple(d.shape) != tuple(merged.shape) for d in ds_list):
             return None
         self._vit_nvme_hits = getattr(self, "_vit_nvme_hits", 0) + 1
-        return tensors["merged"], ds_list
+        return merged, ds_list
 
     def _vit_nvme_put(self, ckey: bytes, merged: torch.Tensor, deepstack: list[torch.Tensor]) -> None:
         nc = getattr(self, "_vit_nvme_cache", None)
@@ -3028,7 +3051,8 @@ class OnCardMiniMaxQwen3VL:
             return []
         cache = getattr(self, "_vit_host_cache", None)
         results: list[tuple[torch.Tensor, list[torch.Tensor]] | None] = [None] * len(items)
-        misses_by_grid: dict[tuple[tuple[int, ...], ...], list[tuple[int, bytes | None, torch.Tensor, torch.Tensor]]] = {}
+        misses_by_grid: dict[tuple[tuple[int, ...], ...], list[tuple[list[int], bytes | None, torch.Tensor, torch.Tensor]]] = {}
+        pending_by_ckey: dict[bytes, tuple[list[int], bytes | None, torch.Tensor, torch.Tensor]] = {}
 
         for idx, item in enumerate(items):
             if len(item) == QKV_PARTS:
@@ -3052,6 +3076,10 @@ class OnCardMiniMaxQwen3VL:
                     self._vit_cache_hits = getattr(self, "_vit_cache_hits", 0) + 1
                     results[idx] = nvme_res
                     continue
+            if ckey is not None and ckey in pending_by_ckey:
+                pending_by_ckey[ckey][0].append(idx)
+                self._vit_cache_hits = getattr(self, "_vit_cache_hits", 0) + 1
+                continue
             if cache is not None:
                 self._vit_cache_misses = getattr(self, "_vit_cache_misses", 0) + 1
             if self.vit_device == "cpu" and self.cpu_vit is not None:
@@ -3065,7 +3093,10 @@ class OnCardMiniMaxQwen3VL:
                     self._vit_nvme_put(ckey, res[0], res[1])
                 continue
             gkey = tuple(tuple(int(v) for v in row) for row in grid.tolist())
-            misses_by_grid.setdefault(gkey, []).append((idx, ckey, flat, grid))
+            entry = ([idx], ckey, flat, grid)
+            misses_by_grid.setdefault(gkey, []).append(entry)
+            if ckey is not None:
+                pending_by_ckey[ckey] = entry
 
         if misses_by_grid and getattr(self, "_neg_trace_cache", None) is not None:
             self.release_traces(drop_large_kv=False)
@@ -3074,11 +3105,12 @@ class OnCardMiniMaxQwen3VL:
             max_b = VIT_MAX_BATCH_SMALL if n_pad <= VIT_SMALL_SEQ_THRESH else VIT_MAX_BATCH_LARGE
             for start in range(0, len(group), max_b):
                 chunk = group[start : start + max_b]
-                flats = [fl for _idx, _ckey, fl, _gr in chunk]
+                flats = [fl for _idxs, _ckey, fl, _gr in chunk]
                 _, _, _, grid = chunk[0]
                 batch_out = self._encode_vision_batch_device(flats, grid)
-                for (orig_idx, ckey, _fl, _gr), res in zip(chunk, batch_out):
-                    results[orig_idx] = res
+                for (orig_idxs, ckey, _fl, _gr), res in zip(chunk, batch_out):
+                    for orig_idx in orig_idxs:
+                        results[orig_idx] = res
                     if cache is not None and ckey is not None:
                         cache[ckey] = res
                         cache.move_to_end(ckey)
@@ -3223,8 +3255,17 @@ class OnCardMiniMaxQwen3VL:
         media_cache = getattr(self, "_vit_media_cache", None)
         media_lock = getattr(self, "_vit_media_lock", None)
         vit_items = [(p[0], p[1], p[2]) for kind, p in host_plan if kind == "vit"]
-        # encode_vision_blocks_batch checks RAM + NVMe before releasing _neg_trace_cache on true card misses
-        if vit_items and getattr(self, "_neg_trace_cache", None) is not None:
+        # Release _neg_trace_cache on true RAM misses when NVMe is disabled (when NVMe is enabled,
+        # encode_vision_blocks_batch checks RAM + NVMe first and releases strictly on card misses).
+        has_ram_miss = bool(vit_items) and (
+            vit_cache is None or any(ck not in vit_cache for _fl, _gr, ck in vit_items)
+        )
+        if (
+            has_ram_miss
+            and getattr(self, "_vit_nvme_cache", None) is None
+            and getattr(self, "vit_device", "card") == "card"
+            and getattr(self, "_neg_trace_cache", None) is not None
+        ):
             self.release_traces(drop_large_kv=False)
         vit_outputs = self.encode_vision_blocks_batch(vit_items) if vit_items else []
         vit_iter = iter(vit_outputs)
@@ -3545,6 +3586,24 @@ class OnCardMiniMaxQwen3VL:
             while matched < max_blk and cur_block_hashes[matched] == cached_hashes[matched]:
                 matched += 1
             cand_p = matched * TILE_SIZE
+            if (
+                cand_p == seq_len
+                and cand_p >= PREFIX_KV_MIN_MATCH
+                and pcache.get("cond_host") is not None
+                and int(pcache["cond_host"].shape[1]) >= seq_len
+            ):
+                self._prefix_kv_hits = getattr(self, "_prefix_kv_hits", 0) + 1
+                cond_exact = pcache["cond_host"][:, :seq_len, :].clone()
+                return {
+                    "cond": cond_exact,
+                    "minimax_token_tags": token_tags,
+                    "full_hash": cur_full_hash.hex(),
+                    "seq_len": seq_len,
+                    "seq_pad": seq_pad,
+                    "vit_s": round(t_vit, TIMING_DECIMALS),
+                    "lm_s": 0.0,
+                    "total_s": round(time.perf_counter() - t0, TIMING_DECIMALS),
+                }
             max_suf = min(seq_len // 2, PREFIX_SUF_BUCKETS[-1])
             if cand_p >= PREFIX_KV_MIN_MATCH and cand_p < seq_len and (seq_len - cand_p) <= max_suf:
                 prefix_len = cand_p
@@ -3884,38 +3943,44 @@ class OnCardMiniMaxQwen3VL:
 
     def close(self) -> None:
         """Release all device-resident weights and optional kernel scratch (does not close shared MeshDevice)."""
+        def _safe_free(t: Any) -> None:
+            if t is None:
+                return
+            try:
+                if not hasattr(t, "is_allocated") or t.is_allocated():
+                    ttnn.deallocate(t)
+            except Exception:
+                pass
+
         self.clear_prefix_kv_cache()
         self._clear_sp_bufs()
         for old_ts in self._vit_grid_dev_cache.values():
             for t in old_ts:
-                ttnn.deallocate(t)
+                _safe_free(t)
         self._vit_grid_dev_cache.clear()
         if self.bh_kernels is not None:
             self.bh_kernels.close()
-            ttnn.deallocate(self.bh_kernels.sc_dev)
-            ttnn.deallocate(self.bh_kernels.eps_dev)
-            ttnn.deallocate(self.bh_kernels.sc_pool256_dev)
             self.bh_kernels = None
         for attr in ("lm_jrot", "vit_jrot", "vit_patch_w", "vit_patch_b"):
             t = getattr(self, attr, None)
             if t is not None:
-                ttnn.deallocate(t)
+                _safe_free(t)
                 setattr(self, attr, None)
         for blk in self.vit_blocks:
             for t in blk.values():
-                ttnn.deallocate(t)
+                _safe_free(t)
         self.vit_blocks.clear()
         for t in self.vit_merger.values():
-            ttnn.deallocate(t)
+            _safe_free(t)
         self.vit_merger.clear()
         for m in self.vit_deepstack:
             for t in m.values():
-                ttnn.deallocate(t)
+                _safe_free(t)
         self.vit_deepstack.clear()
         for ly in self.lm_layers:
             for k, v in ly.items():
                 if k not in ("kc", "kc_mlp", "cfg", "is_exact") and v is not None:
-                    ttnn.deallocate(v)
+                    _safe_free(v)
         self.lm_layers.clear()
 
 
@@ -3983,7 +4048,8 @@ def _build_qwen_http_server(
                 self.close_connection = True
 
         def do_GET(self):
-            if self.path == "/health":
+            req_path = urllib.parse.urlsplit(self.path).path
+            if req_path == "/health":
                 pc = getattr(enc, "_prefix_kv_cache", None)
                 pkv_len = int(pc.get("seq_len", 0)) if isinstance(pc, dict) and pc.get("k_list") else 0
                 self._send_json(
@@ -4017,8 +4083,9 @@ def _build_qwen_http_server(
             self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": f"unknown path {self.path}"})
 
         def do_POST(self):
-            if self.path != "/encode":
-                self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": f"unknown path {self.path}"})
+            req_path = urllib.parse.urlsplit(self.path).path
+            if req_path != "/encode":
+                self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": f"unknown path {self.path}"}, close=True)
                 return
             try:
                 if self.headers.get("Transfer-Encoding"):
@@ -4046,7 +4113,11 @@ def _build_qwen_http_server(
                     )
                     return
                 try:
-                    body = self.rfile.read(length)
+                    try:
+                        body = self.rfile.read(length)
+                    except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError, OSError):
+                        self.close_connection = True
+                        return
                     if len(body) != length:
                         self._send_json(
                             HTTP_BAD_REQUEST,
@@ -4062,7 +4133,16 @@ def _build_qwen_http_server(
                             req = json.loads(body.decode("utf-8"))
                         if not isinstance(req, dict):
                             raise ValueError("request payload must be a dict/object")
-                    except (ValueError, json.JSONDecodeError, UnicodeDecodeError, RuntimeError) as exc:
+                    except (
+                        ValueError,
+                        json.JSONDecodeError,
+                        UnicodeDecodeError,
+                        RuntimeError,
+                        EOFError,
+                        pickle.UnpicklingError,
+                        zipfile.BadZipFile,
+                        KeyError,
+                    ) as exc:
                         self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid request payload: {exc}"})
                         return
                 finally:
@@ -4088,7 +4168,7 @@ def _build_qwen_http_server(
                             else:
                                 loaded_imgs.append(it)
                         images = loaded_imgs
-                    except (ValueError, OSError) as exc:
+                    except (ValueError, OSError, Image.DecompressionBombError) as exc:
                         self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid image input: {exc}"})
                         return
 
@@ -4168,7 +4248,9 @@ def _build_qwen_http_server(
                     except OSError:
                         self.close_connection = True
             except Exception as exc:
-                self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                self._send_json(
+                    HTTP_INTERNAL_ERROR, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}, close=True
+                )
 
     return _ReusableQwenHTTPServer((host, port), Handler)
 

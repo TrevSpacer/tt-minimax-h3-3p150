@@ -342,3 +342,46 @@ def test_floor15_audio_gate_true_peak_4x_phase_inversion_clicks_and_start_skew(t
 
 
 
+
+
+def test_floor16_polyphase_true_peak_stereo_hiss_and_nan_guards() -> None:
+    """Floor 16 #24: 4x Kaiser-sinc polyphase true-peak, finite normalize bounds, stereo non-masking hiss, interior tail click, NaN compare guard."""
+    sr = 32000
+    # 1. Polyphase filters have exact unit DC gain on every phase
+    filters = ag._get_true_peak_polyphase_filters()
+    assert len(filters) == 4
+    for flt in filters:
+        assert abs(float(np.sum(flt)) - 1.0) < 1e-6
+
+    # 2. Inter-sample true peak of Nyquist/2 sine sampled at +/-0.7071 reaches ~1.0 (not 0.7071)
+    n = 4096
+    t = np.arange(n, dtype=np.float64)
+    sig = (np.sin(0.5 * np.pi * t + 0.25 * np.pi) * np.hanning(n)).astype(np.float32)[None, :]
+    tp_lin = ag._measure_true_peak_4x(sig)
+    assert tp_lin > 0.96 and tp_lin <= 1.02
+
+    # 3. normalize_waveform_lufs rejects non-finite / positive peak_ceiling_db / negative max_gain_db
+    with pytest.raises(ValueError):
+        ag.normalize_waveform_lufs(sig, sample_rate=sr, peak_ceiling_db=1.0)
+    with pytest.raises(ValueError):
+        ag.normalize_waveform_lufs(sig, sample_rate=sr, max_gain_db=-1.0)
+    with pytest.raises(ValueError):
+        ag.normalize_waveform_lufs(sig, sample_rate=sr, target_lufs=float("nan"))
+
+    # 4. Stereo HF hiss on ONE channel must NOT be masked by clean other channel
+    rng = np.random.default_rng(123)
+    tt = np.arange(sr * 2, dtype=np.float32) / float(sr)
+    clean_ch = (0.15 * np.sin(2.0 * np.pi * 440.0 * tt)).astype(np.float32)
+    hiss_ch = (rng.standard_normal(sr * 2).astype(np.float32) * 0.08)
+    # High-pass hiss by first difference so energy concentrates >8 kHz
+    hiss_hp = np.diff(hiss_ch, prepend=hiss_ch[0]).astype(np.float32)
+    stereo = np.stack([clean_ch, hiss_hp], axis=0)
+    rep_st = ag.evaluate_waveform(stereo, sample_rate=sr)
+    assert rep_st.passed is False
+    assert any("hf_hiss" in f for f in rep_st.failures)
+
+    # 5. compare_waveforms rejects NaN inputs
+    nan_sig = sig.copy()
+    nan_sig[0, 10] = float("nan")
+    with pytest.raises(ValueError, match="non-finite"):
+        ag.compare_waveforms(nan_sig, sig)

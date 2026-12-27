@@ -98,6 +98,7 @@ VAE_SHM_PREFIX = "h3_vae_z_shm_"
 VAE_SHM_SLOTS = 2
 VAE_SHM_PERMS = 0o600
 VAE_SHM_TTL_S = 120.0
+VAE_SHM_DIR_SCAN_INTERVAL_S = 30.0
 BF16_BYTES = 2
 RAW_VIEW_SPEC_FIELDS = 5
 RAW_VIEW_ALLOWED_DTYPES: dict[str, torch.dtype] = {
@@ -335,6 +336,8 @@ class _VaeShmPool:
         self._pending: dict[str, float] = {}
         self._name_to_path: dict[str, str] = {}
         self._active_writers: dict[str, tuple[int, mmap.mmap, str]] = {}
+        self._deferred_mmaps: list[mmap.mmap] = []
+        self._last_dir_scan_ts: float = 0.0
         self.sweep_stale(force_all_own_pid=False)
 
     def acquire(self, shape: tuple[int, int, int]) -> tuple[str, torch.Tensor] | None:
@@ -393,7 +396,8 @@ class _VaeShmPool:
             try:
                 mm.close()
             except BufferError:
-                pass
+                with self._lock:
+                    self._deferred_mmaps.append(mm)
             try:
                 os.close(fd)
             except OSError:
@@ -408,6 +412,15 @@ class _VaeShmPool:
         now = time.monotonic()
         removed = 0
         with self._lock:
+            still_open: list[mmap.mmap] = []
+            for mm in self._deferred_mmaps:
+                try:
+                    mm.close()
+                except BufferError:
+                    still_open.append(mm)
+                except Exception:
+                    pass
+            self._deferred_mmaps = still_open
             expired = [p for p, ts in self._pending.items() if force_all_own_pid or (now - ts) >= VAE_SHM_TTL_S]
             exp_set = set(expired)
             for p in expired:
@@ -415,6 +428,9 @@ class _VaeShmPool:
             if exp_set:
                 for k in [nm for nm, vp in self._name_to_path.items() if vp in exp_set]:
                     self._name_to_path.pop(k, None)
+            do_dir_scan = force_all_own_pid or (now - self._last_dir_scan_ts) >= VAE_SHM_DIR_SCAN_INTERVAL_S
+            if do_dir_scan:
+                self._last_dir_scan_ts = now
         for p in expired:
             try:
                 os.unlink(p)
@@ -423,6 +439,8 @@ class _VaeShmPool:
                 pass
             except OSError:
                 pass
+        if not do_dir_scan:
+            return removed
         own_prefix = f"{VAE_SHM_PREFIX}{self._uid}_"
         try:
             for fname in os.listdir(VAE_SHM_DIR):
@@ -468,6 +486,7 @@ class PriorityDeviceLock:
         self._on_acquire: dict[int, Any] = {}
         self._vae_trace_release: Any = None
         self._qwen_trace_release: Any = None
+        self._extra_trace_releases: list[tuple[Any, int | None]] = []
 
     def set_on_acquire(self, priority: int, callback) -> None:
         with self._cond:
@@ -475,6 +494,16 @@ class PriorityDeviceLock:
                 self._on_acquire.pop(int(priority), None)
             else:
                 self._on_acquire[int(priority)] = callback
+
+    def add_trace_release(self, callback, *, skip_priority: int | None = None) -> None:
+        if callback is None:
+            return
+        skip_p = int(skip_priority) if skip_priority is not None else None
+        with self._cond:
+            self._extra_trace_releases = [
+                (cb, sp) for cb, sp in self._extra_trace_releases if cb is not callback
+            ]
+            self._extra_trace_releases.append((callback, skip_p))
 
     def set_vae_trace_release(self, callback) -> None:
         with self._cond:
@@ -522,6 +551,15 @@ class PriorityDeviceLock:
                 hook = self._on_acquire.get(prio_i) if (run_hooks and not release_traces_only) else None
                 vae_rel = None if (keep_vae_trace or not do_traces) else self._vae_trace_release
                 qwen_rel = None if (keep_qwen_trace or not do_traces) else self._qwen_trace_release
+                extra_rels = (
+                    [
+                        cb
+                        for cb, sp in self._extra_trace_releases
+                        if release_traces_only or sp is None or sp != prio_i
+                    ]
+                    if do_traces
+                    else []
+                )
             except BaseException:
                 if ticket in self._waiters:
                     self._waiters.remove(ticket)
@@ -536,6 +574,8 @@ class PriorityDeviceLock:
                     qwen_rel(drop_large_kv=True)
                 except TypeError:
                     qwen_rel()
+            for er in extra_rels:
+                er()
             if hook is not None:
                 hook()
             yield
@@ -671,6 +711,8 @@ def _run_h3_background_warmup(
             with dev_lock.acquire(PRIO_WARMUP):
                 live_vid_armed = (getattr(eng, "_sig", None) is not None) or (getattr(eng, "oc_kinds", None) is not None)
                 if not stop_flag[0] and bool(getattr(eng, "_blocks_on_device", True)) and not live_vid_armed:
+                    if img_eng is not None and hasattr(getattr(img_eng, "dit", None), "evict_large_ccl_bufs"):
+                        img_eng.dit.evict_large_ccl_bufs()
                     dt = eng.warmup_synthetic_step(WARMUP_VID_141F_S, image_mode=False)
                     warmed.append("vid_fl2va_141f")
                     print(f"[h6-fast] warmup vid_fl2va_141f (S={WARMUP_VID_141F_S}) done in {dt:.2f}s", flush=True)
@@ -951,7 +993,7 @@ def main() -> None:
             if a.flux3_warmup:
                 with dev_lock.acquire(PRIO_FLUX3):
                     flux3.warmup_default_traces()
-            dev_lock.set_on_acquire(PRIO_MINIMAX, flux3.release_traces)
+            dev_lock.add_trace_release(flux3.release_traces, skip_priority=PRIO_FLUX3)
             flux3_srv, flux3_th = start_flux3_http_background(
                 flux3, a.flux3_host, flux3_port, dev_lock, prio=PRIO_FLUX3
             )
@@ -976,9 +1018,11 @@ def main() -> None:
             print(f"[h6-fast] loading 24-block DP={a.tp} Image VAE Decoder from {a.image_vae_ckpt} ...", flush=True)
             img_vae = H3FastVAEDecoder(a.image_vae_ckpt, tp=a.tp, mesh=eng.mesh)
             def _on_before_img_dit() -> None:
-                # Evict stale large (>=32k) Video SP CCL buffers before Image DiT runs (zero effect on small Image buffers)
+                # Evict stale large (>=32k) Video SP CCL buffers & VAE enc staging before Image DiT runs
                 if hasattr(eng, "evict_large_ccl_bufs"):
                     eng.evict_large_ccl_bufs()
+                if vae_enc is not None and hasattr(vae_enc, "release_caches"):
+                    vae_enc.release_caches()
                 if use_ram_swap and not img_dit._blocks_on_device:
                     if eng._blocks_on_device:
                         eng.offload_blocks_to_host()
@@ -999,6 +1043,8 @@ def main() -> None:
                     prev_hook()
                 if hasattr(img_dit, "evict_large_ccl_bufs"):
                     img_dit.evict_large_ccl_bufs()
+                if vae_enc is not None and hasattr(vae_enc, "release_caches"):
+                    vae_enc.release_caches()
                 if use_ram_swap and not eng._blocks_on_device:
                     if img_dit._blocks_on_device:
                         img_dit.offload_blocks_to_host()
@@ -1246,6 +1292,8 @@ def main() -> None:
                             with dev_lock.acquire(PRIO_MINIMAX):
                                 if qwen is not None and s_in >= HEAVY_VIDEO_QWEN_KV_EVICT_S and hasattr(qwen, "release_traces"):
                                     qwen.release_traces(drop_large_kv=True, max_retain_len=HEAVY_VIDEO_QWEN_KV_RETAIN_MAX)
+                                if vae_enc is not None and s_in >= HEAVY_VIDEO_QWEN_KV_EVICT_S and hasattr(vae_enc, "release_caches"):
+                                    vae_enc.release_caches()
                                 eng.set_context(rope_t, segs_in, n_rows_in, s_in, rope_hash=rope_hash_in)
                         except ValueError as exc:
                             _send(conn, {"ok": False, "error": str(exc)})
@@ -1434,6 +1482,7 @@ def main() -> None:
                                 )
                                 shm_acq = None
                         t1 = time.perf_counter()
+                        out_packed = None
                         try:
                             with dev_lock.acquire(PRIO_MINIMAX, keep_vae_trace=True):
                                 t_acq = time.perf_counter()
@@ -1441,6 +1490,7 @@ def main() -> None:
                                     z_packed, r_shared, out_packed=shm_acq[1] if shm_acq is not None else None
                                 )
                         except BaseException:
+                            out_packed = None
                             if shm_acq is not None:
                                 shm_name = shm_acq[0]
                                 shm_acq = None
@@ -1586,12 +1636,13 @@ def main() -> None:
                             target_path = _resolve_switch_ckpt_path(want_target, a.ckpt)
                             with dev_lock.acquire(PRIO_MINIMAX):
                                 ack = eng.switch_ckpt(target_path)
+                                dram_after_swap = round(eng.dram_free_mib(), 1)
                             if ack.get("ok") and eng.ckpt != prev_ckpt:
                                 with stats_lock:
                                     ckpt_swaps += 1
                             with ready_info_lock:
                                 ready_info["ckpt"] = eng.ckpt
-                                ready_info["dram_free_mib_per_card"] = round(_locked_dram_free(), 1)
+                                ready_info["dram_free_mib_per_card"] = dram_after_swap
                                 _atomic_write_json(a.ready, dict(ready_info))
                         except (ValueError, RuntimeError, FileNotFoundError) as exc:
                             ack = {"ok": False, "previous": prev_ckpt, "ckpt": eng.ckpt, "error": str(exc)}
@@ -1614,6 +1665,10 @@ def main() -> None:
                         _send(conn, {"ok": False, "error": str(exc)})
                     except OSError:
                         _drop_client(conn)
+                finally:
+                    # Drop heavy request/response tensors before returning to idle select().
+                    blob = b""
+                    d = d_raw = tiles = moments = outs = out_dict = m_packed = out_packed = None
     finally:
         stop_flag[0] = True
         for c in list(clients):

@@ -432,8 +432,11 @@ def test_example_workflows_valid_schema() -> None:
         assert len(nodes_by_id) == len(data["nodes"]), f"{path.name}: duplicate node IDs"
         node_types = {n["type"] for n in data["nodes"]}
         is_image_only = "TTMiniMaxH3ImageGenerate" in node_types and "TTMiniMaxH3StackLoader" not in node_types
+        is_stack_switch = "TTMiniMaxH3StackSwitch" in node_types and "TTMiniMaxH3StackLoader" not in node_types
         if is_image_only:
             assert "SaveImage" in node_types, f"{path.name}: missing SaveImage"
+        elif is_stack_switch:
+            assert "TTMiniMaxH3StackSwitch" in node_types
         else:
             assert "TTMiniMaxH3StackLoader" in node_types, f"{path.name}: missing TTMiniMaxH3StackLoader"
             assert "TTMiniMaxH3CinemaSampler" in node_types, f"{path.name}: missing TTMiniMaxH3CinemaSampler"
@@ -503,8 +506,11 @@ def test_remote_workflows_valid_schema() -> None:
         nodes_by_id = {n["id"]: n for n in data["nodes"]}
         node_types = {n["type"] for n in data["nodes"]}
         is_image_only = "TTMiniMaxH3ImageGenerate" in node_types and "TTMiniMaxH3GenerateRemote" not in node_types
+        is_stack_switch = "TTMiniMaxH3StackSwitch" in node_types and "TTMiniMaxH3GenerateRemote" not in node_types
         if is_image_only:
             assert "SaveImage" in node_types, f"{path.name}: image workflow missing SaveImage"
+        elif is_stack_switch:
+            assert "TTMiniMaxH3StackSwitch" in node_types
         else:
             assert "TTMiniMaxH3GenerateRemote" in node_types, f"{path.name}: missing TTMiniMaxH3GenerateRemote"
             assert "TTMiniMaxH3PromptBuilder" in node_types, f"{path.name}: missing TTMiniMaxH3PromptBuilder"
@@ -721,7 +727,10 @@ def test_tt_minimax_h3_quality_gate_node_passes_clean_and_flags_dots() -> None:
     clean = torch.zeros((4, 128, 128, 3), dtype=torch.float32)
     grad = torch.linspace(0.25, 0.75, 128).view(1, 1, 128, 1)
     clean[:] = grad
-    out_imgs, passed, rep_json, worst = gate_node.check(images=clean)
+    res_clean = gate_node.check(images=clean)
+    assert isinstance(res_clean, dict) and "ui" in res_clean and "result" in res_clean
+    assert res_clean["ui"]["text"] and "PASS" in res_clean["ui"]["text"][0]
+    out_imgs, passed, rep_json, worst = res_clean["result"]
     assert passed is True
     assert out_imgs.shape == clean.shape
     assert worst.shape == (1, 128, 128, 3)
@@ -731,16 +740,18 @@ def test_tt_minimax_h3_quality_gate_node_passes_clean_and_flags_dots() -> None:
     # Inject severe 16px dark dot grid on frame 2 -> FAIL (and strict_raise=True raises RuntimeError!)
     bad = clean.clone()
     bad[2, ::16, ::16, :] = 0.02
-    _out_b, passed_b, rep_b_json, _worst_b = gate_node.check(images=bad)
+    res_bad = gate_node.check(images=bad)
+    assert res_bad["ui"]["text"] and "FAIL" in res_bad["ui"]["text"][0]
+    _out_b, passed_b, rep_b_json, _worst_b = res_bad["result"]
     assert passed_b is False
     rep_b = json.loads(rep_b_json)
     assert rep_b["passed"] is False and rep_b["worst_p16_frame"] == 2
     with pytest.raises(RuntimeError, match="Quality Gate FAILED"):
         gate_node.check(images=bad, strict_raise=True)
 
-    # Verify TTMiniMaxH3GenerateRemote appends quality_gate, max_retries, and Floor 9 audio/LUFS without shifting order
+    # Verify TTMiniMaxH3GenerateRemote appends quality_gate, max_retries, Floor 9 audio/LUFS, and Floor 15 shift_video_override without shifting order
     rem_opt = list(h3_pack.TTMiniMaxH3GenerateRemote.INPUT_TYPES()["optional"].keys())
-    assert rem_opt[-5:] == ["quality_gate", "max_retries", "cfg_audio_override", "audio_mode", "normalize_lufs"]
+    assert rem_opt[-6:] == ["quality_gate", "max_retries", "cfg_audio_override", "audio_mode", "normalize_lufs", "shift_video_override"]
 
     # Floor 7 /saudit VULN-3 red-first: malformed empty / 2D / 1-channel tensors raise clean ValueError
     with pytest.raises(ValueError, match="images"):
@@ -793,7 +804,8 @@ def test_quality_gate_node_evaluates_optional_audio_and_cleans_streams(monkeypat
     t = np.arange(32000, dtype=np.float32) / 32000.0
     wf_ok = np.stack([0.2 * np.sin(2.0 * np.pi * 440.0 * t), 0.2 * np.sin(2.0 * np.pi * 441.5 * t)], axis=0)
     aud_ok = {"waveform": torch.from_numpy(wf_ok[None, :, :]), "sample_rate": 32000}
-    out_imgs, passed, rep_json, _worst = gate_node.check(images=clean_imgs, audio=aud_ok, fps=24.0)
+    res_ok = gate_node.check(images=clean_imgs, audio=aud_ok, fps=24.0)
+    out_imgs, passed, rep_json, _worst = res_ok["result"]
     assert out_imgs is clean_imgs
     assert passed is True
     rep = json.loads(rep_json)
@@ -801,7 +813,8 @@ def test_quality_gate_node_evaluates_optional_audio_and_cleans_streams(monkeypat
 
     # Dead-silent audio -> overall passed=False, audio_gate fails, strict_raise cleans preencoded streams
     aud_dead = {"waveform": torch.zeros((1, 2, 32000), dtype=torch.float32), "sample_rate": 32000}
-    _o, passed_bad, rep_bad_json, _w = gate_node.check(images=clean_imgs, audio=aud_dead, fps=24.0)
+    res_dead = gate_node.check(images=clean_imgs, audio=aud_dead, fps=24.0)
+    _o, passed_bad, rep_bad_json, _w = res_dead["result"]
     assert passed_bad is False
     rep_bad = json.loads(rep_bad_json)
     assert rep_bad["audio_gate"]["passed"] is False
@@ -818,12 +831,12 @@ def test_all_workflows_match_comfyui_050_widget_counts_autogrow_and_quality_gate
     """Track 3 red-first: every example & remote workflow matches live ComfyUI 0.50 schemas, 0-based Autogrow, and QualityGate."""
     expected_wlen = {
         "TTMiniMaxH3StackLoader": 14,
-        "TTMiniMaxH3PromptBuilder": 9,
-        "TTMiniMaxH3CinemaSampler": 9,
+        "TTMiniMaxH3PromptBuilder": 10,
+        "TTMiniMaxH3CinemaSampler": 10,
         "TTMiniMaxH3DecodeAV": 2,
         "TTMiniMaxH3QualityGate": 4,
-        "TTMiniMaxH3ImageGenerate": 13,
-        "TTMiniMaxH3GenerateRemote": 23,
+        "TTMiniMaxH3ImageGenerate": 14,
+        "TTMiniMaxH3GenerateRemote": 24,
         "CreateVideo": 5,
     }
     ex_dir = TOOLS_DIR / "tt_minimax_h3" / "example_workflows"
@@ -1278,9 +1291,9 @@ def test_floor12_all_16_workflow_templates_schema_and_links_valid() -> None:
     ex_files = sorted((pack_root / "example_workflows").glob("*.json"))
     rm_files = sorted((pack_root / "remote_workflows").glob("*.json"))
     has_flux3_ex = (pack_root / "example_workflows" / "04-MASTER-FLUX3-4Ref-to-H3-Sub90s-APG.json").is_file()
-    expected_ex = 8 if has_flux3_ex else 7
+    expected_ex = 10 if has_flux3_ex else 9
     assert len(ex_files) == expected_ex, f"Expected {expected_ex} example_workflows, got {len(ex_files)}"
-    assert len(rm_files) == 8, f"Expected 8 remote_workflows, got {len(rm_files)}"
+    assert len(rm_files) == 10, f"Expected 10 remote_workflows, got {len(rm_files)}"
 
     link_only_types = {
         "MODEL", "CLIP", "VAE", "AUDIO", "IMAGE", "CONDITIONING",
@@ -1822,6 +1835,93 @@ def test_floor14_nodes_stability_async_retry_timeout_probe_and_video_b64(monkeyp
     )
     assert g._get_gate_vaes() is None
     h3_pack.clear_stack_cache()
+
+
+def test_floor15_nodes_extract_video_frame_last_anchor_mode_guard_and_handoff(tmp_path: Path, monkeypatch) -> None:
+    """Floor 15 #11/#34b/#35/#37b/#38a/#39/#40a: ExtractVideoFrame, last_frame_anchor, remote mode guard, shift_video preservation, handoff stash."""
+    import numpy as np
+    import torch
+    import h3_3card_nodes as c3
+
+    # 1. #35 TTMiniMaxH3ExtractVideoFrame registered for both local & remote
+    assert "TTMiniMaxH3ExtractVideoFrame" in h3_pack.NODE_CLASS_MAPPINGS
+    assert "TTMiniMaxH3ExtractVideoFrame" in h3_pack.REMOTE_NODE_KEYS
+
+    # 2. #38a TTMiniMaxH3PromptBuilder last_frame_anchor appends <Picture 2> anchor automatically
+    pb = h3_pack.TTMiniMaxH3PromptBuilder()
+    pos_la, _neg_la = pb.build(
+        action_and_scene="<Picture 1> leaps across the rooftop.",
+        camera_and_style="35mm tracking shot",
+        soundscape="wind rushing",
+        last_frame_anchor=True,
+    )
+    assert "<Picture 2>" in pos_la
+
+    # 3. #34b TTMiniMaxH3GenerateRemote rejects mode mismatch before upload
+    rem = h3_pack.TTMiniMaxH3GenerateRemote()
+    img = np.zeros((1, 16, 16, 3), dtype=np.float32)
+    with pytest.raises(ValueError, match="t2va|T2VA|first_frame"):
+        rem.generate(
+            mode=h3_pack.REMOTE_MODE_LABELS[1],  # t2va
+            profile=h3_pack.DEFAULT_PROFILE_LABEL,
+            tier=h3_pack.DEFAULT_TIER_LABEL,
+            canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+            duration=h3_pack.DURATION_LABELS[0],
+            seed=1,
+            positive_prompt="test",
+            negative_prompt="",
+            first_frame=img,
+        )
+
+    # 4. #40a Explicit StackLoader shift_video != default is preserved by CinemaSampler
+    seen_shifts: list[tuple[float, float]] = []
+    monkeypatch.setattr(
+        h3_pack,
+        "_SAMPLER_HOOKS",
+        h3_pack._SamplerHooks(
+            build_noise=lambda s: f"N:{s}",
+            build_sigmas=lambda m, sc, st: f"S:{st}",
+            build_sampler=lambda e, n, s: f"SM:{e}",
+            build_av_guider=lambda *a: "G",
+            build_basic_guider=lambda m, p: "BG",
+            zero_out_cond=lambda p: "Z",
+            sigma_shift=lambda m, sv, sa: (seen_shifts.append((sv, sa)), m)[1],
+        ),
+    )
+    custom_m = SimpleNamespace(
+        model=SimpleNamespace(_h3_explicit_shift_video=11.5),
+        model_options={"transformer_options": {"minimax_h3_sigma_shift_video": 11.5, "minimax_h3_sigma_shift_audio": 4.0}},
+    )
+    h3_pack.TTMiniMaxH3CinemaSampler().setup(model=custom_m, positive="P", tier=h3_pack.DEFAULT_TIER_LABEL)
+    assert seen_shifts == [(11.5, 4.0)], f"Clobbered custom StackLoader shift_video: {seen_shifts}"
+
+    # 5. #11b One-shot decoded A/V handoff stash prevents redundant re-decode after QualityGate retry
+    tok = torch.zeros((1, 4, 2, 2))
+    imgs = torch.zeros((2, 16, 16, 3))
+    aud = {"waveform": torch.zeros((1, 2, 160)), "sample_rate": 32000}
+    c3.stash_decoded_av(tok, imgs, aud)
+    hit = c3.consume_decoded_av(tok)
+    assert hit is not None and hit[0] is imgs and hit[1] is aud
+    assert c3.consume_decoded_av(tok) is None  # one-shot!
+
+    # 6. #37b _poll_get_with_transient_retry retries transient 503 before succeeding
+    calls = [0]
+
+    def _flaky(method: str, url: str, body=None, timeout_s: float = 30.0, headers=None):
+        calls[0] += 1
+        if calls[0] == 1:
+            return 503, b"retry", {}
+        return 200, b"MP4_OK", {"X-H3-Metrics": "{}"}
+
+    monkeypatch.setattr(h3_pack.time, "sleep", lambda _s: None)
+    st, data, _h = h3_pack._poll_get_with_transient_retry(
+        _flaky,
+        "http://127.0.0.1:8197/jobs/j1/result",
+        10,
+        overall_deadline=h3_pack.time.monotonic() + 30.0,
+    )
+    assert st == 200 and data == b"MP4_OK" and calls[0] == 2
+
 
 
 

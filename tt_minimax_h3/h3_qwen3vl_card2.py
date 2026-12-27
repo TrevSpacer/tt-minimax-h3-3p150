@@ -216,8 +216,11 @@ P10_DIVISOR = 10
 HTTP_OK = 200
 HTTP_BAD_REQUEST = 400
 HTTP_NOT_FOUND = 404
+HTTP_TOO_MANY_REQUESTS = 429
 HTTP_INTERNAL_ERROR = 500
 MAX_HTTP_BODY_BYTES = 512 * 1024 * 1024
+QWEN_HTTP_MAX_CONCURRENT_READS = 4
+MAX_REF_INPUT_PIXELS = 33_554_432
 VIT_HOST_CACHE_MAX = 64
 VIT_CACHE_HASH_BYTES = 16
 DEFAULT_PICTURE_LABEL = "<Picture %d>: "
@@ -364,7 +367,10 @@ def read_qwen_shm_response(
     try:
         open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(real_p, open_flags)
-        st_size = os.fstat(fd).st_size
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise ValueError(f"SHM file failed ownership/regular-file check: {real_p}")
+        st_size = st.st_size
         if st_size != total_nbytes:
             raise ValueError(f"SHM file size mismatch: {st_size} != {total_nbytes}")
         if total_nbytes == 0:
@@ -674,7 +680,11 @@ class MmapSafetensors:
 
 def load_image_tensor(path: str, width: int | None = None, height: int | None = None, crop: str = "disabled") -> torch.Tensor:
     """Load RGB image as [1, H, W, 3] float32 in [0, 1], optionally resized with Lanczos (matches ComfyUI)."""
-    im = Image.open(path).convert("RGB")
+    with Image.open(path) as raw_im:
+        rw, rh = raw_im.size
+        if rw <= 0 or rh <= 0 or (rw * rh) > MAX_REF_INPUT_PIXELS:
+            raise ValueError(f"Image {path!r} ({rw}x{rh}) exceeds max {MAX_REF_INPUT_PIXELS} pixels")
+        im = raw_im.convert("RGB")
     if width is not None and height is not None and (im.width != width or im.height != height):
         if crop == "center":
             old_aspect = im.width / im.height
@@ -3213,9 +3223,8 @@ class OnCardMiniMaxQwen3VL:
         media_cache = getattr(self, "_vit_media_cache", None)
         media_lock = getattr(self, "_vit_media_lock", None)
         vit_items = [(p[0], p[1], p[2]) for kind, p in host_plan if kind == "vit"]
-        has_vit_miss = any(vit_cache is None or ckey not in vit_cache for _fl, _gr, ckey in vit_items)
-        if has_vit_miss and getattr(self, "_neg_trace_cache", None) is not None:
-            # Release active Neg trace ONLY on actual ViT cache misses (keeps trace hot on warm ViT hits!)
+        # encode_vision_blocks_batch checks RAM + NVMe before releasing _neg_trace_cache on true card misses
+        if vit_items and getattr(self, "_neg_trace_cache", None) is not None:
             self.release_traces(drop_large_kv=False)
         vit_outputs = self.encode_vision_blocks_batch(vit_items) if vit_items else []
         vit_iter = iter(vit_outputs)
@@ -3248,11 +3257,21 @@ class OnCardMiniMaxQwen3VL:
                 _store_media_key(mkey_v, v_blocks_reg)
             elif kind == "vit_hit":
                 ckey, grid = payload
-                if vit_cache is None or ckey not in vit_cache:
-                    raise KeyError("vit_cache_miss")
-                vit_cache.move_to_end(ckey)
-                self._vit_cache_hits = getattr(self, "_vit_cache_hits", 0) + 1
-                merged, deepstack = vit_cache[ckey]
+                if vit_cache is not None and ckey in vit_cache:
+                    vit_cache.move_to_end(ckey)
+                    self._vit_cache_hits = getattr(self, "_vit_cache_hits", 0) + 1
+                    merged, deepstack = vit_cache[ckey]
+                else:
+                    nvme_res = self._vit_nvme_get(ckey)
+                    if nvme_res is None:
+                        raise KeyError("vit_cache_miss")
+                    merged, deepstack = nvme_res
+                    if vit_cache is not None:
+                        vit_cache[ckey] = nvme_res
+                        vit_cache.move_to_end(ckey)
+                        while len(vit_cache) > VIT_HOST_CACHE_MAX:
+                            vit_cache.popitem(last=False)
+                    self._vit_cache_hits = getattr(self, "_vit_cache_hits", 0) + 1
                 start = cursor
                 size = int(merged.shape[0])
                 chunks.append(merged)
@@ -3935,12 +3954,14 @@ def _build_qwen_http_server(
         return device_lock
 
     sweep_stale_qwen_shm(force=True)
+    body_sem = threading.BoundedSemaphore(QWEN_HTTP_MAX_CONCURRENT_READS)
 
     class _ReusableQwenHTTPServer(ThreadingHTTPServer):
         allow_reuse_address = True
         daemon_threads = True
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
         timeout = QWEN_HTTP_CONN_TIMEOUT_S
 
         def log_message(self, fmt, *args):
@@ -3963,6 +3984,8 @@ def _build_qwen_http_server(
 
         def do_GET(self):
             if self.path == "/health":
+                pc = getattr(enc, "_prefix_kv_cache", None)
+                pkv_len = int(pc.get("seq_len", 0)) if isinstance(pc, dict) and pc.get("k_list") else 0
                 self._send_json(
                     HTTP_OK,
                     {
@@ -3982,6 +4005,10 @@ def _build_qwen_http_server(
                         "last_s": stats["last_s"],
                         "vit_cache_entries": len(getattr(enc, "_vit_host_cache", ())),
                         "vit_cache_hits": getattr(enc, "_vit_cache_hits", 0),
+                        "vit_cache_misses": getattr(enc, "_vit_cache_misses", 0),
+                        "vit_nvme_hits": getattr(enc, "_vit_nvme_hits", 0),
+                        "prefix_kv_hits": getattr(enc, "_prefix_kv_hits", 0),
+                        "prefix_kv_len": pkv_len,
                         "busy": device_lock.locked(),
                         "modes": ["t2va", "fl2va", "ref2va", "image"],
                     },
@@ -3994,49 +4021,76 @@ def _build_qwen_http_server(
                 self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": f"unknown path {self.path}"})
                 return
             try:
+                if self.headers.get("Transfer-Encoding"):
+                    self._send_json(
+                        HTTP_BAD_REQUEST,
+                        {"ok": False, "error": "chunked Transfer-Encoding is not supported; send Content-Length"},
+                        close=True,
+                    )
+                    return
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
                 except ValueError:
-                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid Content-Length header"})
+                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid Content-Length header"}, close=True)
                     return
                 if length <= 0 or length > MAX_HTTP_BODY_BYTES:
                     self._send_json(
                         HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid Content-Length {length}"}, close=True
                     )
                     return
-                body = self.rfile.read(length)
-                if len(body) != length:
+                if not body_sem.acquire(blocking=False):
                     self._send_json(
-                        HTTP_BAD_REQUEST,
-                        {"ok": False, "error": f"truncated request body ({len(body)}/{length} bytes)"},
+                        HTTP_TOO_MANY_REQUESTS,
+                        {"ok": False, "error": "too many concurrent /encode body reads; retry shortly"},
                         close=True,
                     )
                     return
-                ct = self.headers.get("Content-Type", "")
-                if "application/octet-stream" in ct:
-                    req = torch.load(io.BytesIO(body), map_location="cpu", weights_only=True)
-                else:
-                    req = json.loads(body.decode("utf-8"))
+                try:
+                    body = self.rfile.read(length)
+                    if len(body) != length:
+                        self._send_json(
+                            HTTP_BAD_REQUEST,
+                            {"ok": False, "error": f"truncated request body ({len(body)}/{length} bytes)"},
+                            close=True,
+                        )
+                        return
+                    ct = self.headers.get("Content-Type", "")
+                    try:
+                        if "application/octet-stream" in ct:
+                            req = torch.load(io.BytesIO(body), map_location="cpu", weights_only=True)
+                        else:
+                            req = json.loads(body.decode("utf-8"))
+                        if not isinstance(req, dict):
+                            raise ValueError("request payload must be a dict/object")
+                    except (ValueError, json.JSONDecodeError, UnicodeDecodeError, RuntimeError) as exc:
+                        self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid request payload: {exc}"})
+                        return
+                finally:
+                    body_sem.release()
 
                 prompt = str(req.get("prompt", ""))
                 images = req.get("images")
                 ref_items = req.get("ref_items")
                 picture_label = str(req.get("picture_label") or DEFAULT_PICTURE_LABEL)
 
-                if images and isinstance(images[0], (str, dict)) and (
-                    isinstance(images[0], str) or "path" in images[0]
+                if images and isinstance(images, list) and any(
+                    isinstance(it, str) or (isinstance(it, dict) and "path" in it) for it in images
                 ):
-                    loaded_imgs = []
-                    for it in images:
-                        if isinstance(it, str):
-                            loaded_imgs.append(load_image_tensor(it))
-                        elif "path" in it:
-                            loaded_imgs.append(
-                                load_image_tensor(it["path"], it.get("width"), it.get("height"), it.get("crop", "disabled"))
-                            )
-                        else:
-                            loaded_imgs.append(it)
-                    images = loaded_imgs
+                    try:
+                        loaded_imgs = []
+                        for it in images:
+                            if isinstance(it, str):
+                                loaded_imgs.append(load_image_tensor(it))
+                            elif isinstance(it, dict) and "path" in it:
+                                loaded_imgs.append(
+                                    load_image_tensor(it["path"], it.get("width"), it.get("height"), it.get("crop", "disabled"))
+                                )
+                            else:
+                                loaded_imgs.append(it)
+                        images = loaded_imgs
+                    except (ValueError, OSError) as exc:
+                        self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid image input: {exc}"})
+                        return
 
                 precomp = None
                 host_plan = None
@@ -4103,13 +4157,16 @@ def _build_qwen_http_server(
                     buf = io.BytesIO()
                     torch.save(res, buf)
                     out_bytes = buf.getvalue()
-                    self.send_response(HTTP_OK)
-                    self.send_header("Content-Type", "application/octet-stream")
-                    self.send_header("Content-Length", str(len(out_bytes)))
-                    self.send_header("X-Encode-Seconds", str(res["total_s"]))
-                    self.send_header("X-Seq-Len", str(res["seq_len"]))
-                    self.end_headers()
-                    self.wfile.write(out_bytes)
+                    try:
+                        self.send_response(HTTP_OK)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(len(out_bytes)))
+                        self.send_header("X-Encode-Seconds", str(res["total_s"]))
+                        self.send_header("X-Seq-Len", str(res["seq_len"]))
+                        self.end_headers()
+                        self.wfile.write(out_bytes)
+                    except OSError:
+                        self.close_connection = True
             except Exception as exc:
                 self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 

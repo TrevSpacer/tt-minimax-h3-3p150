@@ -120,6 +120,9 @@ VAE_STITCH_WORKERS = 4
 VAE_SHM_DIR = "/dev/shm"
 VAE_SHM_PREFIX = "h3_vae_z_shm_"
 VAE_SHM_CACHE_MAX = 4
+VAE_ROPE_CACHE_MAX = 16
+DECODED_AV_HANDOFF_TTL_S = 120.0
+CARD2_POLL_INTERVAL_S = 0.5
 PACKED_NOISE_ALLOWED_KWARGS = frozenset({"sigma", "sigma_next"})
 REF_LATENT_CACHE_MAX_ITEMS = 64
 COND_CACHE_MAX_ITEMS = 8
@@ -681,6 +684,9 @@ class _BoundedLRU:
             while len(self._data) > self.max_items:
                 self._data.popitem(last=False)
 
+    def __setitem__(self, key, val) -> None:
+        self.put(key, val)
+
     def clear(self) -> None:
         with self._lock:
             self._data.clear()
@@ -715,6 +721,14 @@ def _get_shared_runtime():
         mod.preencoded_audio_lock = threading.Lock()
     if not hasattr(mod, "preencoded_audio_cache"):
         mod.preencoded_audio_cache = OrderedDict()
+    if not hasattr(mod, "vae_rope_cache"):
+        mod.vae_rope_cache = _BoundedLRU(VAE_ROPE_CACHE_MAX)
+    if not hasattr(mod, "decoded_av_lock"):
+        mod.decoded_av_lock = threading.Lock()
+    if not hasattr(mod, "decoded_av_slot"):
+        mod.decoded_av_slot = {}
+    if not hasattr(mod, "suppress_stream_pipe_tl"):
+        mod.suppress_stream_pipe_tl = threading.local()
     return mod
 
 
@@ -725,7 +739,72 @@ _REF_AUD_LATENT_CACHE = _SHARED_RT.ref_aud_cache
 _CARD2_COND_CACHE = _SHARED_RT.card2_cond_cache
 _CARD2_SERVER_MEDIA_KEYS = _SHARED_RT.card2_media_keys
 _VAE_TILE_ENC_CACHE = _SHARED_RT.vae_tile_enc_cache
+_VAE_ROPE_CACHE = _SHARED_RT.vae_rope_cache
 _CONCURRENT_AV_STATE = _SHARED_RT.concurrent_av_state
+
+
+def _tensor_content_digest(t: torch.Tensor) -> tuple[tuple[int, ...], str, bytes]:
+    raw = t.detach().cpu().contiguous().view(torch.uint8).numpy()
+    h = hashlib.blake2b(memoryview(raw), digest_size=16).digest()
+    return tuple(int(s) for s in t.shape), str(t.dtype), h
+
+
+def _latent_handoff_key(lat_obj) -> tuple | None:
+    if lat_obj is None:
+        return None
+    if getattr(lat_obj, "is_nested", False):
+        try:
+            parts = lat_obj.unbind()
+            return tuple(_tensor_content_digest(p) for p in parts)
+        except Exception:
+            return (id(lat_obj),)
+    if torch.is_tensor(lat_obj):
+        return (_tensor_content_digest(lat_obj),)
+    return (id(lat_obj),)
+
+
+def set_suppress_stream_pipe(active: bool) -> None:
+    """Suppress background _StreamH264Pipe during quality-gate candidate decodes (zero wasted x264 encodes)."""
+    _SHARED_RT.suppress_stream_pipe_tl.active = bool(active)
+
+
+def stash_decoded_av(lat_obj, images: torch.Tensor, audio: dict, *, normalize_lufs: float = 0.0) -> None:
+    """One-shot handoff of already-decoded (images, audio) from QualityGateRetryingGuider to TTMiniMaxH3DecodeAV."""
+    key = _latent_handoff_key(lat_obj)
+    if key is None:
+        return
+    with _SHARED_RT.decoded_av_lock:
+        _SHARED_RT.decoded_av_slot.clear()
+        _SHARED_RT.decoded_av_slot["entry"] = {
+            "key": key,
+            "ts": time.monotonic(),
+            "images": images,
+            "audio": audio,
+            "normalize_lufs": float(normalize_lufs),
+        }
+
+
+def consume_decoded_av(lat_obj, *, normalize_lufs: float = 0.0) -> tuple[torch.Tensor, dict] | None:
+    """Consume one-shot decoded (images, audio) if latent matches and TTL has not expired."""
+    key = _latent_handoff_key(lat_obj)
+    if key is None:
+        return None
+    with _SHARED_RT.decoded_av_lock:
+        entry = _SHARED_RT.decoded_av_slot.get("entry")
+        if entry is None:
+            return None
+        age = time.monotonic() - float(entry.get("ts", 0.0))
+        if age > DECODED_AV_HANDOFF_TTL_S or entry.get("key") != key:
+            if age > DECODED_AV_HANDOFF_TTL_S:
+                _SHARED_RT.decoded_av_slot.clear()
+            return None
+        _SHARED_RT.decoded_av_slot.clear()
+        imgs = entry["images"]
+        aud = entry["audio"]
+        stashed_lufs = float(entry.get("normalize_lufs", 0.0))
+    if abs(float(normalize_lufs) - stashed_lufs) > UNCOND_RESET_EPS and float(normalize_lufs) < 0.0:
+        aud = _apply_optional_lufs_normalization(aud, float(normalize_lufs))
+    return imgs, aud
 
 
 def clear_ref_conditioning_caches() -> None:
@@ -736,6 +815,9 @@ def clear_ref_conditioning_caches() -> None:
     _CARD2_COND_CACHE.clear()
     _CARD2_SERVER_MEDIA_KEYS.clear()
     _VAE_TILE_ENC_CACHE.clear()
+    _VAE_ROPE_CACHE.clear()
+    with _SHARED_RT.decoded_av_lock:
+        _SHARED_RT.decoded_av_slot.clear()
 
 
 def reset_all_card_client_state(sock_path: str | None = None) -> None:
@@ -747,21 +829,28 @@ def reset_all_card_client_state(sock_path: str | None = None) -> None:
     _CARD2_SERVER_MEDIA_KEYS.clear()
     with _CARD2_LAST_COND_LOCK:
         _CARD2_LAST_COND_BY_URL.clear()
-    for mod_name in ("h6_nodes", "custom_nodes.h6_nodes"):
-        h6_mod = sys.modules.get(mod_name)
-        card = getattr(h6_mod, "_Card", None) if h6_mod is not None else None
-        if card is None:
+    seen_cards: set[int] = set()
+    for mod_name, h6_mod in list(sys.modules.items()):
+        if h6_mod is None or not (mod_name == "h6_nodes" or mod_name.endswith(".h6_nodes")):
             continue
-        c_sock = getattr(card, "sock", None)
-        if c_sock is not None:
-            try:
-                c_sock.close()
-            except OSError:
-                pass
-            card.sock = None
-        card.ident = None
-        if hasattr(card, "ctx_lru"):
-            card.ctx_lru = []
+        card = getattr(h6_mod, "_Card", None)
+        if card is None or id(card) in seen_cards:
+            continue
+        seen_cards.add(id(card))
+        reset_fn = getattr(card, "reset", None)
+        if callable(reset_fn):
+            reset_fn()
+        else:
+            c_sock = getattr(card, "sock", None)
+            if c_sock is not None:
+                try:
+                    c_sock.close()
+                except OSError:
+                    pass
+                card.sock = None
+            card.ident = None
+            if hasattr(card, "ctx_lru"):
+                card.ctx_lru = []
 
 
 def _pack_media_for_http(t: torch.Tensor) -> tuple[torch.Tensor, bytes]:
@@ -827,9 +916,12 @@ def _read_qwen_shm_response(meta: dict, *, parent_cond: torch.Tensor | None = No
     real_p = os.path.realpath(raw_path)
     if os.path.dirname(real_p) != QWEN_SHM_DIR or not real_p.startswith(QWEN_SHM_PREFIX):
         raise ValueError(f"Refusing shm_path outside {QWEN_SHM_PREFIX}: {raw_path!r}")
+    fd = -1
     try:
         cond_shape = tuple(int(v) for v in meta["cond_shape"])
         tags_shape = tuple(int(v) for v in meta["tags_shape"])
+        if any(v < 0 for v in cond_shape) or any(v < 0 for v in tags_shape):
+            raise ValueError(f"SHM metadata has negative shape dimensions: {cond_shape}, {tags_shape}")
         cond_nbytes = int(meta["cond_nbytes"])
         tags_nbytes = int(meta["tags_nbytes"])
         exp_cond = math.prod(cond_shape) * QWEN_SHM_COND_ELEM_BYTES
@@ -837,28 +929,36 @@ def _read_qwen_shm_response(meta: dict, *, parent_cond: torch.Tensor | None = No
         if cond_nbytes != exp_cond or tags_nbytes != exp_tags or cond_nbytes < 0 or tags_nbytes < 0:
             raise ValueError(f"SHM metadata byte mismatch: {cond_nbytes} vs {exp_cond}, {tags_nbytes} vs {exp_tags}")
         total_nbytes = cond_nbytes + tags_nbytes
-        st_size = os.stat(real_p).st_size
-        if st_size != total_nbytes:
-            raise ValueError(f"SHM file size mismatch: {st_size} != {total_nbytes}")
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(real_p, open_flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise ValueError(f"SHM file failed regular-file/uid check: {real_p}")
+        if st.st_size != total_nbytes:
+            raise ValueError(f"SHM file size mismatch: {st.st_size} != {total_nbytes}")
         if total_nbytes == 0:
             cond = torch.empty(cond_shape, dtype=torch.bfloat16)
             tags = torch.empty(tags_shape, dtype=torch.int64)
         else:
-            with open(real_p, "rb") as f:
-                with mmap.mmap(f.fileno(), total_nbytes, access=mmap.ACCESS_COPY) as mm:
-                    cond = (
-                        torch.frombuffer(mm, dtype=torch.uint8, count=cond_nbytes, offset=0)
-                        .view(torch.bfloat16)
-                        .reshape(cond_shape)
-                        .clone()
-                    )
-                    tags = (
-                        torch.frombuffer(mm, dtype=torch.uint8, count=tags_nbytes, offset=cond_nbytes)
-                        .view(torch.int64)
-                        .reshape(tags_shape)
-                        .clone()
-                    )
+            with mmap.mmap(fd, total_nbytes, access=mmap.ACCESS_COPY) as mm:
+                cond = (
+                    torch.frombuffer(mm, dtype=torch.uint8, count=cond_nbytes, offset=0)
+                    .view(torch.bfloat16)
+                    .reshape(cond_shape)
+                    .clone()
+                )
+                tags = (
+                    torch.frombuffer(mm, dtype=torch.uint8, count=tags_nbytes, offset=cond_nbytes)
+                    .view(torch.int64)
+                    .reshape(tags_shape)
+                    .clone()
+                )
     finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(real_p)
         except OSError:
@@ -919,11 +1019,13 @@ class _TTCard2CLIP:
     def encode_from_tokens(self, tokens: dict, return_pooled: bool = False, return_dict: bool = False):
         if not isinstance(tokens, dict) or "prompt" not in tokens:
             raise TypeError(f"TTCard2CLIP expected token dict from tokenize(), got {type(tokens).__name__}")
+        _check_comfy_interrupted()
         use_cache = _ref_cache_enabled()
         cache_key = _card2_tokens_cache_key(self.url, tokens) if use_cache else None
         cached = _CARD2_COND_CACHE.get(cache_key) if cache_key is not None else None
         if cached is not None:
-            cond, tags = cached
+            cond_bf, tags = cached
+            cond = cond_bf.to(torch.float32) if cond_bf.dtype != torch.float32 else cond_bf
             print(
                 f"[h3-3card] Card 2 Qwen3-VL cache HIT: seq={cond.shape[1]} (0.000s)",
                 flush=True,
@@ -943,6 +1045,7 @@ class _TTCard2CLIP:
                 if last_entry is not None and last_entry[0]:
                     req_headers[QWEN_SHM_HAVE_COND_HEADER] = last_entry[0]
             for allow_key_only in (True, False):
+                _check_comfy_interrupted()
                 wire_payload, sent_keys = _build_card2_wire_payload(self.url, tokens, allow_key_only=allow_key_only)
                 buf = io.BytesIO()
                 torch.save(wire_payload, buf)
@@ -953,23 +1056,42 @@ class _TTCard2CLIP:
                     headers=req_headers,
                     method="POST",
                 )
-                try:
-                    with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                        resp_ct = resp.headers.get("Content-Type", "")
-                        raw = resp.read()
-                    break
-                except urllib.error.HTTPError as exc:
-                    detail = exc.read().decode("utf-8", errors="replace")
-                    if allow_key_only and exc.code == HTTP_CONFLICT_STATUS:
-                        for mk in sent_keys:
-                            _CARD2_SERVER_MEDIA_KEYS.put((self.url, mk), None)
-                        continue
-                    raise RuntimeError(f"Card 2 Qwen3-VL HTTP {exc.code} from {self.url}/encode: {detail}") from exc
-                except urllib.error.URLError as exc:
-                    raise RuntimeError(
-                        f"Cannot reach Card 2 Qwen3-VL daemon at {self.url}/encode ({exc.reason}). "
-                        f"Start h3_qwen3vl_card2.py --serve-http on card 2."
-                    ) from exc
+                done_ev = threading.Event()
+                box: dict = {}
+
+                def _fetch_card2() -> None:
+                    try:
+                        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                            box["ct"] = resp.headers.get("Content-Type", "")
+                            box["raw"] = resp.read()
+                    except BaseException as exc:
+                        box["exc"] = exc
+                    finally:
+                        done_ev.set()
+
+                th = threading.Thread(target=_fetch_card2, name="h3-card2-http", daemon=True)
+                th.start()
+                while not done_ev.wait(timeout=CARD2_POLL_INTERVAL_S):
+                    _check_comfy_interrupted()
+                if "exc" in box:
+                    exc = box["exc"]
+                    if isinstance(exc, urllib.error.HTTPError):
+                        detail = exc.read().decode("utf-8", errors="replace")
+                        if allow_key_only and exc.code == HTTP_CONFLICT_STATUS:
+                            for mk in sent_keys:
+                                _CARD2_SERVER_MEDIA_KEYS.put((self.url, mk), None)
+                            continue
+                        raise RuntimeError(f"Card 2 Qwen3-VL HTTP {exc.code} from {self.url}/encode: {detail}") from exc
+                    if isinstance(exc, urllib.error.URLError):
+                        raise RuntimeError(
+                            f"Cannot reach Card 2 Qwen3-VL daemon at {self.url}/encode ({exc.reason}). "
+                            f"Start h3_qwen3vl_card2.py --serve-http on card 2."
+                        ) from exc
+                    raise exc
+                resp_ct = str(box.get("ct", ""))
+                raw = box.get("raw")
+                break
+            _check_comfy_interrupted()
             for mk in sent_keys:
                 _CARD2_SERVER_MEDIA_KEYS.put((self.url, mk), True)
             if QWEN_SHM_MIME in resp_ct:
@@ -982,7 +1104,8 @@ class _TTCard2CLIP:
                         _CARD2_LAST_COND_BY_URL[self.url] = (fhash, res["cond"])
             else:
                 res = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
-            cond = res["cond"].to(torch.float32).contiguous()
+            cond_bf = res["cond"].detach().cpu().to(torch.bfloat16).contiguous()
+            cond = cond_bf.to(torch.float32).contiguous()
             tags = res["minimax_token_tags"].to(torch.int64).contiguous()
             dt = time.perf_counter() - t0
             print(
@@ -992,7 +1115,7 @@ class _TTCard2CLIP:
                 flush=True,
             )
             if cache_key is not None:
-                _CARD2_COND_CACHE.put(cache_key, (cond, tags))
+                _CARD2_COND_CACHE.put(cache_key, (cond_bf, tags))
         if return_dict:
             return {
                 "cond": cond,
@@ -1548,9 +1671,10 @@ def _decode_temporal_pipelined(model, z: torch.Tensor, output_buffer: torch.Tens
     dec_overlap = [None]
     write_pos = [0]
     dec_b, dec_c, dec_t, dec_h, dec_w = [int(s) for s in dec.shape]
+    suppress_pipe = bool(getattr(_SHARED_RT.suppress_stream_pipe_tl, "active", False))
     stream_pipe: _StreamH264Pipe | None = (
         _StreamH264Pipe(dec_t, dec_h, dec_w)
-        if (not sync_mode and num_chunks > 1 and dec_b == 1 and dec_c == RGB_CHANNELS)
+        if (not sync_mode and not suppress_pipe and num_chunks > 1 and dec_b == 1 and dec_c == RGB_CHANNELS)
         else None
     )
 
@@ -1927,12 +2051,30 @@ class _StreamH264Pipe:
             if nf <= 0:
                 return
             part_c = part.detach().to(device="cpu", dtype=torch.float32).contiguous()
-            yuv_bytes = self._fm.frames_f32_to_yuv420p_ptr(
-                part_c.data_ptr(), part_c.numel(), nf, self.height, self.width, YUV_LAYOUT_CTHW, False
-            )
-            yuv_arr = self._np.frombuffer(yuv_bytes, dtype=self._np.uint8).reshape(
-                nf, self.height * YUV420_H_NUM // YUV420_H_DEN, self.width
-            )
+            yuv_h = self.height * YUV420_H_NUM // YUV420_H_DEN
+            into_fn = getattr(self._fm, "frames_f32_to_yuv420p_into_ptr", None)
+            if callable(into_fn):
+                yuv_buf = getattr(self, "_yuv_buf", None)
+                if yuv_buf is None or tuple(yuv_buf.shape) != (nf, yuv_h, self.width):
+                    yuv_buf = self._np.empty((nf, yuv_h, self.width), dtype=self._np.uint8)
+                    self._yuv_buf = yuv_buf
+                into_fn(
+                    part_c.data_ptr(),
+                    part_c.numel(),
+                    int(yuv_buf.ctypes.data),
+                    int(yuv_buf.nbytes),
+                    nf,
+                    self.height,
+                    self.width,
+                    YUV_LAYOUT_CTHW,
+                    False,
+                )
+                yuv_arr = yuv_buf
+            else:
+                yuv_bytes = self._fm.frames_f32_to_yuv420p_ptr(
+                    part_c.data_ptr(), part_c.numel(), nf, self.height, self.width, YUV_LAYOUT_CTHW, False
+                )
+                yuv_arr = self._np.frombuffer(yuv_bytes, dtype=self._np.uint8).reshape(nf, yuv_h, self.width)
             for idx in range(nf):
                 frame = self._av.VideoFrame.from_ndarray(yuv_arr[idx], format="yuv420p")
                 for pkt in self._vstream.encode(frame):
@@ -2183,7 +2325,7 @@ class TTMiniMaxH3FastVAE:
             _, out = _call_h6_pickle(dec._h3_fast_sock, "vae", {"x": xh, "rope": rope})
             return _vae_tile_epilogue(dec, out["x"], meta, x.device)
 
-        rope_cache_shared: dict = {}
+        rope_cache_shared = _VAE_ROPE_CACHE
         vae_batch_z_ok = [os.environ.get("H3_VAE_BATCH_Z", "1").strip() != "0"]
 
         @torch.no_grad()
@@ -3566,12 +3708,26 @@ def _install_fast_video_save() -> bool:
                     ):
                         import numpy as np
                         imgs_c = imgs_cpu if imgs_cpu.is_contiguous() else imgs_cpu.contiguous()
-                        yuv_bytes = fm.frames_f32_to_yuv420p_ptr(
-                            imgs_c.data_ptr(), imgs_c.numel(), n_frames, img_h, img_w, YUV_LAYOUT_NHWC, False
-                        )
-                        yuv_arr = np.frombuffer(yuv_bytes, dtype=np.uint8).reshape(
-                            n_frames, img_h * YUV420_H_NUM // YUV420_H_DEN, img_w
-                        )
+                        yuv_h = img_h * YUV420_H_NUM // YUV420_H_DEN
+                        into_fn = getattr(fm, "frames_f32_to_yuv420p_into_ptr", None)
+                        if callable(into_fn):
+                            yuv_arr = np.empty((n_frames, yuv_h, img_w), dtype=np.uint8)
+                            into_fn(
+                                imgs_c.data_ptr(),
+                                imgs_c.numel(),
+                                int(yuv_arr.ctypes.data),
+                                int(yuv_arr.nbytes),
+                                n_frames,
+                                img_h,
+                                img_w,
+                                YUV_LAYOUT_NHWC,
+                                False,
+                            )
+                        else:
+                            yuv_bytes = fm.frames_f32_to_yuv420p_ptr(
+                                imgs_c.data_ptr(), imgs_c.numel(), n_frames, img_h, img_w, YUV_LAYOUT_NHWC, False
+                            )
+                            yuv_arr = np.frombuffer(yuv_bytes, dtype=np.uint8).reshape(n_frames, yuv_h, img_w)
                         for idx in range(n_frames):
                             frame = av.VideoFrame.from_ndarray(yuv_arr[idx], format="yuv420p")
                             for packet in video_stream.encode(frame):
@@ -4272,6 +4428,15 @@ class TTMiniMaxH3DecodeAV:
         arm_all_runtime_fast_paths()
         _check_comfy_interrupted()
         lat = samples["samples"]
+        stashed = consume_decoded_av(lat, normalize_lufs=float(normalize_lufs))
+        if stashed is not None:
+            images, audio = stashed
+            print(
+                f"[h3-3card] Reused quality-gate decoded AV ({int(images.shape[0])}f, 0.00s duplicate decode saved)",
+                flush=True,
+            )
+            video = _build_comfy_video_from_components(images, audio, float(fps))
+            return (video, images, audio)
         v_lat = lat.unbind()[0] if getattr(lat, "is_nested", False) else lat
         in_inf_mode = torch.is_inference_mode_enabled()
 

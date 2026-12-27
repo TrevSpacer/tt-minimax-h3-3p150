@@ -227,3 +227,45 @@ def test_floor14_frame_gate_rejects_nan_and_sustained_flat_collapse() -> None:
     assert not any("flat_frame_collapse" in f for f in rep_flash.failures)
 
 
+def test_floor15_frame_gate_1080p_fft_chroma_flicker_nan_export_and_batch_resilience(tmp_path: Path, capsys) -> None:
+    """Floor 15 #25a/#31: non-/16 1080p grid detection, Cb/Cr chroma flicker & jump, NaN export guard, and resilient batch CLI."""
+    import json
+
+    # 1. Non-/16 height (1080 = 67*16 + 8) MUST still catch exact 16px dot grid via cropped 1D FFT bins
+    h1080, w256 = 264, 256  # 264 = 16*16 + 8 (not divisible by 16!)
+    frames_non16 = np.full((3, h1080, w256, 3), 128, dtype=np.uint8)
+    frames_non16[1, ::16, ::16, :] = 10
+    rep_n16 = fg.evaluate_frames(frames_non16)
+    assert rep_n16.passed is False and rep_n16.max_p16 > fg.DEFAULT_MAX_P16_POWER
+
+    # 2. Pure chroma (Cb/Cr) alternating tint strobe at constant luma MUST fail chroma_flicker / chroma_jump
+    chroma_bad = _make_clean_frames(n_frames=10, height=128, width=128)
+    for fi in range(10):
+        if fi % 2 == 0:
+            chroma_bad[fi, :, :, 0] = np.clip(chroma_bad[fi, :, :, 0].astype(np.int32) + 55, 0, 255).astype(np.uint8)
+            chroma_bad[fi, :, :, 2] = np.clip(chroma_bad[fi, :, :, 2].astype(np.int32) - 55, 0, 255).astype(np.uint8)
+        else:
+            chroma_bad[fi, :, :, 0] = np.clip(chroma_bad[fi, :, :, 0].astype(np.int32) - 55, 0, 255).astype(np.uint8)
+            chroma_bad[fi, :, :, 2] = np.clip(chroma_bad[fi, :, :, 2].astype(np.int32) + 55, 0, 255).astype(np.uint8)
+    rep_ch = fg.evaluate_frames(chroma_bad)
+    assert rep_ch.passed is False
+    assert rep_ch.max_chroma_jump > fg.DEFAULT_MAX_CHROMA_JUMP
+    assert any("chroma" in f for f in rep_ch.failures)
+
+    # 3. export_worst_frames handles NaN/Inf float frames without raising
+    f_nan = _make_clean_frames(n_frames=3).astype(np.float32) / 255.0
+    f_nan[1, 0, 0, 0] = np.nan
+    rep_nan = fg.evaluate_frames(f_nan)
+    exported = fg.export_worst_frames(f_nan, rep_nan, tmp_path / "worst")
+    assert exported and all(p.is_file() for p in exported)
+
+    # 4. main() continues scanning remaining files after a corrupt MP4
+    bad_mp4 = tmp_path / "01_corrupt.mp4"
+    bad_mp4.write_bytes(b"NOT_AN_MP4")
+    rc = fg.main([str(bad_mp4), "--json"])
+    assert rc == 1
+    recs = json.loads(capsys.readouterr().out)
+    assert len(recs) == 1 and recs[0]["passed"] is False and recs[0]["failures"]
+
+
+

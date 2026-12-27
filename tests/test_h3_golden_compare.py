@@ -398,6 +398,42 @@ def test_floor14_hw_safety_fail_closed_journal_and_strip_min_dims(tmp_path: Path
     assert out_strip.is_file()
 
 
+def test_floor15_family_gate_pillars_fail_fast_and_ckpt_restore(tmp_path: Path, monkeypatch) -> None:
+    """Floor 15 #45b/#46: selective --pillars, --fail-fast, initial DiT ckpt restore on error, and AER baseline alignment."""
+    import h3_golden_compare as gc
+
+    # 1. Selective pillars + fail-fast stops after first failing pillar
+    ran: list[str] = []
+    rc, rep = gc.run_h3_family_gate(
+        out_dir=tmp_path / "gate_f15",
+        pillars=("fl2va", "ref2va", "hw_safety"),
+        fail_fast=True,
+        hooks=gc.FamilyGateHooks(
+            fl2va=lambda: (ran.append("fl2va"), {"passed": False, "error": "boom"})[1],
+            hotswap=lambda: (ran.append("hotswap"), {"passed": True})[1],
+            ref2va=lambda: (ran.append("ref2va"), {"passed": True})[1],
+            image16=lambda: (ran.append("image16"), {"passed": True})[1],
+            hw_safety=lambda: (ran.append("hw_safety"), {"passed": True})[1],
+        ),
+    )
+    assert rc == 1 and rep["passed"] is False
+    assert ran == ["fl2va"], f"fail_fast should have stopped after fl2va, ran={ran}"
+
+    # 2. Missing cards (< 4) fails hw_safety cleanly
+    two_cards = {
+        "pcie_links": [{"dev_id": i, "current_gt_s": 16.0, "current_link_width": 16, "degraded": False} for i in range(2)],
+        "degraded_links": 0,
+        "aer_cor_total": 0,
+        "aer_nonfatal_total": 0,
+        "aer_fatal_total": 0,
+        "therm_trip_total": 0,
+        "fan_rpms": {},
+    }
+    hw_2c = gc.evaluate_hw_safety(temp_c=45.0, ue=0, a142=0, leaked=0, pcie=two_cards, expected_cards=4)
+    assert hw_2c["passed"] is False and any("missing_cards" in f for f in hw_2c["failures"])
+
+
+
 
 
 

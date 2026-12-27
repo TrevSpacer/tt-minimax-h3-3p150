@@ -158,7 +158,8 @@
         true,
         false,
         "Cinema Default (Anti-Artifact + Anti-Freeze)",
-        ""
+        "",
+        false
       ],
       "title": "2. Structured Cinema Prompt Builder"
     },
@@ -246,6 +247,7 @@
         3,
         -1.0,
         "inherit",
+        0.0,
         0.0
       ],
       "title": "3. MiniMax H3 v3 Generator (3x P150 \u00b7 Sub-90s)"

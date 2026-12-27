@@ -1,0 +1,78 @@
+{
+  "id": "h3-stack-switch-control-v1",
+  "revision": 0,
+  "last_node_id": 2,
+  "last_link_id": 0,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        520,
+        220
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "## host Stack Switch Control (`h3image` <-> `flux3`)\n\n- Set `target_stack = status` to inspect which 4x P150 K4 stack is active, lock state, and queue busy status.\n- Set `target_stack = h3image` (MiniMax H3 Video + 16-Ref 4-16 MP Image) or `flux3` (MiniMax H3 Video + FLUX 3 + 9B PUP) to run an idle-guarded switch (~25\u201360s).\n- Automatically refuses while any render is running or when `./tt_minimax_h3/h3_stack.lock` is active."
+      ]
+    },
+    {
+      "id": 2,
+      "type": "TTMiniMaxH3StackSwitch",
+      "pos": [
+        40,
+        300
+      ],
+      "size": [
+        420,
+        140
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "active_stack",
+          "type": "STRING",
+          "links": []
+        },
+        {
+          "name": "status_json",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3StackSwitch"
+      },
+      "widgets_values": [
+        "status",
+        "http://127.0.0.1:8197",
+        180
+      ]
+    }
+  ],
+  "links": [],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 1.0,
+      "offset": [
+        0,
+        0
+      ]
+    }
+  },
+  "version": 0.4
+}

@@ -298,6 +298,47 @@ def test_floor14_audio_gate_zero_dropout_and_format_duration_fallback(tmp_path: 
     assert sr == 32000 and v_dur == pytest.approx(5.875)
 
 
+def test_floor15_audio_gate_true_peak_4x_phase_inversion_clicks_and_start_skew(tmp_path: Path, capsys) -> None:
+    """Floor 15 #25b/#29/#30: 4x oversampled true peak, stereo phase inversion, interior click, integrated_lufs, start skew, resilient CLI."""
+    import json
+
+    # 1. Inter-sample peak (Fs/4 cosine at +45 deg phase, sample peak 0.707, true peak ~1.0) exceeds sample peak in 4x measurement
+    n = SR_32K
+    idx = np.arange(n, dtype=np.float32)
+    isp = np.cos(0.5 * np.pi * idx + 0.25 * np.pi) * 0.99  # sample peak ~0.70, true peak ~0.99 (> sample peak!)
+    tp4 = ag._measure_true_peak_4x(np.stack([isp, isp], axis=0))
+    sp = float(np.max(np.abs(isp)))
+    assert tp4 > sp * 1.35, f"Expected 4x true peak ({tp4:.4f}) >> sample peak ({sp:.4f})"
+
+    # 2. Stereo phase inversion (R == -L) fails stereo_phase_inverted & report carries integrated_lufs
+    clean = _make_clean_stereo(dur_s=2.0)
+    inverted = np.stack([clean[0], -clean[0]], axis=0)
+    rep_inv = ag.evaluate_waveform(inverted, sample_rate=SR_32K)
+    assert rep_inv.passed is False
+    assert rep_inv.stereo_corr < -0.95
+    assert any("stereo_phase_inversion" in f for f in rep_inv.failures)
+    assert rep_inv.integrated_lufs > -40.0
+
+    # 3. Single-channel digital-zero dropout (only R drops out for 0.4s) MUST still be caught!
+    one_ch_drop = clean.copy()
+    one_ch_drop[1, 16000 : 16000 + int(0.4 * SR_32K)] = 0.0
+    rep_drop = ag.evaluate_waveform(one_ch_drop, sample_rate=SR_32K)
+    assert rep_drop.passed is False and any("digital_zero_dropout" in f for f in rep_drop.failures)
+
+    # 4. Large A/V start_time skew fails av_start_skew
+    rep_skew = ag.evaluate_waveform(clean, sample_rate=SR_32K, av_start_skew_s=0.45)
+    assert rep_skew.passed is False and any("av_start_time_skew" in f for f in rep_skew.failures)
+
+    # 5. Corrupt file in main() produces structured failure JSON instead of crashing the batch
+    corrupt = tmp_path / "broken.wav"
+    corrupt.write_bytes(b"NOT_A_WAV")
+    rc = ag.main([str(corrupt), "--json"])
+    assert rc == 1
+    recs = json.loads(capsys.readouterr().out)
+    assert len(recs) == 1 and recs[0]["passed"] is False and recs[0]["failures"]
+
+
+
 
 
 

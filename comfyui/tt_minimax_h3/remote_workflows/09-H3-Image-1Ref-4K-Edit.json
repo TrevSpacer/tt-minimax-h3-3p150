@@ -25,9 +25,9 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## MiniMax-H3-Image 4x P150 K4 — 1-Reference 16 MP (4096x4096) Edit\n\n- Auto-switches `flux3 -> h3image` via `:8197/stack` when idle (~25–30 s one-time switch; `0 s` on `h3image`, `http://127.0.0.1:8199`). Reference `Picture 1` directly in the prompt (without angle brackets).\n- Preserves face identity, typography, and micro-detail at native 16 MP (`4096x4096`, **`~12.2 s`** warm).\n- Host-RAM BLAKE2b ViT + VAE latent LRU skips reference re-encoding on prompt/seed iterations."
+        "## MiniMax-H3-Image 4x P150 K4 \u2014 1-Reference 16 MP (4096x4096) Edit\n\n- Auto-switches `flux3 -> h3image` via `:8197/stack` when idle (~25\u201330 s one-time switch; `0 s` on `h3image`, `http://127.0.0.1:8199`). Reference `Picture 1` directly in the prompt (without angle brackets).\n- Preserves face identity, typography, and micro-detail at native 16 MP (`4096x4096`, **`~12.2 s`** warm).\n- Host-RAM BLAKE2b ViT + VAE latent LRU skips reference re-encoding on prompt/seed iterations."
       ],
-      "title": "09 · MiniMax-H3-Image 1-Ref 4K Edit Guide"
+      "title": "09 \u00b7 MiniMax-H3-Image 1-Ref 4K Edit Guide"
     },
     {
       "id": 2,
@@ -114,7 +114,7 @@
       },
       "widgets_values": [
         "Transform Picture 1 into a dramatic 35mm cinema still in a rain-slicked neon night street, preserving exact facial features and expression, crisp rim lighting, shallow depth of field.",
-        "4096x4096 · 16 MP Ultra Square (1:1 · ~7s)",
+        "4096x4096 \u00b7 16 MP Ultra Square (1:1 \u00b7 ~7s)",
         7919,
         "fixed",
         6,
@@ -125,9 +125,10 @@
         300,
         false,
         3,
-        1
+        1,
+        "Auto"
       ],
-      "title": "MiniMax-H3-Image (4x P150 · 16-Ref · 4-16 MP)"
+      "title": "MiniMax-H3-Image (4x P150 \u00b7 16-Ref \u00b7 4-16 MP)"
     },
     {
       "id": 4,

@@ -13,6 +13,7 @@ Wraps Tenstorrent's tt_dit MiniMaxH3Encoder3d with:
 
 from __future__ import annotations
 
+import collections
 import re
 import sys
 import time
@@ -32,6 +33,7 @@ from models.tt_dit.models.vae.minimax_h3.encoder_minimax_h3 import MiniMaxH3Enco
 from models.tt_dit.models.vae.minimax_h3.vae_minimax_h3 import prepare_encoder_state  # noqa: E402
 from models.tt_dit.utils.conv3d import register_conv3d_configs  # noqa: E402
 
+IN_DEV_CACHE_MAX = 4
 # Tile-aligned M-block configs for b3_res0 & b5_res0 1x1x1 shortcuts (missing from upstream conv_minimax_h3.py!)
 H3_SHORTCUT_K1_BLOCKINGS = {
     (256, 512, (1, 1, 1)): (64, 128, 1, 8, 4),
@@ -112,6 +114,7 @@ class H3FastVAEEncoder:
         # Bounded 2-slot pre-faulted host ping-pong buffers per (T_enc, H, W, out_c) shape -> 0 page-faults across waves
         self._prep_bufs: dict[tuple[int, int, int, int], list[torch.Tensor]] = {}
         self._d2h_host_bufs: dict[tuple[int, int, int, int], ttnn.Tensor] = {}
+        self._in_dev_cache: dict[tuple[int, int, int, int], ttnn.Tensor] = {}
 
         t0 = time.perf_counter()
         raw_sd = st.load_file(ckpt)
@@ -185,12 +188,23 @@ class H3FastVAEEncoder:
         out_c = max(c_in, in_c)
         if t_len == IMAGE_FRAMES and frames_per_card > 1:
             batch = self._get_prep_buf((self.ndev, frames_per_card, h_len, w_len, out_c), slot)
-            if n_real < self.ndev * frames_per_card:
-                batch.zero_()
-            for k, t in enumerate(tiles_bcthw):
+            wave_sz = self.ndev * frames_per_card
+            pool = getattr(self, "_d2h_pool", None)
+
+            def _stage_1f(k: int) -> None:
                 d_idx = k // frames_per_card
                 f_idx = k % frames_per_card
-                batch[d_idx, f_idx, :, :, :c_in] = t[0, :, 0].permute(1, 2, 0).to(torch.bfloat16)
+                batch[d_idx, f_idx, :, :, :c_in] = tiles_bcthw[k][0, :, 0].permute(1, 2, 0).to(torch.bfloat16)
+
+            if pool is not None and n_real >= self.ndev:
+                list(pool.map(_stage_1f, range(n_real)))
+            else:
+                for k in range(n_real):
+                    _stage_1f(k)
+            for k in range(n_real, wave_sz):
+                d_idx = k // frames_per_card
+                f_idx = k % frames_per_card
+                batch[d_idx, f_idx].zero_()
             return batch, n_real
         padded = list(tiles_bcthw)
         while len(padded) < self.ndev:
@@ -316,21 +330,59 @@ class H3FastVAEEncoder:
             tiles_list = tiles_bcthw
         _, _, t_len, h_len, w_len = tiles_list[0].shape
         for ti, tile in enumerate(tiles_list):
-            if tile.ndim != TILE_BCTHW_NDIM or tuple(tile.shape[2:]) != (t_len, h_len, w_len):
+            if (
+                tile.ndim != TILE_BCTHW_NDIM
+                or int(tile.shape[0]) != 1
+                or int(tile.shape[1]) != IN_CHANNELS
+                or tuple(tile.shape[2:]) != (t_len, h_len, w_len)
+            ):
                 raise ValueError(
-                    f"H3FastVAEEncoder tile[{ti}] shape {tuple(tile.shape)} mismatches expected (*, *, {t_len}, {h_len}, {w_len})"
+                    f"H3FastVAEEncoder tile[{ti}] shape {tuple(tile.shape)} mismatches expected (1, {IN_CHANNELS}, {t_len}, {h_len}, {w_len})"
                 )
         enc = self._pick_encoder(t_len, h_len, w_len)
         in_c = enc.conv_in.in_channels
         frames_per_card = IMAGE_BATCH_FRAMES if t_len == IMAGE_FRAMES else 1
         wave_sz = self.ndev * frames_per_card
         waves = [tiles_list[i : i + wave_sz] for i in range(0, len(tiles_list), wave_sz)]
+        mapper = ttnn.ShardTensorToMesh(self.mesh, dim=0)
+
+        def _get_or_alloc_in_dev(batch: torch.Tensor) -> tuple[ttnn.Tensor | None, bool]:
+            if not hasattr(ttnn, "copy_host_to_device_tensor"):
+                return None, False
+            cache = getattr(self, "_in_dev_cache", None)
+            if cache is None or not isinstance(cache, collections.OrderedDict):
+                cache = collections.OrderedDict()
+                self._in_dev_cache = cache
+            _ndev, b_t, b_h, b_w, b_c = batch.shape
+            key = (int(b_t), int(b_h), int(b_w), int(b_c))
+            buf = cache.get(key)
+            if buf is not None and (not hasattr(buf, "is_allocated") or buf.is_allocated()):
+                cache.move_to_end(key)
+                return buf, False
+            buf = ttnn.from_torch(
+                batch,
+                dtype=self.dtype,
+                device=self.mesh,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=mapper,
+            )
+            cache[key] = buf
+            cache.move_to_end(key)
+            while len(cache) > IN_DEV_CACHE_MAX:
+                _old_k, old_buf = cache.popitem(last=False)
+                try:
+                    ttnn.deallocate(old_buf)
+                except Exception:
+                    pass
+            return buf, True
+
         if len(waves) == 1:
             batch, n_real = self._prep_wave_host(waves[0], in_c, frames_per_card, slot=0)
-            return self._run_wave_host_ready(enc, batch, n_real, frames_per_card)
+            in_dev, preloaded = _get_or_alloc_in_dev(batch)
+            return self._run_wave_host_ready(
+                enc, batch, n_real, frames_per_card, in_dev=in_dev, in_dev_preloaded=preloaded, mapper=mapper
+            )
         outputs: list[torch.Tensor] = []
-        mapper = ttnn.ShardTensorToMesh(self.mesh, dim=0)
-        in_dev = None
         fut = None
         pool = getattr(self, "_prep_pool", None)
         if pool is None:
@@ -343,50 +395,44 @@ class H3FastVAEEncoder:
                 fut = None
                 if w_idx + 1 < len(waves):
                     fut = pool.submit(self._prep_wave_host, waves[w_idx + 1], in_c, frames_per_card, (w_idx + 1) & 1)
-                if in_dev is None and hasattr(ttnn, "copy_host_to_device_tensor"):
-                    in_dev = ttnn.from_torch(
-                        batch,
-                        dtype=self.dtype,
-                        device=self.mesh,
-                        layout=ttnn.ROW_MAJOR_LAYOUT,
-                        mesh_mapper=mapper,
+                in_dev, preloaded = _get_or_alloc_in_dev(batch)
+                outputs.extend(
+                    self._run_wave_host_ready(
+                        enc, batch, n_real, frames_per_card, in_dev=in_dev, in_dev_preloaded=preloaded, mapper=mapper
                     )
-                    outputs.extend(
-                        self._run_wave_host_ready(
-                            enc, batch, n_real, frames_per_card, in_dev=in_dev, in_dev_preloaded=True, mapper=mapper
-                        )
-                    )
-                else:
-                    outputs.extend(
-                        self._run_wave_host_ready(
-                            enc, batch, n_real, frames_per_card, in_dev=in_dev, mapper=mapper
-                        )
-                    )
+                )
         finally:
             if fut is not None:
                 try:
                     fut.result()
                 except Exception:
                     pass
-            if in_dev is not None:
+        return outputs
+
+    def release_caches(self) -> None:
+        """Deallocate persistent device input staging buffers (safe to call on cross-engine switches)."""
+        in_dev_cache = getattr(self, "_in_dev_cache", None)
+        if in_dev_cache is not None:
+            for buf in list(in_dev_cache.values()):
                 try:
-                    if not hasattr(in_dev, "is_allocated") or in_dev.is_allocated():
-                        ttnn.deallocate(in_dev)
+                    if not hasattr(buf, "is_allocated") or buf.is_allocated():
+                        ttnn.deallocate(buf)
                 except Exception:
                     pass
-        return outputs
+            in_dev_cache.clear()
 
     def close(self) -> None:
         # Modules hold device tensors that release cleanly when mesh closes
         self.enc_1f = None
         self.enc_17f = None
+        if getattr(self, "_prep_pool", None) is not None:
+            self._prep_pool.shutdown(wait=True)
+            self._prep_pool = None
+        if getattr(self, "_d2h_pool", None) is not None:
+            self._d2h_pool.shutdown(wait=True)
+            self._d2h_pool = None
+        self.release_caches()
         if getattr(self, "_d2h_host_bufs", None) is not None:
             self._d2h_host_bufs.clear()
         if getattr(self, "_prep_bufs", None) is not None:
             self._prep_bufs.clear()
-        if getattr(self, "_prep_pool", None) is not None:
-            self._prep_pool.shutdown(wait=False)
-            self._prep_pool = None
-        if getattr(self, "_d2h_pool", None) is not None:
-            self._d2h_pool.shutdown(wait=False)
-            self._d2h_pool = None

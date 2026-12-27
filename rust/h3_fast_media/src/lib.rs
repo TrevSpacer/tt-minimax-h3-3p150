@@ -296,10 +296,13 @@ fn unpatchify_and_stitch_impl(
         .checked_mul(width)
         .ok_or_else(|| "row strip pixel count overflow".to_string())?;
 
-    // Validate tile placements fit within canvas bounds before parallel write.
+    // Validate tile placements fit within canvas bounds and match y_idx/x_idx before parallel write.
     let mut row_specs = Vec::with_capacity(n_rows);
     let mut out_y = 0usize;
     for i in 0..n_rows {
+        if y_idx[i] != out_y {
+            return Err(format!("y_idx[{i}]={} != expected {out_y}", y_idx[i]));
+        }
         let y_trim = if i + 1 < n_rows {
             y_overlap.get(i).copied().unwrap_or(0)
         } else {
@@ -309,6 +312,14 @@ fn unpatchify_and_stitch_impl(
             return Err("y_overlap exceeds tile height".to_string());
         }
         let eff_h = th - y_trim;
+        if i > 0 && y_overlap[i - 1] > eff_h {
+            return Err(format!(
+                "y_overlap[{}]={} exceeds effective row height {}",
+                i - 1,
+                y_overlap[i - 1],
+                eff_h
+            ));
+        }
         if out_y + eff_h > height {
             return Err("stitched tiles exceed canvas height".to_string());
         }
@@ -318,6 +329,9 @@ fn unpatchify_and_stitch_impl(
     let mut col_specs = Vec::with_capacity(n_cols);
     let mut out_x = 0usize;
     for j in 0..n_cols {
+        if x_idx[j] != out_x {
+            return Err(format!("x_idx[{j}]={} != expected {out_x}", x_idx[j]));
+        }
         let x_trim = if j + 1 < n_cols {
             x_overlap.get(j).copied().unwrap_or(0)
         } else {
@@ -327,6 +341,14 @@ fn unpatchify_and_stitch_impl(
             return Err("x_overlap exceeds tile width".to_string());
         }
         let eff_w = tw - x_trim;
+        if j > 0 && x_overlap[j - 1] > eff_w {
+            return Err(format!(
+                "x_overlap[{}]={} exceeds effective col width {}",
+                j - 1,
+                x_overlap[j - 1],
+                eff_w
+            ));
+        }
         if out_x + eff_w > width {
             return Err("stitched tiles exceed canvas width".to_string());
         }
@@ -463,6 +485,42 @@ fn unpatchify_stitch_image_rgb_u8_impl(
     pixel_mean: [f32; RGB_CHANNELS],
     pixel_std: [f32; RGB_CHANNELS],
 ) -> Result<(), String> {
+    let n_rows = y_idx.len();
+    let n_cols = x_idx.len();
+    let grid_tiles = n_rows
+        .checked_mul(n_cols)
+        .ok_or_else(|| "tile grid overflow".to_string())?;
+    if n_rows == 0 || n_cols == 0 || grid_tiles != n_tiles {
+        return Err(format!(
+            "tile grid {}x{} != n_tiles {}",
+            n_rows, n_cols, n_tiles
+        ));
+    }
+    if lh == 0 || lw == 0 || ph == 0 || pw == 0 || height == 0 || width == 0 {
+        return Err("dimensions must be non-zero".to_string());
+    }
+    if y_overlap.len() + 1 < n_rows || x_overlap.len() + 1 < n_cols {
+        return Err("overlap length mismatch".to_string());
+    }
+    let patch_dim = RGB_CHANNELS
+        .checked_mul(ph)
+        .and_then(|v| v.checked_mul(pw))
+        .ok_or_else(|| "patch_dim overflow".to_string())?;
+    let n_patch = lh
+        .checked_mul(lw)
+        .ok_or_else(|| "n_patch overflow".to_string())?;
+    if n_tokens < n_patch {
+        return Err(format!("n_tokens {} < n_patch {}", n_tokens, n_patch));
+    }
+    let elem_bytes = if is_bf16 { 2 } else { 4 };
+    let need_raw = n_tiles
+        .checked_mul(n_tokens)
+        .and_then(|v| v.checked_mul(patch_dim))
+        .and_then(|v| v.checked_mul(elem_bytes))
+        .ok_or_else(|| "raw buffer size overflow".to_string())?;
+    if raw.len() < need_raw {
+        return Err(format!("raw buffer len {} < need {}", raw.len(), need_raw));
+    }
     let plane_len = height
         .checked_mul(width)
         .ok_or_else(|| "image plane size overflow".to_string())?;
@@ -472,78 +530,216 @@ fn unpatchify_stitch_image_rgb_u8_impl(
     if rgb_out.len() != need_rgb {
         return Err(format!("rgb_out len {} != expected {}", rgb_out.len(), need_rgb));
     }
-    let mut canvas = vec![0.0f32; need_rgb];
-    unpatchify_and_stitch_impl(
-        raw,
-        &mut canvas,
-        is_bf16,
-        n_tiles,
-        n_tokens,
-        1,
-        lh,
-        lw,
-        RGB_CHANNELS,
-        1,
-        ph,
-        pw,
-        y_idx,
-        y_overlap,
-        x_idx,
-        x_overlap,
-        height,
-        width,
-    )?;
-    let (r_plane, gb_planes) = canvas.split_at(plane_len);
-    let (g_plane, b_plane) = gb_planes.split_at(plane_len);
+    let th = lh.checked_mul(ph).ok_or_else(|| "tile height overflow".to_string())?;
+    let tw = lw.checked_mul(pw).ok_or_else(|| "tile width overflow".to_string())?;
+    let tile_px = th.checked_mul(tw).ok_or_else(|| "tile pixel count overflow".to_string())?;
+    let strip_px = th.checked_mul(width).ok_or_else(|| "row strip pixel count overflow".to_string())?;
     let row_rgb_bytes = width
         .checked_mul(RGB_CHANNELS)
         .ok_or_else(|| "row byte size overflow".to_string())?;
+
+    let mut row_specs = Vec::with_capacity(n_rows);
+    let mut out_y = 0usize;
+    for i in 0..n_rows {
+        if y_idx[i] != out_y {
+            return Err(format!("y_idx[{i}]={} != expected {out_y}", y_idx[i]));
+        }
+        let y_trim = if i + 1 < n_rows { y_overlap.get(i).copied().unwrap_or(0) } else { 0 };
+        if y_trim > th {
+            return Err("y_overlap exceeds tile height".to_string());
+        }
+        let eff_h = th - y_trim;
+        if i > 0 && y_overlap[i - 1] > eff_h {
+            return Err(format!(
+                "y_overlap[{}]={} exceeds effective row height {}",
+                i - 1,
+                y_overlap[i - 1],
+                eff_h
+            ));
+        }
+        if out_y + eff_h > height {
+            return Err("stitched tiles exceed canvas height".to_string());
+        }
+        row_specs.push((out_y, eff_h));
+        out_y += eff_h;
+    }
+    let mut col_specs = Vec::with_capacity(n_cols);
+    let mut out_x = 0usize;
+    for j in 0..n_cols {
+        if x_idx[j] != out_x {
+            return Err(format!("x_idx[{j}]={} != expected {out_x}", x_idx[j]));
+        }
+        let x_trim = if j + 1 < n_cols { x_overlap.get(j).copied().unwrap_or(0) } else { 0 };
+        if x_trim > tw {
+            return Err("x_overlap exceeds tile width".to_string());
+        }
+        let eff_w = tw - x_trim;
+        if j > 0 && x_overlap[j - 1] > eff_w {
+            return Err(format!(
+                "x_overlap[{}]={} exceeds effective col width {}",
+                j - 1,
+                x_overlap[j - 1],
+                eff_w
+            ));
+        }
+        if out_x + eff_w > width {
+            return Err("stitched tiles exceed canvas width".to_string());
+        }
+        col_specs.push((out_x, eff_w));
+        out_x += eff_w;
+    }
+    if out_y != height || out_x != width {
+        return Err(format!(
+            "stitched tiles cover {out_y}x{out_x} != canvas {height}x{width}"
+        ));
+    }
+
+    // Stream one tile-row strip at a time across R/G/B (avoids 201 MB full-image FP32 canvas at 16MP!).
+    let mut cur_strips: [Vec<f32>; RGB_CHANNELS] = [
+        vec![0.0f32; strip_px],
+        vec![0.0f32; strip_px],
+        vec![0.0f32; strip_px],
+    ];
+    let mut prev_strips: [Vec<f32>; RGB_CHANNELS] = [
+        vec![0.0f32; strip_px],
+        vec![0.0f32; strip_px],
+        vec![0.0f32; strip_px],
+    ];
     let (mr, mg, mb) = (pixel_mean[0], pixel_mean[1], pixel_mean[2]);
     let (sr, sg, sb) = (pixel_std[0], pixel_std[1], pixel_std[2]);
+
     media_pool()?.install(|| {
-        rgb_out
-            .par_chunks_exact_mut(row_rgb_bytes)
-            .enumerate()
-            .for_each(|(y, dst_row)| {
-                let row_off = y * width;
-                for x in 0..width {
-                    let p = row_off + x;
-                    let d = x * RGB_CHANNELS;
-                    dst_row[d] = clamp_u8((r_plane[p] * sr + mr).clamp(0.0, 1.0) * PIXEL_U8_SCALE);
-                    dst_row[d + 1] = clamp_u8((g_plane[p] * sg + mg).clamp(0.0, 1.0) * PIXEL_U8_SCALE);
-                    dst_row[d + 2] = clamp_u8((b_plane[p] * sb + mb).clamp(0.0, 1.0) * PIXEL_U8_SCALE);
+        for i in 0..n_rows {
+            let (oy, eff_h) = row_specs[i];
+            // Pass 1: Horizontally stitch R, G, B strips for tile-row i in parallel across 3 channels.
+            cur_strips.par_iter_mut().enumerate().for_each(|(c, cur_strip)| {
+                let mut cur_tile = vec![0.0f32; tile_px];
+                let mut prev_x_tile = vec![0.0f32; tile_px];
+                for j in 0..n_cols {
+                    let (ox, eff_w) = col_specs[j];
+                    let tile_idx = i * n_cols + j;
+                    if n_cols == 1 && eff_w == width && tw == width {
+                        unpack_tile_plane(
+                            raw, is_bf16, tile_idx, n_tokens, patch_dim, lh, lw, 1, ph, pw, c, 0, 0,
+                            cur_strip,
+                        );
+                        continue;
+                    }
+                    unpack_tile_plane(
+                        raw, is_bf16, tile_idx, n_tokens, patch_dim, lh, lw, 1, ph, pw, c, 0, 0,
+                        &mut cur_tile,
+                    );
+                    for r in 0..th {
+                        let d_off = r * width + ox;
+                        let s_off = r * tw;
+                        cur_strip[d_off..d_off + eff_w]
+                            .copy_from_slice(&cur_tile[s_off..s_off + eff_w]);
+                    }
+                    if j > 0 && x_overlap[j - 1] > 0 {
+                        let ov_raw = x_overlap[j - 1];
+                        let ov_x = ov_raw.min(eff_w).min(tw);
+                        let x0 = tw - ov_raw;
+                        let inv_ov = 1.0f32 / (ov_x as f32);
+                        for r in 0..th {
+                            let d_off = r * width + ox;
+                            let p_off = r * tw + x0;
+                            for col in 0..ov_x {
+                                let wx = (col as f32) * inv_ov;
+                                let omw = 1.0f32 - wx;
+                                cur_strip[d_off + col] =
+                                    cur_strip[d_off + col] * wx + prev_x_tile[p_off + col] * omw;
+                            }
+                        }
+                    }
+                    std::mem::swap(&mut prev_x_tile, &mut cur_tile);
                 }
             });
+
+            // Pass 2: Vertically blend strip i directly into rgb_out[oy..oy+eff_h] with denorm + u8 pack.
+            let ov_y = if i > 0 && y_overlap[i - 1] > 0 {
+                y_overlap[i - 1].min(eff_h).min(th)
+            } else {
+                0
+            };
+            let y0 = if ov_y > 0 { th - y_overlap[i - 1] } else { 0 };
+            let inv_ov_y = if ov_y > 0 { 1.0f32 / (ov_y as f32) } else { 0.0f32 };
+            let out_slice = &mut rgb_out[oy * row_rgb_bytes..(oy + eff_h) * row_rgb_bytes];
+            let [cr, cg, cb] = &cur_strips;
+            let [pr, pg, pb] = &prev_strips;
+            out_slice
+                .par_chunks_exact_mut(row_rgb_bytes)
+                .enumerate()
+                .for_each(|(r, dst_row)| {
+                    let c_off = r * width;
+                    if r < ov_y {
+                        let wy = (r as f32) * inv_ov_y;
+                        let omw = 1.0f32 - wy;
+                        let p_off = (y0 + r) * width;
+                        for x in 0..width {
+                            let rv = cr[c_off + x] * wy + pr[p_off + x] * omw;
+                            let gv = cg[c_off + x] * wy + pg[p_off + x] * omw;
+                            let bv = cb[c_off + x] * wy + pb[p_off + x] * omw;
+                            let d = x * RGB_CHANNELS;
+                            dst_row[d] = clamp_u8((rv * sr + mr).clamp(0.0, 1.0) * PIXEL_U8_SCALE);
+                            dst_row[d + 1] = clamp_u8((gv * sg + mg).clamp(0.0, 1.0) * PIXEL_U8_SCALE);
+                            dst_row[d + 2] = clamp_u8((bv * sb + mb).clamp(0.0, 1.0) * PIXEL_U8_SCALE);
+                        }
+                    } else {
+                        for x in 0..width {
+                            let d = x * RGB_CHANNELS;
+                            dst_row[d] = clamp_u8((cr[c_off + x] * sr + mr).clamp(0.0, 1.0) * PIXEL_U8_SCALE);
+                            dst_row[d + 1] = clamp_u8((cg[c_off + x] * sg + mg).clamp(0.0, 1.0) * PIXEL_U8_SCALE);
+                            dst_row[d + 2] = clamp_u8((cb[c_off + x] * sb + mb).clamp(0.0, 1.0) * PIXEL_U8_SCALE);
+                        }
+                    }
+                });
+            std::mem::swap(&mut prev_strips, &mut cur_strips);
+        }
     });
     Ok(())
 }
 
 #[inline(always)]
 fn clamp_u8(v: f32) -> u8 {
-    v.round().clamp(0.0, 255.0) as u8
+    v.clamp(0.0, 255.0).round_ties_even() as u8
 }
 
 const LAYOUT_CTHW: u8 = 0;
 const LAYOUT_NCHW: u8 = 1;
 const LAYOUT_NHWC: u8 = 2;
 
-fn frames_f32_to_yuv420p_impl(
+fn yuv420p_expected_bytes(t: usize, h: usize, w: usize) -> Result<(usize, usize, usize), String> {
+    if h == 0 || w == 0 || !h.is_multiple_of(2) || !w.is_multiple_of(2) {
+        return Err(format!("YUV420P requires even non-zero H,W, got {h}x{w}"));
+    }
+    let hw = h
+        .checked_mul(w)
+        .ok_or_else(|| "YUV frame pixel count overflow".to_string())?;
+    let uv_size = (w / 2)
+        .checked_mul(h / 2)
+        .ok_or_else(|| "YUV uv size overflow".to_string())?;
+    let frame_bytes = hw
+        .checked_add(uv_size.checked_mul(2).ok_or_else(|| "YUV uv size overflow".to_string())?)
+        .ok_or_else(|| "YUV frame bytes overflow".to_string())?;
+    let total_out = t
+        .checked_mul(frame_bytes)
+        .ok_or_else(|| "YUV output buffer overflow".to_string())?;
+    Ok((hw, frame_bytes, total_out))
+}
+
+fn frames_f32_to_yuv420p_into_slice(
     src: &[f32],
+    out: &mut [u8],
     t: usize,
     h: usize,
     w: usize,
     layout: u8,
     bt709: bool,
-) -> Result<Vec<u8>, String> {
-    if h == 0 || w == 0 || !h.is_multiple_of(2) || !w.is_multiple_of(2) {
-        return Err(format!("YUV420P requires even non-zero H,W, got {h}x{w}"));
-    }
+) -> Result<(), String> {
     if layout > LAYOUT_NHWC {
         return Err(format!("invalid layout {layout} (expected 0=CTHW, 1=NCHW, 2=NHWC)"));
     }
-    let hw = h
-        .checked_mul(w)
-        .ok_or_else(|| "YUV frame pixel count overflow".to_string())?;
+    let (hw, frame_bytes, total_out) = yuv420p_expected_bytes(t, h, w)?;
     let need_f32 = t
         .checked_mul(RGB_CHANNELS)
         .and_then(|v| v.checked_mul(hw))
@@ -555,8 +751,11 @@ fn frames_f32_to_yuv420p_impl(
             need_f32
         ));
     }
+    if out.len() != total_out {
+        return Err(format!("dst len {} != expected {}", out.len(), total_out));
+    }
     if t == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
     let (kr, kg, kb) = if bt709 {
@@ -571,17 +770,10 @@ fn frames_f32_to_yuv420p_impl(
     let uv_w = w / 2;
     let uv_h = h / 2;
     let uv_size = uv_w * uv_h;
-    let frame_bytes = y_size
-        .checked_add(uv_size.checked_mul(2).ok_or_else(|| "YUV uv size overflow".to_string())?)
-        .ok_or_else(|| "YUV frame bytes overflow".to_string())?;
-    let total_out = t
-        .checked_mul(frame_bytes)
-        .ok_or_else(|| "YUV output buffer overflow".to_string())?;
-    let mut out = vec![0u8; total_out];
-
     let plane_stride_c = t * hw;
     let frame_stride = RGB_CHANNELS * hw;
 
+    // Single-pass fused 2-row Y + 2x2 UV kernel: halves FP32 DRAM read traffic vs separate Y/UV passes.
     media_pool()?.install(|| {
         out.par_chunks_exact_mut(frame_bytes)
             .enumerate()
@@ -591,13 +783,6 @@ fn frames_f32_to_yuv420p_impl(
 
                 if layout == LAYOUT_NHWC {
                     let base = ti * frame_stride;
-                    for (p, y_px) in y_dst.iter_mut().enumerate().take(hw) {
-                        let o = base + p * 3;
-                        let r = src[o].clamp(0.0, 1.0);
-                        let g = src[o + 1].clamp(0.0, 1.0);
-                        let b = src[o + 2].clamp(0.0, 1.0);
-                        *y_px = clamp_u8(16.0 + 219.0 * (kr * r + kg * g + kb * b));
-                    }
                     for uy in 0..uv_h {
                         let y0 = (2 * uy) * w;
                         let y1 = y0 + w;
@@ -608,21 +793,25 @@ fn frames_f32_to_yuv420p_impl(
                             let o01 = o00 + 3;
                             let o10 = base + (y1 + x0) * 3;
                             let o11 = o10 + 3;
-                            let r = 0.25
-                                * (src[o00].clamp(0.0, 1.0)
-                                    + src[o01].clamp(0.0, 1.0)
-                                    + src[o10].clamp(0.0, 1.0)
-                                    + src[o11].clamp(0.0, 1.0));
-                            let g = 0.25
-                                * (src[o00 + 1].clamp(0.0, 1.0)
-                                    + src[o01 + 1].clamp(0.0, 1.0)
-                                    + src[o10 + 1].clamp(0.0, 1.0)
-                                    + src[o11 + 1].clamp(0.0, 1.0));
-                            let b = 0.25
-                                * (src[o00 + 2].clamp(0.0, 1.0)
-                                    + src[o01 + 2].clamp(0.0, 1.0)
-                                    + src[o10 + 2].clamp(0.0, 1.0)
-                                    + src[o11 + 2].clamp(0.0, 1.0));
+                            let r00 = src[o00].clamp(0.0, 1.0);
+                            let g00 = src[o00 + 1].clamp(0.0, 1.0);
+                            let b00 = src[o00 + 2].clamp(0.0, 1.0);
+                            let r01 = src[o01].clamp(0.0, 1.0);
+                            let g01 = src[o01 + 1].clamp(0.0, 1.0);
+                            let b01 = src[o01 + 2].clamp(0.0, 1.0);
+                            let r10 = src[o10].clamp(0.0, 1.0);
+                            let g10 = src[o10 + 1].clamp(0.0, 1.0);
+                            let b10 = src[o10 + 2].clamp(0.0, 1.0);
+                            let r11 = src[o11].clamp(0.0, 1.0);
+                            let g11 = src[o11 + 1].clamp(0.0, 1.0);
+                            let b11 = src[o11 + 2].clamp(0.0, 1.0);
+                            y_dst[y0 + x0] = clamp_u8(16.0 + 219.0 * (kr * r00 + kg * g00 + kb * b00));
+                            y_dst[y0 + x0 + 1] = clamp_u8(16.0 + 219.0 * (kr * r01 + kg * g01 + kb * b01));
+                            y_dst[y1 + x0] = clamp_u8(16.0 + 219.0 * (kr * r10 + kg * g10 + kb * b10));
+                            y_dst[y1 + x0 + 1] = clamp_u8(16.0 + 219.0 * (kr * r11 + kg * g11 + kb * b11));
+                            let r = 0.25 * (r00 + r01 + r10 + r11);
+                            let g = 0.25 * (g00 + g01 + g10 + g11);
+                            let b = 0.25 * (b00 + b01 + b10 + b11);
                             let y = kr * r + kg * g + kb * b;
                             u_dst[urow + ux] = clamp_u8(128.0 + 224.0 * ((b - y) * u_scale));
                             v_dst[urow + ux] = clamp_u8(128.0 + 224.0 * ((r - y) * v_scale));
@@ -645,12 +834,6 @@ fn frames_f32_to_yuv420p_impl(
                     )
                 };
 
-                for (p, y_px) in y_dst.iter_mut().enumerate().take(hw) {
-                    let r = src[r_off + p].clamp(0.0, 1.0);
-                    let g = src[g_off + p].clamp(0.0, 1.0);
-                    let b = src[b_off + p].clamp(0.0, 1.0);
-                    *y_px = clamp_u8(16.0 + 219.0 * (kr * r + kg * g + kb * b));
-                }
                 for uy in 0..uv_h {
                     let y0 = (2 * uy) * w;
                     let y1 = y0 + w;
@@ -661,21 +844,25 @@ fn frames_f32_to_yuv420p_impl(
                         let p01 = p00 + 1;
                         let p10 = y1 + x0;
                         let p11 = p10 + 1;
-                        let r = 0.25
-                            * (src[r_off + p00].clamp(0.0, 1.0)
-                                + src[r_off + p01].clamp(0.0, 1.0)
-                                + src[r_off + p10].clamp(0.0, 1.0)
-                                + src[r_off + p11].clamp(0.0, 1.0));
-                        let g = 0.25
-                            * (src[g_off + p00].clamp(0.0, 1.0)
-                                + src[g_off + p01].clamp(0.0, 1.0)
-                                + src[g_off + p10].clamp(0.0, 1.0)
-                                + src[g_off + p11].clamp(0.0, 1.0));
-                        let b = 0.25
-                            * (src[b_off + p00].clamp(0.0, 1.0)
-                                + src[b_off + p01].clamp(0.0, 1.0)
-                                + src[b_off + p10].clamp(0.0, 1.0)
-                                + src[b_off + p11].clamp(0.0, 1.0));
+                        let r00 = src[r_off + p00].clamp(0.0, 1.0);
+                        let g00 = src[g_off + p00].clamp(0.0, 1.0);
+                        let b00 = src[b_off + p00].clamp(0.0, 1.0);
+                        let r01 = src[r_off + p01].clamp(0.0, 1.0);
+                        let g01 = src[g_off + p01].clamp(0.0, 1.0);
+                        let b01 = src[b_off + p01].clamp(0.0, 1.0);
+                        let r10 = src[r_off + p10].clamp(0.0, 1.0);
+                        let g10 = src[g_off + p10].clamp(0.0, 1.0);
+                        let b10 = src[b_off + p10].clamp(0.0, 1.0);
+                        let r11 = src[r_off + p11].clamp(0.0, 1.0);
+                        let g11 = src[g_off + p11].clamp(0.0, 1.0);
+                        let b11 = src[b_off + p11].clamp(0.0, 1.0);
+                        y_dst[p00] = clamp_u8(16.0 + 219.0 * (kr * r00 + kg * g00 + kb * b00));
+                        y_dst[p01] = clamp_u8(16.0 + 219.0 * (kr * r01 + kg * g01 + kb * b01));
+                        y_dst[p10] = clamp_u8(16.0 + 219.0 * (kr * r10 + kg * g10 + kb * b10));
+                        y_dst[p11] = clamp_u8(16.0 + 219.0 * (kr * r11 + kg * g11 + kb * b11));
+                        let r = 0.25 * (r00 + r01 + r10 + r11);
+                        let g = 0.25 * (g00 + g01 + g10 + g11);
+                        let b = 0.25 * (b00 + b01 + b10 + b11);
                         let y = kr * r + kg * g + kb * b;
                         u_dst[urow + ux] = clamp_u8(128.0 + 224.0 * ((b - y) * u_scale));
                         v_dst[urow + ux] = clamp_u8(128.0 + 224.0 * ((r - y) * v_scale));
@@ -683,6 +870,20 @@ fn frames_f32_to_yuv420p_impl(
                 }
             });
     });
+    Ok(())
+}
+
+fn frames_f32_to_yuv420p_impl(
+    src: &[f32],
+    t: usize,
+    h: usize,
+    w: usize,
+    layout: u8,
+    bt709: bool,
+) -> Result<Vec<u8>, String> {
+    let (_hw, _fb, total_out) = yuv420p_expected_bytes(t, h, w)?;
+    let mut out = vec![0u8; total_out];
+    frames_f32_to_yuv420p_into_slice(src, &mut out, t, h, w, layout, bt709)?;
     Ok(out)
 }
 
@@ -907,6 +1108,45 @@ fn frames_f32_to_yuv420p_ptr<'py>(
     Ok(PyBytes::new(py, &yuv))
 }
 
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (src_ptr, src_elems, dst_ptr, dst_nbytes, t, h, w, layout=0, bt709=true))]
+fn frames_f32_to_yuv420p_into_ptr(
+    py: Python<'_>,
+    src_ptr: usize,
+    src_elems: usize,
+    dst_ptr: usize,
+    dst_nbytes: usize,
+    t: usize,
+    h: usize,
+    w: usize,
+    layout: u8,
+    bt709: bool,
+) -> PyResult<()> {
+    if src_ptr == 0 || !src_ptr.is_multiple_of(std::mem::align_of::<f32>()) {
+        return Err(PyValueError::new_err("src_ptr must be non-null 4-byte aligned f32"));
+    }
+    if dst_ptr == 0 {
+        return Err(PyValueError::new_err("dst_ptr must be non-null"));
+    }
+    let src_bytes = src_elems
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| PyValueError::new_err("src_elems byte-size overflow"))?;
+    if src_bytes > (isize::MAX as usize) || dst_nbytes > (isize::MAX as usize) {
+        return Err(PyValueError::new_err("buffer size exceeds isize::MAX"));
+    }
+    if ranges_overlap(src_ptr, src_bytes, dst_ptr, dst_nbytes) {
+        return Err(PyValueError::new_err("src_ptr and dst_ptr memory ranges must not overlap"));
+    }
+    py.allow_threads(|| {
+        // SAFETY: Caller passes live non-overlapping contiguous buffers pinned on the calling thread.
+        let src = unsafe { std::slice::from_raw_parts(src_ptr as *const f32, src_elems) };
+        let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, dst_nbytes) };
+        frames_f32_to_yuv420p_into_slice(src, dst, t, h, w, layout, bt709)
+    })
+    .map_err(PyValueError::new_err)
+}
+
 #[pymodule]
 fn h3_fast_media(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(encode_png_rgb, m)?)?;
@@ -914,6 +1154,7 @@ fn h3_fast_media(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(unpatchify_and_stitch_ptr, m)?)?;
     m.add_function(wrap_pyfunction!(unpatchify_stitch_image_rgb_u8_ptr, m)?)?;
     m.add_function(wrap_pyfunction!(frames_f32_to_yuv420p_ptr, m)?)?;
+    m.add_function(wrap_pyfunction!(frames_f32_to_yuv420p_into_ptr, m)?)?;
     m.add("MEDIA_POOL_THREADS", MEDIA_POOL_THREADS)?;
     m.add("LAYOUT_CTHW", LAYOUT_CTHW)?;
     m.add("LAYOUT_NCHW", LAYOUT_NCHW)?;
@@ -1205,5 +1446,122 @@ mod tests {
             4,
         );
         assert!(err_short.is_err(), "partial tile coverage (2x2 on 4x4 canvas) must return Err");
+    }
+
+    #[test]
+    fn test_floor15_streaming_rgb_stitch_parity_and_validation() {
+        // 2x2 overlapping tiles (tile 4x4, ov=2 -> 6x6 RGB canvas): streaming strip stitch must match full 2D float stitch + denorm
+        let vals: [f32; 4] = [0.0, 0.25, 0.5, 1.0];
+        let mut raw = Vec::new();
+        for &v in &vals {
+            // c_out=3, lh=2, lw=2, ph=2, pw=2 -> patch_dim = 12 per spatial cell (R=v, G=v*0.5, B=1-v)
+            for _cell in 0..4 {
+                for &ch_v in &[v, v * 0.5, 1.0 - v] {
+                    for _p in 0..4 {
+                        raw.extend_from_slice(&ch_v.to_le_bytes());
+                    }
+                }
+            }
+        }
+        let mut rgb_stream = vec![0u8; 6 * 6 * 3];
+        unpatchify_stitch_image_rgb_u8_impl(
+            &raw,
+            &mut rgb_stream,
+            false,
+            4,
+            4,
+            2,
+            2,
+            2,
+            2,
+            &[0, 2],
+            &[2],
+            &[0, 2],
+            &[2],
+            6,
+            6,
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+        )
+        .expect("streaming rgb stitch");
+        // Compare against full 3-channel float32 stitch
+        let mut f32_canvas = vec![0.0f32; 3 * 6 * 6];
+        unpatchify_and_stitch_impl(
+            &raw,
+            &mut f32_canvas,
+            false,
+            4,
+            4,
+            1,
+            2,
+            2,
+            3,
+            1,
+            2,
+            2,
+            &[0, 2],
+            &[2],
+            &[0, 2],
+            &[2],
+            6,
+            6,
+        )
+        .expect("f32 stitch");
+        for y in 0..6 {
+            for x in 0..6 {
+                for c in 0..3 {
+                    let expect = clamp_u8(f32_canvas[c * 36 + y * 6 + x].clamp(0.0, 1.0) * 255.0);
+                    assert_eq!(rgb_stream[(y * 6 + x) * 3 + c], expect, "mismatch at ({y},{x},{c})");
+                }
+            }
+        }
+        // Negative / mismatched overlap (ov > tile_h) and non-monotonic y_idx must fail on their specific checks
+        let err_ov_big = unpatchify_stitch_image_rgb_u8_impl(
+            &raw, &mut rgb_stream, false, 4, 4, 2, 2, 2, 2,
+            &[0, 2], &[8], &[0, 2], &[2], 6, 6, [0.0; 3], [1.0; 3],
+        );
+        assert!(err_ov_big.is_err(), "oversized overlap must fail");
+        let err_bad_y = unpatchify_stitch_image_rgb_u8_impl(
+            &raw, &mut rgb_stream, false, 4, 4, 2, 2, 2, 2,
+            &[2, 0], &[2], &[0, 2], &[2], 6, 6, [0.0; 3], [1.0; 3],
+        );
+        let msg_bad_y = err_bad_y.expect_err("non-monotonic y_idx must fail");
+        assert!(msg_bad_y.contains("y_idx"), "unexpected error: {msg_bad_y}");
+    }
+
+    #[test]
+    fn test_floor15_yuv420p_fused_slice_all_layouts_and_ties_even() {
+        // Verify clamp_u8 uses round_ties_even (0.5->0, 1.5->2, 2.5->2)
+        assert_eq!(clamp_u8(0.5), 0);
+        assert_eq!(clamp_u8(1.5), 2);
+        assert_eq!(clamp_u8(2.5), 2);
+        // Gradient 2x4x4 across CTHW, NCHW, NHWC must match bit-identically
+        let (t, h, w) = (2usize, 4usize, 4usize);
+        let mut nhwc = vec![0.0f32; t * h * w * 3];
+        let mut nchw = vec![0.0f32; t * 3 * h * w];
+        let mut cthw = vec![0.0f32; 3 * t * h * w];
+        for ti in 0..t {
+            for y in 0..h {
+                for x in 0..w {
+                    let r = ((ti * 17 + y * 5 + x * 3) % 29) as f32 / 28.0;
+                    let g = ((ti * 11 + y * 7 + x * 2) % 23) as f32 / 22.0;
+                    let b = ((ti * 13 + y * 3 + x * 9) % 31) as f32 / 30.0;
+                    let pix = [r, g, b];
+                    for c in 0..3 {
+                        nhwc[((ti * h + y) * w + x) * 3 + c] = pix[c];
+                        nchw[((ti * 3 + c) * h + y) * w + x] = pix[c];
+                        cthw[((c * t + ti) * h + y) * w + x] = pix[c];
+                    }
+                }
+            }
+        }
+        let mut out_nhwc = vec![0u8; t * (h * w * 3 / 2)];
+        let mut out_nchw = vec![0u8; t * (h * w * 3 / 2)];
+        let mut out_cthw = vec![0u8; t * (h * w * 3 / 2)];
+        frames_f32_to_yuv420p_into_slice(&nhwc, &mut out_nhwc, t, h, w, LAYOUT_NHWC, true).unwrap();
+        frames_f32_to_yuv420p_into_slice(&nchw, &mut out_nchw, t, h, w, LAYOUT_NCHW, true).unwrap();
+        frames_f32_to_yuv420p_into_slice(&cthw, &mut out_cthw, t, h, w, LAYOUT_CTHW, true).unwrap();
+        assert_eq!(out_nhwc, out_nchw);
+        assert_eq!(out_nhwc, out_cthw);
     }
 }

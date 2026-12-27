@@ -116,7 +116,8 @@
         300,
         false,
         3,
-        1
+        1,
+        "Auto"
       ],
       "title": "Stage 1 \u00b7 MiniMax-H3-Image Hero Keyframe (127.0.0.1:8199)"
     },
@@ -193,7 +194,8 @@
         true,
         false,
         "Cinema Default (Anti-Artifact + Anti-Freeze)",
-        ""
+        "",
+        false
       ],
       "title": "Stage 2 \u00b7 H3 Cinema Prompt Builder"
     },
@@ -268,6 +270,7 @@
         3,
         -1.0,
         "inherit",
+        0.0,
         0.0
       ],
       "title": "Stage 2 \u00b7 MiniMax-H3-Video Generator (127.0.0.1:8197)"

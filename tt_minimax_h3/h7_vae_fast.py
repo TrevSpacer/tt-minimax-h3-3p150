@@ -154,7 +154,9 @@ VAE_SDPA_CHUNK_SMALL = 192
 VAE_SDPA_Q_TILE_MULT = 160
 VAE_SDPA_Q_LARGE = 128
 VAE_SDPA_K_LARGE = 512
-VAE_D2H_HOST_BUF_CACHE_MAX = 2
+VAE_D2H_HOST_BUF_CACHE_MAX = 4
+VAE_WEIGHT_CACHE_BLK_KEYS = ("n1", "n2", "qkv_w", "qkv_b", "out_w", "out_b", "ff1_w", "ff1_b", "ff2_w", "ff2_b")
+VAE_WEIGHT_CACHE_TOP_KEYS = ("no_w", "no_b", "po_w", "po_b", "z_ext_w_f32")
 
 _DTYPE_MAP = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32}
 
@@ -165,19 +167,24 @@ class _STReader:
         n = struct.unpack("<Q", self.f.read(ST_HDR_BYTES))[0]
         self.h = json.loads(self.f.read(n))
         self.d0 = ST_HDR_BYTES + n
-        self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
+        self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_COPY)
 
     def get(self, key: str) -> torch.Tensor:
         e = self.h[key]
         a, b = e["data_offsets"]
-        return torch.frombuffer(
-            bytearray(self.mm[self.d0 + a : self.d0 + b]),
-            dtype=_DTYPE_MAP[e["dtype"]],
-        ).reshape(e["shape"])
+        mv = memoryview(self.mm)[self.d0 + a : self.d0 + b]
+        try:
+            return torch.frombuffer(mv, dtype=_DTYPE_MAP[e["dtype"]]).reshape(e["shape"]).clone()
+        finally:
+            mv.release()
 
     def close(self) -> None:
-        self.mm.close()
-        self.f.close()
+        if getattr(self, "mm", None) is not None:
+            self.mm.close()
+            self.mm = None
+        if getattr(self, "f", None) is not None:
+            self.f.close()
+            self.f = None
 
 
 def _align_up(n: int, m: int) -> int:
@@ -343,6 +350,75 @@ class H3FastVAEDecoder:
             return t8
         return tt
 
+    def _vae_weight_cache_spec(self) -> tuple[dict[str, object], list[str]]:
+        ttnn_ver = str(getattr(ttnn, "__version__", "unknown"))
+        sig: dict[str, object] = {
+            "ttnn_ver": ttnn_ver,
+            "tp": int(self.tp),
+            "dim": int(self.dim),
+            "heads": int(self.heads),
+            "ff": int(self.ff),
+            "nblocks": int(self.nblocks),
+            "rot_ratio": float(self.rot_ratio),
+            "is_image_2d": bool(self.is_image_2d),
+            "hi_prec": bool(getattr(self, "hi_prec", False)),
+            "halfsplit": bool(self.use_halfsplit_rope),
+        }
+        files = [f"{k}.tensorbin" for k in VAE_WEIGHT_CACHE_TOP_KEYS]
+        for i in range(self.nblocks):
+            for k in VAE_WEIGHT_CACHE_BLK_KEYS:
+                files.append(f"b{i}_{k}.tensorbin")
+        return sig, files
+
+    def _try_load_from_weight_cache(self, cache_dir, sig: dict[str, object], files: list[str]) -> bool:
+        import h3_weight_cache as wc
+
+        if not wc.validate_cache_dir(cache_dir, self.ckpt, expected_files=files, sig=sig):
+            return False
+        loaded: list[ttnn.Tensor] = []
+        try:
+            def _ld(fname: str) -> ttnn.Tensor:
+                t = ttnn.load_tensor(str(wc.safe_tensor_path(cache_dir, fname)), device=self.mesh)
+                loaded.append(t)
+                return t
+
+            for k in VAE_WEIGHT_CACHE_TOP_KEYS:
+                setattr(self, k, _ld(f"{k}.tensorbin"))
+            blocks_w: list[dict[str, ttnn.Tensor]] = []
+            for i in range(self.nblocks):
+                blocks_w.append({k: _ld(f"b{i}_{k}.tensorbin") for k in VAE_WEIGHT_CACHE_BLK_KEYS})
+            self.W = blocks_w
+            return True
+        except Exception as exc:
+            for t in loaded:
+                try:
+                    ttnn.deallocate(t)
+                except Exception:
+                    pass
+            for k in VAE_WEIGHT_CACHE_TOP_KEYS:
+                setattr(self, k, None)
+            self.W.clear()
+            wc.invalidate_manifest(cache_dir)
+            if self.verbose:
+                print(f"  [h3-vae-fast] weight cache load failed ({exc}); rebuilding from safetensors", flush=True)
+            return False
+
+    def _save_to_weight_cache(self, cache_dir, sig: dict[str, object], files: list[str]) -> None:
+        import h3_weight_cache as wc
+
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            for k in VAE_WEIGHT_CACHE_TOP_KEYS:
+                ttnn.dump_tensor(str(wc.safe_tensor_path(cache_dir, f"{k}.tensorbin")), getattr(self, k))
+            for i, blk in enumerate(self.W):
+                for k in VAE_WEIGHT_CACHE_BLK_KEYS:
+                    ttnn.dump_tensor(str(wc.safe_tensor_path(cache_dir, f"b{i}_{k}.tensorbin")), blk[k])
+            wc.write_manifest_atomic(cache_dir, self.ckpt, files=files, sig=sig)
+        except Exception as exc:
+            wc.invalidate_manifest(cache_dir)
+            if self.verbose:
+                print(f"  [h3-vae-fast] WARN: weight cache save skipped ({exc})", flush=True)
+
     def _load(self) -> None:
         t0 = time.perf_counter()
         g = lambda k: self.st.get(k).float()
@@ -351,15 +427,9 @@ class H3FastVAEDecoder:
         if self.use_halfsplit_rope:
             vae_perm = vae_perm[halfsplit_head_perm(VAE_HDIM)]
 
-        self.no_w = self._rep(g("decoder.norm_out.weight").reshape(1, 1, 1, dim))
-        self.no_b = self._rep(g("decoder.norm_out.bias").reshape(1, 1, 1, dim))
-        po_w = g("decoder.proj_out.weight").t().contiguous()
-        po_b = g("decoder.proj_out.bias").reshape(1, 1, 1, -1)
-        self.out_dim = int(po_b.shape[-1])
-        self.po_w = self._rep(po_w)
-        self.po_b = self._rep(po_b)
-
-        # Fold 1x1(x1) post_quant_conv into decoder.x_embedder in FP64 (exact!) so clients send tiny raw z_tiles!
+        # Always compute tiny host metadata (z_fold_w/b, suf_tokens_bf16, out_dim) from safetensors.
+        po_b_meta = self.st.h["decoder.proj_out.bias"]
+        self.out_dim = int(po_b_meta["shape"][-1])
         pqc_w = self.st.get("post_quant_conv.weight").double().reshape(VAE_Z_CHANNELS, VAE_Z_CHANNELS)
         pqc_b = self.st.get("post_quant_conv.bias").double().reshape(VAE_Z_CHANNELS)
         xe_w = self.st.get("decoder.x_embedder.weight").double()
@@ -370,6 +440,47 @@ class H3FastVAEDecoder:
         self.suf_tokens_bf16 = torch.cat(
             [reg_t, torch.zeros(1, dim, dtype=torch.float32)], dim=0
         ).to(torch.bfloat16).contiguous()
+
+        use_cache = (
+            os.environ.get("H3_WEIGHT_CACHE", "1").strip() != "0"
+            and hasattr(ttnn, "load_tensor")
+            and hasattr(ttnn, "dump_tensor")
+        )
+        cache_dir = None
+        cache_sig: dict[str, object] = {}
+        cache_files: list[str] = []
+        cache_hit = False
+        if use_cache:
+            try:
+                import h3_weight_cache as wc
+
+                cache_sig, cache_files = self._vae_weight_cache_spec()
+                cache_dir = wc.resolve_cache_dir(
+                    wc.get_weight_cache_root(), self.ckpt, component="vae_dec", sig=cache_sig
+                )
+                if self._try_load_from_weight_cache(cache_dir, cache_sig, cache_files):
+                    kind_tag = "Image2D" if self.is_image_2d else "Video3D"
+                    if self.verbose:
+                        print(
+                            f"  [h3-vae-fast] DP={self.tp} {kind_tag} flatbuffer cache hit "
+                            f"({self.nblocks} blocks in {time.perf_counter() - t0:.2f}s)",
+                            flush=True,
+                        )
+                    cache_hit = True
+            except Exception as exc:
+                cache_dir = None
+                if self.verbose:
+                    print(f"  [h3-vae-fast] weight cache unavailable ({exc})", flush=True)
+        if cache_hit:
+            self.st.close()
+            return
+
+        self.no_w = self._rep(g("decoder.norm_out.weight").reshape(1, 1, 1, dim))
+        self.no_b = self._rep(g("decoder.norm_out.bias").reshape(1, 1, 1, dim))
+        po_w = g("decoder.proj_out.weight").t().contiguous()
+        po_b = g("decoder.proj_out.bias").reshape(1, 1, 1, -1)
+        self.po_w = self._rep(po_w)
+        self.po_b = self._rep(po_b)
         self.z_ext_w_f32 = self._rep(
             build_vae_z_embed_weight(self.z_fold_w, self.z_fold_b, self.suf_tokens_bf16), ttnn.float32
         )
@@ -423,6 +534,9 @@ class H3FastVAEDecoder:
                     f"({time.perf_counter() - t0:.1f}s)",
                     flush=True,
                 )
+        if use_cache and cache_dir is not None:
+            self._save_to_weight_cache(cache_dir, cache_sig, cache_files)
+        self.st.close()
 
     def release_traces(self) -> None:
         """Atomically release captured TT-Metal VAE traces + persistent IO buffers before FLUX 3 runs."""
@@ -939,13 +1053,13 @@ class H3FastVAEDecoder:
         ttnn.deallocate(xf)
         return xb
 
-    def _get_d2h_host_buf(self, b_card: int) -> ttnn.Tensor:
-        """Return a persistent pre-faulted ROW_MAJOR host mesh tensor for fast copy_device_to_host_tensor."""
+    def _get_d2h_host_buf(self, b_card: int, slot: int = 0) -> ttnn.Tensor:
+        """Return a persistent pre-faulted ROW_MAJOR host mesh tensor (2-slot ping-pong) for fast D2H."""
         bufs = getattr(self, "_d2h_host_bufs", None)
         if bufs is None:
             bufs = OrderedDict()
             self._d2h_host_bufs = bufs
-        key = (int(b_card), int(self.S_pad), int(self.out_dim))
+        key = (int(b_card), int(self.S_pad), int(self.out_dim), int(slot) & 1)
         hb = bufs.get(key)
         if hb is not None:
             bufs.move_to_end(key)
@@ -972,7 +1086,9 @@ class H3FastVAEDecoder:
         *,
         already_rm: bool = False,
         own_out: bool = True,
-    ) -> list[torch.Tensor] | None:
+        d2h_slot: int = 0,
+        async_copy: bool = False,
+    ) -> list[torch.Tensor] | concurrent.futures.Future | None:
         """On-device multicore untilize (~0.5ms) + pre-faulted copy_device_to_host_tensor D2H directly into out_packed."""
         src_tt = out_tt
         dealloc_src = own_out
@@ -994,7 +1110,7 @@ class H3FastVAEDecoder:
                 and hasattr(ttnn, "ROW_MAJOR_LAYOUT")
             )
             if use_fast_d2h:
-                host_buf = self._get_d2h_host_buf(b_card)
+                host_buf = self._get_d2h_host_buf(b_card, slot=d2h_slot)
                 ttnn.copy_device_to_host_tensor(src_tt, host_buf, blocking=True)
                 hdevs = ttnn.get_device_tensors(host_buf)[:n_active]
 
@@ -1014,6 +1130,13 @@ class H3FastVAEDecoder:
                 if pool is None:
                     pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.tp)
                     self._d2h_pool = pool
+                if async_copy and out_packed is not None:
+                    copy_pool = getattr(self, "_copy_coord_pool", None)
+                    if copy_pool is None:
+                        copy_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                        self._copy_coord_pool = copy_pool
+                    hdevs_snap = list(enumerate(hdevs))
+                    return copy_pool.submit(lambda: list(pool.map(_fetch_host, hdevs_snap)))
                 res = list(pool.map(_fetch_host, list(enumerate(hdevs))))
                 return None if out_packed is not None else res
 
@@ -1080,15 +1203,36 @@ class H3FastVAEDecoder:
                 else z_packed
             )
             pos = 0
-            for _ in range(n_waves):
-                out_tt, own_out, already_rm = self._run_z_wave_traced(
-                    z_work[pos : pos + self.tp * b_wave], b_wave, n_patch, self.tp
-                )
-                self._read_mesh_shards(
-                    out_tt, self.tp, b_wave, n_patch, out_packed=out_packed, pos=pos,
-                    already_rm=already_rm, own_out=own_out,
-                )
-                pos += self.tp * b_wave
+            pending_by_slot: list[concurrent.futures.Future | None] = [None, None]
+            try:
+                for w_idx in range(n_waves):
+                    slot = w_idx & 1
+                    out_tt, own_out, already_rm = self._run_z_wave_traced(
+                        z_work[pos : pos + self.tp * b_wave], b_wave, n_patch, self.tp
+                    )
+                    if pending_by_slot[slot] is not None:
+                        pending_by_slot[slot].result()
+                        pending_by_slot[slot] = None
+                    fut = self._read_mesh_shards(
+                        out_tt, self.tp, b_wave, n_patch, out_packed=out_packed, pos=pos,
+                        already_rm=already_rm, own_out=own_out,
+                        d2h_slot=slot, async_copy=(w_idx + 1 < n_waves),
+                    )
+                    if isinstance(fut, concurrent.futures.Future):
+                        pending_by_slot[slot] = fut
+                    pos += self.tp * b_wave
+                for slot in (0, 1):
+                    if pending_by_slot[slot] is not None:
+                        pending_by_slot[slot].result()
+                        pending_by_slot[slot] = None
+            finally:
+                for slot in (0, 1):
+                    if pending_by_slot[slot] is not None:
+                        try:
+                            pending_by_slot[slot].result()
+                        except Exception:
+                            pass
+                        pending_by_slot[slot] = None
             return out_packed
 
         pos = 0
@@ -1173,10 +1317,10 @@ class H3FastVAEDecoder:
         self._batch_ctx.clear()
         if hasattr(self, "bh_kernels") and self.bh_kernels is not None:
             self.bh_kernels.close()
-            ttnn.deallocate(self.bh_kernels.sc_dev)
-            ttnn.deallocate(self.bh_kernels.eps_dev)
-            ttnn.deallocate(self.bh_kernels.sc_pool256_dev)
             self.bh_kernels = None
+        if getattr(self, "_copy_coord_pool", None) is not None:
+            self._copy_coord_pool.shutdown(wait=True)
+            self._copy_coord_pool = None
         if getattr(self, "_d2h_pool", None) is not None:
             self._d2h_pool.shutdown(wait=True)
             self._d2h_pool = None
@@ -1192,6 +1336,7 @@ class H3FastVAEDecoder:
             for t in b.values():
                 ttnn.deallocate(t)
         self.W.clear()
-        self.st.close()
+        if getattr(self, "st", None) is not None:
+            self.st.close()
         if self._own_mesh:
             ttnn.close_mesh_device(self.mesh)

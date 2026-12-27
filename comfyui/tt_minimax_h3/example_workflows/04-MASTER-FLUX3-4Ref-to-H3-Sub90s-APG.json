@@ -590,7 +590,8 @@
         true,
         false,
         "Cinema Default (Anti-Artifact + Anti-Freeze)",
-        ""
+        "",
+        false
       ],
       "title": "Stage 2 \u00b7 H3 Cinema Prompt Builder"
     },
@@ -855,7 +856,8 @@
         -1.0,
         -1.0,
         0.0,
-        "inherit"
+        "inherit",
+        0
       ],
       "title": "Stage 2 \u00b7 24fps Cinema Sampler (Sub-90s v3)"
     },

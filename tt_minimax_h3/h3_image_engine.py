@@ -40,7 +40,7 @@ import urllib.parse
 import uuid
 
 import numpy as np
-from PIL import Image, PngImagePlugin
+from PIL import Image, ImageOps, PngImagePlugin, UnidentifiedImageError
 import torch
 
 # --- Model & API Constants (Rule 2a) ---
@@ -988,7 +988,7 @@ class MiniMaxH3ImageEngine:
             cache_k = (raw_digest, vis_wh, vae_wh)
             hit = prep_lru.get(cache_k)
             if hit is not None:
-                return cache_k, {"idx": idx_i, **hit}, True
+                return cache_k, {"idx": idx_i, "pil_img": img_i, **hit}, True
             rgb_src = img_i if img_i.mode == "RGB" else img_i.convert("RGB")
             vis_arr = np.asarray(_pil_resize_rgb(rgb_src, vis_wh), dtype=np.uint8)
             vis_key = (
@@ -996,16 +996,13 @@ class MiniMaxH3ImageEngine:
                 + vis_wh[0].to_bytes(WH_LE_BYTES, "little")
                 + vis_wh[1].to_bytes(WH_LE_BYTES, "little")
             )
-            vae_arr = vis_arr if vae_wh == vis_wh else np.asarray(_pil_resize_rgb(rgb_src, vae_wh), dtype=np.uint8)
-            payload = {
+            meta_payload = {
                 "vis_wh": vis_wh,
                 "vae_wh": vae_wh,
-                "vis_arr": vis_arr,
-                "vae_arr": vae_arr,
                 "vis_key": vis_key,
                 "vae_key": vae_key,
             }
-            return cache_k, {"idx": idx_i, **payload}, False
+            return cache_k, {"idx": idx_i, "pil_img": img_i, "vis_arr": vis_arr, **meta_payload}, False
 
         work_items = [(i, pil_images[i], raw_list[i]) for i in range(n_refs)]
         if n_refs > 1:
@@ -1019,7 +1016,12 @@ class MiniMaxH3ImageEngine:
             if was_hit and cache_k in prep_lru:
                 prep_lru.move_to_end(cache_k)
             else:
-                prep_lru[cache_k] = {k: v for k, v in entry.items() if k != "idx"}
+                prep_lru[cache_k] = {
+                    "vis_wh": entry["vis_wh"],
+                    "vae_wh": entry["vae_wh"],
+                    "vis_key": entry["vis_key"],
+                    "vae_key": entry["vae_key"],
+                }
                 while len(prep_lru) > REF_PREP_LRU_MAX:
                     prep_lru.popitem(last=False)
             out.append(entry)
@@ -1083,7 +1085,15 @@ class MiniMaxH3ImageEngine:
                     continue
             misses += 1
             self._stats["ref_cache_misses"] = self._stats.get("ref_cache_misses", 0) + 1
-            pix = torch.tensor(entry["vae_arr"], dtype=torch.float32).permute(2, 0, 1).unsqueeze(0).unsqueeze(2) / PIXEL_U8_MAX
+            vae_arr = entry.get("vae_arr")
+            if vae_arr is None:
+                if entry.get("vis_arr") is not None and entry["vae_wh"] == entry["vis_wh"]:
+                    vae_arr = entry["vis_arr"]
+                else:
+                    src_im = entry.get("pil_img") if entry.get("pil_img") is not None else pil_images[idx]
+                    rgb_src = src_im if src_im.mode == "RGB" else src_im.convert("RGB")
+                    vae_arr = np.asarray(_pil_resize_rgb(rgb_src, entry["vae_wh"]), dtype=np.uint8)
+            pix = torch.tensor(vae_arr, dtype=torch.float32).permute(2, 0, 1).unsqueeze(0).unsqueeze(2) / PIXEL_U8_MAX
             x_norm = (pix - mean_5d) / std_5d  # [1, 3, 1, H, W]
             h_px, w_px = int(x_norm.shape[-2]), int(x_norm.shape[-1])
             y_idx, y_len, y_ov = split_vae_tiles(h_px)
@@ -1107,6 +1117,7 @@ class MiniMaxH3ImageEngine:
         self._last_ref_cache_stats = {"hits": hits, "misses": misses}
         self._last_ref_nvme_hits = nvme_hits
         if all_tiles:
+            self.release_all_traces(include_dit=True, drop_large_kv=False)
             moments_all = self.vae_enc.encode_tiles_batch(all_tiles)
             for sp in miss_specs:
                 m_slice = moments_all[sp["t_start"] : sp["t_end"]]
@@ -1154,6 +1165,9 @@ class MiniMaxH3ImageEngine:
 
     def decode_image_latent(self, z_norm: torch.Tensor) -> np.ndarray:
         """Decode [1, 24, 1, lat_h, lat_w] normalized latent via DP=4 24L 2D Image VAE -> HxWx3 uint8 RGB."""
+        rel_dit = getattr(self.dit, "release_traces", None)
+        if callable(rel_dit):
+            rel_dit()
         rel_q = getattr(self.qwen, "release_traces", None)
         if callable(rel_q):
             try:
@@ -1280,6 +1294,7 @@ class MiniMaxH3ImageEngine:
                         "passed": True,
                         "attempts": len(attempts),
                         "chosen_seed": seed_i,
+                        "effective_seed": seed_i,
                         "max_p16": att["max_p16"],
                         "max_p8": att["max_p8"],
                         "failures": [],
@@ -1292,6 +1307,7 @@ class MiniMaxH3ImageEngine:
                 "passed": False,
                 "attempts": len(attempts),
                 "chosen_seed": None,
+                "effective_seed": int(rep_att["seed"]) if rep_att is not None else int(seed),
                 "max_p16": rep_att["max_p16"] if rep_att is not None else 0.0,
                 "max_p8": rep_att["max_p8"] if rep_att is not None else 0.0,
                 "failures": list(rep_att["failures"]) if rep_att is not None else ["unknown"],
@@ -1354,7 +1370,10 @@ class MiniMaxH3ImageEngine:
                 on_progress=on_progress,
                 cancel_event=cancel_event,
             )
-            win_seed = (timing.get("quality_gate") or {}).get("chosen_seed")
+            qg_info = timing.get("quality_gate") or {}
+            win_seed = qg_info.get("effective_seed")
+            if win_seed is None:
+                win_seed = qg_info.get("chosen_seed")
             eff_seed = int(seed if win_seed is None else win_seed)
             eff_steps = int(steps if steps is not None else max(1, len(getattr(self, "pdd_sigmas", PDD_DEFAULT_SIGMAS)) - 1))
             chunks = (
@@ -1412,21 +1431,21 @@ class MiniMaxH3ImageEngine:
         min_generation_area: int = DEFAULT_MIN_GENERATION_AREA,
         fast_png: bool = True,
         encode_png: bool = True,
+        decode_vae: bool = True,
         ref_max_short_edge: int = 0,
         embed_metadata: bool = True,
         output_format: str = DEFAULT_OUTPUT_FORMAT,
         output_quality: int = DEFAULT_OUTPUT_QUALITY,
         on_progress: Callable[[int, int, str], None] | None = None,
         cancel_event: threading.Event | None = None,
-    ) -> tuple[bytes, np.ndarray, dict[str, Any]]:
-        """Single-seed MiniMax-H3-Image pass returning (png_bytes, rgb_u8, timing_dict)."""
+    ) -> tuple[bytes, np.ndarray | torch.Tensor, dict[str, Any]]:
+        """Single-seed MiniMax-H3-Image pass returning (png_bytes, rgb_u8_or_latent, timing_dict)."""
         def _check_cancel(where: str) -> None:
             if cancel_event is not None and cancel_event.is_set():
                 raise ImageJobCancelledError(f"Cancelled during {where}")
 
         t_all0 = time.perf_counter()
         _check_cancel("startup")
-        self.release_all_traces()
         refs_in = list(ref_images or ())
         validate_ref_count(len(refs_in))
         eff_ref_max = resolve_ref_vae_max_short_edge(len(refs_in), ref_max_short_edge)
@@ -1442,7 +1461,11 @@ class MiniMaxH3ImageEngine:
         if steps is not None:
             n_st = validate_pdd_steps(steps)
             if n_st != len(sigmas) - 1:
-                sigmas = [float(sigmas[round(i * (len(sigmas) - 1) / n_st)]) for i in range(n_st)] + [0.0]
+                src_x = np.linspace(0.0, 1.0, len(sigmas))
+                dst_x = np.linspace(0.0, 1.0, n_st + 1)
+                sigmas = [float(v) for v in np.interp(dst_x, src_x, sigmas)]
+                sigmas[0] = float(self.pdd_sigmas[0])
+                sigmas[-1] = 0.0
         n_steps = len(sigmas) - 1
 
         # 1. Single-pass parallel ref prep + Qwen3-VL-32B conditioning (with media_key ViT hit reuse!)
@@ -1468,6 +1491,8 @@ class MiniMaxH3ImageEngine:
             self._qwen_encode_lru.move_to_end(q_key)
             cond_raw, text_tags, txt_refined_cached = q_cached
         else:
+            # Defer trace release until an actual card-allocating Qwen encode miss
+            self.release_all_traces(include_dit=True, drop_large_kv=True)
             q_res = None
             if prepped_refs and hasattr(self.qwen, "_vit_media_cache"):
                 try:
@@ -1483,13 +1508,23 @@ class MiniMaxH3ImageEngine:
                         raise
                     q_res = None
             if q_res is None:
+                def _entry_vis_arr(entry: dict[str, Any]) -> np.ndarray:
+                    va = entry.get("vis_arr")
+                    if va is not None:
+                        return va
+                    src_im = entry.get("pil_img") if entry.get("pil_img") is not None else refs_in[entry["idx"]]
+                    rgb_src = src_im if src_im.mode == "RGB" else src_im.convert("RGB")
+                    va = np.asarray(_pil_resize_rgb(rgb_src, entry["vis_wh"]), dtype=np.uint8)
+                    entry["vis_arr"] = va
+                    return va
+
                 if prepped_refs and hasattr(self.qwen, "_vit_media_cache"):
                     vision_items: Any = [
-                        {"media_key": entry["vis_key"], "data": torch.from_numpy(entry["vis_arr"].copy()).unsqueeze(0)}
+                        {"media_key": entry["vis_key"], "data": torch.from_numpy(_entry_vis_arr(entry).copy()).unsqueeze(0)}
                         for entry in prepped_refs
                     ]
                 elif prepped_refs:
-                    vision_items = [torch.from_numpy(entry["vis_arr"].copy()).unsqueeze(0) for entry in prepped_refs]
+                    vision_items = [torch.from_numpy(_entry_vis_arr(entry).copy()).unsqueeze(0) for entry in prepped_refs]
                 else:
                     vision_items = None
                 try:
@@ -1567,6 +1602,13 @@ class MiniMaxH3ImageEngine:
 
         # 5. 6-Step PDD Denoising Loop (guidance_scale=1, no CFG!)
         _check_cancel("dit_start")
+        rel_vae = getattr(self.vae_dec, "release_traces", None)
+        if callable(rel_vae):
+            rel_vae()
+        dit_shape_sig = (s_tot, pad_h, pad_w)
+        if getattr(self, "_last_dit_shape_sig", None) not in (None, dit_shape_sig):
+            self.release_all_traces(include_dit=True, drop_large_kv=False)
+        self._last_dit_shape_sig = dit_shape_sig
         if on_progress is not None:
             on_progress(0, n_steps, f"Denoising DiT 0/{n_steps}")
         t_dit0 = time.perf_counter()
@@ -1647,6 +1689,34 @@ class MiniMaxH3ImageEngine:
         t_dit = time.perf_counter() - t_dit0
 
         # 6. DP=4 24L Image VAE Decode + Optional LANCZOS resize + Optional Rust fdeflate PNG
+        if not decode_vae:
+            t_total = time.perf_counter() - t_all0
+            out_fmt = validate_output_format(output_format)
+            timing = {
+                "total_s": round(t_total, ROUND_TIMING_DIGITS),
+                "qwen_s": round(t_qwen, ROUND_TIMING_DIGITS),
+                "ref_enc_s": round(t_ref_enc, ROUND_TIMING_DIGITS),
+                "ref_cache_hits": ref_cache_snap["hits"],
+                "ref_cache_misses": ref_cache_snap["misses"],
+                "ref_nvme_hits": int(getattr(self, "_last_ref_nvme_hits", 0)),
+                "swap_s": round(t_swap, ROUND_TIMING_DIGITS),
+                "refiner_s": round(t_refiner, ROUND_TIMING_DIGITS),
+                "dit_s": round(t_dit, ROUND_TIMING_DIGITS),
+                "vae_s": 0.0,
+                "png_s": 0.0,
+                "steps_s": step_times,
+                "S": s_tot,
+                "gen_size": f"{gen_w}x{gen_h}",
+                "out_size": f"{target_w}x{target_h}",
+                "n_refs": len(refs_in),
+                "ref_max_short_edge": eff_ref_max,
+                "png_bytes": 0,
+                "output_format": out_fmt,
+                "_gen_wh": (gen_w, gen_h),
+                "_target_wh": (target_w, target_h),
+            }
+            return b"", x, timing
+
         _check_cancel("vae_decode")
         if on_progress is not None:
             on_progress(n_steps, n_steps, "Decoding Image VAE")
@@ -1732,12 +1802,18 @@ def _parse_multipart_form(content_type: str, body: bytes) -> tuple[dict[str, str
 
 
 def _decode_image_bytes(raw: bytes) -> Image.Image:
-    with Image.open(io.BytesIO(raw)) as im:
-        w, h = im.size
-        if w <= 0 or h <= 0 or (w * h) > MAX_REF_INPUT_PIXELS:
-            raise ValueError(f"reference image {w}x{h} ({w * h} pixels) exceeds max {MAX_REF_INPUT_PIXELS} pixels")
-        im.load()
-        return im.convert("RGB")
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            w, h = im.size
+            if w <= 0 or h <= 0 or (w * h) > MAX_REF_INPUT_PIXELS:
+                raise ValueError(f"reference image {w}x{h} ({w * h} pixels) exceeds max {MAX_REF_INPUT_PIXELS} pixels")
+            im.load()
+            im_t = ImageOps.exif_transpose(im)
+            return im_t.convert("RGB")
+    except ValueError:
+        raise
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as exc:
+        raise ValueError(f"invalid reference image: {exc}") from exc
 
 
 def _decode_b64_image_with_raw(item: str) -> tuple[Image.Image, bytes]:
@@ -1904,33 +1980,94 @@ def _run_image_batch_with_overlapped_png(
     if use_overlap:
         png_pool = ThreadPoolExecutor(max_workers=PNG_OVERLAP_WORKERS, thread_name_prefix="h3-img-png")
         pending_futs: list[tuple[int, Any]] = []
+        can_batch_dit_then_vae = (
+            not bool(req.get("q_gate"))
+            and isinstance(engine, MiniMaxH3ImageEngine)
+            and callable(getattr(engine, "decode_image_latent", None))
+        )
         try:
-            for b_idx in range(batch_n):
-                if cancel_event is not None and cancel_event.is_set():
-                    raise ImageJobCancelledError(f"Cancelled before batch image {b_idx + 1}/{batch_n}")
-                seed_i = int((seed + b_idx) % SEED_MODULUS)
+            if can_batch_dit_then_vae:
+                staged_latents: list[tuple[int, int, torch.Tensor, dict[str, Any]]] = []
+                for b_idx in range(batch_n):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ImageJobCancelledError(f"Cancelled before batch image {b_idx + 1}/{batch_n}")
+                    seed_i = int((seed + b_idx) % SEED_MODULUS)
 
-                def _cb(st: int, mx: int, stage: str, _bi: int = b_idx + 1) -> None:
+                    def _cb(st: int, mx: int, stage: str, _bi: int = b_idx + 1) -> None:
+                        if on_progress is not None:
+                            on_progress(st, mx, stage, _bi, batch_n)
+
+                    _empty, x_lat, timing_i = engine._generate_once(
+                        req["prompt"],
+                        size=req["size"],
+                        ref_images=req["ref_imgs"],
+                        raw_ref_bytes=req["raw_ref_bytes"],
+                        seed=seed_i,
+                        steps=req["steps"],
+                        min_generation_area=req["min_area"],
+                        fast_png=True,
+                        encode_png=False,
+                        decode_vae=False,
+                        ref_max_short_edge=req["ref_max_short"],
+                        on_progress=_cb if on_progress is not None else None,
+                        cancel_event=cancel_event,
+                    )
+                    staged_latents.append((b_idx, seed_i, x_lat, timing_i))
+                # Release DiT traces once after all n DiT passes, then run all n Image VAE decodes back-to-back
+                engine.release_all_traces(include_dit=True, drop_large_kv=False)
+                for b_idx, seed_i, x_lat, timing_i in staged_latents:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ImageJobCancelledError(f"Cancelled before batch VAE decode {b_idx + 1}/{batch_n}")
                     if on_progress is not None:
-                        on_progress(st, mx, stage, _bi, batch_n)
+                        on_progress(eff_steps, eff_steps, "Decoding Image VAE", b_idx + 1, batch_n)
+                    tv0 = time.perf_counter()
+                    rgb_u8 = engine.decode_image_latent(x_lat)
+                    t_vae = time.perf_counter() - tv0
+                    gen_wh = timing_i.pop("_gen_wh", None)
+                    tgt_wh = timing_i.pop("_target_wh", None)
+                    if gen_wh and tgt_wh and gen_wh != tgt_wh:
+                        rgb_u8 = np.asarray(
+                            Image.fromarray(rgb_u8, mode="RGB").resize(tgt_wh, Image.LANCZOS), dtype=np.uint8
+                        )
+                    timing_i["vae_s"] = round(t_vae, ROUND_TIMING_DIGITS)
+                    timing_i["total_s"] = round(float(timing_i.get("total_s", 0.0)) + t_vae, ROUND_TIMING_DIGITS)
+                    engine._stats["requests"] += 1
+                    engine._stats["last_s"] = timing_i["total_s"]
+                    per_image_timings.append(timing_i)
+                    out_sz = str(timing_i.get("out_size") or f"{rgb_u8.shape[1]}x{rgb_u8.shape[0]}")
+                    pending_futs.append((b_idx, png_pool.submit(_enc_item, rgb_u8, seed_i, out_sz)))
+            else:
+                for b_idx in range(batch_n):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ImageJobCancelledError(f"Cancelled before batch image {b_idx + 1}/{batch_n}")
+                    seed_i = int((seed + b_idx) % SEED_MODULUS)
 
-                rgb_u8, timing_i = engine.generate_rgb(
-                    req["prompt"],
-                    size=req["size"],
-                    ref_images=req["ref_imgs"],
-                    raw_ref_bytes=req["raw_ref_bytes"],
-                    seed=seed_i,
-                    steps=req["steps"],
-                    min_generation_area=req["min_area"],
-                    ref_max_short_edge=req["ref_max_short"],
-                    quality_gate=req["q_gate"],
-                    max_retries=req["q_retries"],
-                    on_progress=_cb if on_progress is not None else None,
-                    cancel_event=cancel_event,
-                )
-                per_image_timings.append(timing_i)
-                out_sz = str(timing_i.get("out_size") or f"{rgb_u8.shape[1]}x{rgb_u8.shape[0]}")
-                pending_futs.append((b_idx, png_pool.submit(_enc_item, rgb_u8, seed_i, out_sz)))
+                    def _cb(st: int, mx: int, stage: str, _bi: int = b_idx + 1) -> None:
+                        if on_progress is not None:
+                            on_progress(st, mx, stage, _bi, batch_n)
+
+                    rgb_u8, timing_i = engine.generate_rgb(
+                        req["prompt"],
+                        size=req["size"],
+                        ref_images=req["ref_imgs"],
+                        raw_ref_bytes=req["raw_ref_bytes"],
+                        seed=seed_i,
+                        steps=req["steps"],
+                        min_generation_area=req["min_area"],
+                        ref_max_short_edge=req["ref_max_short"],
+                        quality_gate=req["q_gate"],
+                        max_retries=req["q_retries"],
+                        on_progress=_cb if on_progress is not None else None,
+                        cancel_event=cancel_event,
+                    )
+                    per_image_timings.append(timing_i)
+                    qg_i = timing_i.get("quality_gate") or {}
+                    eff_seed_i = qg_i.get("effective_seed")
+                    if eff_seed_i is None:
+                        eff_seed_i = qg_i.get("chosen_seed")
+                    final_seed_i = int(seed_i if eff_seed_i is None else eff_seed_i)
+                    out_sz = str(timing_i.get("out_size") or f"{rgb_u8.shape[1]}x{rgb_u8.shape[0]}")
+                    pending_futs.append((b_idx, png_pool.submit(_enc_item, rgb_u8, final_seed_i, out_sz)))
             for b_idx, fut in pending_futs:
                 item_d, png_dt, png_nb = fut.result()
                 data_items.append(item_d)
@@ -1975,7 +2112,12 @@ def _run_image_batch_with_overlapped_png(
             except (TypeError, ValueError):
                 pass
             png_bytes, timing_i = engine.generate(req["prompt"], **gen_kw)
-            data_items.append({"b64_json": base64.b64encode(png_bytes).decode("ascii"), "seed": seed_i})
+            qg_i = timing_i.get("quality_gate") or {}
+            eff_seed_i = qg_i.get("effective_seed")
+            if eff_seed_i is None:
+                eff_seed_i = qg_i.get("chosen_seed")
+            final_seed_i = int(seed_i if eff_seed_i is None else eff_seed_i)
+            data_items.append({"b64_json": base64.b64encode(png_bytes).decode("ascii"), "seed": final_seed_i})
             per_image_timings.append(timing_i)
 
     timing = dict(per_image_timings[-1])
@@ -2490,16 +2632,17 @@ def start_image_http_background(
                 return
 
             if req_path == "/v1/images/jobs":
-                body, ct = self._read_request_body()
-                if body is None:
-                    return
                 if not decode_sem.acquire(blocking=False):
                     self._send_json(
                         HTTP_TOO_MANY_REQUESTS,
                         {"ok": False, "error": "too many concurrent image decode requests; retry shortly"},
+                        close=True,
                     )
                     return
                 try:
+                    body, ct = self._read_request_body()
+                    if body is None:
+                        return
                     req = _parse_image_http_request(ct, body, req_path)
                     _jid, st = job_store.submit(req)
                 except ValueError as exc:
@@ -2520,17 +2663,28 @@ def start_image_http_background(
             if req_path not in ("/v1/images/generations", "/v1/images/edits"):
                 self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": f"unknown path {req_path}"})
                 return
-            body, ct = self._read_request_body()
-            if body is None:
-                return
             if not decode_sem.acquire(blocking=False):
                 self._send_json(
                     HTTP_TOO_MANY_REQUESTS,
                     {"ok": False, "error": "too many concurrent image decode requests; retry shortly"},
+                    close=True,
                 )
                 return
             try:
+                body, ct = self._read_request_body()
+                if body is None:
+                    return
                 req = _parse_image_http_request(ct, body, req_path)
+            except ValueError as exc:
+                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            except Exception as exc:
+                job_store.record_error()
+                self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                return
+            finally:
+                decode_sem.release()
+            try:
                 with _dev_ctx():
                     data_items, timing = _run_image_batch_with_overlapped_png(engine, req)
                 print(
@@ -2554,8 +2708,6 @@ def start_image_http_background(
             except Exception as exc:
                 job_store.record_error()
                 self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-            finally:
-                decode_sem.release()
 
     srv = _ReusableImageHTTPServer((host, port), Handler)
     srv.job_store = job_store  # type: ignore[attr-defined]

@@ -102,6 +102,14 @@ KWEIGHT_S1_VB_EXP = 0.4996667741545416
 KWEIGHT_S2_F0_HZ = 38.13547087602444
 KWEIGHT_S2_Q = 0.5003270373238773
 LUFS_SILENCE_PEAK_EPS = 1e-6
+TRUE_PEAK_OVERSAMPLE = 4
+TRUE_PEAK_BLOCK_SAMPLES = 4096
+TRUE_PEAK_PAD_SAMPLES = 256
+DEFAULT_MIN_STEREO_CORR = -0.5
+INTERIOR_CLICK_WIN_SAMPLES = 256
+DEFAULT_MAX_INTERIOR_CLICK_STEP = 1.15
+DEFAULT_MAX_INTERIOR_CLICK_RMS_MULT = 12.0
+DEFAULT_MAX_AV_START_SKEW_S = 0.15
 
 
 def _kweight_biquads(sample_rate: int) -> tuple[tuple[float, float, float, float, float], tuple[float, float, float, float, float]]:
@@ -178,6 +186,35 @@ def measure_integrated_lufs(waveform: np.ndarray, sample_rate: int = EXPECTED_SA
     return float(LUFS_OFFSET_DB + DB_POWER_FACTOR * math.log10(final_pow))
 
 
+def _measure_true_peak_4x(arr_2d: np.ndarray) -> float:
+    """Measure ITU-R BS.1770-4 4x oversampled inter-sample true peak (linear) via overlap-save FFT."""
+    if arr_2d.size and not bool(np.all(np.isfinite(arr_2d))):
+        raise ValueError("waveform contains non-finite (NaN/Inf) samples")
+    n = int(arr_2d.shape[1])
+    sample_pk = float(np.max(np.abs(arr_2d))) if arr_2d.size else 0.0
+    if n < MIN_WAVEFORM_SAMPLES or sample_pk <= LUFS_SILENCE_PEAK_EPS:
+        return sample_pk
+    os_fac = TRUE_PEAK_OVERSAMPLE
+    best = sample_pk
+    step = TRUE_PEAK_BLOCK_SAMPLES
+    pad = TRUE_PEAK_PAD_SAMPLES
+    for s0 in range(0, n, step):
+        s1 = min(n, s0 + step)
+        w0 = max(0, s0 - pad)
+        w1 = min(n, s1 + pad)
+        seg = arr_2d[:, w0:w1]
+        m = int(seg.shape[1])
+        n_fft = 1 << (m - 1).bit_length()
+        spec = np.fft.rfft(seg, n=n_fft, axis=1)
+        up = np.fft.irfft(spec, n=n_fft * os_fac, axis=1) * float(os_fac)
+        v0 = (s0 - w0) * os_fac
+        v1 = (s1 - w0) * os_fac
+        blk_pk = float(np.max(np.abs(up[:, v0:v1])))
+        if blk_pk > best:
+            best = blk_pk
+    return best
+
+
 def normalize_waveform_lufs(
     waveform: np.ndarray,
     sample_rate: int = EXPECTED_SAMPLE_RATE,
@@ -186,14 +223,20 @@ def normalize_waveform_lufs(
     peak_ceiling_db: float = LUFS_DEFAULT_PEAK_CEILING_DB,
     max_gain_db: float = LUFS_DEFAULT_MAX_GAIN_DB,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Normalize audio loudness to target_lufs (e.g. -16.0) with peak ceiling (-1 dBTP) and silence guard."""
+    """Normalize audio loudness to target_lufs (e.g. -16.0) with 4x true-peak ceiling (-1 dBTP) and silence guard."""
     orig = np.asarray(waveform)
+    if not np.issubdtype(orig.dtype, np.floating):
+        raise ValueError(f"normalize_waveform_lufs requires floating-point waveform in [-1, 1], got dtype {orig.dtype}")
+    if orig.size and not bool(np.all(np.isfinite(orig))):
+        raise ValueError("normalize_waveform_lufs received non-finite (NaN/Inf) samples")
     tgt = float(target_lufs)
     if not math.isfinite(tgt):
         raise ValueError(f"target_lufs must be finite, got {target_lufs!r}")
+    arr_2d = _normalize_waveform_2d(orig)
+    in_lufs = measure_integrated_lufs(orig, sample_rate)
+    pk = float(np.max(np.abs(arr_2d))) if arr_2d.size else 0.0
+    tp = _measure_true_peak_4x(arr_2d)
     if tgt >= 0.0:
-        in_lufs = measure_integrated_lufs(orig, sample_rate)
-        pk = float(np.max(np.abs(orig))) if orig.size else 0.0
         return orig.copy(), {
             "enabled": False,
             "target_lufs": tgt,
@@ -202,12 +245,11 @@ def normalize_waveform_lufs(
             "applied_gain_db": 0.0,
             "peak_limited": False,
             "peak_db": round(DB_AMPLITUDE_FACTOR * math.log10(max(pk, EPS)), ROUND_DB_DIGITS),
+            "true_peak_db": round(DB_AMPLITUDE_FACTOR * math.log10(max(tp, EPS)), ROUND_DB_DIGITS),
         }
     if tgt < LUFS_MIN_VALID_TARGET_DB:
         raise ValueError(f"target_lufs must be in [{LUFS_MIN_VALID_TARGET_DB}, 0.0], got {target_lufs!r}")
-    in_lufs = measure_integrated_lufs(orig, sample_rate)
-    pk = float(np.max(np.abs(orig))) if orig.size else 0.0
-    if in_lufs <= LUFS_ABS_GATE_DB or pk <= LUFS_SILENCE_PEAK_EPS:
+    if in_lufs <= LUFS_ABS_GATE_DB or tp <= LUFS_SILENCE_PEAK_EPS:
         return orig.copy(), {
             "enabled": True,
             "target_lufs": tgt,
@@ -216,16 +258,18 @@ def normalize_waveform_lufs(
             "applied_gain_db": 0.0,
             "peak_limited": False,
             "peak_db": round(DB_AMPLITUDE_FACTOR * math.log10(max(pk, EPS)), ROUND_DB_DIGITS),
+            "true_peak_db": round(DB_AMPLITUDE_FACTOR * math.log10(max(tp, EPS)), ROUND_DB_DIGITS),
         }
     want_gain_db = min(float(max_gain_db), tgt - in_lufs)
     ceiling_lin = 10.0 ** (float(peak_ceiling_db) / DB_AMPLITUDE_FACTOR)
-    max_safe_gain_db = DB_AMPLITUDE_FACTOR * math.log10(max(ceiling_lin / pk, EPS))
+    max_safe_gain_db = DB_AMPLITUDE_FACTOR * math.log10(max(ceiling_lin / tp, EPS))
     peak_limited = want_gain_db > max_safe_gain_db
     eff_gain_db = min(want_gain_db, max_safe_gain_db)
     scale = 10.0 ** (eff_gain_db / DB_AMPLITUDE_FACTOR)
     out = (orig.astype(np.float64) * scale).astype(orig.dtype, copy=False)
     out_lufs = in_lufs + eff_gain_db
     out_pk = float(np.max(np.abs(out))) if out.size else 0.0
+    out_tp = tp * scale
     return out, {
         "enabled": True,
         "target_lufs": tgt,
@@ -234,6 +278,7 @@ def normalize_waveform_lufs(
         "applied_gain_db": round(eff_gain_db, ROUND_DB_DIGITS),
         "peak_limited": bool(peak_limited),
         "peak_db": round(DB_AMPLITUDE_FACTOR * math.log10(max(out_pk, EPS)), ROUND_DB_DIGITS),
+        "true_peak_db": round(DB_AMPLITUDE_FACTOR * math.log10(max(out_tp, EPS)), ROUND_DB_DIGITS),
     }
 
 
@@ -255,6 +300,10 @@ class AudioGateThresholds:
     max_boundary_step_rms_mult: float = DEFAULT_MAX_BOUNDARY_STEP_RMS_MULT
     max_av_duration_diff_s: float = DEFAULT_MAX_AV_DURATION_DIFF_S
     max_zero_dropout_s: float = DEFAULT_MAX_ZERO_DROPOUT_S
+    min_stereo_corr: float = DEFAULT_MIN_STEREO_CORR
+    max_interior_click_step: float = DEFAULT_MAX_INTERIOR_CLICK_STEP
+    max_interior_click_rms_mult: float = DEFAULT_MAX_INTERIOR_CLICK_RMS_MULT
+    max_av_start_skew_s: float = DEFAULT_MAX_AV_START_SKEW_S
 
 
 DEFAULT_AUDIO_THRESHOLDS = AudioGateThresholds()
@@ -286,6 +335,9 @@ class AudioGateReport:
     end_step_max: float
     failures: list[str]
     max_zero_dropout_s: float = 0.0
+    integrated_lufs: float = LUFS_SILENCE_FLOOR_DB
+    interior_click_max: float = 0.0
+    av_start_skew_s: float | None = None
 
     def to_summary_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -355,6 +407,7 @@ def evaluate_waveform(
     *,
     sample_rate: int,
     video_duration_s: float | None = None,
+    av_start_skew_s: float | None = None,
     thresholds: AudioGateThresholds = DEFAULT_AUDIO_THRESHOLDS,
 ) -> AudioGateReport:
     """Evaluate a stereo/mono float waveform [C, L] (or [B, C, L]) against every audio quality gate."""
@@ -365,6 +418,7 @@ def evaluate_waveform(
         raise ValueError(f"sample_rate must be positive, got {sample_rate!r}")
     dur_s = float(n_samples) / float(sr)
     av_diff = abs(dur_s - float(video_duration_s)) if video_duration_s is not None else None
+    start_skew = abs(float(av_start_skew_s)) if av_start_skew_s is not None and math.isfinite(float(av_start_skew_s)) else None
 
     failures: list[str] = []
     if sr != thresholds.expected_sample_rate:
@@ -373,6 +427,10 @@ def evaluate_waveform(
         failures.append(
             f"av_duration_mismatch: |{dur_s:.3f}s - {float(video_duration_s):.3f}s| = "
             f"{av_diff:.3f}s > {thresholds.max_av_duration_diff_s:.2f}s"
+        )
+    if start_skew is not None and start_skew > thresholds.max_av_start_skew_s:
+        failures.append(
+            f"av_start_time_skew: {start_skew:.3f}s > {thresholds.max_av_start_skew_s:.2f}s"
         )
 
     non_finite = int(np.count_nonzero(~np.isfinite(wf)))
@@ -402,6 +460,7 @@ def evaluate_waveform(
             start_step_max=0.0,
             end_step_max=0.0,
             failures=failures,
+            av_start_skew_s=round(start_skew, ROUND_DIGITS) if start_skew is not None else None,
         )
 
     rms = float(np.sqrt(np.mean(wf ** 2)))
@@ -416,8 +475,8 @@ def evaluate_waveform(
 
     if not thresholds.allow_silence and rms_db < thresholds.min_rms_db:
         failures.append(f"dead_audio_silence: rms={rms_db:.2f} dBFS < {thresholds.min_rms_db:.1f} dBFS")
-    zero_all_ch = np.all(np.abs(wf) <= ZERO_DROPOUT_ABS_EPS, axis=0)[None, :]
-    max_zero_run = _longest_true_run(zero_all_ch)
+    zero_per_ch = np.abs(wf) <= ZERO_DROPOUT_ABS_EPS
+    max_zero_run = _longest_true_run(zero_per_ch)
     max_zero_dropout_s = float(max_zero_run) / float(sr)
     if (
         not thresholds.allow_silence
@@ -466,19 +525,32 @@ def evaluate_waveform(
                     f"stereo_collapse: identical L/R channels (diff={lr_diff_db:.1f} dB < "
                     f"{thresholds.min_lr_diff_db:.1f} dB)"
                 )
+            elif stereo_corr < thresholds.min_stereo_corr:
+                failures.append(
+                    f"stereo_phase_inversion: corr={stereo_corr:.3f} < {thresholds.min_stereo_corr:.2f}"
+                )
 
     mono = wf.mean(axis=0)
     sub_pct, voice_pct, midhi_pct, hf8k_pct, hf_flatness = _spectral_summary(mono, sr)
+    worst_hf8k_pct, worst_hf_flat = hf8k_pct, hf_flatness
+    if channels > 1:
+        for ch_idx in range(channels):
+            ch_rms = float(np.sqrt(np.mean(wf[ch_idx] ** 2)))
+            if ch_rms <= SILENT_CHANNEL_RMS_EPS:
+                continue
+            _, _, _, ch_hf, ch_flat = _spectral_summary(wf[ch_idx], sr)
+            if ch_hf > worst_hf8k_pct:
+                worst_hf8k_pct, worst_hf_flat = ch_hf, ch_flat
     if rms_db >= thresholds.min_rms_db and (
-        hf8k_pct > thresholds.hard_hf8k_pct
-        or (hf8k_pct > thresholds.max_hf8k_pct and hf_flatness > thresholds.hf_flatness_thresh)
+        worst_hf8k_pct > thresholds.hard_hf8k_pct
+        or (worst_hf8k_pct > thresholds.max_hf8k_pct and worst_hf_flat > thresholds.hf_flatness_thresh)
     ):
         failures.append(
-            f"hf_hiss_noise_floor: hf8k={hf8k_pct:.1f}% (flatness={hf_flatness:.2f}) > "
+            f"hf_hiss_noise_floor: hf8k={worst_hf8k_pct:.1f}% (flatness={worst_hf_flat:.2f}) > "
             f"{thresholds.max_hf8k_pct:.1f}%"
         )
 
-    # Boundary clicks/pops (detect sharp digital step jumps at start/end boundaries)
+    # Boundary & interior clicks/pops (reuses diffs for PAR-3RES seam pop detection)
     win_n = min(BOUNDARY_WINDOW_SAMPLES, n_samples - 1)
     diffs = np.abs(np.diff(wf, axis=-1))
     start_step = float(max(np.max(np.abs(wf[:, 0])), np.max(diffs[:, :win_n]))) if win_n > 0 else 0.0
@@ -488,6 +560,29 @@ def evaluate_waveform(
         failures.append(f"start_boundary_click: step={start_step:.3f} > {click_gate:.3f}")
     if end_step > click_gate:
         failures.append(f"end_boundary_click: step={end_step:.3f} > {click_gate:.3f}")
+
+    interior_click_max = 0.0
+    if n_samples > (2 * win_n + INTERIOR_CLICK_WIN_SAMPLES):
+        in_diffs = diffs[:, win_n : n_samples - 1 - win_n]
+        n_blk = in_diffs.shape[1] // INTERIOR_CLICK_WIN_SAMPLES
+        if n_blk > 0:
+            trim_n = n_blk * INTERIOR_CLICK_WIN_SAMPLES
+            blk_step = in_diffs[:, :trim_n].reshape(channels, n_blk, INTERIOR_CLICK_WIN_SAMPLES).max(axis=-1)
+            blk_sig = wf[:, win_n : win_n + trim_n].reshape(channels, n_blk, INTERIOR_CLICK_WIN_SAMPLES)
+            blk_rms = np.sqrt(np.mean(blk_sig * blk_sig, axis=-1))
+            blk_gate = np.maximum(
+                thresholds.max_interior_click_step,
+                blk_rms * thresholds.max_interior_click_rms_mult,
+            )
+            interior_click_max = float(blk_step.max())
+            exceed = blk_step > blk_gate
+            if np.any(exceed):
+                worst_ex = float(blk_step[exceed].max())
+                failures.append(
+                    f"interior_click_pop: step={worst_ex:.3f} > {thresholds.max_interior_click_step:.2f}"
+                )
+
+    int_lufs = measure_integrated_lufs(wf, sr)
 
     return AudioGateReport(
         passed=(len(failures) == 0),
@@ -508,12 +603,15 @@ def evaluate_waveform(
         band_sub_pct=round(sub_pct, ROUND_PCT_DIGITS),
         band_voice_pct=round(voice_pct, ROUND_PCT_DIGITS),
         band_3k5_8k_pct=round(midhi_pct, ROUND_PCT_DIGITS),
-        band_hf8k_pct=round(hf8k_pct, ROUND_PCT_DIGITS),
-        hf_flatness=round(hf_flatness, ROUND_DIGITS),
+        band_hf8k_pct=round(worst_hf8k_pct, ROUND_PCT_DIGITS),
+        hf_flatness=round(worst_hf_flat, ROUND_DIGITS),
         start_step_max=round(start_step, ROUND_DIGITS),
         end_step_max=round(end_step, ROUND_DIGITS),
         failures=failures,
         max_zero_dropout_s=round(max_zero_dropout_s, ROUND_DIGITS),
+        integrated_lufs=round(int_lufs, ROUND_DB_DIGITS),
+        interior_click_max=round(interior_click_max, ROUND_DIGITS),
+        av_start_skew_s=round(start_skew, ROUND_DIGITS) if start_skew is not None else None,
     )
 
 
@@ -628,6 +726,7 @@ def probe_media_audio(path: str | Path) -> tuple[np.ndarray, int, float | None, 
     if ch < 1:
         raise ValueError(f"Invalid audio channels in {p}: {ch}")
     v_dur = None
+    av_start_skew = None
     if v_streams:
         for cand_dur in (
             v_streams[0].get("duration"),
@@ -642,6 +741,18 @@ def probe_media_audio(path: str | Path) -> tuple[np.ndarray, int, float | None, 
             if math.isfinite(v_dur_raw) and v_dur_raw >= 0.0:
                 v_dur = v_dur_raw
                 break
+        a_st_raw = a_info.get("start_time")
+        v_st_raw = v_streams[0].get("start_time")
+        if a_st_raw not in (None, "", "N/A") and v_st_raw not in (None, "", "N/A"):
+            try:
+                a_st = float(a_st_raw)
+                v_st = float(v_st_raw)
+                if math.isfinite(a_st) and math.isfinite(v_st):
+                    av_start_skew = abs(a_st - v_st)
+            except (TypeError, ValueError):
+                pass
+    a_info = dict(a_info)
+    a_info["_av_start_skew_s"] = av_start_skew
     raw_pcm = subprocess.check_output(
         [
             "ffmpeg",
@@ -674,8 +785,14 @@ def evaluate_media_file(
     *,
     thresholds: AudioGateThresholds = DEFAULT_AUDIO_THRESHOLDS,
 ) -> tuple[AudioGateReport, np.ndarray]:
-    wf, sr, v_dur, _info = probe_media_audio(path)
-    rep = evaluate_waveform(wf, sample_rate=sr, video_duration_s=v_dur, thresholds=thresholds)
+    wf, sr, v_dur, info = probe_media_audio(path)
+    rep = evaluate_waveform(
+        wf,
+        sample_rate=sr,
+        video_duration_s=v_dur,
+        av_start_skew_s=info.get("_av_start_skew_s") if isinstance(info, dict) else None,
+        thresholds=thresholds,
+    )
     return rep, wf
 
 
@@ -730,7 +847,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     all_ok = True
     records = []
     for mpath in paths:
-        rep, _wf = evaluate_media_file(mpath, thresholds=thr)
+        try:
+            rep, _wf = evaluate_media_file(mpath, thresholds=thr)
+        except Exception as exc:
+            all_ok = False
+            err_msg = f"decode_error: {type(exc).__name__}: {exc}"
+            records.append(
+                {"file": mpath.name, "path": str(mpath), "passed": False, "failures": [err_msg]}
+            )
+            if not args.as_json:
+                print(f"[FAIL] {mpath.name:38s} | {err_msg}")
+            continue
         all_ok = all_ok and rep.passed
         rec = {"file": mpath.name, "path": str(mpath), **rep.to_summary_dict()}
         records.append(rec)

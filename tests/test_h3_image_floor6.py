@@ -2105,6 +2105,38 @@ def test_floor14_image_non_square_tiles_and_min_dim_clamp() -> None:
     assert float((stitched[:, :, 128:] - 0.75).abs().max().item()) < 1e-6
 
 
+def test_floor15_image_sigmas_exif_corrupt_b64_and_seed_propagation() -> None:
+    """Floor 15 #4/#6/#12/#23/#32/#33: PDD sigmas 1..12, EXIF transpose, corrupt base64 -> 400 ValueError, effective_seed, decode_sem outside dev lock."""
+    import base64
+    import io
+    from PIL import Image
+    import h3_image_engine as ieng
+
+    # 1. #4 PDD sigmas cleanly support all steps 1..12 via np.interp in h3_image_engine
+    src = (TOOLS_DIR / "h3_image_engine.py").read_text(encoding="utf-8")
+    assert "np.interp(dst_x, src_x, sigmas)" in src
+
+    # 2. #33 EXIF Orientation=6 (90 deg CW) portrait image is transposed to upright portrait on decode!
+    raw_img = Image.new("RGB", (64, 32), (200, 100, 50))
+    exif = raw_img.getexif()
+    exif[274] = 6  # Orientation: Rotate 90 CW -> 64x32 becomes 32x64
+    buf = io.BytesIO()
+    raw_img.save(buf, format="JPEG", exif=exif.tobytes())
+    b64_exif = base64.b64encode(buf.getvalue()).decode("ascii")
+    dec = ieng._decode_b64_image(b64_exif)
+    assert dec.size == (32, 64), f"EXIF transpose missed: got {dec.size}"
+
+    # Corrupt image payload raises ValueError (mapped to HTTP 400, not HTTP 500)
+    with pytest.raises(ValueError):
+        ieng._decode_b64_image(base64.b64encode(b"NOT_AN_IMAGE_AT_ALL").decode("ascii"))
+
+    # 3. #6/#12/#23/#32 static structural invariants in h3_image_engine.py
+    assert "effective_seed" in src and '"seed": final_seed_i' in src
+    assert "decode_sem" in src and "_ref_prep_lru" in src
+    assert "decode_image_latent" in src and "encode_ref_images_batched" in src
+
+
+
 
 
 

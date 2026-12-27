@@ -1856,6 +1856,132 @@ def test_floor14_video_api_peek_result_cap_ws_frames_error_trunc_and_reconcile(t
         store2.close()
 
 
+def test_floor15_video_api_magic_modes_unguided_shift_idempotency_range_and_sse(tmp_path: Path, monkeypatch) -> None:
+    """Floor 15 #20a/#21/#34a/#36/#37a/#38b/#40b: magic checks, mode-mismatch 400, unguided omits node 5, negation regex, shift_video_override, Idempotency-Key, Range/HEAD/DELETE/SSE."""
+    import base64
+    import http.client
+
+    # 1. #34a Mode-mismatch and magic validation -> HTTP 400 ValueError
+    png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32).decode("ascii")
+    with pytest.raises(ValueError, match="t2va|first_frame"):
+        api.validate_generate_payload({"mode": "t2va", "positive_prompt": "hello", "first_frame_b64": png_b64})
+    with pytest.raises(ValueError, match="fl2va|ref_images"):
+        api.validate_generate_payload({"mode": "fl2va", "positive_prompt": "hello", "first_frame_b64": png_b64, "ref_images_b64": [png_b64]})
+    bad_vid_b64 = base64.b64encode(b"NOT_A_VIDEO_CONTAINER_AT_ALL").decode("ascii")
+    with pytest.raises(ValueError, match="magic|container|video"):
+        api.validate_generate_payload({"mode": "ref2va", "positive_prompt": "hello", "ref_videos_b64": [bad_vid_b64]})
+    bad_aud_b64 = base64.b64encode(b"NOT_AN_AUDIO_CONTAINER_AT_ALL").decode("ascii")
+    with pytest.raises(ValueError, match="magic|container|audio"):
+        api.validate_generate_payload({"mode": "ref2va", "positive_prompt": "hello", "ref_audios_b64": [bad_aud_b64]})
+
+    # 2. #38b Negation-guarded speech/music regex + last-frame-only fl2va + soundscape/music
+    req_neg = api.validate_generate_payload({
+        "mode": "fl2va",
+        "positive_prompt": "A quiet castle with no speech, no music, silence over stone.",
+        "last_frame_b64": png_b64,
+        "soundscape": "distant wind",
+    })
+    assert req_neg.last_frame is not None and req_neg.first_frame is None
+    assert req_neg.soundscape == "distant wind"
+    wf_neg = api.build_comfy_graph(req_neg, {"last_frame": "last.png"}, "pneg", False)
+    pos_built = wf_neg["4"]["inputs"]["prompt"]
+    assert "at the end of the target video" in pos_built
+    assert "overall_soundscape:\ndistant wind" in pos_built
+    assert "non_diegetic_music:\nN/A" in pos_built
+
+    # 3. #20a/#40b fast_daily_unguided omits node "5" & shift_video_override propagates cleanly
+    req_ung = api.validate_generate_payload({
+        "mode": "t2va",
+        "tier": "fast_daily_unguided",
+        "positive_prompt": "Ocean waves at dusk.",
+        "shift_video_override": 10.5,
+        "length": 5,
+    })
+    wf_ung = api.build_comfy_graph(req_ung, {}, "p1", False)
+    assert "5" not in wf_ung, "fast_daily_unguided must omit unused negative node 5!"
+    assert wf_ung["6"]["inputs"]["shift_video_override"] == pytest.approx(10.5)
+
+    # 4. #21/#36/#37a Disk-spooled result, Idempotency-Key dedup, GET /jobs, HEAD, Range, retained GET, DELETE, SSE /events
+    mp4_blob = b"\x00\x00\x00\x18ftypisom" + b"0123456789ABCDEF" * 64
+    monkeypatch.setattr(
+        api,
+        "execute_generate",
+        lambda _cfg, _req, *, job_id=None, cancel_event=None, on_prompt_id=None, on_progress=None, **_kw: (
+            on_progress(1, 1, "Complete", 1) if on_progress else None,
+            (mp4_blob, {"ok": True, "job_id": job_id}),
+        )[1],
+    )
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url="http://127.0.0.1:8188",
+        comfy_input_dir=tmp_path / "in",
+        comfy_output_dir=tmp_path / "out",
+        ready_file=tmp_path / "h6.ready",
+    )
+    cfg.comfy_input_dir.mkdir(parents=True, exist_ok=True)
+    cfg.comfy_output_dir.mkdir(parents=True, exist_ok=True)
+    srv = api.create_gateway_server(cfg)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        def _req(method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            data = resp.read()
+            hdrs = dict(resp.getheaders())
+            conn.close()
+            return resp.status, hdrs, data
+
+        payload = json.dumps({"mode": "t2va", "positive_prompt": "Golden sunset.", "length": 5, "quality_gate": False}).encode()
+        st1, _, b1 = _req("POST", "/jobs", payload, {"Content-Type": "application/json", "Idempotency-Key": "idem-f15-1"})
+        st2, _, b2 = _req("POST", "/jobs", payload, {"Content-Type": "application/json", "Idempotency-Key": "idem-f15-1"})
+        assert st1 == 202 and st2 == 202
+        jid = json.loads(b1)["job_id"]
+        assert json.loads(b2)["job_id"] == jid
+
+        for _ in range(100):
+            _, _, sb = _req("GET", f"/jobs/{jid}")
+            if json.loads(sb)["status"] == "done":
+                break
+            time.sleep(0.02)
+
+        # GET /jobs list includes job_id
+        st_l, _, bl = _req("GET", "/jobs")
+        assert st_l == 200 and any(row["job_id"] == jid for row in json.loads(bl)["jobs"])
+
+        # HEAD /jobs/<id>/result returns Accept-Ranges & exact Content-Length
+        st_h, hh, bh = _req("HEAD", f"/jobs/{jid}/result")
+        assert st_h == 200 and bh == b"" and int(hh["Content-Length"]) == len(mp4_blob)
+        assert hh.get("Accept-Ranges") == "bytes"
+
+        # Range request returns 206 Partial Content
+        st_r, hr, br = _req("GET", f"/jobs/{jid}/result", headers={"Range": "bytes=0-15"})
+        assert st_r == 206 and br == mp4_blob[:16] and "bytes 0-15/" in hr.get("Content-Range", "")
+
+        # Retained full GET succeeds twice without ?consume=1
+        st_g1, _, bg1 = _req("GET", f"/jobs/{jid}/result")
+        st_g2, _, bg2 = _req("GET", f"/jobs/{jid}/result")
+        assert st_g1 == 200 and st_g2 == 200 and bg1 == mp4_blob and bg2 == mp4_blob
+
+        # SSE /events on completed job emits status done event and closes cleanly
+        st_ev, hev, bev = _req("GET", f"/jobs/{jid}/events")
+        assert st_ev == 200 and "text/event-stream" in hev.get("Content-Type", "")
+        assert b"event: status" in bev and b'"status":"done"' in bev
+
+        # DELETE /jobs/<id> deletes job and unlinks spooled MP4
+        st_del, _, _ = _req("DELETE", f"/jobs/{jid}")
+        assert st_del == 200
+        st_gone, _, _ = _req("GET", f"/jobs/{jid}")
+        assert st_gone == 404
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
 
 
 

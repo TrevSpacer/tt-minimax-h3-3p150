@@ -74,7 +74,8 @@
         true,
         false,
         "Cinema Default (Anti-Artifact + Anti-Freeze)",
-        ""
+        "",
+        false
       ],
       "title": "1. Structured Cinema Prompt Builder (T2VA)"
     },
@@ -152,6 +153,7 @@
         3,
         -1.0,
         "inherit",
+        0.0,
         0.0
       ],
       "title": "2. MiniMax H3 v3 Generator (T2VA \u00b7 Sub-90s)"

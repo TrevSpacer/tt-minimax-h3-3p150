@@ -31,8 +31,13 @@ STACK_OP_FLOCK="${H3_STACK_OP_FLOCK:-${H3_DIR}/.h3_stack_op.flock}"
 LAST_STACK_FILE="${H3_LAST_STACK_FILE:-${H3_DIR}/.h3_last_stack}"
 AER_BASELINE_FILE="${H3_AER_BASELINE_FILE:-${H3_DIR}/.h3_aer_baseline.json}"
 VIDEO_METRICS_URL="${H3_VIDEO_METRICS_URL:-http://127.0.0.1:8197/metrics}"
+QWEN_HEALTH_URL="${H3_QWEN_HEALTH_URL:-http://127.0.0.1:8198/health}"
 IMAGE_HEALTH_URL="${H3_IMAGE_HEALTH_URL:-http://127.0.0.1:8199/health}"
 IMAGE_METRICS_URL="${H3_IMAGE_METRICS_URL:-http://127.0.0.1:8199/metrics}"
+EDAC_CE_STATE_FILE="${H3_EDAC_CE_STATE_FILE:-${H3_DIR}/.h3_edac_ce_state.json}"
+METAL_CACHE_DIR="${H3_METAL_CACHE_DIR:-${HOME}/.cache/tt-metal-cache}"
+UV_CACHE_DIR="${H3_UV_CACHE_DIR:-${HOME}/.cache/uv}"
+METAL_CACHE_MAX_AGE_DAYS="${H3_METAL_CACHE_MAX_AGE_DAYS:-3}"
 REFCNT_FILE="/sys/module/tenstorrent/refcnt"
 TT_RESET_BIN="${TT_RESET_BIN:-./scripts/tt-reset-all}"
 SYSFS_TT_DIR="${H3_SYSFS_TT_DIR:-/sys/class/tenstorrent}"
@@ -296,95 +301,214 @@ PY
 }
 
 show_status() {
+  local deep="0" as_json="0"
+  shift || true
+  for arg in "$@"; do
+    case "$arg" in
+      --deep) deep="1" ;;
+      --json) as_json="1" ;;
+      "") ;;
+      *) echo "ERROR: unknown status flag '$arg' (want --deep|--json)" >&2; exit 2 ;;
+    esac
+  done
   local s_flux s_img refcnt
   s_flux="$(systemctl --user is-active "$UNIT_FLUX3" 2>/dev/null || true)"
   s_img="$(systemctl --user is-active "$UNIT_H3IMG" 2>/dev/null || true)"
   refcnt="$(cat "$REFCNT_FILE" 2>/dev/null || echo NA)"
-  echo "h6-card-fast.service     (flux3)   : ${s_flux}"
-  echo "h6-card-h3family.service (h3image) : ${s_img}"
-  show_lock_line
-  echo "tenstorrent refcnt                 : ${refcnt}"
-  if [ -f "$READY" ]; then
-    echo "ready ($READY):"
-    cat "$READY"
-    echo ""
-  else
-    echo "ready: none"
-  fi
-  for port in 8198 8199; do
-    if H="$(curl -sf --max-time 2 "http://127.0.0.1:${port}/health" 2>/dev/null)"; then
-      echo ":${port}/health -> ${H}"
-    else
-      echo ":${port}/health -> down"
-    fi
-  done
-  if [ "$FLAG" = "--deep" ]; then
-    echo "--- deep passive hwmon, PCIe/AER, fan RPM & EDAC (zero tt-smi) ---"
-    for d in /sys/class/hwmon/hwmon*; do
-      local hname
-      hname="$(cat "$d/name" 2>/dev/null || true)"
-      if [ "$hname" = "blackhole" ] && [ -f "$d/temp1_input" ]; then
-        echo "  $(basename "$d") blackhole temp1=$(($(cat "$d/temp1_input") / 1000))C"
-      fi
-    done
-    python3 - "$H3_DIR" "$SYSFS_TT_DIR" <<'PY' 2>/dev/null || true
-import json, sys
-sys.path.insert(0, sys.argv[1])
-import h3_weight_cache as wc
-tel = wc.collect_passive_pcie_telemetry(sys.argv[2])
-for lk in tel["pcie_links"]:
-    rpm = tel["fan_rpms"].get(str(lk["dev_id"]))
-    rpm_s = f"{rpm} RPM" if rpm is not None else "n/a"
-    tag = "DEGRADED" if lk["degraded"] else ("TRIP" if lk.get("therm_trip_count", 0) > 0 else "OK")
-    print(
-        f"  card {lk['dev_id']} [{tag}] type={lk.get('card_type') or 'n/a'} link={lk['current_link_speed']} x{lk['current_link_width']} "
-        f"(max={lk['max_link_speed']}) aer_cor={lk['aer_cor']} aer_nf={lk['aer_nonfatal']} aer_f={lk.get('aer_fatal', 0)} "
-        f"therm_trip={lk.get('therm_trip_count', 0)} hb={lk.get('heartbeat')} fan={rpm_s}"
-    )
-verdict = wc.evaluate_passive_card_faults(tel)
-print(
-    f"  pcie_summary degraded_links={tel['degraded_links']} "
-    f"aer_cor_total={tel['aer_cor_total']} aer_nonfatal_total={tel['aer_nonfatal_total']} "
-    f"aer_fatal_total={tel.get('aer_fatal_total', 0)} therm_trip_total={tel.get('therm_trip_total', 0)} "
-    f"card_health={'OK' if verdict['ok'] else 'FAULT(' + ','.join(verdict['faults']) + ')'}"
-)
-PY
-    for u in /sys/devices/system/edac/mc/mc*/ue_count; do
-      [ -f "$u" ] && echo "  edac $(basename "$(dirname "$u")") ue_count=$(cat "$u")"
-    done
-    if [ -S "$SOCK" ]; then
-      python3 - "$SOCK" <<'PY' 2>/dev/null || true
-import json, socket, struct, sys
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(2.0)
+  local payload_json
+  payload_json="$(python3 - \
+    "$s_flux" "$s_img" "$refcnt" "$LOCK_FILE" "$READY" \
+    "$QWEN_HEALTH_URL" "$IMAGE_HEALTH_URL" "$VIDEO_METRICS_URL" "$IMAGE_METRICS_URL" \
+    "$deep" "$H3_DIR" "$SYSFS_TT_DIR" "$HEARTBEAT_SAMPLE_S" "$EDAC_GLOB" "$EXPECTED_CARDS" \
+    "$EDAC_SYSFS_DIR" "$AER_BASELINE_FILE" "$EDAC_CE_STATE_FILE" "$SOCK" <<'PY'
+import glob, json, os, socket, stat, struct, sys, time, urllib.request
+(
+    s_flux, s_img, refcnt, lock_file, ready_file,
+    qwen_url, img_health_url, vid_metrics_url, img_metrics_url,
+    deep_s, h3_dir, sysfs_dir, sample_s_str, edac_glob, exp_cards_str,
+    edac_dir, base_path, ce_state_path, sock_path,
+) = sys.argv[1:20]
+deep = deep_s == "1"
+
+def _get_json(url, timeout=2.0):
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return None
+
+lock_state = {"locked": False, "reason": None, "locked_at": None}
 try:
-    s.connect(sys.argv[1])
-    hb = json.dumps({"op": "stats"}).encode("utf-8")
-    s.sendall(struct.pack("<I", len(hb)) + struct.pack("<Q", 0) + hb)
-    def _rn(n):
-        b = bytearray(n); mv = memoryview(b); g = 0
-        while g < n:
-            k = s.recv_into(mv[g:], n - g)
-            if not k: raise EOFError
-            g += k
-        return bytes(b)
-    hl = struct.unpack("<I", _rn(4))[0]
-    bl = struct.unpack("<Q", _rn(8))[0]
-    ack = json.loads(_rn(hl).decode("utf-8"))
-    if bl: _rn(bl)
-    print("h6.sock stats ->", json.dumps(ack))
-finally:
-    s.close()
+    fd = os.open(lock_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            lock_state = {"locked": True, "reason": "non-regular lock file", "locked_at": None}
+        else:
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                fd = -1
+                obj = json.loads(fh.read(8192))
+            if not isinstance(obj, dict) or obj.get("locked", True):
+                lock_state = {
+                    "locked": True,
+                    "reason": str(obj.get("reason") or "operator lock") if isinstance(obj, dict) else "corrupt non-object lock file",
+                    "locked_at": obj.get("locked_at") if isinstance(obj, dict) else None,
+                }
+    finally:
+        if fd >= 0:
+            os.close(fd)
+except FileNotFoundError:
+    pass
+except Exception as exc:
+    lock_state = {"locked": True, "reason": f"corrupt/unsafe lock file: {exc}", "locked_at": None}
+
+ready_obj = None
+if os.path.isfile(ready_file):
+    try:
+        with open(ready_file, "r", encoding="utf-8") as fh:
+            ready_obj = json.load(fh)
+    except Exception:
+        ready_obj = None
+
+out = {
+    "services": {"flux3": s_flux, "h3image": s_img},
+    "lock": lock_state,
+    "refcnt": refcnt,
+    "ready_file": ready_file,
+    "ready": ready_obj,
+    "qwen_health": _get_json(qwen_url),
+    "image_health": _get_json(img_health_url),
+}
+
+if deep:
+    sys.path.insert(0, h3_dir)
+    try:
+        import h3_weight_cache as wc
+        sample_s = float(sample_s_str)
+        t0 = wc.collect_passive_pcie_telemetry(sysfs_dir)
+        if sample_s > 0.0 and t0.get("pcie_links"):
+            time.sleep(sample_s)
+            t1 = wc.collect_passive_pcie_telemetry(sysfs_dir)
+            prev = t0
+        else:
+            t1 = t0
+            prev = None
+        edac_ue = 0
+        for p in glob.glob(edac_glob):
+            try:
+                edac_ue += int(open(p, encoding="utf-8").read().strip())
+            except OSError:
+                pass
+        edac_info = wc.collect_edac_counts(edac_dir) if os.path.isdir(edac_dir) else {"ce_total": 0, "ue_total": edac_ue}
+        ce_total = int(edac_info.get("ce_total", 0) or 0)
+        aer_baseline = None
+        try:
+            bfd = os.open(base_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                bst = os.fstat(bfd)
+                if stat.S_ISREG(bst.st_mode) and bst.st_size <= 65536:
+                    with os.fdopen(bfd, "r", encoding="utf-8") as bfh:
+                        bfd = -1
+                        cand = json.load(bfh)
+                    if isinstance(cand, dict):
+                        aer_baseline = cand
+            finally:
+                if bfd >= 0:
+                    os.close(bfd)
+        except Exception:
+            aer_baseline = None
+        base_ce = int(aer_baseline.get("edac_ce_total", ce_total) or 0) if isinstance(aer_baseline, dict) else ce_total
+        ce_delta = max(0, ce_total - base_ce) if ce_total >= base_ce else ce_total
+        verdict = wc.evaluate_passive_card_faults(
+            t1, prev_telemetry=prev, edac_ue=edac_ue, edac_ce_delta=ce_delta,
+            aer_baseline=aer_baseline, expected_cards=int(exp_cards_str),
+        )
+        out["cards"] = {"telemetry": t1, "edac_ue": edac_ue, "edac_ce": ce_total, "verdict": verdict}
+    except Exception as exc:
+        out["cards"] = {"error": str(exc)}
+
+    sock_stats = None
+    if os.path.exists(sock_path):
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(2.0)
+            try:
+                s.connect(sock_path)
+                hb = json.dumps({"op": "stats"}).encode("utf-8")
+                s.sendall(struct.pack("<I", len(hb)) + struct.pack("<Q", 0) + hb)
+                def _rn(n):
+                    b = bytearray(n); mv = memoryview(b); g = 0
+                    while g < n:
+                        k = s.recv_into(mv[g:], n - g)
+                        if not k: raise EOFError
+                        g += k
+                    return bytes(b)
+                hl = struct.unpack("<I", _rn(4))[0]
+                bl = struct.unpack("<Q", _rn(8))[0]
+                sock_stats = json.loads(_rn(hl).decode("utf-8"))
+                if bl: _rn(bl)
+            finally:
+                s.close()
+        except Exception:
+            sock_stats = None
+    out["sock_stats"] = sock_stats
+    out["video_metrics"] = _get_json(vid_metrics_url)
+    out["image_metrics"] = _get_json(img_metrics_url)
+
+print(json.dumps(out))
 PY
-    fi
-    for port in 8197 8199; do
-      if M="$(curl -sf --max-time 2 "http://127.0.0.1:${port}/metrics" 2>/dev/null)"; then
-        echo ":${port}/metrics -> ${M}"
-      else
-        echo ":${port}/metrics -> down"
-      fi
-    done
+)"
+  if [ "$as_json" = "1" ]; then
+    echo "$payload_json"
+    return 0
   fi
+  python3 - "$payload_json" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+print(f"h6-card-fast.service     (flux3)   : {d['services']['flux3']}")
+print(f"h6-card-h3family.service (h3image) : {d['services']['h3image']}")
+lk = d["lock"]
+if lk.get("locked"):
+    suf = f", since {lk['locked_at']}" if lk.get("locked_at") else ""
+    print(f"stack lock                         : LOCKED ({lk.get('reason')}{suf})")
+else:
+    print("stack lock                         : unlocked")
+print(f"tenstorrent refcnt                 : {d['refcnt']}")
+if d["ready"] is not None:
+    print(f"ready ({d['ready_file']}):")
+    print(json.dumps(d["ready"]))
+else:
+    print("ready: none")
+print(f":8198/health -> {json.dumps(d['qwen_health']) if d['qwen_health'] is not None else 'down'}")
+print(f":8199/health -> {json.dumps(d['image_health']) if d['image_health'] is not None else 'down'}")
+if "cards" in d:
+    print("--- deep passive hwmon, PCIe/AER, fan RPM & EDAC (baseline-aware 2-sample, zero tt-smi) ---")
+    cards = d["cards"]
+    if "error" in cards:
+        print(f"  cards telemetry error: {cards['error']}")
+    else:
+        tel = cards["telemetry"]
+        v = cards["verdict"]
+        for c in tel["pcie_links"]:
+            rpm = tel["fan_rpms"].get(str(c["dev_id"]))
+            rpm_s = f"{rpm} RPM" if rpm is not None else "n/a"
+            temp_s = f"{c['temp_c']}C" if c.get("temp_c") is not None else "n/a"
+            tag = "DEGRADED" if c["degraded"] else ("TRIP" if c.get("therm_trip_count", 0) > 0 else "OK")
+            print(
+                f"  card {c['dev_id']} [{tag}] type={c.get('card_type') or 'n/a'} temp={temp_s} "
+                f"link={c['current_link_speed']} x{c['current_link_width']} (max={c['max_link_speed']}) "
+                f"aer_cor={c['aer_cor']} aer_nf={c['aer_nonfatal']} aer_f={c.get('aer_fatal', 0)} "
+                f"therm_trip={c.get('therm_trip_count', 0)} hb={c.get('heartbeat')} fan={rpm_s}"
+            )
+        print(
+            f"  pcie_summary degraded_links={tel['degraded_links']} edac_ue={cards['edac_ue']} edac_ce={cards['edac_ce']} "
+            f"card_health={'OK' if v['ok'] else 'FAULT(' + ','.join(v['faults']) + ')'}"
+        )
+    if d.get("sock_stats") is not None:
+        print("h6.sock stats ->", json.dumps(d["sock_stats"]))
+    print(f":8197/metrics -> {json.dumps(d['video_metrics']) if d.get('video_metrics') is not None else 'down'}")
+    print(f":8199/metrics -> {json.dumps(d['image_metrics']) if d.get('image_metrics') is not None else 'down'}")
+PY
 }
 
 check_comfy_idle() {
@@ -557,19 +681,116 @@ switch_to() {
 }
 
 cmd_cache() {
-  local prune="0"
-  if [ "$FLAG" = "--prune-stale" ]; then
-    prune="1"
-  elif [ -n "$FLAG" ]; then
-    echo "ERROR: unknown cache flag '$FLAG' (want --prune-stale)" >&2
-    exit 2
+  local prune="0" prune_metal="0" as_json="0"
+  shift || true
+  for arg in "$@"; do
+    case "$arg" in
+      --prune-stale) prune="1" ;;
+      --prune-metal-cache) prune_metal="1" ;;
+      --force) FLAG="--force" ;;
+      --json) as_json="1" ;;
+      "") ;;
+      *) echo "ERROR: unknown cache flag '$arg' (want --prune-stale|--prune-metal-cache|--force|--json)" >&2; exit 2 ;;
+    esac
+  done
+  if [ "$prune_metal" = "1" ]; then
+    acquire_stack_op_lock
+    check_comfy_idle
   fi
-  python3 - "$H3_DIR" "$prune" <<'PY'
-import json, sys
+  python3 - "$H3_DIR" "$prune" "$prune_metal" "$as_json" "$METAL_CACHE_DIR" "$UV_CACHE_DIR" "${COMFY_DIR}/input" "$METAL_CACHE_MAX_AGE_DAYS" <<'PY'
+import fnmatch, json, os, shutil, stat, sys, time
 sys.path.insert(0, sys.argv[1])
 import h3_weight_cache as wc
 prune = sys.argv[2] == "1"
+prune_metal = sys.argv[3] == "1"
+as_json = sys.argv[4] == "1"
+metal_dir, uv_dir, comfy_in = sys.argv[5], sys.argv[6], sys.argv[7]
+max_age_days = max(0.0, float(sys.argv[8]))
 rep = wc.inspect_and_prune_weight_caches(prune_stale=prune)
+
+def _tree_bytes(root):
+    total = 0
+    count = 0
+    if not os.path.isdir(root) or os.path.islink(root):
+        return 0, 0
+    for dp, _dn, fns in os.walk(root, followlinks=False):
+        for fn in fns:
+            fp = os.path.join(dp, fn)
+            try:
+                st = os.lstat(fp)
+                if stat.S_ISREG(st.st_mode):
+                    total += int(st.st_size)
+                    count += 1
+            except OSError:
+                pass
+    return total, count
+
+metal_pruned_dirs = 0
+metal_reclaimed_bytes = 0
+if prune_metal and os.path.isdir(metal_dir) and not os.path.islink(metal_dir):
+    cutoff = time.time() - max_age_days * 86400.0
+    my_uid = os.getuid()
+    for top in sorted(os.listdir(metal_dir)):
+        top_p = os.path.join(metal_dir, top)
+        try:
+            tst = os.lstat(top_p)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(tst.st_mode) or tst.st_uid != my_uid:
+            continue
+        for sub in sorted(os.listdir(top_p)):
+            sub_p = os.path.join(top_p, sub)
+            try:
+                sst = os.lstat(sub_p)
+            except OSError:
+                continue
+            if sst.st_uid != my_uid or float(sst.st_mtime) >= cutoff:
+                continue
+            if stat.S_ISDIR(sst.st_mode):
+                sz, _cnt = _tree_bytes(sub_p)
+                try:
+                    shutil.rmtree(sub_p)
+                    metal_pruned_dirs += 1
+                    metal_reclaimed_bytes += sz
+                except OSError:
+                    pass
+            elif stat.S_ISREG(sst.st_mode):
+                try:
+                    os.unlink(sub_p)
+                    metal_pruned_dirs += 1
+                    metal_reclaimed_bytes += int(sst.st_size)
+                except OSError:
+                    pass
+
+metal_bytes, metal_files = _tree_bytes(metal_dir)
+uv_bytes, uv_files = _tree_bytes(uv_dir)
+anchor_pats = ("bakeoff_*.png", "h3anchor_*.png", "c4_flux3_harbour_anchor.png", "c6_cand2_deck_clean_s12712.png", "rope_closeup_cand3_s303.png")
+non_anchor_bytes = 0
+non_anchor_count = 0
+if os.path.isdir(comfy_in) and not os.path.islink(comfy_in):
+    for fn in os.listdir(comfy_in):
+        if any(fnmatch.fnmatch(fn, pat) for pat in anchor_pats):
+            continue
+        fp = os.path.join(comfy_in, fn)
+        try:
+            st = os.lstat(fp)
+            if stat.S_ISREG(st.st_mode):
+                non_anchor_bytes += int(st.st_size)
+                non_anchor_count += 1
+        except OSError:
+            pass
+
+rep["tt_metal_cache"] = {
+    "root": metal_dir, "bytes": metal_bytes, "files": metal_files,
+    "pruned_entries": metal_pruned_dirs, "reclaimed_bytes": metal_reclaimed_bytes,
+}
+rep["uv_cache"] = {"root": uv_dir, "bytes": uv_bytes, "files": uv_files}
+rep["comfy_input_non_anchors"] = {"root": comfy_in, "bytes": non_anchor_bytes, "files": non_anchor_count}
+
+if as_json:
+    print(json.dumps(rep, indent=2, sort_keys=True))
+    sys.exit(0)
+
 gib = 1024 ** 3
 mib = 1024 ** 2
 print(f"Weight cache ({rep['weight_root']}): {rep['weight_bytes'] / gib:.2f} GiB across {len(rep['active_weight_dirs'])} active + {len(rep['stale_weight_dirs'])} stale dir(s)")
@@ -582,6 +803,9 @@ rn = rep["ref_nvme"]
 print(f"Ref NVMe cache ({rn['root']}): {rn['bytes'] / mib:.1f} MiB across {rn['entries']} entry(s)")
 for ns, info in sorted(rn["by_namespace"].items()):
     print(f"  [{ns}] {info['entries']} entries, {info['bytes'] / mib:.1f} MiB")
+print(f"tt-metal-cache ({metal_dir}): {metal_bytes / gib:.2f} GiB ({metal_files} files; pruned={metal_pruned_dirs}, reclaimed={metal_reclaimed_bytes / gib:.2f} GiB)")
+print(f"uv cache ({uv_dir}): {uv_bytes / gib:.2f} GiB ({uv_files} files)")
+print(f"comfy/input non-anchors ({comfy_in}): {non_anchor_bytes / mib:.1f} MiB ({non_anchor_count} files)")
 PY
 }
 
@@ -675,7 +899,7 @@ PY
 
   if [ -f "${H3_DIR}/h3_fast_media.abi3.so" ]; then
     if [ "${H3_VERIFY_FAST_MEDIA_IMPORT:-0}" = "1" ] || [ "$H3_DIR" = "./tt_minimax_h3" ]; then
-      local _fm_py="./comfyvenv-050/bin/python"
+      local _fm_py="python3"
       [ -x "$_fm_py" ] || _fm_py="python3"
       if "$_fm_py" -c 'import sys; sys.path.insert(0, sys.argv[1]); import h3_fast_media' "${H3_DIR}" 2>/dev/null; then
         echo "[OK]   h3_fast_media.abi3.so present & importable"
@@ -726,28 +950,37 @@ PY
 }
 
 cmd_clean_tmp() {
-  local apply="0"
-  if [ "$FLAG" = "--apply" ]; then
-    apply="1"
+  local apply="0" as_json="0"
+  shift || true
+  for arg in "$@"; do
+    case "$arg" in
+      --apply) apply="1" ;;
+      --json) as_json="1" ;;
+      "") ;;
+      *) echo "ERROR: unknown clean-tmp flag '$arg' (want --apply|--json)" >&2; exit 2 ;;
+    esac
+  done
+  if [ "$apply" = "1" ]; then
     acquire_stack_op_lock
     check_comfy_idle
-  elif [ -n "$FLAG" ]; then
-    echo "ERROR: unknown clean-tmp flag '$FLAG' (want --apply)" >&2
-    exit 2
   fi
-  python3 - "${COMFY_DIR}/input" "$apply" <<'PY'
-import os, re, stat, sys, time
+  python3 - "${COMFY_DIR}/input" "$apply" "$as_json" <<'PY'
+import json, os, re, stat, sys, time
 comfy_in = sys.argv[1]
 apply = sys.argv[2] == "1"
+as_json = sys.argv[3] == "1"
 min_age_s = 600.0
 now = time.time()
 my_uid = os.getuid()
 targets = [
-    ("/tmp", re.compile(r"^h3_stream_[A-Za-z0-9._-]+\.mp4$")),
+    ("/tmp", re.compile(r"^(?:h3_stream_|_h3api_res_)[A-Za-z0-9._-]+\.mp4$")),
     (comfy_in, re.compile(r"^_h3api_[A-Za-z0-9._-]+$")),
 ]
 found = 0
 removed = 0
+bytes_matched = 0
+bytes_reclaimed = 0
+items = []
 for base_dir, pat in targets:
     if not os.path.isdir(base_dir) or os.path.islink(base_dir):
         continue
@@ -767,21 +1000,40 @@ for base_dir, pat in targets:
             age = now - float(st.st_mtime)
             if age < min_age_s:
                 continue
+            sz = int(st.st_size)
             found += 1
+            bytes_matched += sz
+            rec = {"path": f"{base_dir}/{name}", "age_s": round(age, 1), "bytes": sz, "removed": False}
             if apply:
                 try:
                     os.unlink(name, dir_fd=dfd)
                     removed += 1
-                    print(f"  [REMOVED] {base_dir}/{name} (age={age:.0f}s, {st.st_size} B)")
+                    bytes_reclaimed += sz
+                    rec["removed"] = True
+                    if not as_json:
+                        print(f"  [REMOVED] {base_dir}/{name} (age={age:.0f}s, {sz} B)")
                 except OSError as exc:
-                    print(f"  [ERR] {base_dir}/{name}: {exc}")
-            else:
-                print(f"  [DRY-RUN] {base_dir}/{name} (age={age:.0f}s, {st.st_size} B)")
+                    rec["error"] = str(exc)
+                    if not as_json:
+                        print(f"  [ERR] {base_dir}/{name}: {exc}")
+            elif not as_json:
+                print(f"  [DRY-RUN] {base_dir}/{name} (age={age:.0f}s, {sz} B)")
+            items.append(rec)
     finally:
         if dfd >= 0:
             os.close(dfd)
 mode = "applied" if apply else "dry-run"
-print(f"[h3-stack] clean-tmp ({mode}): matched={found}, removed={removed}")
+if as_json:
+    print(json.dumps({
+        "mode": mode,
+        "matched": found,
+        "removed": removed,
+        "bytes_matched": bytes_matched,
+        "bytes_reclaimed": bytes_reclaimed,
+        "items": items,
+    }, indent=2, sort_keys=True))
+else:
+    print(f"[h3-stack] clean-tmp ({mode}): matched={found}, removed={removed}, bytes_reclaimed={bytes_reclaimed} B")
 PY
 }
 
@@ -907,21 +1159,22 @@ PY
 }
 
 cmd_check_cards() {
-  local auto_reset="0"
+  local auto_reset="0" as_json="0"
   shift || true
   for arg in "$@"; do
     case "$arg" in
       --auto-reset) auto_reset="1" ;;
       --force) FLAG="--force" ;;
+      --json) as_json="1" ;;
       "") ;;
-      *) echo "ERROR: unknown check-cards flag '$arg' (want --auto-reset|--force)" >&2; exit 2 ;;
+      *) echo "ERROR: unknown check-cards flag '$arg' (want --auto-reset|--force|--json)" >&2; exit 2 ;;
     esac
   done
 
   local rc=0
   local out_json=""
-  out_json="$(python3 - "$H3_DIR" "$SYSFS_TT_DIR" "$HEARTBEAT_SAMPLE_S" "$EDAC_GLOB" "$EXPECTED_CARDS" "$EDAC_SYSFS_DIR" "$AER_BASELINE_FILE" <<'PY'
-import glob, json, os, stat, sys, time
+  out_json="$(python3 - "$H3_DIR" "$SYSFS_TT_DIR" "$HEARTBEAT_SAMPLE_S" "$EDAC_GLOB" "$EXPECTED_CARDS" "$EDAC_SYSFS_DIR" "$AER_BASELINE_FILE" "$EDAC_CE_STATE_FILE" <<'PY'
+import glob, json, os, stat, sys, tempfile, time
 sys.path.insert(0, sys.argv[1])
 import h3_weight_cache as wc
 
@@ -931,6 +1184,7 @@ edac_glob = sys.argv[4]
 expected = int(sys.argv[5])
 edac_dir = sys.argv[6]
 base_path = sys.argv[7]
+ce_state_path = sys.argv[8]
 
 t0 = wc.collect_passive_pcie_telemetry(sysfs_dir)
 if sample_s > 0.0 and t0["pcie_links"]:
@@ -970,6 +1224,45 @@ ce_total = int(edac_info.get("ce_total", 0) or 0)
 base_ce = int(aer_baseline.get("edac_ce_total", ce_total) or 0) if isinstance(aer_baseline, dict) else ce_total
 ce_delta = max(0, ce_total - base_ce) if ce_total >= base_ce else ce_total
 
+# Track EDAC CE delta rate across check-cards runs
+now_s = time.time()
+ce_rate_per_hour = 0.0
+try:
+    sfd = os.open(ce_state_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        sst = os.fstat(sfd)
+        if stat.S_ISREG(sst.st_mode) and sst.st_size <= 4096:
+            with os.fdopen(sfd, "r", encoding="utf-8") as sfh:
+                sfd = -1
+                prev_st = json.load(sfh)
+            if isinstance(prev_st, dict):
+                dt_s = max(1.0, now_s - float(prev_st.get("ts", now_s)))
+                prev_ce = int(prev_st.get("ce_total", ce_total))
+                if ce_total > prev_ce:
+                    ce_rate_per_hour = round((ce_total - prev_ce) * 3600.0 / dt_s, 2)
+    finally:
+        if sfd >= 0:
+            os.close(sfd)
+except Exception:
+    pass
+try:
+    st_parent = os.path.dirname(os.path.abspath(ce_state_path))
+    if os.path.isdir(st_parent) and not os.path.islink(st_parent):
+        tfd, tmp_p = tempfile.mkstemp(prefix=".h3_edac_ce_", dir=st_parent)
+        try:
+            with os.fdopen(tfd, "w", encoding="utf-8") as tfh:
+                json.dump({"ts": now_s, "ce_total": ce_total}, tfh)
+                tfh.flush()
+            os.chmod(tmp_p, 0o600)
+            os.replace(tmp_p, ce_state_path)
+        except Exception:
+            try:
+                os.unlink(tmp_p)
+            except OSError:
+                pass
+except Exception:
+    pass
+
 verdict = wc.evaluate_passive_card_faults(
     t1,
     prev_telemetry=prev,
@@ -978,10 +1271,24 @@ verdict = wc.evaluate_passive_card_faults(
     aer_baseline=aer_baseline,
     expected_cards=expected,
 )
-print(json.dumps({"telemetry": t1, "edac_ue": edac_ue, "edac_ce": ce_total, "verdict": verdict}))
+if ce_rate_per_hour >= 100.0:
+    warns = list(verdict.get("warnings") or [])
+    warns.append(f"edac_ce_rate_high:{ce_rate_per_hour}/hr")
+    verdict["warnings"] = warns
+print(json.dumps({
+    "telemetry": t1,
+    "edac_ue": edac_ue,
+    "edac_ce": ce_total,
+    "edac_ce_rate_per_hour": ce_rate_per_hour,
+    "verdict": verdict,
+}))
 PY
 )"
-  python3 - "$out_json" <<'PY' || rc=$?
+  if [ "$as_json" = "1" ]; then
+    echo "$out_json"
+    python3 -c 'import json,sys; sys.exit(0 if json.loads(sys.argv[1])["verdict"]["ok"] else 3)' "$out_json" || rc=$?
+  else
+    python3 - "$out_json" <<'PY' || rc=$?
 import json, sys
 obj = json.loads(sys.argv[1])
 tel = obj["telemetry"]
@@ -999,7 +1306,10 @@ for lk in tel["pcie_links"]:
 if v.get("warnings"):
     print(f"CARD HEALTH WARNINGS: {', '.join(v['warnings'])}")
 if v["ok"]:
-    print(f"CARD HEALTH: OK ({v['card_count']} card(s), edac_ue={obj['edac_ue']}, edac_ce={obj.get('edac_ce', 0)})")
+    print(
+        f"CARD HEALTH: OK ({v['card_count']} card(s), edac_ue={obj['edac_ue']}, "
+        f"edac_ce={obj.get('edac_ce', 0)}, ce_rate={obj.get('edac_ce_rate_per_hour', 0.0)}/hr)"
+    )
     sys.exit(0)
 mode_hint = "--dmc" if v["needs_dmc_reset"] else ""
 print(f"CARD HEALTH: FAULT ({', '.join(v['faults'])}) | needs_reset={v['needs_reset']} needs_dmc_reset={v['needs_dmc_reset']}")
@@ -1007,6 +1317,7 @@ if v["needs_reset"]:
     print(f"  Suggested recovery: ./scripts/h3-stack reset-cards {mode_hint}".rstrip())
 sys.exit(3)
 PY
+  fi
   if [ "$rc" -eq 0 ]; then
     return 0
   fi
@@ -1040,7 +1351,7 @@ cmd_reset_cards() {
 
 case "$CMD" in
   status)
-    show_status
+    show_status "$@"
     ;;
   check-cards)
     cmd_check_cards "$@"
@@ -1061,16 +1372,16 @@ case "$CMD" in
     cmd_unlock
     ;;
   cache)
-    cmd_cache
+    cmd_cache "$@"
     ;;
   verify-deploy)
     cmd_verify_deploy
     ;;
   clean-tmp)
-    cmd_clean_tmp
+    cmd_clean_tmp "$@"
     ;;
   -h|--help)
-    echo "Usage: $(basename "$0") {flux3|h3image|lock [reason]|unlock|status|check-cards|reset-cards|cache|verify-deploy|clean-tmp} [--force|--deep|--auto-reset|--dmc|--prune-stale|--apply]"
+    echo "Usage: $(basename "$0") {flux3|h3image|lock [reason]|unlock|status|check-cards|reset-cards|cache|verify-deploy|clean-tmp} [--force|--deep|--json|--auto-reset|--dmc|--prune-stale|--prune-metal-cache|--apply]"
     ;;
   *)
     echo "ERROR: unknown command '$CMD' (want flux3|h3image|lock|unlock|status|check-cards|reset-cards|cache|verify-deploy|clean-tmp)" >&2

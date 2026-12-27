@@ -358,7 +358,10 @@ class _VaeShmPool:
             if not stat.S_ISREG(st.st_mode) or st.st_uid != self._uid:
                 raise RuntimeError(f"VAE SHM slot {path} failed S_ISREG/uid check")
             os.fchmod(fd, VAE_SHM_PERMS)
-            os.ftruncate(fd, n_bytes)
+            if hasattr(os, "posix_fallocate"):
+                os.posix_fallocate(fd, 0, n_bytes)
+            else:
+                os.ftruncate(fd, n_bytes)
             mm = mmap.mmap(fd, n_bytes, access=mmap.ACCESS_WRITE)
         except Exception:
             try:
@@ -852,6 +855,7 @@ def main() -> None:
     steps, tot_dit_s = 0, 0.0
     v_tiles, tot_vae_s = 0, 0.0
     e_tiles, tot_enc_s = 0, 0.0
+    tot_lock_wait_s = 0.0
     ckpt_swaps = 0
     seam: collections.deque[dict[str, Any]] = collections.deque(maxlen=MAX_SEAM_ENTRIES)
     load_s = 0.0
@@ -867,6 +871,7 @@ def main() -> None:
             cur_vs = tot_vae_s
             cur_et = e_tiles
             cur_es = tot_enc_s
+            cur_lw = tot_lock_wait_s
             cur_sw = ckpt_swaps
             cur_load_s = load_s
             seam_copy = list(seam) if include_seam else None
@@ -891,6 +896,7 @@ def main() -> None:
             "vae_total_s": round(cur_vs, ROUND_SUMMARY_DIGITS),
             "vae_enc_tiles": cur_et,
             "vae_enc_total_s": round(cur_es, ROUND_SUMMARY_DIGITS),
+            "total_lock_wait_s": round(cur_lw, ROUND_SUMMARY_DIGITS),
             "ckpt_swaps": cur_sw,
             "load_s": round(cur_load_s, WARMUP_ROUND_DIGITS),
         }
@@ -1018,6 +1024,7 @@ def main() -> None:
                     "dit_steps": snap["dit_steps"],
                     "mean_step_s": snap["mean_step_s"],
                     "vae_tiles": snap["vae_tiles"],
+                    "total_lock_wait_s": snap["total_lock_wait_s"],
                     "ckpt_swaps": snap["ckpt_swaps"],
                 }
 
@@ -1301,8 +1308,10 @@ def main() -> None:
                         d = _raw_views(h["raw"], blob) if raw else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
                         t_deser = time.perf_counter() - t2
                         t1 = time.perf_counter()
+                        t_acq = t1
                         try:
                             with dev_lock.acquire(PRIO_MINIMAX):
+                                t_acq = time.perf_counter()
                                 out_dict = (
                                     eng.run_io(d, io_mode, sigma_v=sigma_v, txt_key=txt_key)
                                     if io_mode
@@ -1311,16 +1320,18 @@ def main() -> None:
                         except ValueError as exc:
                             _send(conn, {"ok": False, "error": str(exc)})
                             continue
-                        dt = time.perf_counter() - t1
+                        lock_wait_s = max(0.0, t_acq - t1)
+                        dt = max(0.0, time.perf_counter() - t_acq)
                         with stats_lock:
                             steps += 1
                             tot_dit_s += dt
+                            tot_lock_wait_s += lock_wait_s
                         t3 = time.perf_counter()
                         if raw:
-                            n_out = _send_raw(conn, {"ok": True, "s": dt}, out_dict)
+                            n_out = _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, out_dict)
                         else:
                             ob = _blob_of(out_dict)
-                            _send(conn, {"ok": True, "s": dt}, ob)
+                            _send(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, ob)
                             n_out = len(ob)
                         t_send = time.perf_counter() - t3
                         if getattr(eng, "last_step_magcache_skip", False):
@@ -1335,6 +1346,7 @@ def main() -> None:
                                 "step": steps, "profile": mode_tag, "io": io_mode or "host",
                                 "sigma_v": round(sigma_v, ROUND_SEAM_DIGITS) if sigma_v is not None else None,
                                 "eng_s": round(dt, ROUND_SEAM_DIGITS),
+                                "lock_wait_s": round(lock_wait_s, ROUND_SEAM_DIGITS),
                                 "wait_s": round(t_wait, ROUND_SEAM_DIGITS), "wire_in_s": round(t_wire, ROUND_SEAM_DIGITS),
                                 "deser_s": round(t_deser, ROUND_SEAM_DIGITS), "wire_out_s": round(t_send, ROUND_SEAM_DIGITS),
                                 "S": eng.S,
@@ -1353,16 +1365,19 @@ def main() -> None:
                         d = _raw_views(h["raw"], blob) if raw_v1 else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
                         t1 = time.perf_counter()
                         with dev_lock.acquire(PRIO_MINIMAX):
+                            t_acq = time.perf_counter()
                             out = vae.run(d["x"], d["rope"])
-                        dt = time.perf_counter() - t1
+                        lock_wait_s = max(0.0, t_acq - t1)
+                        dt = max(0.0, time.perf_counter() - t_acq)
                         with stats_lock:
                             v_tiles += 1
                             tot_vae_s += dt
+                            tot_lock_wait_s += lock_wait_s
                         print(f"[h6-fast] vae tile {v_tiles}: S={d['x'].shape[0]} in {dt*1000:.1f} ms", flush=True)
                         if raw_v1:
-                            _send_raw(conn, {"ok": True, "s": dt}, {"x": out})
+                            _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, {"x": out})
                         else:
-                            _send(conn, {"ok": True, "s": dt}, _blob_of({"x": out}))
+                            _send(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, _blob_of({"x": out}))
                     elif op == "vae_batch":
                         if vae is None:
                             _send(conn, {"ok": False, "error": "server started with --no-vae"})
@@ -1381,20 +1396,23 @@ def main() -> None:
                             tiles = list(zip(d["xs"], d["ropes"]))
                         t1 = time.perf_counter()
                         with dev_lock.acquire(PRIO_MINIMAX):
+                            t_acq = time.perf_counter()
                             outs = vae.run_batch(tiles)
-                        dt = time.perf_counter() - t1
+                        lock_wait_s = max(0.0, t_acq - t1)
+                        dt = max(0.0, time.perf_counter() - t_acq)
                         with stats_lock:
                             v_tiles += len(tiles)
                             tot_vae_s += dt
+                            tot_lock_wait_s += lock_wait_s
                         print(
                             f"[h6-fast] vae_batch ({len(tiles)} tiles DP={a.tp}, raw={raw_v}): {dt:.2f}s "
                             f"({dt*1000/max(1, len(tiles)):.1f} ms/tile eff!)",
                             flush=True,
                         )
                         if raw_v:
-                            _send_raw(conn, {"ok": True, "s": dt, "n": len(outs)}, {f"o{i}": o for i, o in enumerate(outs)})
+                            _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s, "n": len(outs)}, {f"o{i}": o for i, o in enumerate(outs)})
                         else:
-                            _send(conn, {"ok": True, "s": dt}, _blob_of({"xs": outs}))
+                            _send(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, _blob_of({"xs": outs}))
                     elif op == "vae_batch_z":
                         if vae is None:
                             _send(conn, {"ok": False, "error": "server started with --no-vae"})
@@ -1405,10 +1423,20 @@ def main() -> None:
                         n_t = int(z_packed.shape[0])
                         n_p = int(z_packed.shape[1])
                         shm_req = bool(h.get("shm"))
-                        shm_acq = vae_shm.acquire((n_t, n_p, vae.out_dim)) if shm_req else None
+                        shm_acq = None
+                        if shm_req:
+                            try:
+                                shm_acq = vae_shm.acquire((n_t, n_p, vae.out_dim))
+                            except OSError as exc:
+                                print(
+                                    f"[h6-fast] WARN: VAE SHM acquire failed ({exc}); falling back to raw socket",
+                                    flush=True,
+                                )
+                                shm_acq = None
                         t1 = time.perf_counter()
                         try:
                             with dev_lock.acquire(PRIO_MINIMAX, keep_vae_trace=True):
+                                t_acq = time.perf_counter()
                                 out_packed = vae.run_batch_z(
                                     z_packed, r_shared, out_packed=shm_acq[1] if shm_acq is not None else None
                                 )
@@ -1418,10 +1446,12 @@ def main() -> None:
                                 shm_acq = None
                                 vae_shm.release_writer(shm_name, unlink=True)
                             raise
-                        dt = time.perf_counter() - t1
+                        lock_wait_s = max(0.0, t_acq - t1)
+                        dt = max(0.0, time.perf_counter() - t_acq)
                         with stats_lock:
                             v_tiles += n_t
                             tot_vae_s += dt
+                            tot_lock_wait_s += lock_wait_s
                         print(
                             f"[h6-fast] vae_batch_z ({n_t} tiles DP={a.tp} packed{' shm' if shm_acq else ''}): {dt:.2f}s "
                             f"({dt*1000/max(1, n_t):.1f} ms/tile eff!)",
@@ -1440,6 +1470,7 @@ def main() -> None:
                                     {
                                         "ok": True,
                                         "s": dt,
+                                        "lock_wait_s": lock_wait_s,
                                         "n": n_t,
                                         "shm": {
                                             "name": shm_name,
@@ -1454,7 +1485,7 @@ def main() -> None:
                                 vae_shm.release_writer(shm_name, unlink=True)
                                 raise
                         else:
-                            _send_raw(conn, {"ok": True, "s": dt, "n": n_t}, {"o_packed": out_packed})
+                            _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s, "n": n_t}, {"o_packed": out_packed})
                             del out_packed, shm_acq
                     elif op == "vae_encode_batch":
                         if vae_enc is None:
@@ -1480,11 +1511,14 @@ def main() -> None:
                             t_fr = int(tiles[0].shape[2]) if tiles else 0
                         t1 = time.perf_counter()
                         with dev_lock.acquire(PRIO_MINIMAX):
+                            t_acq = time.perf_counter()
                             moments = vae_enc.encode_tiles_batch(tiles)
-                        dt = time.perf_counter() - t1
+                        lock_wait_s = max(0.0, t_acq - t1)
+                        dt = max(0.0, time.perf_counter() - t_acq)
                         with stats_lock:
                             e_tiles += n_t
                             tot_enc_s += dt
+                            tot_lock_wait_s += lock_wait_s
                         print(
                             f"[h6-fast] vae_encode_batch ({n_t}x{t_fr}f DP={a.tp}, raw={raw_e}, packed={packed_e}): {dt:.2f}s "
                             f"({dt*1000/max(1, n_t):.1f} ms/tile eff!)",
@@ -1492,15 +1526,15 @@ def main() -> None:
                         )
                         if packed_e:
                             m_packed = torch.cat(moments, dim=0).contiguous() if moments else torch.empty(VAE_MOMENTS_EMPTY_SHAPE)
-                            _send_raw(conn, {"ok": True, "s": dt, "n": len(moments)}, {"m_packed": m_packed})
+                            _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s, "n": len(moments)}, {"m_packed": m_packed})
                         elif raw_e:
                             _send_raw(
                                 conn,
-                                {"ok": True, "s": dt, "n": len(moments)},
+                                {"ok": True, "s": dt, "lock_wait_s": lock_wait_s, "n": len(moments)},
                                 {f"m{i}": m for i, m in enumerate(moments)},
                             )
                         else:
-                            _send(conn, {"ok": True, "s": dt}, _blob_of({"moments": moments}))
+                            _send(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, _blob_of({"moments": moments}))
                     elif op == "refine_text":
                         if not eng.tr_w:
                             _send(conn, {"ok": False, "error": "card token_refiner not loaded"})
@@ -1510,13 +1544,17 @@ def main() -> None:
                         x_in = d["x"]
                         t1 = time.perf_counter()
                         with dev_lock.acquire(PRIO_MINIMAX):
+                            t_acq = time.perf_counter()
                             out = eng.refine_text(x_in)
-                        dt = time.perf_counter() - t1
+                        lock_wait_s = max(0.0, t_acq - t1)
+                        dt = max(0.0, time.perf_counter() - t_acq)
+                        with stats_lock:
+                            tot_lock_wait_s += lock_wait_s
                         print(f"[h6-fast] refine_text (L={int(x_in.shape[-2])}): {dt*1000:.1f} ms", flush=True)
                         if raw_tr:
-                            _send_raw(conn, {"ok": True, "s": dt}, {"x": out})
+                            _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, {"x": out})
                         else:
-                            _send(conn, {"ok": True, "s": dt}, _blob_of({"x": out}))
+                            _send(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, _blob_of({"x": out}))
                     elif op == "set_profile":
                         want = str(h.get("profile", "")).strip()
                         prev = eng.profile

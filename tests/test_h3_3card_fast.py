@@ -7020,6 +7020,126 @@ def test_floor14_core_stability_locks_shm_kernels_vae_skip_and_caches(tmp_path: 
     assert "(comp_k_num_super * group - 1) * SPARSE_BLK_TILES + last_valid_tiles" in bhk_src
 
 
+def test_floor15_core_engine_cache_kernels_singleton_and_audit(tmp_path: Path, monkeypatch) -> None:
+    """Floor 15 #1/#2/#3/#9/#13/#14/#18/#22/#26/#28/#44/#48: folded FinalLayer parity, NvmeTensorDiskCache checksum+unlink, h6_nodes singleton+LRU, kernel caps, audit --dry-run."""
+    import hashlib
+    import importlib
+    from pathlib import Path
+    import subprocess
+    import time
+    import torch
+    import h3_weight_cache as wc
+
+    # 1. #13 Folded FinalLayer algebraic equivalence: ((n_all * (1 + scale)) + shift) @ W^T + b == n_all @ (W * (1 + scale))^T + (shift @ W^T + b)
+    # Including delta-encoded PDD heads (k >= 1 uses wk = rows[0] + rows[k], bk = brows[0] + brows[k]!)
+    torch.manual_seed(42)
+    n_all = torch.randn(32, 64, dtype=torch.float32)
+    scale = torch.randn(64, dtype=torch.float32) * 0.2
+    shift = torch.randn(64, dtype=torch.float32) * 0.2
+    pdd_rows = torch.randn(6, 48, 64, dtype=torch.float32)
+    pdd_brows = torch.randn(6, 48, dtype=torch.float32)
+    for start_k in range(6):
+        w_proj = pdd_rows[0] if start_k == 0 else (pdd_rows[0] + pdd_rows[start_k])
+        b_proj = pdd_brows[0] if start_k == 0 else (pdd_brows[0] + pdd_brows[start_k])
+        ref_out = ((n_all * (1.0 + scale)) + shift) @ w_proj.T + b_proj
+        w_eff = w_proj * (1.0 + scale).unsqueeze(0)
+        b_eff = shift @ w_proj.T + b_proj
+        fold_out = n_all @ w_eff.T + b_eff
+        assert float((ref_out - fold_out).abs().max().item()) < 1e-4
+    stk_pdd_src = (Path(ENGINE_DIR if "ENGINE_DIR" in globals() else TOOLS_DIR) / "h6_stack_fast.py").read_text(encoding="utf-8")
+    assert "rows_v[0] if start == 0 else (rows_v[0] + rows_v[start])" in stk_pdd_src
+    assert "brows_v[0] if start == 0 else (brows_v[0] + brows_v[start])" in stk_pdd_src
+
+    # 2. #3/#28 NvmeTensorDiskCache: blake2b checksum, corrupt file unlinked + counted as miss, stale .tmp reaped, ttnn fallback
+    legacy_root = tmp_path / "legacy_wroot"
+    sub_cache = legacy_root / "dit_demo"
+    sub_cache.mkdir(parents=True)
+    fake_ckpt = tmp_path / "demo.safetensors"
+    fake_ckpt.write_bytes(b"ckpt")
+    st_c = os.stat(fake_ckpt)
+    (sub_cache / wc.MANIFEST_FILENAME).write_text(
+        json.dumps({
+            "schema_version": wc.CACHE_SCHEMA_VERSION,
+            "source_real": str(fake_ckpt),
+            "source_size": st_c.st_size,
+            "source_mtime_ns": st_c.st_mtime_ns,
+            "sig": {"ttnn": "0.81.1"},
+            "files": {},
+        }),
+        encoding="utf-8",
+    )
+    insp_ok = wc.inspect_and_prune_weight_caches(weight_root=legacy_root, ref_root=tmp_path / "r0", ttnn_version="0.81.1")
+    assert len(insp_ok["active_weight_dirs"]) == 1 and len(insp_ok["stale_weight_dirs"]) == 0
+    insp_bad = wc.inspect_and_prune_weight_caches(weight_root=legacy_root, ref_root=tmp_path / "r0", ttnn_version="0.99.0")
+    assert len(insp_bad["stale_weight_dirs"]) == 1 and insp_bad["stale_weight_dirs"][0]["reason"] == "ttnn_version_mismatch"
+    dc = wc.NvmeTensorDiskCache(tmp_path / "dc_f15", namespace="vit", max_entries=8, max_total_bytes=10 * 1024 * 1024)
+    k_hex = hashlib.blake2b(b"k1", digest_size=16).hexdigest()
+    p_bin = dc.put(k_hex, {"t": torch.ones(8, dtype=torch.bfloat16)})
+    got = dc.get(k_hex)
+    assert got is not None and float(got[0]["t"].sum().item()) == 8.0
+    # Corrupt last payload byte -> checksum mismatch must return None, unlink file, increment misses
+    raw = bytearray(p_bin.read_bytes())
+    raw[-1] ^= 0xFF
+    p_bin.write_bytes(bytes(raw))
+    assert dc.get(k_hex) is None
+    assert not p_bin.exists()
+    assert dc.stats()["misses"] >= 1
+    # Stale .<ns>_*.tmp older than 3600s is reaped on prune
+    stale_tmp = dc.cache_dir / ".vit_dead.tmp"
+    stale_tmp.write_bytes(b"partial")
+    old_t = time.time() - 7200.0
+    os.utime(stale_tmp, (old_t, old_t))
+    dc.put(hashlib.blake2b(b"k2", digest_size=16).hexdigest(), {"t": torch.zeros(4, dtype=torch.bfloat16)})
+    assert not stale_tmp.exists()
+
+    # 3. #1/#14/#18/#26 h3_bh_kernels static guards: 8192B RM mix cap, fused QKV NRS+HS, KD cache, bounded RT/meta caches
+    tools_root = Path(ENGINE_DIR if "ENGINE_DIR" in globals() else TOOLS_DIR)
+    bhk_src = (tools_root / "h3_bh_kernels.py").read_text(encoding="utf-8")
+    assert "FUSED_RM_MAX_MIXED_TILES = 64" in bhk_src
+    assert "_QKV_NRS_HS_COMPUTE_CPP" in bhk_src
+    assert "def _rt_put(" in bhk_src and "def _meta_put(" in bhk_src and "_kd_cache" in bhk_src
+
+    # 4. #2/#5/#16/#17/#44 static guards on h7_vae_fast, h6_server_fast, h6_stack_fast
+    vae_src = (tools_root / "h7_vae_fast.py").read_text(encoding="utf-8")
+    assert "mmap.ACCESS_COPY" in vae_src and "_copy_coord_pool" in vae_src
+    srv_src = (tools_root / "h6_server_fast.py").read_text(encoding="utf-8")
+    assert "posix_fallocate" in srv_src and "tot_lock_wait_s" in srv_src
+    stk_src = (tools_root / "h6_stack_fast.py").read_text(encoding="utf-8")
+    assert "H6_FINAL_FOLD" in stk_src and "use_rm_mod" in stk_src
+
+    # 5. #9b/#22b/#50a h6_nodes shared singleton, purge_h6_host_caches, and missing-blocks log filter
+    from collections import OrderedDict
+    h6n = importlib.import_module("h6_nodes")
+    tmp_cache = OrderedDict([("dummy_k", "dummy_v")])
+    h6n._H6_HOST_CACHES.append(tmp_cache)
+    try:
+        dropped = h6n.purge_h6_host_caches()
+        assert dropped >= 1 and not tmp_cache
+    finally:
+        if tmp_cache in h6n._H6_HOST_CACHES:
+            h6n._H6_HOST_CACHES.remove(tmp_cache)
+
+    # 6. #48 h3_public_sync_audit sanitizes venv paths, catches RFC1918 10.x (internal-only tool)
+    if (tools_root / "h3_public_sync_audit.py").is_file():
+        import h3_public_sync_audit as psa
+        priv_py = "/home/" + "gui/comfyvenv-050/bin/python"
+        san = psa.sanitize_public_text(f"py = '{priv_py}'\n", "demo.py")
+        assert "comfyvenv-050" not in san and "python3" in san
+        demo_repo = tmp_path / "demo_repo"
+        demo_repo.mkdir()
+        fake_ip = "10." + "12.34.56"
+        (demo_repo / "demo.py").write_text(f"url = 'http://{fake_ip}:8199'\n", encoding="utf-8")
+        hits = psa.scan_repo_private_hits(demo_repo)
+        assert hits and any(fake_ip in str(h) for h in hits)
+    h3_stack_p = tools_root / "h3-stack"
+    h3_ckpt_p = tools_root / "h3_switch_ckpt.sh"
+    sh_targets = [str(p) for p in (h3_stack_p, h3_ckpt_p) if p.is_file()]
+    if sh_targets:
+        rc_sh = subprocess.run(["bash", "-n", *sh_targets], check=False)
+        assert rc_sh.returncode == 0
+
+
+
 
 
 

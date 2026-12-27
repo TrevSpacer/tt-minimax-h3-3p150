@@ -30,7 +30,14 @@ from PIL import Image
 LUMA_R = 0.299
 LUMA_G = 0.587
 LUMA_B = 0.114
+CHROMA_CB_R = -0.168736
+CHROMA_CB_G = -0.331264
+CHROMA_CB_B = 0.500000
+CHROMA_CR_R = 0.500000
+CHROMA_CR_G = -0.418688
+CHROMA_CR_B = -0.081312
 EPS = 1e-6
+HF_FLICKER_DENOM_FLOOR = 1.0
 FFT_BG_RADIUS = 6
 FFT_PEAK_EXCLUDE = 1
 STRIDE_16 = 16
@@ -79,6 +86,8 @@ DEFAULT_MAX_HF_FLICKER = 0.35
 DEFAULT_MAX_JUMP_MAD = 72.0
 DEFAULT_MAX_JUMP_RATIO = 6.5
 DEFAULT_MAX_DARK_DOT_DELTA_PCT = 1.20
+DEFAULT_MAX_CHROMA_FLICKER = 12.0
+DEFAULT_MAX_CHROMA_JUMP = 45.0
 DEFAULT_IMAGE_MAX_P16_POWER = 2.05
 DEFAULT_IMAGE_MAX_P8_POWER = 1.80
 
@@ -93,6 +102,8 @@ class GateThresholds:
     max_jump_mad: float = DEFAULT_MAX_JUMP_MAD
     max_jump_ratio: float = DEFAULT_MAX_JUMP_RATIO
     max_dark_dot_delta_pct: float = DEFAULT_MAX_DARK_DOT_DELTA_PCT
+    max_chroma_flicker: float = DEFAULT_MAX_CHROMA_FLICKER
+    max_chroma_jump: float = DEFAULT_MAX_CHROMA_JUMP
 
 
 DEFAULT_THRESHOLDS = GateThresholds()
@@ -113,6 +124,10 @@ class FrameMetrics:
     jump_mad: float = 0.0
     luma_flicker: float = 0.0
     hf_flicker: float = 0.0
+    cb_mean: float = 0.0
+    cr_mean: float = 0.0
+    chroma_jump: float = 0.0
+    chroma_flicker: float = 0.0
 
 
 @dataclass
@@ -144,6 +159,10 @@ class GateReport:
     worst_frames: list[int]
     failures: list[str]
     per_frame: list[FrameMetrics] = field(default_factory=list, repr=False)
+    max_chroma_flicker: float = 0.0
+    worst_chroma_flicker_frame: int = 0
+    max_chroma_jump: float = 0.0
+    worst_chroma_jump_frame: int = 0
 
     def to_summary_dict(self) -> dict:
         d = asdict(self)
@@ -220,13 +239,17 @@ def _measure_single_luma(lum: np.ndarray, frame_idx: int) -> FrameMetrics:
 
     p16 = 1.0
     p8 = 1.0
-    if w >= MIN_FFT_SIDE and h >= MIN_FFT_SIDE:
-        row_c = lum - lum.mean(axis=1, keepdims=True)
-        col_c = lum - lum.mean(axis=0, keepdims=True)
+    w16 = (w // STRIDE_16) * STRIDE_16
+    h16 = (h // STRIDE_16) * STRIDE_16
+    if w16 >= MIN_FFT_SIDE and h16 >= MIN_FFT_SIDE:
+        lum_x = lum if w16 == w else lum[:, :w16]
+        lum_y = lum if h16 == h else lum[:h16, :]
+        row_c = lum_x - lum_x.mean(axis=1, keepdims=True)
+        col_c = lum_y - lum_y.mean(axis=0, keepdims=True)
         fx = (np.abs(np.fft.rfft(row_c, axis=1)) ** 2).mean(axis=0)
         fy = (np.abs(np.fft.rfft(col_c, axis=0)) ** 2).mean(axis=1)
-        p16 = max(_fft_peak_ratio_1d(fx, w // STRIDE_16), _fft_peak_ratio_1d(fy, h // STRIDE_16))
-        p8 = max(_fft_peak_ratio_1d(fx, w // STRIDE_8), _fft_peak_ratio_1d(fy, h // STRIDE_8))
+        p16 = max(_fft_peak_ratio_1d(fx, w16 // STRIDE_16), _fft_peak_ratio_1d(fy, h16 // STRIDE_16))
+        p8 = max(_fft_peak_ratio_1d(fx, w16 // STRIDE_8), _fft_peak_ratio_1d(fy, h16 // STRIDE_8))
 
     lap = float(
         np.abs(
@@ -296,46 +319,76 @@ def evaluate_frames(
     if n_frames <= 0:
         raise ValueError("Cannot evaluate empty frame sequence")
 
-    if frames_rgb.dtype != np.uint8 and not np.all(np.isfinite(frames_rgb)):
-        bad_n = int(np.count_nonzero(~np.isfinite(frames_rgb)))
-        return GateReport(
-            passed=False,
-            num_frames=n_frames,
-            width=width,
-            height=height,
-            max_p16=0.0,
-            worst_p16_frame=0,
-            max_p8=0.0,
-            worst_p8_frame=0,
-            max_s16=0.0,
-            worst_s16_frame=0,
-            max_s8=0.0,
-            worst_s8_frame=0,
-            min_detail_ratio=0.0,
-            min_detail_3f=0.0,
-            worst_detail_frame=0,
-            max_luma_flicker=0.0,
-            worst_luma_flicker_frame=0,
-            max_hf_flicker=0.0,
-            worst_hf_flicker_frame=0,
-            max_jump_mad=0.0,
-            max_jump_ratio=0.0,
-            worst_jump_frame=0,
-            max_dark_dot_delta_pct=0.0,
-            worst_dark_dot_frame=0,
-            worst_frames=[0],
-            failures=[f"non_finite_frames: {bad_n} NaN/Inf pixel value(s)"],
-            per_frame=[],
-        )
+    is_float = frames_rgb.dtype != np.uint8
+    scale = 1.0
+    if is_float:
+        max_val = float("-inf")
+        bad_n = 0
+        for t in range(n_frames):
+            fr_t = frames_rgb[t]
+            fin = np.isfinite(fr_t)
+            if not np.all(fin):
+                bad_n += int(np.count_nonzero(~fin))
+            else:
+                v_max = float(fr_t.max())
+                if v_max > max_val:
+                    max_val = v_max
+        if bad_n > 0:
+            return GateReport(
+                passed=False,
+                num_frames=n_frames,
+                width=width,
+                height=height,
+                max_p16=0.0,
+                worst_p16_frame=0,
+                max_p8=0.0,
+                worst_p8_frame=0,
+                max_s16=0.0,
+                worst_s16_frame=0,
+                max_s8=0.0,
+                worst_s8_frame=0,
+                min_detail_ratio=0.0,
+                min_detail_3f=0.0,
+                worst_detail_frame=0,
+                max_luma_flicker=0.0,
+                worst_luma_flicker_frame=0,
+                max_hf_flicker=0.0,
+                worst_hf_flicker_frame=0,
+                max_jump_mad=0.0,
+                max_jump_ratio=0.0,
+                worst_jump_frame=0,
+                max_dark_dot_delta_pct=0.0,
+                worst_dark_dot_frame=0,
+                worst_frames=[0],
+                failures=[f"non_finite_frames: {bad_n} NaN/Inf pixel value(s)"],
+                per_frame=[],
+            )
+        if max_val <= UNIT_FLOAT_MAX:
+            scale = PIXEL_U8_MAX
 
-    scale = PIXEL_U8_MAX if (frames_rgb.dtype != np.uint8 and float(frames_rgb.max()) <= UNIT_FLOAT_MAX) else 1.0
-    lumas = (
-        LUMA_R * frames_rgb[..., 0].astype(np.float32)
-        + LUMA_G * frames_rgb[..., 1].astype(np.float32)
-        + LUMA_B * frames_rgb[..., 2].astype(np.float32)
-    ) * scale
+    per_frame: list[FrameMetrics] = []
+    prev_lum: np.ndarray | None = None
+    prev_cb: np.ndarray | None = None
+    prev_cr: np.ndarray | None = None
+    for t in range(n_frames):
+        fr_t = frames_rgb[t]
+        r_f = fr_t[..., 0].astype(np.float32) * scale
+        g_f = fr_t[..., 1].astype(np.float32) * scale
+        b_f = fr_t[..., 2].astype(np.float32) * scale
+        cur_lum = LUMA_R * r_f + LUMA_G * g_f + LUMA_B * b_f
+        cur_cb = CHROMA_CB_R * r_f + CHROMA_CB_G * g_f + CHROMA_CB_B * b_f
+        cur_cr = CHROMA_CR_R * r_f + CHROMA_CR_G * g_f + CHROMA_CR_B * b_f
+        fm = _measure_single_luma(cur_lum, t)
+        fm.cb_mean = float(cur_cb.mean())
+        fm.cr_mean = float(cur_cr.mean())
+        if prev_lum is not None and prev_cb is not None and prev_cr is not None:
+            fm.jump_mad = float(np.abs(cur_lum - prev_lum).mean())
+            fm.chroma_jump = float(
+                max(np.abs(cur_cb - prev_cb).mean(), np.abs(cur_cr - prev_cr).mean())
+            )
+        prev_lum, prev_cb, prev_cr = cur_lum, cur_cb, cur_cr
+        per_frame.append(fm)
 
-    per_frame = [_measure_single_luma(lumas[t], t) for t in range(n_frames)]
     hf0 = max(per_frame[0].lap_hf, EPS)
     nsh0 = max(per_frame[0].lap_hf / (per_frame[0].luma_std + NSH_STD_OFFSET), EPS)
     dot0 = per_frame[0].dark_dot_pct
@@ -343,13 +396,17 @@ def evaluate_frames(
     for t in range(n_frames):
         nsh_t = per_frame[t].lap_hf / (per_frame[t].luma_std + NSH_STD_OFFSET)
         per_frame[t].detail_ratio = nsh_t / nsh0
-        if t > 0:
-            per_frame[t].jump_mad = float(np.abs(lumas[t] - lumas[t - 1]).mean())
     for t in range(1, n_frames - 1):
         mid_mean = 0.5 * (per_frame[t - 1].luma_mean + per_frame[t + 1].luma_mean)
         per_frame[t].luma_flicker = float(abs(per_frame[t].luma_mean - mid_mean))
         mid_hf = 0.5 * (per_frame[t - 1].lap_hf + per_frame[t + 1].lap_hf)
-        per_frame[t].hf_flicker = float(abs(per_frame[t].lap_hf - mid_hf) / hf0)
+        hf_denom = max(mid_hf, hf0, HF_FLICKER_DENOM_FLOOR)
+        per_frame[t].hf_flicker = float(abs(per_frame[t].lap_hf - mid_hf) / hf_denom)
+        mid_cb = 0.5 * (per_frame[t - 1].cb_mean + per_frame[t + 1].cb_mean)
+        mid_cr = 0.5 * (per_frame[t - 1].cr_mean + per_frame[t + 1].cr_mean)
+        per_frame[t].chroma_flicker = float(
+            max(abs(per_frame[t].cb_mean - mid_cb), abs(per_frame[t].cr_mean - mid_cr))
+        )
 
     worst_p16_fm = max(per_frame, key=lambda m: m.p16)
     worst_p8_fm = max(per_frame, key=lambda m: m.p8)
@@ -408,7 +465,9 @@ def evaluate_frames(
     interior = per_frame[1:-1] if n_frames >= MIN_INTERIOR_FRAMES else per_frame
     worst_lflk_fm = max(interior, key=lambda m: m.luma_flicker)
     worst_hflk_fm = max(interior, key=lambda m: m.hf_flicker)
+    worst_cflk_fm = max(interior, key=lambda m: m.chroma_flicker)
     worst_jmp_fm = max(per_frame[1:], key=lambda m: m.jump_mad) if n_frames >= 2 else per_frame[0]
+    worst_cjmp_fm = max(per_frame[1:], key=lambda m: m.chroma_jump) if n_frames >= 2 else per_frame[0]
     med_jmp = float(np.median([m.jump_mad for m in per_frame[1:]])) if n_frames >= 2 else 0.0
     max_jump_ratio = float(worst_jmp_fm.jump_mad / (med_jmp + JUMP_RATIO_FLOOR)) if n_frames >= 2 else 0.0
     max_dark_dot_delta = float(worst_dot_fm.dark_dot_pct - dot0)
@@ -439,6 +498,14 @@ def evaluate_frames(
     if n_frames >= MIN_INTERIOR_FRAMES and worst_hflk_fm.hf_flicker > thresholds.max_hf_flicker:
         failures.append(
             f"hf_texture_flicker: {worst_hflk_fm.hf_flicker:.3f} > {thresholds.max_hf_flicker:.2f} at frame {worst_hflk_fm.frame_idx}"
+        )
+    if n_frames >= MIN_INTERIOR_FRAMES and worst_cflk_fm.chroma_flicker > thresholds.max_chroma_flicker:
+        failures.append(
+            f"chroma_flicker: {worst_cflk_fm.chroma_flicker:.2f} > {thresholds.max_chroma_flicker:.2f} at frame {worst_cflk_fm.frame_idx}"
+        )
+    if n_frames >= 2 and worst_cjmp_fm.chroma_jump > thresholds.max_chroma_jump:
+        failures.append(
+            f"chroma_jump: {worst_cjmp_fm.chroma_jump:.2f} > {thresholds.max_chroma_jump:.2f} at frame {worst_cjmp_fm.frame_idx}"
         )
     if n_frames >= 2 and (
         worst_jmp_fm.jump_mad > thresholds.max_jump_mad
@@ -485,6 +552,10 @@ def evaluate_frames(
         worst_frames=worst_frames,
         failures=failures,
         per_frame=per_frame,
+        max_chroma_flicker=worst_cflk_fm.chroma_flicker,
+        worst_chroma_flicker_frame=worst_cflk_fm.frame_idx,
+        max_chroma_jump=worst_cjmp_fm.chroma_jump,
+        worst_chroma_jump_frame=worst_cjmp_fm.frame_idx,
     )
 
 
@@ -556,8 +627,9 @@ def export_worst_frames(
             raise ValueError(f"Export path escapes output directory: {dst}")
         arr = frames_rgb[fidx]
         if arr.dtype != np.uint8:
+            clean = np.nan_to_num(arr, nan=0.0, posinf=PIXEL_U8_MAX, neginf=0.0)
             arr = np.clip(
-                arr * (PIXEL_U8_MAX if float(arr.max()) <= UNIT_FLOAT_MAX else 1.0), 0, PIXEL_U8_MAX
+                clean * (PIXEL_U8_MAX if float(clean.max()) <= UNIT_FLOAT_MAX else 1.0), 0, PIXEL_U8_MAX
             ).astype(np.uint8)
         Image.fromarray(arr).save(dst)
         saved.append(dst)
@@ -673,7 +745,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     all_ok = True
     out_records = []
     for path in paths:
-        rep, frames = evaluate_media_file(path)
+        try:
+            rep, frames = evaluate_media_file(path)
+        except Exception as exc:
+            all_ok = False
+            err_msg = f"decode_error: {type(exc).__name__}: {exc}"
+            out_records.append(
+                {"file": path.name, "path": str(path), "passed": False, "failures": [err_msg]}
+            )
+            if not args.as_json:
+                print(f"[FAIL] {path.name:38s} | {err_msg}")
+            continue
         all_ok = all_ok and rep.passed
         if args.export_worst:
             export_worst_frames(frames, rep, args.export_worst, prefix=path.stem)

@@ -543,6 +543,37 @@ def _journal_allocator_142_hits(since: str = "15 minutes ago") -> int:
         return -1
 
 
+DEFAULT_HW_HEARTBEAT_SAMPLE_S = 0.6
+DEFAULT_EXPECTED_CARDS = 4
+DEFAULT_AER_BASELINE_FILENAME = ".h3_aer_baseline.json"
+AER_BASELINE_MAX_BYTES = 65536
+
+
+def _load_aer_baseline(h6_sock: str) -> dict[str, Any] | None:
+    import stat as _stat
+
+    base_path = Path(h6_sock).resolve().parent / DEFAULT_AER_BASELINE_FILENAME
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(str(base_path), flags)
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_size > AER_BASELINE_MAX_BYTES:
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            obj = json.load(fh)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def evaluate_hw_safety(
     *,
     temp_c: float,
@@ -550,9 +581,12 @@ def evaluate_hw_safety(
     a142: int,
     leaked: int,
     pcie: dict[str, Any] | None = None,
+    prev_pcie: dict[str, Any] | None = None,
+    aer_baseline: dict[str, Any] | None = None,
+    expected_cards: int = 0,
     max_temp_c: float = DEFAULT_HW_MAX_TEMP_C,
 ) -> dict[str, Any]:
-    """Pure-logic hardware safety gate checking thermals, EDAC UE, allocator.cpp:142, temp leaks & passive card faults."""
+    """Pure-logic hardware safety gate aligned with h3-stack check-cards (baseline AER, 2-sample heartbeat, expected cards)."""
     import h3_weight_cache as wc
 
     pcie_info = pcie or {
@@ -582,19 +616,27 @@ def evaluate_hw_safety(
         failures.append(f"leaked_stream_tmp={int(leaked)}")
     if degraded > 0:
         failures.append(f"degraded_links={degraded}")
-    if aer_nf > 0:
-        failures.append(f"aer_nonfatal_total={aer_nf}")
-    if aer_fat > 0:
-        failures.append(f"aer_fatal_total={aer_fat}")
     if therm_trips > 0:
         failures.append(f"therm_trip_total={therm_trips}")
-    if pcie is not None and pcie_info.get("pcie_links"):
-        card_v = wc.evaluate_passive_card_faults(pcie_info, edac_ue=0, max_temp_c=max_temp_c, expected_cards=0)
+    if aer_baseline is None:
+        if aer_nf > 0:
+            failures.append(f"aer_nonfatal_total={aer_nf}")
+        if aer_fat > 0:
+            failures.append(f"aer_fatal_total={aer_fat}")
+    if pcie is not None and (pcie_info.get("pcie_links") or int(expected_cards) > 0):
+        card_v = wc.evaluate_passive_card_faults(
+            pcie_info,
+            prev_telemetry=prev_pcie,
+            edac_ue=0,
+            max_temp_c=max_temp_c,
+            aer_baseline=aer_baseline,
+            expected_cards=int(expected_cards),
+        )
         for cf in card_v.get("faults") or ():
             if cf not in failures and not (
                 ("therm_trip_count=" in cf and therm_trips > 0)
-                or ("aer_nonfatal=" in cf and aer_nf > 0)
-                or ("aer_fatal=" in cf and aer_fat > 0)
+                or (aer_baseline is None and "aer_nonfatal=" in cf and aer_nf > 0)
+                or (aer_baseline is None and "aer_fatal=" in cf and aer_fat > 0)
                 or ("degraded_pcie=" in cf and degraded > 0)
             ):
                 failures.append(cf)
@@ -1019,12 +1061,25 @@ def _default_family_gate_hooks(
     def _hw_safety() -> dict[str, Any]:
         import h3_weight_cache as wc
 
+        p0 = wc.collect_passive_pcie_telemetry()
+        if p0.get("pcie_links"):
+            time.sleep(DEFAULT_HW_HEARTBEAT_SAMPLE_S)
+            p1 = wc.collect_passive_pcie_telemetry()
+            prev_p = p0
+        else:
+            p1 = p0
+            prev_p = None
+        aer_base = _load_aer_baseline(h6_sock)
+        exp_cards = DEFAULT_EXPECTED_CARDS if os.path.isdir("/sys/class/tenstorrent") else 0
         return evaluate_hw_safety(
             temp_c=_max_bh_temp_c(),
             ue=_edac_ue_total(),
             a142=_journal_allocator_142_hits(),
             leaked=len(glob.glob(DEFAULT_STREAM_TMP_GLOB)),
-            pcie=wc.collect_passive_pcie_telemetry(),
+            pcie=p1,
+            prev_pcie=prev_p,
+            aer_baseline=aer_base,
+            expected_cards=exp_cards,
         )
 
     return FamilyGateHooks(
@@ -1065,6 +1120,15 @@ def format_family_gate_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _detect_ckpt_mode_from_stat(stat_hdr: dict[str, Any]) -> str | None:
+    ck = str(stat_hdr.get("ckpt") or "").lower()
+    if "ref2va" in ck:
+        return "ref2va"
+    if "fl2va" in ck:
+        return "fl2va"
+    return None
+
+
 def run_h3_family_gate(
     *,
     out_dir: Path,
@@ -1079,9 +1143,19 @@ def run_h3_family_gate(
     frames: int = DEFAULT_FRAMES,
     ref2va_frames: int = DEFAULT_REF2VA_FRAMES,
     seed: int = DEFAULT_SEED,
+    pillars: Sequence[str] | None = None,
+    fail_fast: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """Permanent 1-command H3-Family hardware regression gate (fl2va+audio, hot-swap, ref2va, 16-ref 4MP, cancel, batch2, HW safety)."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    selected_set: set[str] | None = None
+    if pillars is not None:
+        cleaned = [str(p).strip() for p in pillars if str(p).strip()]
+        unknown = [p for p in cleaned if p not in FAMILY_GATE_PILLARS]
+        if unknown:
+            raise ValueError(f"Unknown family gate pillar(s): {unknown}; valid: {list(FAMILY_GATE_PILLARS)}")
+        selected_set = set(cleaned)
+
     active = hooks or _default_family_gate_hooks(
         out_dir=out_dir,
         comfy_url=comfy_url,
@@ -1108,17 +1182,45 @@ def run_h3_family_gate(
     if active.image_batch2 is not None:
         pillar_fns.append(("image_batch2", active.image_batch2))
     pillar_fns.append(("hw_safety", active.hw_safety))
+    if selected_set is not None:
+        pillar_fns = [(pn, fn) for pn, fn in pillar_fns if pn in selected_set]
+
+    initial_ckpt_mode: str | None = None
+    if hooks is None and os.path.exists(h6_sock):
+        try:
+            import h3_3card_nodes as c3
+
+            st0, _ = c3._call_h6_pickle(h6_sock, "stat")
+            initial_ckpt_mode = _detect_ckpt_mode_from_stat(st0)
+        except Exception:
+            initial_ckpt_mode = None
+
     results: dict[str, dict[str, Any]] = {}
     failed: list[str] = []
     t0 = time.perf_counter()
-    for pname, fn in pillar_fns:
-        try:
-            rec = dict(fn())
-        except Exception as exc:
-            rec = {"passed": False, "failures": [f"exception:{exc}"]}
-        results[pname] = rec
-        if not rec.get("passed"):
-            failed.append(pname)
+    try:
+        for pname, fn in pillar_fns:
+            try:
+                rec = dict(fn())
+            except Exception as exc:
+                rec = {"passed": False, "failures": [f"exception:{exc}"]}
+            results[pname] = rec
+            if not rec.get("passed"):
+                failed.append(pname)
+                if fail_fast:
+                    break
+    finally:
+        if hooks is None and initial_ckpt_mode is not None and os.path.exists(h6_sock):
+            try:
+                import h3_3card_nodes as c3
+
+                st_end, _ = c3._call_h6_pickle(h6_sock, "stat")
+                cur_mode = _detect_ckpt_mode_from_stat(st_end)
+                if cur_mode != initial_ckpt_mode:
+                    c3._call_h6_pickle(h6_sock, "switch_ckpt", extra_hdr={"target": initial_ckpt_mode})
+            except Exception as exc:
+                print(f"[h3-family-gate] WARN: failed to restore initial ckpt {initial_ckpt_mode}: {exc}", flush=True)
+
     report = {
         "passed": not failed,
         "failed_pillars": failed,
@@ -1135,6 +1237,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--offline-compare", nargs=2, metavar=("GOLDEN_DIR", "CAND_DIR"), help="Compare matching files offline")
     ap.add_argument("--live", action="store_true", help="Render canonical scenes live on ComfyUI")
     ap.add_argument("--h3-family-gate", action="store_true", help="Run 1-command H3-Family hardware regression gate")
+    ap.add_argument("--pillars", default="", help="Optional comma-separated subset of --h3-family-gate pillars to run")
+    ap.add_argument("--fail-fast", action="store_true", help="Stop --h3-family-gate immediately after the first failed pillar")
     ap.add_argument("--scenes", default="S1_face,S2_wool_jacket,S3_anime_fight,S4_rope_at_sea,S5_night_torches,S6_fast_action")
     ap.add_argument("--tier", default="fast48_pristine")
     ap.add_argument("--frames", type=int, default=DEFAULT_FRAMES)
@@ -1155,6 +1259,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(format_markdown_report(rep["pairs"]))
         return rc
     if args.h3_family_gate:
+        pillar_list = [p.strip() for p in args.pillars.split(",") if p.strip()] if args.pillars else None
         rc, rep = run_h3_family_gate(
             out_dir=out_dir,
             comfy_url=args.comfy_url,
@@ -1167,6 +1272,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             frames=args.frames,
             ref2va_frames=args.ref2va_frames,
             seed=args.seed,
+            pillars=pillar_list,
+            fail_fast=bool(args.fail_fast),
         )
         print(format_family_gate_markdown(rep))
         return rc

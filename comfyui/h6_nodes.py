@@ -35,15 +35,18 @@ Drop into `ComfyUI/custom_nodes/`. Three nodes, and each exists for a measured r
    subset of blocks, this is silently wrong -- it is installed on all `num_layers` or none.
 """
 
+from collections import OrderedDict
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import socket
 import struct
 import sys
 import time
+import types
 
 import torch
 
@@ -246,6 +249,27 @@ def _install_lean_loader():
             sd.pop(k)
         if metas:
             _H2C["dropped_meta"] = len(metas)
+            if os.environ.get("H3_SUPPRESS_MISSING_BLOCKS_LOG", "1").strip() != "0":
+                class _SkipBlocksMissingFilter(logging.Filter):
+                    def filter(self, record):
+                        try:
+                            msg = record.getMessage()
+                        except Exception:
+                            return True
+                        if msg.startswith("unet missing: [") and "'blocks." in msg:
+                            inner = msg[msg.find("[") + 1 : msg.rfind("]")]
+                            parts = [p.strip().strip("'\"") for p in inner.split(",") if p.strip()]
+                            if parts and all(p.startswith("blocks.") for p in parts):
+                                return False
+                        return True
+
+                root_log = logging.getLogger()
+                flt = _SkipBlocksMissingFilter()
+                root_log.addFilter(flt)
+                try:
+                    return orig_lmw(self, sd, unet_prefix, assign)
+                finally:
+                    root_log.removeFilter(flt)
         return orig_lmw(self, sd, unet_prefix, assign)
 
     def load_diffusion_model(unet_path, model_options={}, disable_dynamic=False):
@@ -389,7 +413,74 @@ _install_node_timing()
 #   okinds -- the kinds table the server holds an `octx` for (None until sent; reset when the connection rotates)
 _OC_LRU_MAX = 4
 _REFINER_LRU_MAX = 4
-_OC = {"ok": False, "cap": {}, "res": None, "okinds": None, "ofin": None, "known_kinds": [], "sock": None}
+_H6_SHARED_MOD_NAME = "_h6_nodes_shared_state"
+
+
+def _get_h6_shared_state():
+    mod = sys.modules.get(_H6_SHARED_MOD_NAME)
+    if mod is None:
+        mod = types.ModuleType(_H6_SHARED_MOD_NAME)
+        sys.modules[_H6_SHARED_MOD_NAME] = mod
+    if not hasattr(mod, "oc"):
+        mod.oc = {"ok": False, "cap": {}, "res": None, "okinds": None, "ofin": None, "known_kinds": [], "sock": None}
+    if not hasattr(mod, "host_caches"):
+        mod.host_caches = []
+    if not hasattr(mod, "unload_hook_armed"):
+        mod.unload_hook_armed = False
+    return mod
+
+
+_H6_SHARED = _get_h6_shared_state()
+_OC = _H6_SHARED.oc
+_H6_HOST_CACHES = _H6_SHARED.host_caches
+
+
+def purge_h6_host_caches() -> int:
+    """Clear all registered h6_nodes host-RAM LRU caches (preprocess_text_embeds, condition_proj, rope_freqs)."""
+    cleared = 0
+    for c in list(_H6_HOST_CACHES):
+        try:
+            cleared += len(c)
+            c.clear()
+        except Exception:
+            pass
+    return cleared
+
+
+def _install_comfy_unload_cache_hook() -> None:
+    if _H6_SHARED.unload_hook_armed:
+        return
+    try:
+        import comfy.model_management as mm  # type: ignore[import-not-found]
+    except Exception:
+        return
+    orig_unload = getattr(mm, "unload_all_models", None)
+    if not callable(orig_unload) or getattr(orig_unload, "_h6_cache_purge_wrapped", False):
+        _H6_SHARED.unload_hook_armed = True
+        return
+
+    def _wrapped_unload_all_models(*a, **kw):
+        try:
+            purge_h6_host_caches()
+        except Exception:
+            pass
+        for mod_name in ("h3_3card_nodes", "custom_nodes.h3_3card_nodes"):
+            m = sys.modules.get(mod_name)
+            fn = getattr(m, "clear_ref_conditioning_caches", None) if m is not None else None
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+                break
+        return orig_unload(*a, **kw)
+
+    _wrapped_unload_all_models._h6_cache_purge_wrapped = True
+    mm.unload_all_models = _wrapped_unload_all_models
+    _H6_SHARED.unload_hook_armed = True
+
+
+_install_comfy_unload_cache_hook()
 
 
 def _check_comfy_interrupted():
@@ -690,11 +781,20 @@ class _Card:
         cls.sock = None
         cls.path = None
         cls.ident = None
+        cls.wire = None
+        cls.frame = None
+        cls.srv_oncard = None
+        cls.oncard = None
+        cls.srv_ctx_lru = 0
+        cls.srv_txt_key = False
+        cls.srv_token_refiner = False
         cls.ctx_lru = []
         cls.txt_key_lru = []
+        cls.txt_hash_cache = []
         _OC["res"] = None
         _OC["okinds"] = None
         _OC["ofin"] = None
+        _OC["known_kinds"] = []
 
     @classmethod
     def call(cls, path, op, payload=None, hdr=None):
@@ -744,6 +844,12 @@ class _Card:
                  "deser_s": time.perf_counter() - t3,
                  "out_bytes": n_out, "in_bytes": len(b)}
         return h, out
+
+
+if hasattr(_H6_SHARED, "card_cls"):
+    _Card = _H6_SHARED.card_cls
+else:
+    _H6_SHARED.card_cls = _Card
 
 
 def _build_ref_meta(kinds, refs):
@@ -1037,7 +1143,8 @@ def _oc_install(dit):
     # and hits 0.000s on repeated negative prompts & cached re-rolls across distinct tensor allocations.
     if callable(getattr(dit, "preprocess_text_embeds", None)) and os.environ.get("H3_CACHE_REFINER", "1").strip() != "0":
         orig_preproc = dit.preprocess_text_embeds
-        preproc_lru = {}
+        preproc_lru = OrderedDict()
+        _H6_HOST_CACHES.append(preproc_lru)
         preproc_max = 16
         preproc_hash_bytes = 16
 
@@ -1052,9 +1159,7 @@ def _oc_install(dit):
             )
             hit = preproc_lru.get(h_key)
             if hit is not None:
-                # Refresh LRU order
-                del preproc_lru[h_key]
-                preproc_lru[h_key] = hit
+                preproc_lru.move_to_end(h_key)
                 return hit.to(device=text_states.device, dtype=text_states.dtype)
 
             out = None
@@ -1072,15 +1177,15 @@ def _oc_install(dit):
             if out is None:
                 out = orig_preproc(text_states)
             out_cpu = out.detach().cpu().to(torch.bfloat16).contiguous()
-            if len(preproc_lru) >= preproc_max:
-                preproc_lru.pop(next(iter(preproc_lru)))
+            while len(preproc_lru) >= preproc_max:
+                preproc_lru.popitem(last=False)
             preproc_lru[h_key] = out_cpu
             return out_cpu.to(device=text_states.device, dtype=text_states.dtype)
 
         dit.preprocess_text_embeds = _fast_preprocess_text_embeds
         print("[h6] Card TP=2 TokenRefiner + 16-entry content-hashed preprocess_text_embeds LRU armed", flush=True)
 
-    # Step-invariant 2-entry LRU cache (100% bit-exact): avoids recomputing condition_proj,
+    # Step-invariant 4-entry true LRU cache (100% bit-exact): avoids recomputing condition_proj,
     # 2-layer 5376-dim token_refiner, and 39K-row rope_freqs on steps 2..N for pos/neg prompts.
     if os.environ.get("H3_CACHE_REFINER", "1").strip() != "0":
         def _tensor_key(t):
@@ -1090,7 +1195,8 @@ def _oc_install(dit):
 
         def _wrap_tensor_lru(mod):
             orig = mod.forward
-            cache = {}
+            cache = OrderedDict()
+            _H6_HOST_CACHES.append(cache)
 
             def wrapped(x, *a, **kw):
                 if not torch.is_tensor(x):
@@ -1098,10 +1204,11 @@ def _oc_install(dit):
                 key, st = _tensor_key(x)
                 hit = cache.get(key)
                 if hit is not None:
+                    cache.move_to_end(key)
                     return hit[1]
                 out = orig(x, *a, **kw)
-                if len(cache) >= _REFINER_LRU_MAX:
-                    cache.pop(next(iter(cache)))
+                while len(cache) >= _REFINER_LRU_MAX:
+                    cache.popitem(last=False)
                 cache[key] = (st, out)
                 return out
 
@@ -1113,7 +1220,8 @@ def _oc_install(dit):
 
         if callable(getattr(dit, "rope_freqs", None)):
             orig_rope = dit.rope_freqs
-            rope_cache = {}
+            rope_cache = OrderedDict()
+            _H6_HOST_CACHES.append(rope_cache)
 
             def cached_rope(pos_ids, device, *a, **kw):
                 if not torch.is_tensor(pos_ids):
@@ -1122,15 +1230,16 @@ def _oc_install(dit):
                 key = (tkey, str(device))
                 hit = rope_cache.get(key)
                 if hit is not None:
+                    rope_cache.move_to_end(key)
                     return hit[1]
                 out = orig_rope(pos_ids, device, *a, **kw)
-                if len(rope_cache) >= _REFINER_LRU_MAX:
-                    rope_cache.pop(next(iter(rope_cache)))
+                while len(rope_cache) >= _REFINER_LRU_MAX:
+                    rope_cache.popitem(last=False)
                 rope_cache[key] = (st, out)
                 return out
 
             dit.rope_freqs = cached_rope
-        print("[h6] step-invariant 2-entry LRU armed (condition_proj + token_refiner + rope_freqs)", flush=True)
+        print("[h6] step-invariant 4-entry true LRU armed (condition_proj + token_refiner + rope_freqs)", flush=True)
 
 
 class MiniMaxH3CondSave:

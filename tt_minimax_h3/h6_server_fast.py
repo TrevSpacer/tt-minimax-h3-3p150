@@ -216,9 +216,11 @@ def _recv(sock: socket.socket):
         if bl > MAX_BLOB_BYTES:
             raise ValueError(f"invalid frame blob length {bl}")
         h = json.loads(_recvn(sock, hl, deadline=deadline))
+        if not isinstance(h, dict):
+            raise ValueError(f"invalid frame header type {type(h).__name__}")
         if bl == 0:
             blob = b""
-        elif h.get("raw"):
+        elif h.get("raw") is not None:
             blob = _recvn_into(sock, bl, deadline=deadline)
         else:
             blob = _recvn(sock, bl, deadline=deadline)
@@ -282,6 +284,8 @@ def _raw_views(spec: list, buf: torch.Tensor) -> dict[str, torch.Tensor]:
             raise ValueError(f"raw tensor nbytes mismatch for key {k!r}: {nb} != {numel * elem_size}")
         if off < 0 or nb < 0 or off + nb > buf_len:
             raise ValueError(f"raw tensor slice [{off}:{off + nb}] out of bounds ({buf_len}) for key {k!r}")
+        if nb and (off % elem_size) != 0:
+            raise ValueError(f"raw tensor offset {off} not aligned to {elem_size} bytes for key {k!r}")
         out[k] = buf[off : off + nb].view(dt).reshape(shape) if nb else torch.empty(shape, dtype=dt)
     return out
 
@@ -1087,16 +1091,12 @@ def main() -> None:
                 metrics_provider=_img_metrics_provider,
             )
 
-        def _release_all_vae_traces() -> None:
-            if vae is not None and hasattr(vae, "release_traces"):
-                vae.release_traces()
-            if img_vae is not None and hasattr(img_vae, "release_traces"):
-                img_vae.release_traces()
-            if img_dit is not None and hasattr(img_dit, "release_traces"):
-                img_dit.release_traces()
-
-        if vae is not None or img_vae is not None or img_dit is not None:
-            dev_lock.set_vae_trace_release(_release_all_vae_traces)
+        if vae is not None and hasattr(vae, "release_traces"):
+            dev_lock.set_vae_trace_release(vae.release_traces)
+        if img_vae is not None and hasattr(img_vae, "release_traces"):
+            dev_lock.add_trace_release(img_vae.release_traces, skip_priority=PRIO_IMAGE)
+        if img_dit is not None and hasattr(img_dit, "release_traces"):
+            dev_lock.add_trace_release(img_dit.release_traces, skip_priority=PRIO_IMAGE)
         if qwen is not None and hasattr(qwen, "release_traces"):
             dev_lock.set_qwen_trace_release(qwen.release_traces)
         load_s = time.perf_counter() - t0
@@ -1170,47 +1170,66 @@ def main() -> None:
             if os.path.exists(f):
                 os.unlink(f)
 
-        hb_t0 = [time.time()]
+        hb_t0 = [time.monotonic()]
         hb_seen = [False]
 
         def _heartbeat_dead() -> bool:
             if not a.heartbeat:
                 return False
+            now_mono = time.monotonic()
             try:
                 age = time.time() - os.stat(a.heartbeat).st_mtime
-            except FileNotFoundError:
+            except OSError:
                 if hb_seen[0]:
-                    return (time.time() - hb_t0[0]) > a.heartbeat_timeout
-                return (time.time() - hb_t0[0]) > a.heartbeat_grace
+                    return (now_mono - hb_t0[0]) > a.heartbeat_timeout
+                return (now_mono - hb_t0[0]) > a.heartbeat_grace
             hb_seen[0] = True
-            hb_t0[0] = time.time()
+            hb_t0[0] = now_mono
             return age > a.heartbeat_timeout
 
         def _poll_control() -> bool:
             if stop_flag[0]:
                 return True
             if os.path.exists(stop_file):
-                os.unlink(stop_file)
+                try:
+                    os.unlink(stop_file)
+                except FileNotFoundError:
+                    pass
                 print("[h6-fast] stop file seen; releasing", flush=True)
                 return True
             if _heartbeat_dead():
                 print("[h6-fast] heartbeat stale; releasing", flush=True)
                 return True
             if os.path.exists(profile_file):
-                want = (open(profile_file).read() or "").strip()
-                os.unlink(profile_file)
-                prev = eng.profile
+                want = ""
                 try:
-                    with dev_lock.acquire(PRIO_MINIMAX):
-                        eng.set_profile(want)
-                    with ready_info_lock:
-                        ready_info["profile"] = eng.profile
-                        _atomic_write_json(a.ready, ready_info)
-                    ack = {"ok": True, "previous": prev, "applied": eng.profile}
-                except ValueError as exc:
-                    ack = {"ok": False, "previous": prev, "applied": eng.profile, "error": str(exc)}
-                _atomic_write_json(profile_out, ack)
-                print(f"[h6-fast] profile switch: {json.dumps(ack)}", flush=True)
+                    with open(profile_file, encoding="utf-8") as pf:
+                        want = (pf.read() or "").strip()
+                    os.unlink(profile_file)
+                except FileNotFoundError:
+                    want = ""
+                if want:
+                    prev = eng.profile
+                    try:
+                        with dev_lock.acquire(PRIO_MINIMAX):
+                            eng.set_profile(want)
+                        with ready_info_lock:
+                            ready_info["profile"] = eng.profile
+                            ready_info["late_sigma"] = getattr(eng, "late_refine_sigma", 0.0)
+                            ready_info["late_mode"] = getattr(eng, "late_refine_mode", "pristine")
+                            ready_snap = dict(ready_info)
+                        _atomic_write_json(a.ready, ready_snap)
+                        ack = {
+                            "ok": True,
+                            "previous": prev,
+                            "applied": eng.profile,
+                            "late_sigma": getattr(eng, "late_refine_sigma", 0.0),
+                            "late_mode": getattr(eng, "late_refine_mode", "pristine"),
+                        }
+                    except ValueError as exc:
+                        ack = {"ok": False, "previous": prev, "applied": eng.profile, "error": str(exc)}
+                    _atomic_write_json(profile_out, ack)
+                    print(f"[h6-fast] profile switch: {json.dumps(ack)}", flush=True)
             return False
 
         sel = selectors.DefaultSelector()
@@ -1348,7 +1367,7 @@ def main() -> None:
                             _send(conn, {"ok": False, "error": str(exc)})
                     elif op == "run":
                         t2 = time.perf_counter()
-                        raw = bool(h.get("raw"))
+                        raw = h.get("raw") is not None
                         io_mode = h.get("io")
                         sigma_raw = h.get("sigma_v")
                         sigma_v = float(sigma_raw) if sigma_raw is not None else None
@@ -1409,7 +1428,7 @@ def main() -> None:
                         if vae is None:
                             _send(conn, {"ok": False, "error": "server started with --no-vae"})
                             continue
-                        raw_v1 = bool(h.get("raw"))
+                        raw_v1 = h.get("raw") is not None
                         d = _raw_views(h["raw"], blob) if raw_v1 else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
                         t1 = time.perf_counter()
                         with dev_lock.acquire(PRIO_MINIMAX):
@@ -1430,7 +1449,7 @@ def main() -> None:
                         if vae is None:
                             _send(conn, {"ok": False, "error": "server started with --no-vae"})
                             continue
-                        raw_v = bool(h.get("raw"))
+                        raw_v = h.get("raw") is not None
                         if raw_v:
                             d_raw = _raw_views(h["raw"], blob)
                             n_t = int(h["n"])
@@ -1465,6 +1484,8 @@ def main() -> None:
                         if vae is None:
                             _send(conn, {"ok": False, "error": "server started with --no-vae"})
                             continue
+                        if h.get("raw") is None:
+                            raise ValueError("vae_batch_z requires raw framing")
                         d_raw = _raw_views(h["raw"], blob)
                         z_packed = d_raw["z_packed"]
                         r_shared = d_raw["r_shared"]
@@ -1541,7 +1562,7 @@ def main() -> None:
                         if vae_enc is None:
                             _send(conn, {"ok": False, "error": "server started without VAE encoder"})
                             continue
-                        raw_e = bool(h.get("raw"))
+                        raw_e = h.get("raw") is not None
                         packed_e = False
                         if raw_e:
                             d_raw = _raw_views(h["raw"], blob)
@@ -1589,7 +1610,7 @@ def main() -> None:
                         if not eng.tr_w:
                             _send(conn, {"ok": False, "error": "card token_refiner not loaded"})
                             continue
-                        raw_tr = bool(h.get("raw"))
+                        raw_tr = h.get("raw") is not None
                         d = _raw_views(h["raw"], blob) if raw_tr else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
                         x_in = d["x"]
                         t1 = time.perf_counter()
@@ -1669,6 +1690,7 @@ def main() -> None:
                     # Drop heavy request/response tensors before returning to idle select().
                     blob = b""
                     d = d_raw = tiles = moments = outs = out_dict = m_packed = out_packed = None
+                    rope_t = shared_r = z_packed = r_shared = x_in = out = None
     finally:
         stop_flag[0] = True
         for c in list(clients):

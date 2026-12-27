@@ -25,9 +25,9 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## 08 MASTER PIPELINE \u2014 MiniMax-H3-Image (16-Ref 4-16 MP) -> MiniMax-H3-Video (24fps + Audio)\n\n- **Zero model switching (Mode A All-Resident, `h3-stack h3image`):** Both Image DiT and Video DiT + Shared Qwen3-VL-32B stay resident simultaneously on 4x P150!\n- **Stage 1 (`~2-3 s`):** Generate or 16-ref-edit your locked 16:9 cinema keyframe with `TTMiniMaxH3ImageGenerate`.\n- **Stage 2 (`~38-44 s`):** Feeds straight into `MiniMaxH3ImageToVideo` (`first_frame`) -> 141f 24fps Cinema Video + Synced Audio!"
+        "## 08 MASTER PIPELINE — MiniMax-H3-Image (16-Ref 4-16 MP) -> MiniMax-H3-Video (24fps + Audio)\n\n- **Zero model switching (Mode A All-Resident, `h3-stack h3image`):** Both Image DiT and Video DiT + Shared Qwen3-VL-32B stay resident simultaneously on 4x P150!\n- **Stage 1 (`~2-3 s`):** Generate or 16-ref-edit your locked 16:9 cinema keyframe with `TTMiniMaxH3ImageGenerate`.\n- **Stage 2 (`~38-44 s`):** Feeds straight into `MiniMaxH3ImageToVideo` (`first_frame`) -> 141f 24fps Cinema Video + Synced Audio!"
       ],
-      "title": "08 \u00b7 MASTER H3-Image -> H3-Video (100% Co-Resident 4x P150)"
+      "title": "08 · MASTER H3-Image -> H3-Video (100% Co-Resident 4x P150)"
     },
     {
       "id": 2,
@@ -118,8 +118,8 @@
         "Node name for S&R": "TTMiniMaxH3StackLoader"
       },
       "widgets_values": [
-        "fl2va \u2014 Image / Text / First+Last to Video (Sub-90s) [Default]",
-        "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
+        "fl2va — Image / Text / First+Last to Video (Sub-90s) [Default]",
+        "bfp8_sparse — Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
         "HD Widescreen 16:9 (1280x704) [Default]",
         "5.9s Standard Cinema (141 frames, ~90s) [Default]",
         true,
@@ -133,7 +133,7 @@
         "http://127.0.0.1:8198",
         180
       ],
-      "title": "1. H3 3-Card Stack (fl2va \u00b7 bfp8_sparse v3)"
+      "title": "1. H3 4-Card Stack (fl2va · bfp8_sparse v3)"
     },
     {
       "id": 3,
@@ -179,7 +179,7 @@
       },
       "widgets_values": [
         "A cinematic 16:9 widescreen still of a weathered ancient traveler holding a warm glowing oil lantern in a stone sanctuary, crisp 35mm anamorphic film grain, dramatic chiaroscuro lighting, rich natural texture.",
-        "2752x1536 \u00b7 4 MP Cinema 16:9",
+        "2752x1536 · 4 MP Cinema 16:9",
         7919,
         "fixed",
         6,
@@ -193,7 +193,7 @@
         1,
         "Auto"
       ],
-      "title": "MiniMax-H3-Image (4x P150 \u00b7 16-Ref \u00b7 4-16 MP)"
+      "title": "MiniMax-H3-Image (4x P150 · 16-Ref · 4-16 MP)"
     },
     {
       "id": 4,
@@ -237,7 +237,7 @@
         "bakeoff_bible_face_closeup.png",
         "image"
       ],
-      "title": "Optional Last Frame (<Picture 2> \u2014 Ctrl+B)"
+      "title": "Optional Last Frame (<Picture 2> — Ctrl+B)"
     },
     {
       "id": 5,
@@ -626,7 +626,8 @@
         "Node name for S&R": "SamplerCustomAdvanced",
         "cnr_id": "comfy-core"
       },
-      "widgets_values": []
+      "widgets_values": [],
+      "title": "Denoise DiT (SamplerCustomAdvanced)"
     },
     {
       "id": 10,
@@ -804,7 +805,8 @@
         "sRGB",
         "auto",
         "none"
-      ]
+      ],
+      "title": "Assemble MP4 Video (24fps + Stereo Audio)"
     },
     {
       "id": 13,
@@ -843,7 +845,8 @@
         "video/h3_master_img_to_vid",
         "auto",
         "auto"
-      ]
+      ],
+      "title": "Save Video MP4"
     },
     {
       "id": 14,
@@ -886,7 +889,7 @@
         "bakeoff_bible_face_closeup.png",
         "image"
       ],
-      "title": "Optional Stage-1 Ref (Picture 1 \u2014 Ctrl+B)"
+      "title": "Optional Stage-1 Ref (Picture 1 — Ctrl+B)"
     },
     {
       "id": 15,

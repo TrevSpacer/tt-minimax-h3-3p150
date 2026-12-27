@@ -22,8 +22,9 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "## host Stack Switch Control (`h3image` <-> `flux3`)\n\n- Set `target_stack = status` to inspect which 4x P150 K4 stack is active, lock state, and queue busy status.\n- Set `target_stack = h3image` (MiniMax H3 Video + 16-Ref 4-16 MP Image) or `flux3` (MiniMax H3 Video + FLUX 3 + 9B PUP) to run an idle-guarded switch (~25\u201360s).\n- Automatically refuses while any render is running or when `./tt_minimax_h3/h3_stack.lock` is active."
-      ]
+        "## host Stack Switch Control (`h3image` <-> `flux3`)\n\n- Set `target_stack = status` to inspect which 4x P150 K4 stack is active, lock state, and queue busy status.\n- Set `target_stack = h3image` (MiniMax H3 Video + 16-Ref 4-16 MP Image) or `flux3` (MiniMax H3 Video + FLUX 3 + 9B PUP) to run an idle-guarded switch (~25–60s).\n- Automatically refuses while any render is running or when `./tt_minimax_h3/h3_stack.lock` is active."
+      ],
+      "title": "10 · host Stack Switch Control Guide"
     },
     {
       "id": 2,
@@ -59,7 +60,8 @@
         "status",
         "http://127.0.0.1:8197",
         180
-      ]
+      ],
+      "title": "Switch host 4x P150 Stack (h3image / flux3)"
     }
   ],
   "links": [],

@@ -2116,3 +2116,119 @@ def test_floor16_h3_stack_embedded_python_and_metal_cache_prune(tmp_path):
     assert mc["reclaimed_bytes"] >= 4096
     assert not old_leaf.exists()
     assert fresh_leaf.exists()
+
+
+def test_floor17_nodes_workflows_stack_and_ckpt_refinements(tmp_path: Path, monkeypatch) -> None:
+    """Floor 17 #29/#31/#34/#35/#36/#41/#44/#47: nodes, all 20 workflows, h3-stack clean-tmp /dev/shm & protect_cutoff, h3-ckpt."""
+    import base64
+    import os
+    import subprocess
+    import time
+    import torch
+
+    # 1. #29 _video_input_to_b64 stages via TemporaryDirectory/clip.mp4 for path-based save_to
+    saved_paths: list[str] = []
+
+    class _PathVideo:
+        def get_stream_source(self):
+            return None
+
+        def save_to(self, path_str):
+            saved_paths.append(str(path_str))
+            Path(path_str).write_bytes(b"MP4_TMP_PATH")
+
+    assert base64.b64decode(h3_pack._video_input_to_b64(_PathVideo())) == b"MP4_TMP_PATH"
+    assert saved_paths and saved_paths[0].endswith("clip.mp4") and not Path(saved_paths[0]).exists()
+
+    # 2. #31 TTMiniMaxH3QualityGate returns cloned worst_frame (independent storage)
+    imgs = torch.zeros((4, 32, 32, 3), dtype=torch.float32)
+    res_q = h3_pack.TTMiniMaxH3QualityGate().check(imgs, strict_raise=False)
+    worst_t = res_q["result"][3]
+    assert worst_t.shape == (1, 32, 32, 3) and worst_t.data_ptr() != imgs.data_ptr()
+
+    # 3. #34 _remote_post_via_async_jobs sends Idempotency-Key, retries transient POST 503, and fetches /result?consume=1
+    seen_req: list[tuple[str, str, dict | None]] = []
+    post_n = [0]
+
+    def _http_f17(method: str, url: str, body=None, timeout_s: int = 30, headers=None):
+        seen_req.append((method, url, headers))
+        if method == "POST" and url.endswith("/jobs"):
+            post_n[0] += 1
+            if post_n[0] == 1:
+                return 503, b"retry", {}
+            return 202, json.dumps({"job_id": "abc123def456"}).encode(), {}
+        if method == "GET" and url.endswith("/jobs/abc123def456"):
+            return 200, json.dumps({"status": "done", "step": 10, "max_steps": 10, "stage": "Complete"}).encode(), {}
+        if method == "GET" and url.endswith("/jobs/abc123def456/result?consume=1"):
+            return 200, b"MP4_OK", {"x-h3-metrics": '{"ok":true}'}
+        raise AssertionError(f"Unexpected {method} {url}")
+
+    monkeypatch.setattr(h3_pack.time, "sleep", lambda _s: None)
+    mp4_b, m_s = h3_pack._remote_post_via_async_jobs(
+        "http://127.0.0.1:8197", {"mode": "t2va"}, 30, http_fn=_http_f17, poll_interval_s=0.0
+    )
+    assert mp4_b == b"MP4_OK" and m_s == '{"ok":true}'
+    post_hdrs = [h for m, u, h in seen_req if m == "POST" and u.endswith("/jobs")]
+    assert len(post_hdrs) == 2 and post_hdrs[0] == post_hdrs[1] and "Idempotency-Key" in (post_hdrs[0] or {})
+
+    # 4. #36 All 20 workflow JSONs: 0 untitled, 0 stale tokens, 0 overlaps, expanded sizes, 09 LINK 39 via N11
+    ex_dir = TOOLS_DIR / "tt_minimax_h3" / "example_workflows"
+    rem_dir = TOOLS_DIR / "tt_minimax_h3" / "remote_workflows"
+    all_wfs = sorted(list(ex_dir.glob("*.json")) + list(rem_dir.glob("*.json")))
+    assert len(all_wfs) >= 19
+    for p in all_wfs:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        nodes = d["nodes"]
+        for n in nodes:
+            assert n.get("title"), f"{p.name}: untitled node {n['id']}"
+            blob = json.dumps({"title": n.get("title"), "note": n.get("widgets_values") if n["type"] == "MarkdownNote" else None})
+            for stale in ("3-Card", "3x P150", "~185 s", "~185s"):
+                assert stale not in blob, f"{p.name}: stale token {stale} in node {n['id']}"
+            if n["type"] == "TTMiniMaxH3GenerateRemote":
+                assert n["size"][1] >= 620, f"{p.name}: TTMiniMaxH3GenerateRemote clipped {n['size']}"
+            if n["type"] == "TTMiniMaxH3ImageGenerate" and len(n.get("inputs", [])) >= 12:
+                assert n["size"][1] >= 760, f"{p.name}: 16-ref ImageGenerate clipped {n['size']}"
+        for i in range(len(nodes)):
+            x1, y1 = nodes[i]["pos"]
+            w1, h1 = nodes[i]["size"]
+            for j in range(i + 1, len(nodes)):
+                x2, y2 = nodes[j]["pos"]
+                w2, h2 = nodes[j]["size"]
+                assert not ((x1 < x2 + w2) and (x2 < x1 + w1) and (y1 < y2 + h2) and (y2 < y1 + h1)), (
+                    f"{p.name}: nodes {nodes[i]['id']} and {nodes[j]['id']} overlap!"
+                )
+    wf09 = json.loads((ex_dir / "09-H3-Storyboard-Continuity-2Shot.json").read_text(encoding="utf-8"))
+    lk39 = next(lk for lk in wf09["links"] if lk[0] == 39)
+    assert lk39[1] == 11 and lk39[2] == 0 and lk39[3] == 20
+
+    # 5. #47 h3-stack clean-tmp reaps aged /dev/shm/h3_qwen3vl_resp_*.bin and spares fresh ones
+    h3_stack_bin = TOOLS_DIR / "h3-stack"
+    if not h3_stack_bin.is_file():
+        h3_stack_bin = TOOLS_DIR.parent / "scripts" / "h3-stack.sh"
+    shm_dir = tmp_path / "shm"
+    shm_dir.mkdir()
+    old_shm = shm_dir / "h3_qwen3vl_resp_old123.bin"
+    fresh_shm = shm_dir / "h3_qwen3vl_resp_fresh123.bin"
+    old_shm.write_bytes(b"X" * 2048)
+    fresh_shm.write_bytes(b"Y" * 2048)
+    old_ts = time.time() - 7200.0
+    os.utime(old_shm, (old_ts, old_ts))
+    env = dict(os.environ)
+    env["H3_SHM_DIR"] = str(shm_dir)
+    env["H3_COMFY_DIR"] = str(tmp_path / "comfy")
+    env["H3_DIR"] = str(tmp_path / "h3")
+    env["H3_COMFY_URL"] = "http://127.0.0.1:1"
+    env["H3_VIDEO_METRICS_URL"] = "http://127.0.0.1:1"
+    env["H3_IMAGE_HEALTH_URL"] = "http://127.0.0.1:1"
+    env["H3_IMAGE_METRICS_URL"] = "http://127.0.0.1:1"
+    (tmp_path / "comfy" / "input").mkdir(parents=True)
+    (tmp_path / "h3").mkdir(parents=True)
+    res_dry = subprocess.run([str(h3_stack_bin), "clean-tmp", "--json"], env=env, capture_output=True, text=True, timeout=15)
+    assert res_dry.returncode == 0
+    d_dry = json.loads(res_dry.stdout)
+    assert any(it["path"] == str(old_shm) and not it["removed"] for it in d_dry["items"])
+    assert not any(it["path"] == str(fresh_shm) for it in d_dry["items"])
+    res_app = subprocess.run([str(h3_stack_bin), "clean-tmp", "--apply", "--json"], env=env, capture_output=True, text=True, timeout=15)
+    assert res_app.returncode == 0
+    assert not old_shm.exists() and fresh_shm.exists()
+

@@ -25,7 +25,7 @@ import subprocess
 from typing import Callable, Sequence
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 LUMA_R = 0.299
 LUMA_G = 0.587
@@ -60,6 +60,9 @@ DEFAULT_MAX_RETRIES = 3
 RETRY_SEED_STRIDE = 1009
 SEED_MODULUS = 2**31 - 1
 RGB_CHANNELS = 3
+MIN_FRAME_SIDE = 3
+UINT16_MAX_F32 = 65535.0
+WHITE_BG_RGBA = (255, 255, 255, 255)
 RGB_IMAGE_NDIM = 3
 RGB_VIDEO_NDIM = 4
 MIN_INTERIOR_FRAMES = 3
@@ -346,48 +349,61 @@ def evaluate_frames(
     n_frames, height, width, _ = [int(v) for v in frames_rgb.shape]
     if n_frames <= 0:
         raise ValueError("Cannot evaluate empty frame sequence")
+    if height < MIN_FRAME_SIDE or width < MIN_FRAME_SIDE:
+        raise ValueError(
+            f"Frame dimensions {height}x{width} smaller than minimum {MIN_FRAME_SIDE}x{MIN_FRAME_SIDE}"
+        )
 
-    is_float = frames_rgb.dtype != np.uint8
-    scale = 1.0
+    is_u16 = frames_rgb.dtype == np.uint16
+    is_float = np.issubdtype(frames_rgb.dtype, np.floating)
+    scale = (PIXEL_U8_MAX / UINT16_MAX_F32) if is_u16 else 1.0
     if is_float:
         p99_max = float("-inf")
         bad_n = 0
+        bad_frames: list[int] = []
         for t in range(n_frames):
             fr_t = frames_rgb[t]
             fin = np.isfinite(fr_t)
             if not np.all(fin):
                 bad_n += int(np.count_nonzero(~fin))
+                bad_frames.append(t)
             else:
-                v_p99 = float(np.percentile(fr_t, UNIT_FLOAT_PCTL))
-                if v_p99 > p99_max:
-                    p99_max = v_p99
+                v_max = float(fr_t.max())
+                if v_max <= UNIT_FLOAT_MAX:
+                    if v_max > p99_max:
+                        p99_max = v_max
+                else:
+                    v_p99 = float(np.percentile(fr_t, UNIT_FLOAT_PCTL))
+                    if v_p99 > p99_max:
+                        p99_max = v_p99
         if bad_n > 0:
+            first_bad = bad_frames[0] if bad_frames else 0
             return GateReport(
                 passed=False,
                 num_frames=n_frames,
                 width=width,
                 height=height,
                 max_p16=0.0,
-                worst_p16_frame=0,
+                worst_p16_frame=first_bad,
                 max_p8=0.0,
-                worst_p8_frame=0,
+                worst_p8_frame=first_bad,
                 max_s16=0.0,
-                worst_s16_frame=0,
+                worst_s16_frame=first_bad,
                 max_s8=0.0,
-                worst_s8_frame=0,
+                worst_s8_frame=first_bad,
                 min_detail_ratio=0.0,
                 min_detail_3f=0.0,
-                worst_detail_frame=0,
+                worst_detail_frame=first_bad,
                 max_luma_flicker=0.0,
-                worst_luma_flicker_frame=0,
+                worst_luma_flicker_frame=first_bad,
                 max_hf_flicker=0.0,
-                worst_hf_flicker_frame=0,
+                worst_hf_flicker_frame=first_bad,
                 max_jump_mad=0.0,
                 max_jump_ratio=0.0,
-                worst_jump_frame=0,
+                worst_jump_frame=first_bad,
                 max_dark_dot_delta_pct=0.0,
-                worst_dark_dot_frame=0,
-                worst_frames=[0],
+                worst_dark_dot_frame=first_bad,
+                worst_frames=bad_frames[:WORST_FRAME_COUNT],
                 failures=[f"non_finite_frames: {bad_n} NaN/Inf pixel value(s)"],
                 per_frame=[],
             )
@@ -628,21 +644,85 @@ def evaluate_frames(
     )
 
 
+def _normalize_pil_rgb_u8(im: Image.Image) -> np.ndarray:
+    im = ImageOps.exif_transpose(im)
+    mode = im.mode
+    if mode in ("I;16", "I;16L", "I;16B", "I;16N"):
+        arr16 = np.asarray(im, dtype=np.float32)
+        u8 = np.clip(np.rint(arr16 * (PIXEL_U8_MAX / UINT16_MAX_F32)), 0.0, PIXEL_U8_MAX).astype(np.uint8)
+        return np.stack((u8, u8, u8), axis=-1)
+    if mode == "I":
+        arr_i = np.asarray(im, dtype=np.float32)
+        hi = float(np.max(arr_i)) if arr_i.size else 0.0
+        lo = float(np.min(arr_i)) if arr_i.size else 0.0
+        if lo >= 0.0 and hi <= UINT16_MAX_F32 and hi > PIXEL_U8_MAX:
+            u8 = np.clip(np.rint(arr_i * (PIXEL_U8_MAX / UINT16_MAX_F32)), 0.0, PIXEL_U8_MAX).astype(np.uint8)
+        else:
+            u8 = np.clip(np.rint(arr_i), 0.0, PIXEL_U8_MAX).astype(np.uint8)
+        return np.stack((u8, u8, u8), axis=-1)
+    if mode == "F":
+        arr_f = np.nan_to_num(np.asarray(im, dtype=np.float32), nan=0.0, posinf=1.0, neginf=0.0)
+        hi = float(np.max(arr_f)) if arr_f.size else 0.0
+        lo = float(np.min(arr_f)) if arr_f.size else 0.0
+        scale_f = PIXEL_U8_MAX if (lo >= 0.0 and hi <= 1.0) else 1.0
+        u8 = np.clip(np.rint(arr_f * scale_f), 0.0, PIXEL_U8_MAX).astype(np.uint8)
+        return np.stack((u8, u8, u8), axis=-1)
+    if mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGBA", rgba.size, WHITE_BG_RGBA)
+        return np.asarray(Image.alpha_composite(bg, rgba).convert("RGB"), dtype=np.uint8)
+    return np.asarray(im.convert("RGB"), dtype=np.uint8)
+
+
+MAX_PREALLOC_BYTES = 1024 * 1024 * 1024
+MAX_PREALLOC_FRAMES = 4096
+
+
 def load_media_frames_rgb(path: str | Path) -> np.ndarray:
     """Load an MP4 video or PNG/JPG image into uint8 [T, H, W, 3] RGB."""
     p = Path(path)
     if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
         with Image.open(p) as im:
-            arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            arr = _normalize_pil_rgb_u8(im)
         return arr[None, ...]
     try:
         import av  # type: ignore[import-not-found]
 
         with av.open(str(p)) as container:
-            frames = [fr.to_ndarray(format="rgb24") for fr in container.decode(video=0)]
-        if not frames:
-            raise ValueError(f"No video frames decoded from {p}")
-        return np.stack(frames, axis=0)
+            if not container.streams.video:
+                raise ValueError(f"No video stream found in {p}")
+            vstream = container.streams.video[0]
+            est_n = int(getattr(vstream, "frames", 0) or 0)
+            est_w = int(getattr(vstream, "width", 0) or 0)
+            est_h = int(getattr(vstream, "height", 0) or 0)
+            est_bytes = est_n * est_h * est_w * RGB_CHANNELS if (est_n > 0 and est_h > 0 and est_w > 0) else 0
+            can_prealloc = (
+                0 < est_n <= MAX_PREALLOC_FRAMES
+                and est_h > 0
+                and est_w > 0
+                and 0 < est_bytes <= MAX_PREALLOC_BYTES
+            )
+            prealloc = np.empty((est_n, est_h, est_w, RGB_CHANNELS), dtype=np.uint8) if can_prealloc else None
+            written = 0
+            overflow: list[np.ndarray] = []
+            for fr in container.decode(video=0):
+                rgb = fr.to_ndarray(format="rgb24")
+                if prealloc is not None and written < est_n and rgb.shape == (est_h, est_w, RGB_CHANNELS):
+                    prealloc[written] = rgb
+                    written += 1
+                else:
+                    if prealloc is not None:
+                        if written > 0 and not overflow:
+                            overflow = [prealloc[i] for i in range(written)]
+                        prealloc = None
+                    overflow.append(rgb)
+            if prealloc is not None:
+                if written == 0:
+                    raise ValueError(f"No video frames decoded from {p}")
+                return prealloc[:written]
+            if not overflow:
+                raise ValueError(f"No video frames decoded from {p}")
+            return np.stack(overflow, axis=0)
     except ImportError:
         probe = json.loads(
             subprocess.check_output(
@@ -697,13 +777,17 @@ def export_worst_frames(
         raise ValueError(f"Unsafe export prefix {prefix!r}")
     out_p = Path(out_dir).resolve()
     out_p.mkdir(parents=True, exist_ok=True)
+    if frames_rgb.ndim == RGB_IMAGE_NDIM:
+        frames_rgb = frames_rgb[None, ...]
     saved: list[Path] = []
     for rank, fidx in enumerate(report.worst_frames, start=1):
         dst = (out_p / f"{prefix}_rank{rank}_f{fidx:04d}.png").resolve()
         if not dst.is_relative_to(out_p):
             raise ValueError(f"Export path escapes output directory: {dst}")
         arr = frames_rgb[fidx]
-        if arr.dtype != np.uint8:
+        if arr.dtype == np.uint16:
+            arr = np.clip(np.rint(arr.astype(np.float32) * (PIXEL_U8_MAX / UINT16_MAX_F32)), 0.0, PIXEL_U8_MAX).astype(np.uint8)
+        elif arr.dtype != np.uint8:
             fin_vals = arr[np.isfinite(arr)]
             is_unit = bool(fin_vals.size > 0 and float(np.percentile(fin_vals, UNIT_FLOAT_PCTL)) <= UNIT_FLOAT_MAX)
             clean = np.nan_to_num(arr, nan=0.0, posinf=(1.0 if is_unit else PIXEL_U8_MAX), neginf=0.0)
@@ -786,7 +870,7 @@ def expand_media_paths(inputs: Sequence[str], *, recursive: bool = False) -> lis
             base_real = p.resolve()
             it = p.rglob("*") if recursive else p.iterdir()
             for child in sorted(it):
-                if child.is_symlink() or not child.is_file() or child.name.startswith("."):
+                if child.is_symlink() or not child.is_file() or any(part.startswith(".") for part in child.relative_to(p).parts):
                     continue
                 if child.suffix.lower() in FRAME_GATE_MEDIA_EXTENSIONS:
                     rp = child.resolve()

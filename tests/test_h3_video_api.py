@@ -2088,3 +2088,158 @@ def test_floor16_api_idempotency_digest_head_sse_version_and_range_consume(tmp_p
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_floor17_video_api_unlink_terminating_ws_eta_sse_and_ref2va(tmp_path: Path, monkeypatch) -> None:
+    """Floor 17 #26/#27/#30/#33/#35: dir_fd unlink, terminating jobs accounting, WS early buffer, denoise-only ETA, SSE deleted, ref2va audio."""
+    import http.client
+    import threading
+    import time
+
+    # 1. #26 _safe_unlink_under refuses symlink subdir & symlink target file
+    root = tmp_path / "out"
+    root.mkdir()
+    outside = tmp_path / "outside.mp4"
+    outside.write_bytes(b"KEEP")
+    sym_file = root / f"{api.TEMP_PREFIX}sym.mp4"
+    sym_file.symlink_to(outside)
+    api._safe_unlink_under(root, "", sym_file.name)
+    assert outside.exists() and sym_file.is_symlink()
+
+    # 2. #30 _ComfyWsProgressMonitor buffers early events before set_prompt_id and replays on set_prompt_id
+    seen_ev: list[tuple[int | None, int | None, str | None, bool]] = []
+    mon = api._ComfyWsProgressMonitor("http://127.0.0.1:1", "cid1", lambda v, m, s, i: seen_ev.append((v, m, s, i)))
+    mon._early_events.append(("executing", {"prompt_id": "p99", "node": "7"}))
+    mon._early_events.append(("progress", {"prompt_id": "p99", "value": 3, "max": 10}))
+    mon.set_prompt_id("p99")
+    assert seen_ev == [(None, None, "Denoising DiT", False), (3, 10, None, False)]
+
+    # VULN-3: WS reconnect retries past 1st failed attempt (doesn't abort after 1st None)
+    conn_attempts = [0]
+
+    class _CloseSock:
+        def close(self):
+            pass
+
+    def _fake_conn():
+        conn_attempts[0] += 1
+        if conn_attempts[0] < 3:
+            return None
+        mon._stop.set()
+        return _CloseSock(), bytearray()
+
+    mon._sock = _CloseSock()
+    mon._rx_buf = bytearray()
+    monkeypatch.setattr(api, "_ws_read_frame_ex", lambda *a, **k: None)
+    monkeypatch.setattr(mon, "_connect_once", _fake_conn)
+    monkeypatch.setattr(mon._stop, "wait", lambda _t: mon._stop.is_set())
+    mon._loop()
+    assert conn_attempts[0] == 3
+
+    # VULN-6: Strict RFC Content-Length rejects +10, 1_0, and empty comma token
+    assert not api.SAFE_CONTENT_LENGTH_TOKEN_RE.fullmatch("+10")
+    assert not api.SAFE_CONTENT_LENGTH_TOKEN_RE.fullmatch("1_0")
+    assert not api.SAFE_CONTENT_LENGTH_TOKEN_RE.fullmatch("")
+    assert api.SAFE_CONTENT_LENGTH_TOKEN_RE.fullmatch("128")
+
+    # 3. #35 ref2va preserves explicit soundscape/music when STRUCTURED_PROMPT_MARKER absent
+    req_ref = api.validate_generate_payload({
+        "mode": "ref2va",
+        "positive_prompt": "<Picture 1> walks across courtyard.",
+        "soundscape": "Soft rain on cobblestones.",
+        "music": "Solo cello.",
+    })
+    g_ref = api.build_comfy_graph(req_ref, {"ref_images": ["r1.png"]}, "video/_h3api_t", False)
+    assert "overall_soundscape:\nSoft rain on cobblestones." in g_ref["4"]["inputs"]["prompt"]
+    assert "non_diegetic_music:\nSolo cello." in g_ref["4"]["inputs"]["prompt"]
+    req_ref_def = api.validate_generate_payload({"mode": "ref2va", "positive_prompt": "<Picture 1> walks."})
+    g_ref_def = api.build_comfy_graph(req_ref_def, {"ref_images": ["r1.png"]}, "video/_h3api_t2", False)
+    assert g_ref_def["4"]["inputs"]["prompt"] == "<Picture 1> walks."
+
+    # 4. #33 denoise-only ETA scoping (no 280s spike in Decoding Video & Audio)
+    r_vae = {
+        "stage": "Decoding Video & Audio",
+        "step": 1,
+        "max_steps": 4,
+        "created_at": 0.0,
+        "started_at": 10.0,
+        "denoise_started_at": 10.0,
+        "denoise_base_step": 0,
+    }
+    eta_vae = api._AsyncJobStore._running_eta_locked(r_vae, now=50.0, avg_wall=60.0)
+    assert eta_vae <= 25.0, f"Expected fallback ETA <= 25s during VAE, got {eta_vae}"
+
+    # 5. #27 deleting an active job keeps it tracked in _terminating_jobs until worker finishes, & #33 SSE emits event: deleted
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url="http://127.0.0.1:1",
+        comfy_input_dir=tmp_path / "in",
+        comfy_output_dir=root,
+        ready_file=tmp_path / "h6.ready",
+        image_backend_url="http://127.0.0.1:1",
+        stack_lock_file=tmp_path / "stack.lock",
+        owner_token_file=tmp_path / "owner.tok",
+    )
+    cfg.comfy_input_dir.mkdir(parents=True, exist_ok=True)
+    cfg.ready_file.write_text(json.dumps({"ckpt": "fl2va"}), encoding="utf-8")
+
+    started_ev = threading.Event()
+    release_ev = threading.Event()
+
+    def _blocking_exec(_cfg, _req, **kw):
+        on_prog = kw.get("on_progress")
+        if callable(on_prog):
+            on_prog(1, 10, "Denoising DiT", 1)
+        started_ev.set()
+        release_ev.wait(timeout=5.0)
+        raise api._JobCancelledError("cancelled")
+
+    monkeypatch.setattr(api, "execute_generate", _blocking_exec)
+    monkeypatch.setattr(api, "_cancel_comfy_prompt", lambda *a, **k: None)
+    srv = api.create_gateway_server(cfg)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    th.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        body = json.dumps({"mode": "t2va", "positive_prompt": "Test delete active"}).encode("utf-8")
+        conn.request("POST", "/jobs", body=body, headers={"Content-Type": "application/json"})
+        r_sub = conn.getresponse()
+        jid = json.loads(r_sub.read().decode("utf-8"))["job_id"]
+        assert started_ev.wait(timeout=3.0)
+
+        # Open SSE stream in background before DELETE
+        sse_buf: list[bytes] = []
+
+        def _read_sse():
+            c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c2.request("GET", f"/jobs/{jid}/events")
+            rs = c2.getresponse()
+            sse_buf.append(rs.read())
+            c2.close()
+
+        sse_th = threading.Thread(target=_read_sse, daemon=True)
+        sse_th.start()
+        time.sleep(0.15)
+
+        conn.request("DELETE", f"/jobs/{jid}")
+        r_del = conn.getresponse()
+        r_del.read()
+        assert r_del.status == 200
+
+        # Worker is still blocked -> metrics must still report active_jobs >= 1!
+        conn.request("GET", "/metrics")
+        r_m = conn.getresponse()
+        m_obj = json.loads(r_m.read().decode("utf-8"))
+        assert int(m_obj["active_jobs"]) >= 1
+
+        release_ev.set()
+        sse_th.join(timeout=3.0)
+        assert sse_buf and b"event: deleted" in sse_buf[0]
+        conn.close()
+    finally:
+        release_ev.set()
+        srv.shutdown()
+        srv.server_close()
+

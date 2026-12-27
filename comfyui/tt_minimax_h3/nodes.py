@@ -41,6 +41,7 @@ from typing import Any, Callable
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import wave
 
 # --- Named Constants & Data-Driven Tables (Rule 2) ---
@@ -1224,41 +1225,59 @@ class _QualityGateRetryingGuider:
         def _dec_audio():
             if audio_vae is None or a_lat is None:
                 return None, None, GATE_DEFAULT_SAMPLE_RATE
-            with torch.inference_mode(in_inf), torch.no_grad():
-                wf = audio_vae.decode(a_lat)
-                if hasattr(wf, "movedim") and getattr(wf, "ndim", 0) == AUDIO_NDIM_BATCHED and int(wf.shape[-1]) in (1, 2) and int(wf.shape[1]) > 2:
-                    wf = wf.movedim(-1, 1)
-                wf_np = wf.detach().cpu().numpy() if hasattr(wf, "detach") else np.asarray(wf)
-                if wf_np.ndim == AUDIO_NDIM_BATCHED and int(wf_np.shape[-1]) in (1, 2) and int(wf_np.shape[1]) > 2:
-                    wf_np = np.swapaxes(wf_np, 1, 2)
-                if wf_np.ndim == AUDIO_NDIM_BATCHED and wf_np.size > 1:
-                    std_val = np.std(wf_np.astype(np.float64), axis=(1, 2), keepdims=True, ddof=1) * AUDIO_NORM_STD_SCALE
-                    std_val = np.maximum(std_val, 1.0)
-                    wf_np = (wf_np / std_val).astype(np.float32, copy=False)
-                fsm = getattr(audio_vae, "first_stage_model", None)
-                sr_cand = (
-                    getattr(fsm, "output_sample_rate", None)
-                    or getattr(audio_vae, "audio_sample_rate_output", None)
-                    or getattr(audio_vae, "audio_sample_rate", None)
-                    or GATE_DEFAULT_SAMPLE_RATE
-                )
-                sr = int(sr_cand)
-                aud_dict = {"waveform": torch.from_numpy(wf_np.copy()), "sample_rate": sr}
-                return wf_np, aud_dict, sr
+            av_states = [
+                getattr(c3_m, "_CONCURRENT_AV_STATE", None)
+                for c3_m in c3_mods
+                if getattr(c3_m, "_CONCURRENT_AV_STATE", None) is not None
+            ]
+            for st_obj in av_states:
+                st_obj.active = True
+            try:
+                with torch.inference_mode(in_inf), torch.no_grad():
+                    wf = audio_vae.decode(a_lat)
+                    if hasattr(wf, "movedim") and getattr(wf, "ndim", 0) == AUDIO_NDIM_BATCHED and int(wf.shape[-1]) in (1, 2) and int(wf.shape[1]) > 2:
+                        wf = wf.movedim(-1, 1)
+                    wf_np = wf.detach().cpu().numpy() if hasattr(wf, "detach") else np.asarray(wf)
+                    if wf_np.ndim == AUDIO_NDIM_BATCHED and int(wf_np.shape[-1]) in (1, 2) and int(wf_np.shape[1]) > 2:
+                        wf_np = np.swapaxes(wf_np, 1, 2)
+                    if wf_np.ndim == AUDIO_NDIM_BATCHED and wf_np.size > 1:
+                        std_val = np.std(wf_np.astype(np.float64), axis=(1, 2), keepdims=True, ddof=1) * AUDIO_NORM_STD_SCALE
+                        std_val = np.maximum(std_val, 1.0)
+                        wf_np = (wf_np / std_val).astype(np.float32, copy=False)
+                    fsm = getattr(audio_vae, "first_stage_model", None)
+                    sr_cand = (
+                        getattr(audio_vae, "audio_sample_rate_output", None)
+                        or getattr(audio_vae, "audio_sample_rate", None)
+                        or getattr(fsm, "output_sample_rate", None)
+                        or GATE_DEFAULT_SAMPLE_RATE
+                    )
+                    sr = int(sr_cand)
+                    aud_dict = {"waveform": torch.from_numpy(wf_np.copy()), "sample_rate": sr}
+                    return wf_np, aud_dict, sr
+            finally:
+                for st_obj in av_states:
+                    st_obj.active = False
 
         for c3_m in c3_mods:
             set_sup = getattr(c3_m, "set_suppress_stream_pipe", None)
             if callable(set_sup):
                 set_sup(True)
         try:
-            if audio_vae is not None and a_lat is not None:
-                with ThreadPoolExecutor(max_workers=GATE_CONCURRENT_WORKERS, thread_name_prefix="h3-qg-av") as pool:
-                    f_aud = pool.submit(_dec_audio)
+            with contextlib.ExitStack() as cap_stack:
+                if audio_vae is not None and a_lat is not None:
+                    for c3_m in c3_mods:
+                        cap_cls = getattr(c3_m, "_CpuThreadCap", None)
+                        cap_n = getattr(c3_m, "VAE_DECODE_CONCURRENT_THREADS", None)
+                        if callable(cap_cls) and cap_n is not None:
+                            cap_stack.enter_context(cap_cls(int(cap_n)))
+                            break
+                    with ThreadPoolExecutor(max_workers=GATE_CONCURRENT_WORKERS, thread_name_prefix="h3-qg-av") as pool:
+                        f_aud = pool.submit(_dec_audio)
+                        imgs = _dec_video()
+                        wf_np, aud_dict, sr = f_aud.result()
+                else:
                     imgs = _dec_video()
-                    wf_np, aud_dict, sr = f_aud.result()
-            else:
-                imgs = _dec_video()
-                wf_np, aud_dict, sr = None, None, GATE_DEFAULT_SAMPLE_RATE
+                    wf_np, aud_dict, sr = None, None, GATE_DEFAULT_SAMPLE_RATE
         finally:
             for c3_m in c3_mods:
                 set_sup = getattr(c3_m, "set_suppress_stream_pipe", None)
@@ -1646,12 +1665,24 @@ def _tensor_frames_to_png_b64_list(img_tensor: Any, max_items: int = 1) -> list[
     return [_encode_one(0)]
 
 
+def _save_video_to_bytes(obj: Any) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="h3_vref_") as td:
+        tmp_mp4 = Path(td) / "clip.mp4"
+        try:
+            obj.save_to(str(tmp_mp4))
+            if tmp_mp4.is_file() and tmp_mp4.stat().st_size > 0:
+                return tmp_mp4.read_bytes()
+        except (AttributeError, TypeError):
+            pass
+        buf = io.BytesIO()
+        obj.save_to(buf)
+        return buf.getvalue()
+
+
 def _video_input_to_b64(video_obj: Any) -> str:
     src = video_obj.get_stream_source() if hasattr(video_obj, "get_stream_source") else video_obj
     if src is None and callable(getattr(video_obj, "save_to", None)):
-        buf = io.BytesIO()
-        video_obj.save_to(buf)
-        raw = buf.getvalue()
+        raw = _save_video_to_bytes(video_obj)
     elif isinstance(src, io.BytesIO):
         src.seek(0)
         raw = src.read()
@@ -1659,9 +1690,7 @@ def _video_input_to_b64(video_obj: Any) -> str:
     elif isinstance(src, (bytes, bytearray)):
         raw = bytes(src)
     elif callable(getattr(src, "save_to", None)):
-        buf = io.BytesIO()
-        src.save_to(buf)
-        raw = buf.getvalue()
+        raw = _save_video_to_bytes(src)
     else:
         raw = Path(str(src)).read_bytes()
     return base64.b64encode(raw).decode("ascii")
@@ -1697,14 +1726,66 @@ def _mp4_bytes_to_comfy_video(mp4_bytes: bytes) -> Any:
     return VideoFromFile(io.BytesIO(mp4_bytes))
 
 
-def _std_http_call(method: str, url: str, body: bytes | None = None, timeout_s: int = REMOTE_HTTP_OP_TIMEOUT_S) -> tuple[int, bytes, dict[str, str]]:
+def _std_http_call(
+    method: str,
+    url: str,
+    body: bytes | None = None,
+    timeout_s: int = REMOTE_HTTP_OP_TIMEOUT_S,
+    extra_headers: dict[str, str] | None = None,
+) -> tuple[int, bytes, dict[str, str]]:
     headers = {"Content-Type": "application/json"} if body is not None else {}
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=int(timeout_s)) as resp:
             return int(resp.status), resp.read(), {k.lower(): v for k, v in resp.headers.items()}
     except urllib.error.HTTPError as exc:
         return int(exc.code), exc.read(), {k.lower(): v for k, v in (exc.headers.items() if exc.headers else ())}
+
+
+def _post_jobs_with_idempotency_retry(
+    http_fn: Callable[..., tuple[int, bytes, dict[str, str]]] | None,
+    url: str,
+    body_bytes: bytes,
+    timeout_s: int,
+    *,
+    idempotency_key: str,
+    interrupt_check_fn: Callable[[], None] | None = None,
+    overall_deadline: float,
+) -> tuple[int, bytes, dict[str, str]]:
+    """Submit POST /jobs with an Idempotency-Key and bounded transient retry (safe against duplicate renders)."""
+    retry_deadline = min(overall_deadline, time.monotonic() + REMOTE_TRANSIENT_RETRY_DEADLINE_S)
+    backoff = REMOTE_TRANSIENT_RETRY_BASE_S
+    last_exc: Exception | None = None
+    idem_hdrs = {"Idempotency-Key": idempotency_key}
+    for attempt in range(REMOTE_TRANSIENT_RETRY_MAX):
+        if interrupt_check_fn is not None:
+            interrupt_check_fn()
+        try:
+            if http_fn is None:
+                sc, sraw, sh = _std_http_call("POST", url, body_bytes, timeout_s, extra_headers=idem_hdrs)
+            else:
+                try:
+                    sc, sraw, sh = http_fn("POST", url, body_bytes, timeout_s, idem_hdrs)
+                except TypeError:
+                    sc, sraw, sh = http_fn("POST", url, body_bytes, timeout_s)
+            if sc not in REMOTE_TRANSIENT_HTTP_CODES or attempt + 1 >= REMOTE_TRANSIENT_RETRY_MAX:
+                return sc, sraw, sh
+            last_exc = RuntimeError(f"Transient HTTP {sc} submitting {url}")
+        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+            last_exc = exc
+            if attempt + 1 >= REMOTE_TRANSIENT_RETRY_MAX:
+                raise
+        rem = retry_deadline - time.monotonic()
+        if rem <= 0.0:
+            if last_exc is not None:
+                raise last_exc
+            break
+        time.sleep(min(backoff, rem))
+        backoff = min(REMOTE_TRANSIENT_RETRY_MAX_S, backoff * 2.0)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _poll_get_with_transient_retry(
@@ -1759,7 +1840,17 @@ def _remote_post_via_async_jobs(
     if interrupt_check_fn is not None:
         interrupt_check_fn()
     body_bytes = payload_bytes if payload_bytes is not None else json.dumps(payload).encode("utf-8")
-    code, raw, _hdrs = call("POST", f"{base}/jobs", body_bytes, REMOTE_HTTP_OP_TIMEOUT_S)
+    deadline = time.monotonic() + float(timeout_s)
+    idem_key = f"comfy-{uuid.uuid4().hex}"
+    code, raw, _hdrs = _post_jobs_with_idempotency_retry(
+        http_fn,
+        f"{base}/jobs",
+        body_bytes,
+        REMOTE_HTTP_OP_TIMEOUT_S,
+        idempotency_key=idem_key,
+        interrupt_check_fn=interrupt_check_fn,
+        overall_deadline=deadline,
+    )
     if code == HTTP_STATUS_NOT_FOUND:
         if http_fn is not None:
             sc, sraw, sh = call("POST", f"{base}/generate", body_bytes, int(timeout_s))
@@ -1775,7 +1866,6 @@ def _remote_post_via_async_jobs(
     if not job_id:
         raise RuntimeError(f"MiniMax H3 Video API /jobs missing job_id: {raw.decode('utf-8', errors='replace')}")
 
-    deadline = time.monotonic() + float(timeout_s)
     last_step = -1
     last_max = 0
     last_log_sig: tuple[str, int, int, int] | None = None
@@ -1814,7 +1904,7 @@ def _remote_post_via_async_jobs(
                 terminal = True
                 rc, mp4_bytes, rhdrs = _poll_get_with_transient_retry(
                     call,
-                    f"{base}/jobs/{job_id}/result",
+                    f"{base}/jobs/{job_id}/result?consume=1",
                     max(REMOTE_HTTP_OP_TIMEOUT_S, int(timeout_s)),
                     interrupt_check_fn=interrupt_check_fn,
                     overall_deadline=deadline,
@@ -2428,6 +2518,7 @@ MAX_OWNER_TOKEN_BYTES = 256
 STACK_HEALTH_PROBE_TIMEOUT_S = 2.0
 STACK_SWITCH_DEFAULT_TIMEOUT_S = 180
 STACK_SWITCH_CLIENT_MARGIN_S = 15
+STACK_SWITCH_INTR_POLL_S = 0.25
 STACK_SWITCH_MIN_TIMEOUT_S = 15
 STACK_SWITCH_MAX_TIMEOUT_S = 600
 STACK_SWITCH_TIMEOUT_STEP_S = 15
@@ -2990,18 +3081,26 @@ class TTMiniMaxH3QualityGate:
         worst_idx = int(rep.worst_frames[0]) if rep.worst_frames else 0
         worst_idx = max(0, min(int(arr.shape[0]) - 1, worst_idx))
         if hasattr(images, "ndim") and images.ndim == IMAGE_NDIM_BATCHED:
-            worst_t = images[worst_idx : worst_idx + 1]
+            sliced_w = images[worst_idx : worst_idx + 1]
+            worst_t = sliced_w.clone().contiguous() if hasattr(sliced_w, "clone") else sliced_w
         else:
             worst_t = torch.from_numpy(arr[worst_idx : worst_idx + 1].copy())
         if strict_raise and not all_passed:
-            try:
-                import h3_3card_nodes as c3
+            c3_mods = _iter_h3_3card_modules()
+            if not c3_mods:
+                try:
+                    import h3_3card_nodes as c3  # type: ignore[import-not-found]
 
-                discard_fn = getattr(c3, "discard_preencoded_streams", None)
+                    c3_mods = [c3]
+                except Exception:
+                    c3_mods = []
+            for c3_m in c3_mods:
+                discard_fn = getattr(c3_m, "discard_preencoded_streams", None)
                 if callable(discard_fn):
-                    discard_fn()
-            except Exception:
-                pass
+                    try:
+                        discard_fn()
+                    except Exception:
+                        pass
             raise RuntimeError(f"MiniMax H3 Quality Gate FAILED: {'; '.join(all_failures)}")
         badge = (
             f"PASS | p16={rep.max_p16:.2f} p8={rep.max_p8:.2f}"
@@ -3071,7 +3170,10 @@ class TTMiniMaxH3StackSwitch:
             raise ValueError(f"video_api_url must use http:// or https://, got {video_api_url!r}")
         call = _STACK_HTTP_FN if _STACK_HTTP_FN is not None else _std_stack_http_call
         if target == "status":
-            code, raw, _hdrs = call("GET", f"{base}/stack", None, min(int(timeout_s), REMOTE_HTTP_OP_TIMEOUT_S), None)
+            try:
+                code, raw, _hdrs = call("GET", f"{base}/stack", None, min(int(timeout_s), REMOTE_HTTP_OP_TIMEOUT_S), None)
+            except Exception as exc:
+                raise RuntimeError(f"Failed to reach MiniMax H3 stack API at {base}/stack: {exc}") from exc
             if code != HTTP_STATUS_OK:
                 raise RuntimeError(_format_stack_http_error(code, raw, "status"))
             data = json.loads(raw.decode("utf-8"))
@@ -3097,15 +3199,38 @@ class TTMiniMaxH3StackSwitch:
         except Exception:
             pbar = None
         payload, headers = _build_stack_switch_request(target, base)
-        code, raw, _hdrs = call(
-            "POST",
-            f"{base}/stack",
-            json.dumps(payload).encode("utf-8"),
-            int(timeout_s) + STACK_SWITCH_CLIENT_MARGIN_S,
-            headers,
-        )
+        req_body = json.dumps(payload).encode("utf-8")
+        req_timeout = int(timeout_s) + STACK_SWITCH_CLIENT_MARGIN_S
         if callable(intr_fn):
+            done_ev = threading.Event()
+            res_box: list[tuple[int, bytes, dict[str, str]]] = []
+            err_box: list[BaseException] = []
+
+            def _do_switch_http() -> None:
+                try:
+                    res_box.append(call("POST", f"{base}/stack", req_body, req_timeout, headers))
+                except BaseException as exc:
+                    err_box.append(exc)
+                finally:
+                    done_ev.set()
+
+            th = threading.Thread(target=_do_switch_http, name="h3-stack-switch", daemon=True)
+            th.start()
+            while not done_ev.wait(timeout=STACK_SWITCH_INTR_POLL_S):
+                intr_fn()
             intr_fn()
+            if err_box:
+                raise RuntimeError(
+                    f"Failed to switch MiniMax H3 stack to {target!r} via {base}/stack: {err_box[0]}"
+                ) from err_box[0]
+            code, raw, _hdrs = res_box[0]
+        else:
+            try:
+                code, raw, _hdrs = call("POST", f"{base}/stack", req_body, req_timeout, headers)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Failed to switch MiniMax H3 stack to {target!r} via {base}/stack: {exc}"
+                ) from exc
         if code != HTTP_STATUS_OK:
             raise RuntimeError(_format_stack_http_error(code, raw, target))
         data = json.loads(raw.decode("utf-8"))
@@ -3256,10 +3381,10 @@ class TTMiniMaxH3ExtractVideoFrame:
                 if not container.streams.video:
                     raise ValueError("VIDEO contains no video streams")
                 vstream = container.streams.video[0]
-                picked_rgb: np.ndarray | None = None
+                picked_frame: Any = None
                 if mode_clean == "first":
                     for frame in container.decode(vstream):
-                        picked_rgb = frame.to_ndarray(format="rgb24")
+                        picked_frame = frame
                         break
                 elif mode_clean == "last":
                     dur_sec = None
@@ -3267,36 +3392,43 @@ class TTMiniMaxH3ExtractVideoFrame:
                         dur_sec = float(vstream.duration * vstream.time_base)
                     elif container.duration is not None:
                         dur_sec = float(container.duration) / float(AV_TIME_BASE_FALLBACK)
+                    start_sec = (
+                        float(vstream.start_time * vstream.time_base)
+                        if (vstream.start_time is not None and vstream.time_base is not None)
+                        else 0.0
+                    )
                     if dur_sec is not None and dur_sec > EXTRACT_VIDEO_TAIL_SEEK_S:
                         try:
-                            target_ts = int(max(0.0, dur_sec - EXTRACT_VIDEO_TAIL_SEEK_S) * AV_TIME_BASE_FALLBACK)
+                            target_sec = max(start_sec, start_sec + dur_sec - EXTRACT_VIDEO_TAIL_SEEK_S)
+                            target_ts = int(target_sec * AV_TIME_BASE_FALLBACK)
                             container.seek(target_ts, backward=True)
                         except Exception:
                             pass
                     for frame in container.decode(vstream):
-                        picked_rgb = frame.to_ndarray(format="rgb24")
-                    if picked_rgb is None:
+                        picked_frame = frame
+                    if picked_frame is None:
                         container.seek(0)
                         for frame in container.decode(vstream):
-                            picked_rgb = frame.to_ndarray(format="rgb24")
+                            picked_frame = frame
                 else:
                     if idx_req >= 0:
-                        last_arr: np.ndarray | None = None
+                        last_frame: Any = None
                         for i, frame in enumerate(container.decode(vstream)):
-                            last_arr = frame.to_ndarray(format="rgb24")
+                            last_frame = frame
                             if i == idx_req:
-                                picked_rgb = last_arr
+                                picked_frame = frame
                                 break
-                        if picked_rgb is None:
-                            picked_rgb = last_arr
+                        if picked_frame is None:
+                            picked_frame = last_frame
                     else:
-                        ring: deque[np.ndarray] = deque(maxlen=abs(idx_req))
+                        ring: deque[Any] = deque(maxlen=abs(idx_req))
                         for frame in container.decode(vstream):
-                            ring.append(frame.to_ndarray(format="rgb24"))
+                            ring.append(frame)
                         if ring:
-                            picked_rgb = ring[0]
-                if picked_rgb is None:
+                            picked_frame = ring[0]
+                if picked_frame is None:
                     raise ValueError("VIDEO contains no decodable video frames")
+                picked_rgb = picked_frame.to_ndarray(format="rgb24")
                 arr_f = picked_rgb.astype(np.float32) / UINT8_MAX_F
                 return torch.from_numpy(arr_f).unsqueeze(0).contiguous()
         finally:
@@ -3318,9 +3450,13 @@ class TTMiniMaxH3ExtractVideoFrame:
         stream_src = None
         if isinstance(video, (str, Path)):
             stream_src = str(video)
+        elif isinstance(video, (bytes, bytearray)):
+            stream_src = io.BytesIO(bytes(video))
         elif callable(getattr(video, "get_stream_source", None)):
             try:
                 stream_src = video.get_stream_source()
+                if isinstance(stream_src, (bytes, bytearray)):
+                    stream_src = io.BytesIO(bytes(stream_src))
             except Exception:
                 stream_src = None
         if stream_src is not None:

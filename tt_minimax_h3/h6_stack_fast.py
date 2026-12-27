@@ -440,38 +440,64 @@ def oncard_pack(kinds: list[tuple[int, int, str]], v: torch.Tensor, a: torch.Ten
     return r_mat
 
 
+ENV_SDPA_LOFI_RANGE = "H6_SDPA_LOFI_RANGE"
+
+
 class SafetensorsMmap:
     def __init__(self, path: str) -> None:
         self.path = path
-        self.f = open(path, "rb")
-        n = struct.unpack("<Q", self.f.read(ST_HDR_BYTES))[0]
-        self.h = json.loads(self.f.read(n))
-        self.d0 = ST_HDR_BYTES + n
-        self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
+        self.f = None
+        self.mm = None
+        try:
+            self.f = open(path, "rb")
+            hdr_raw = self.f.read(ST_HDR_BYTES)
+            if len(hdr_raw) != ST_HDR_BYTES:
+                raise ValueError(f"truncated safetensors header in {path}")
+            n = struct.unpack("<Q", hdr_raw)[0]
+            self.h = json.loads(self.f.read(n))
+            self.d0 = ST_HDR_BYTES + n
+            self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_COPY)
+        except BaseException:
+            self.close()
+            raise
 
     def get(self, key: str) -> torch.Tensor:
         e = self.h[key]
-        a, b = e["data_offsets"]
-        return torch.frombuffer(
-            memoryview(self.mm)[self.d0 + a : self.d0 + b],
-            dtype=_DTYPE_MAP[e["dtype"]],
-        ).reshape(e["shape"])
+        a, b = int(e["data_offsets"][0]), int(e["data_offsets"][1])
+        dt = _DTYPE_MAP[e["dtype"]]
+        elem_size = torch.empty((), dtype=dt).element_size()
+        if a < 0 or b < a or (self.d0 + b) > len(self.mm) or ((b - a) % elem_size) != 0:
+            raise ValueError(
+                f"Invalid safetensors slice [{a}:{b}] (d0={self.d0}, len={len(self.mm)}, elem={elem_size}) for {key!r}"
+            )
+        if b == a:
+            return torch.empty(e["shape"], dtype=dt)
+        numel = (b - a) // elem_size
+        return torch.frombuffer(self.mm, dtype=dt, count=numel, offset=self.d0 + a).reshape(e["shape"])
 
     def has(self, key: str) -> bool:
         return key in self.h
 
     def close(self) -> None:
-        self.mm.close()
-        self.f.close()
+        mm = getattr(self, "mm", None)
+        fh = getattr(self, "f", None)
+        try:
+            if mm is not None:
+                mm.close()
+                self.mm = None
+        finally:
+            if fh is not None:
+                self.f = None
+                fh.close()
 
 
 def _parse_lofi_sdpa_range() -> tuple[int, int]:
-    raw = (os.environ.get("H6_SDPA_LOFI_RANGE") or "").strip()
+    raw = (os.environ.get(ENV_SDPA_LOFI_RANGE) or "").strip()
     if not raw:
         return LOFI_SDPA_BLK_START, LOFI_SDPA_BLK_END
     parts = [int(p.strip()) for p in raw.split(",")]
     if len(parts) != 2 or parts[0] > parts[1]:
-        raise ValueError(f"H6_SDPA_LOFI_RANGE must be 'start,end', got {raw!r}")
+        raise ValueError(f"{ENV_SDPA_LOFI_RANGE} must be 'start,end', got {raw!r}")
     return parts[0], parts[1]
 
 
@@ -990,7 +1016,7 @@ class H3FastStack:
         self.image_lofi_mid_sdpa = (not self.audio_enabled) and (
             os.environ.get("H6_IMAGE_LOFI_MID_SDPA", "0").strip() != "0"
         )
-        if self.image_lofi_mid_sdpa and not (os.environ.get("H6_LOFI_SDPA_RANGE") or "").strip():
+        if self.image_lofi_mid_sdpa and not (os.environ.get(ENV_SDPA_LOFI_RANGE) or "").strip():
             self.lofi_sdpa_start, self.lofi_sdpa_end = IMAGE_LOFI_SDPA_START, IMAGE_LOFI_SDPA_END
         self.oc_kinds: list[tuple[int, int, str]] | None = None
         self.oc_ref_meta: list[dict] | None = None
@@ -1457,15 +1483,25 @@ class H3FastStack:
 
     def _to_host_rep(self, t: torch.Tensor, dt: ttnn.DataType):
         dev_t = self._rep(t, dt)
-        ht = dev_t.cpu()
-        ttnn.deallocate(dev_t)
-        return ht
+        try:
+            return dev_t.cpu()
+        finally:
+            try:
+                if not hasattr(dev_t, "is_allocated") or dev_t.is_allocated():
+                    ttnn.deallocate(dev_t)
+            except Exception:
+                pass
 
     def _to_host_shard(self, parts: list[torch.Tensor], dt: ttnn.DataType):
         dev_t = self._shard(parts, dt)
-        ht = dev_t.cpu()
-        ttnn.deallocate(dev_t)
-        return ht
+        try:
+            return dev_t.cpu()
+        finally:
+            try:
+                if not hasattr(dev_t, "is_allocated") or dev_t.is_allocated():
+                    ttnn.deallocate(dev_t)
+            except Exception:
+                pass
 
     def _try_load_host_bundle_from_weight_cache(self, alt_path: str, st_alt: SafetensorsMmap) -> dict | None:
         """Fast-path host bundle load from NVMe pre-tilized flatbuffers (~0.02s vs ~35s safetensors CPU tilize)."""
@@ -1807,10 +1843,14 @@ class H3FastStack:
         n_bundles = 0
         n_tensors = 0
         step_b = max(1, int(batch_blocks))
+        def _cur_ckpt_real() -> str:
+            cur = getattr(self, "ckpt", None)
+            return os.path.realpath(cur) if cur else ""
+
         for ckpt_key, bundle in list(bundles.items()):
             if _stopped():
                 break
-            if bundle.get("_materialized", True) or ckpt_key == getattr(self, "ckpt", None):
+            if bundle.get("_materialized", True) or ckpt_key == _cur_ckpt_real():
                 continue
             w_list = bundle.get("W") or []
             aborted = False
@@ -1820,7 +1860,7 @@ class H3FastStack:
                     break
                 with _acq():
                     cur_bundles = getattr(self, "_ckpt_host_bundles", None) or {}
-                    if _stopped() or cur_bundles.get(ckpt_key) is not bundle or ckpt_key == getattr(self, "ckpt", None):
+                    if _stopped() or cur_bundles.get(ckpt_key) is not bundle or ckpt_key == _cur_ckpt_real():
                         aborted = True
                         break
                     for blk in w_list[start : start + step_b]:
@@ -1833,7 +1873,7 @@ class H3FastStack:
             completed_bundle = False
             with _acq():
                 cur_bundles = getattr(self, "_ckpt_host_bundles", None) or {}
-                if not _stopped() and cur_bundles.get(ckpt_key) is bundle and ckpt_key != getattr(self, "ckpt", None):
+                if not _stopped() and cur_bundles.get(ckpt_key) is bundle and ckpt_key != _cur_ckpt_real():
                     oc = bundle.get("oc_dev") or {}
                     for k in list(oc.keys()):
                         if k in ("vw_pdd", "vb_pdd"):
@@ -2399,9 +2439,14 @@ class H3FastStack:
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
         )
         if dt == ttnn.bfloat8_b:
-            t8 = ttnn.typecast(tt, ttnn.bfloat8_b)
-            ttnn.deallocate(tt)
-            return t8
+            try:
+                return ttnn.typecast(tt, ttnn.bfloat8_b)
+            finally:
+                try:
+                    if not hasattr(tt, "is_allocated") or tt.is_allocated():
+                        ttnn.deallocate(tt)
+                except Exception:
+                    pass
         return tt
 
     def _shard(self, parts: list[torch.Tensor], dt: ttnn.DataType = ttnn.bfloat16) -> ttnn.Tensor:
@@ -2413,9 +2458,14 @@ class H3FastStack:
             mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
         )
         if dt == ttnn.bfloat8_b:
-            t8 = ttnn.typecast(tt, ttnn.bfloat8_b)
-            ttnn.deallocate(tt)
-            return t8
+            try:
+                return ttnn.typecast(tt, ttnn.bfloat8_b)
+            finally:
+                try:
+                    if not hasattr(tt, "is_allocated") or tt.is_allocated():
+                        ttnn.deallocate(tt)
+                except Exception:
+                    pass
         return tt
 
     def _w_getter(self, prefix: str):
@@ -3757,6 +3807,7 @@ class H3FastStack:
             slot["step_idx"] += 1
             self._route_step_idx = slot["step_idx"]
 
+        sparse_mm_lofi_env = os.environ.get("H6_SPARSE_MM_LOFI", "1").strip() != "0"
         owned_mod_dev = False
         mod_blk0: ttnn.Tensor | None = None
         defer_full_mods = False
@@ -3955,7 +4006,7 @@ class H3FastStack:
                     eff_gmax, k_grp_ov, even_ku = bh._sparse_mcast_group_cfg(
                         blk_k, use_adapt_blk, g_max, n_k=n_k_chunks, dense_q_range=audio_q_rng
                     )
-                    use_sparse_mm_lofi = use_lofi_mm and (os.environ.get("H6_SPARSE_MM_LOFI", "1").strip() != "0")
+                    use_sparse_mm_lofi = use_lofi_mm and sparse_mm_lofi_env
                     if reuse_routes and i in self._route_cache:
                         at_in = bh.sparse_sdpa_hifi2(
                             q, k, v, self._route_cache[i], s_logical=S, k_active=blk_k,
@@ -4634,9 +4685,11 @@ class H3FastStack:
             )
 
         use_rm_stage = self._can_use_rm_mod(sigma_v=sigma_v)
-        mod_dev = None if use_rm_stage else self._stage_step_mods(t_emb)
-        t_stage = time.perf_counter() - t0
+        mod_dev = None
         try:
+            if not use_rm_stage:
+                mod_dev = self._stage_step_mods(t_emb)
+            t_stage = time.perf_counter() - t0
             t1 = time.perf_counter()
             x_in_blks = x_sp
             x_sp = None
@@ -4705,8 +4758,14 @@ class H3FastStack:
                 mesh_mapper=self._row_shard_mapper(),
             )
             if S_half > t_tile:
-                txt_sp = ttnn.pad(txt_tiny, padding=[(0, 0), (0, 0), (0, S_half - t_tile), (0, 0)], value=0.0)
-                ttnn.deallocate(txt_tiny)
+                try:
+                    txt_sp = ttnn.pad(txt_tiny, padding=[(0, 0), (0, 0), (0, S_half - t_tile), (0, 0)], value=0.0)
+                finally:
+                    try:
+                        if not hasattr(txt_tiny, "is_allocated") or txt_tiny.is_allocated():
+                            ttnn.deallocate(txt_tiny)
+                    except Exception:
+                        pass
             else:
                 txt_sp = txt_tiny
         else:
@@ -4747,6 +4806,7 @@ class H3FastStack:
         k_pad = IMAGE_PDD_K_PAD
         n_steps = len(sigmas) - 1
         v_cur = in_v_init
+        e_f32 = e_bf16 = x_step = x_out = xs = n_all = mv = mv2 = yv = yv_pad = yv_m = yv_dt = v_next = None
         try:
             for s_idx in range(n_steps):
                 if cancel_event is not None and cancel_event.is_set():
@@ -4757,42 +4817,45 @@ class H3FastStack:
                 dt_pos = float(sig - float(sigmas[s_idx + 1]))
                 e_f32 = ttnn.linear(v_cur, self.oc_dev["wcat"], compute_kernel_config=self.ck_hifi4)
                 e_bf16 = ttnn.typecast(e_f32, ttnn.bfloat16)
-                ttnn.deallocate(e_f32)
+                ttnn.deallocate(e_f32); e_f32 = None
                 x_step = ttnn.add(e_bf16, in_prefix)
-                ttnn.deallocate(e_bf16)
+                ttnn.deallocate(e_bf16); e_bf16 = None
 
-                x_out = self._run_all_blocks(x_step, mod_devs[s_idx], sigma_v=sig)
+                x_in_blk = x_step
+                x_step = None
+                x_out = self._run_all_blocks(x_in_blk, mod_devs[s_idx], sigma_v=sig)
 
                 vw_dev, vb_dev, _, _ = step_heads[s_idx]
                 xs = ttnn.typecast(x_out, f32)
-                ttnn.deallocate(x_out)
+                ttnn.deallocate(x_out); x_out = None
                 if fin_sh_devs:
                     n_all = ttnn.rms_norm(xs, weight=self.oc_dev["nw"], epsilon=EPS, compute_kernel_config=self.ck_hifi4)
-                    ttnn.deallocate(xs)
+                    ttnn.deallocate(xs); xs = None
                     mv = ttnn.mul(n_all, fin_sc_devs[s_idx])
-                    ttnn.deallocate(n_all)
+                    ttnn.deallocate(n_all); n_all = None
                     mv2 = ttnn.add(mv, fin_sh_devs[s_idx])
-                    ttnn.deallocate(mv)
+                    ttnn.deallocate(mv); mv = None
                     yv = ttnn.linear(mv2, vw_dev, bias=vb_dev, compute_kernel_config=self.ck_hifi4)
-                    ttnn.deallocate(mv2)
+                    ttnn.deallocate(mv2); mv2 = None
                 else:
                     # Algebraically folded: fin_sc_devs[s_idx] = norm_w * (1 + scale), vb_dev = W @ shift + bias
                     n_all = ttnn.rms_norm(xs, weight=fin_sc_devs[s_idx], epsilon=EPS, compute_kernel_config=self.ck_hifi4)
-                    ttnn.deallocate(xs)
+                    ttnn.deallocate(xs); xs = None
                     yv = ttnn.linear(n_all, vw_dev, bias=vb_dev, compute_kernel_config=self.ck_hifi4)
-                    ttnn.deallocate(n_all)
+                    ttnn.deallocate(n_all); n_all = None
 
                 yv_pad = ttnn.pad(yv, padding=[(0, 0), (0, 0), (0, 0), (0, k_pad - VIDEO_PATCH_DIM)], value=0.0)
-                ttnn.deallocate(yv)
+                ttnn.deallocate(yv); yv = None
                 yv_m = ttnn.mul(yv_pad, in_v_mask)
-                ttnn.deallocate(yv_pad)
+                ttnn.deallocate(yv_pad); yv_pad = None
                 yv_dt = ttnn.mul(yv_m, dt_pos)
-                ttnn.deallocate(yv_m)
+                ttnn.deallocate(yv_m); yv_m = None
                 v_next = ttnn.add(v_cur, yv_dt)
-                ttnn.deallocate(yv_dt)
+                ttnn.deallocate(yv_dt); yv_dt = None
                 if s_idx > 0:
                     ttnn.deallocate(v_cur)
                 v_cur = v_next
+                v_next = None
                 if step_times is not None:
                     step_times.append(round(time.perf_counter() - ts0, STEP_TIME_DECIMALS))
                 if on_step is not None:
@@ -4806,9 +4869,19 @@ class H3FastStack:
                 ttnn.deallocate(v_cur)
             return v_rm
         except BaseException:
-            if v_cur is not in_v_init:
+            seen_ids: set[int] = set()
+            for _t in (e_f32, e_bf16, x_step, x_out, xs, n_all, mv, mv2, yv, yv_pad, yv_m, yv_dt, v_next):
+                if _t is not None and id(_t) not in seen_ids:
+                    seen_ids.add(id(_t))
+                    try:
+                        if not hasattr(_t, "is_allocated") or _t.is_allocated():
+                            ttnn.deallocate(_t)
+                    except Exception:
+                        pass
+            if v_cur is not in_v_init and id(v_cur) not in seen_ids:
                 try:
-                    ttnn.deallocate(v_cur)
+                    if not hasattr(v_cur, "is_allocated") or v_cur.is_allocated():
+                        ttnn.deallocate(v_cur)
                 except Exception:
                     pass
             raise
@@ -5121,6 +5194,15 @@ class H3FastStack:
                     _safe_dealloc(out_v_rm)
                     self.use_image_step_trace = False
                     print(f"[h3-fast] image 6-step super_tid unavailable ({exc}); running eager cleanly", flush=True)
+                except BaseException:
+                    self._step_traces.pop(tkey, None)
+                    if tid is not None:
+                        try:
+                            ttnn.release_trace(self.mesh, tid)
+                        except Exception:
+                            pass
+                    _safe_dealloc(out_v_rm)
+                    raise
 
             step_times: list[float] = []
             v_rm = self._run_image_pdd_body(
@@ -5170,9 +5252,11 @@ class H3FastStack:
             mesh_mapper=self._row_shard_mapper(),
         )
         use_rm_stage = self._can_use_rm_mod(sigma_v=sigma_v)
-        mod_dev = None if use_rm_stage else self._stage_step_mods(t_emb)
-        t_stage = time.perf_counter() - t0
+        mod_dev = None
         try:
+            if not use_rm_stage:
+                mod_dev = self._stage_step_mods(t_emb)
+            t_stage = time.perf_counter() - t0
             t1 = time.perf_counter()
             x_in_blks = x_sp
             x_sp = None
@@ -5258,7 +5342,8 @@ class H3FastStack:
             for t in w.values():
                 ttnn.deallocate(t)
         self.W.clear()
-        self.st.close()
+        if getattr(self, "st", None) is not None:
+            self.st.close()
         if getattr(self, "_d2h_pool", None) is not None:
             self._d2h_pool.shutdown(wait=True)
             self._d2h_pool = None

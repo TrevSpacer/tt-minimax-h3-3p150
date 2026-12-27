@@ -220,6 +220,8 @@ def compare_against_golden(
     max_flicker_regression: float = DEFAULT_MAX_FLICKER_REGRESSION,
     max_dark_dot_regression: float = DEFAULT_MAX_DARK_DOT_REGRESSION,
     min_detail_ratio: float = DEFAULT_MIN_DETAIL_RATIO,
+    max_hf_flicker_regression: float | None = None,
+    max_chroma_flicker_regression: float | None = None,
 ) -> dict[str, Any]:
     """Compare candidate per-frame metrics against its long-generation golden baseline (pure logic)."""
     c_p16 = float(cand.get("max_p16", 0.0))
@@ -232,6 +234,10 @@ def compare_against_golden(
     g_wall = float(golden.get("wall_s", 0.0) or 0.0)
     c_flick = cand.get("max_luma_flicker") if "max_luma_flicker" in cand else cand.get("max_flicker")
     g_flick = golden.get("max_luma_flicker") if "max_luma_flicker" in golden else golden.get("max_flicker")
+    c_hf = cand.get("max_hf_flicker")
+    g_hf = golden.get("max_hf_flicker")
+    c_ch = cand.get("max_chroma_flicker")
+    g_ch = golden.get("max_chroma_flicker")
     c_dd = cand.get("max_dark_dot_delta_pct") if "max_dark_dot_delta_pct" in cand else cand.get("max_dark_dot")
     g_dd = golden.get("max_dark_dot_delta_pct") if "max_dark_dot_delta_pct" in golden else golden.get("max_dark_dot")
 
@@ -240,6 +246,16 @@ def compare_against_golden(
     delta_flicker = (
         float(c_flick) - float(g_flick)
         if (c_flick is not None and g_flick is not None)
+        else None
+    )
+    delta_hf_flicker = (
+        float(c_hf) - float(g_hf)
+        if (c_hf is not None and g_hf is not None)
+        else None
+    )
+    delta_chroma_flicker = (
+        float(c_ch) - float(g_ch)
+        if (c_ch is not None and g_ch is not None)
         else None
     )
     delta_dark_dot = (
@@ -276,6 +292,24 @@ def compare_against_golden(
             f"flicker_regression(+{delta_flicker:.3f} > +{max_flicker_regression:.2f}: "
             f"{float(g_flick):.2f} -> {float(c_flick):.2f})"
         )
+    if (
+        max_hf_flicker_regression is not None
+        and delta_hf_flicker is not None
+        and delta_hf_flicker > float(max_hf_flicker_regression)
+    ):
+        reasons.append(
+            f"hf_flicker_regression(+{delta_hf_flicker:.3f} > +{float(max_hf_flicker_regression):.2f}: "
+            f"{float(g_hf):.2f} -> {float(c_hf):.2f})"
+        )
+    if (
+        max_chroma_flicker_regression is not None
+        and delta_chroma_flicker is not None
+        and delta_chroma_flicker > float(max_chroma_flicker_regression)
+    ):
+        reasons.append(
+            f"chroma_flicker_regression(+{delta_chroma_flicker:.3f} > +{float(max_chroma_flicker_regression):.2f}: "
+            f"{float(g_ch):.2f} -> {float(c_ch):.2f})"
+        )
     if delta_dark_dot is not None and delta_dark_dot > float(max_dark_dot_regression):
         reasons.append(
             f"dark_dot_regression(+{delta_dark_dot:.4f} > +{max_dark_dot_regression:.4f}: "
@@ -290,6 +324,8 @@ def compare_against_golden(
         "delta_p16": round(delta_p16, ROUND_DIGITS),
         "delta_p8": round(delta_p8, ROUND_DIGITS),
         "delta_flicker": round(delta_flicker, ROUND_DIGITS) if delta_flicker is not None else None,
+        "delta_hf_flicker": round(delta_hf_flicker, ROUND_DIGITS) if delta_hf_flicker is not None else None,
+        "delta_chroma_flicker": round(delta_chroma_flicker, ROUND_DIGITS) if delta_chroma_flicker is not None else None,
         "delta_dark_dot": round(delta_dark_dot, DARK_DOT_ROUND_DIGITS) if delta_dark_dot is not None else None,
         "detail_ratio": round(detail_ratio, ROUND_DIGITS),
         "speedup_x": round(speedup_x, ROUND_DIGITS) if speedup_x is not None else None,
@@ -303,6 +339,23 @@ def _http_read_bytes(req_or_url: str | urllib.request.Request, *, timeout_s: flo
 
 def _http_read_json(req_or_url: str | urllib.request.Request, *, timeout_s: float = HTTP_TIMEOUT_S) -> Any:
     return json.loads(_http_read_bytes(req_or_url, timeout_s=timeout_s).decode("utf-8"))
+
+
+def _write_text_atomic(dst: Path, text: str) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _copy_atomic(src: Path, dst: Path) -> None:
@@ -364,13 +417,27 @@ def build_3x_comparison_strip(
     return out_p
 
 
-def format_markdown_report(pairs: Sequence[dict[str, Any]]) -> str:
+def format_markdown_report(
+    pairs: Sequence[dict[str, Any]],
+    *,
+    missing_in_cand: Sequence[str] = (),
+    ok: bool | None = None,
+) -> str:
+    overall_ok = (not any(rec["comparison"]["regressed"] for rec in pairs)) if ok is None else bool(ok)
     lines = [
         "# MiniMax H3 Golden Regression Report",
         "",
+        f"**Overall:** {'PASS' if overall_ok else 'FAIL'}",
+        "",
+    ]
+    if missing_in_cand:
+        miss_str = ", ".join(f"`{m}`" for m in missing_in_cand)
+        lines.append(f"**Missing in candidate:** {miss_str}")
+        lines.append("")
+    lines.extend([
         "| Clip | Golden `p16/p8` | Candidate `p16/p8` | `det3f` Ratio | Speedup | Status |",
         "|---|---:|---:|---:|---:|---|",
-    ]
+    ])
     for rec in pairs:
         g = rec["golden"]
         c = rec["candidate"]
@@ -470,8 +537,9 @@ def run_offline_compare(
                 c_sum["audio_passed"] = bool(ca_rep.passed)
                 c_sum["audio_failures"] = list(ca_rep.failures)
                 c_sum["audio_rms_db"] = ca_rep.rms_db
-            except Exception:
-                pass
+            except Exception as exc:
+                c_sum["audio_passed"] = False
+                c_sum["audio_failures"] = [f"probe_error:{exc}"]
         cmp = compare_against_golden(c_sum, g_sum)
         any_regressed = any_regressed or bool(cmp["regressed"])
 
@@ -519,8 +587,11 @@ def run_offline_compare(
         "missing_in_cand": missing_in_cand,
         "pairs": pairs,
     }
-    (out_dir / "golden_compare.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    (out_dir / "GOLDEN_COMPARE.md").write_text(format_markdown_report(pairs), encoding="utf-8")
+    _write_text_atomic(out_dir / "golden_compare.json", json.dumps(report, indent=2))
+    _write_text_atomic(
+        out_dir / "GOLDEN_COMPARE.md",
+        format_markdown_report(pairs, missing_in_cand=missing_in_cand, ok=not any_regressed),
+    )
     return (1 if any_regressed else 0), report
 
 
@@ -639,7 +710,7 @@ def run_live_suite(
         rec["wall_s"] = round(wall, ROUND_DIGITS)
         rec["path"] = str(dst)
         rendered[sc_name] = rec
-    (out_dir / "live_results.json").write_text(json.dumps(rendered, indent=2), encoding="utf-8")
+    _write_text_atomic(out_dir / "live_results.json", json.dumps(rendered, indent=2))
     return rendered
 
 
@@ -1243,6 +1314,23 @@ def _default_family_gate_hooks(
     )
 
 
+def _format_pcie_links_compact(links: Any) -> str:
+    if not isinstance(links, list) or not links:
+        return "none"
+    specs = []
+    for item in links:
+        if isinstance(item, dict):
+            spd = str(item.get("speed") or item.get("cur_speed") or "?")
+            wid = str(item.get("width") or item.get("cur_width") or "?")
+            specs.append(f"{spd} x{wid}" if not wid.startswith("x") else f"{spd} {wid}")
+        else:
+            specs.append(str(item))
+    unique = sorted(set(specs))
+    if len(unique) == 1:
+        return f"{len(specs)}/{len(specs)} {unique[0]}"
+    return f"{len(specs)} links ({', '.join(unique)})"
+
+
 def format_family_gate_markdown(report: dict[str, Any]) -> str:
     lines = [
         "# MiniMax H3-Family Hardware Regression Gate",
@@ -1258,11 +1346,15 @@ def format_family_gate_markdown(report: dict[str, Any]) -> str:
             continue
         rec = pillars.get(name) or {}
         st = "PASS" if rec.get("passed") else "FAIL"
-        metrics = ", ".join(
-            f"{k}={v}"
-            for k, v in rec.items()
-            if k not in ("passed", "failures", "path", "timing")
-        )
+        metric_parts: list[str] = []
+        for k, v in rec.items():
+            if k in ("passed", "failures", "path", "timing"):
+                continue
+            if k == "pcie_links":
+                metric_parts.append(f"pcie_links={_format_pcie_links_compact(v)}")
+            else:
+                metric_parts.append(f"{k}={v}")
+        metrics = ", ".join(metric_parts)
         fails = "; ".join(rec.get("failures") or ()) or "-"
         lines.append(f"| `{name}` | **{st}** | {metrics} | {fails} |")
     lines.append("")
@@ -1300,6 +1392,8 @@ def run_h3_family_gate(
     selected_set: set[str] | None = None
     if pillars is not None:
         cleaned = [str(p).strip() for p in pillars if str(p).strip()]
+        if not cleaned:
+            raise ValueError(f"No family gate pillars selected; valid: {list(FAMILY_GATE_PILLARS)}")
         unknown = [p for p in cleaned if p not in FAMILY_GATE_PILLARS]
         if unknown:
             raise ValueError(f"Unknown family gate pillar(s): {unknown}; valid: {list(FAMILY_GATE_PILLARS)}")
@@ -1335,6 +1429,8 @@ def run_h3_family_gate(
     pillar_fns.append(("hw_safety", active.hw_safety))
     if selected_set is not None:
         pillar_fns = [(pn, fn) for pn, fn in pillar_fns if pn in selected_set]
+        if not pillar_fns:
+            raise ValueError(f"Selected pillars {sorted(selected_set)} have no configured hooks to execute")
 
     initial_ckpt_mode: str | None = None
     if hooks is None and os.path.exists(h6_sock):
@@ -1386,8 +1482,8 @@ def run_h3_family_gate(
         "total_wall_s": round(time.perf_counter() - t0, ROUND_DIGITS),
         "pillars": results,
     }
-    (out_dir / "h3_family_gate.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    (out_dir / "H3_FAMILY_GATE.md").write_text(format_family_gate_markdown(report), encoding="utf-8")
+    _write_text_atomic(out_dir / "h3_family_gate.json", json.dumps(report, indent=2))
+    _write_text_atomic(out_dir / "H3_FAMILY_GATE.md", format_family_gate_markdown(report))
     return (0 if not failed else 1), report
 
 
@@ -1397,7 +1493,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--strict-complete", action="store_true", help="Fail --offline-compare when golden clips are missing in CAND_DIR")
     ap.add_argument("--live", action="store_true", help="Render canonical scenes live on ComfyUI")
     ap.add_argument("--h3-family-gate", action="store_true", help="Run 1-command H3-Family hardware regression gate")
-    ap.add_argument("--pillars", default="", help="Optional comma-separated subset of --h3-family-gate pillars to run")
+    ap.add_argument("--pillars", default=None, help="Optional comma-separated subset of --h3-family-gate pillars to run")
     ap.add_argument("--fail-fast", action="store_true", help="Stop --h3-family-gate immediately after the first failed pillar")
     ap.add_argument("--scenes", default="S1_face,S2_wool_jacket,S3_anime_fight,S4_rope_at_sea,S5_night_torches,S6_fast_action")
     ap.add_argument("--tier", default="fast48_pristine")
@@ -1421,10 +1517,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_dir,
             strict_complete=bool(args.strict_complete),
         )
-        print(format_markdown_report(rep["pairs"]))
+        print(
+            format_markdown_report(
+                rep["pairs"],
+                missing_in_cand=rep.get("missing_in_cand") or (),
+                ok=rep.get("ok"),
+            )
+        )
         return rc
     if args.h3_family_gate:
-        pillar_list = [p.strip() for p in args.pillars.split(",") if p.strip()] if args.pillars else None
+        pillar_list = [p.strip() for p in args.pillars.split(",") if p.strip()] if args.pillars is not None else None
         rc, rep = run_h3_family_gate(
             out_dir=out_dir,
             comfy_url=args.comfy_url,

@@ -155,6 +155,7 @@ VAE_SDPA_Q_TILE_MULT = 160
 VAE_SDPA_Q_LARGE = 128
 VAE_SDPA_K_LARGE = 512
 VAE_D2H_HOST_BUF_CACHE_MAX = 4
+VAE_RING_FABRIC_TP = 4
 VAE_WEIGHT_CACHE_BLK_KEYS = ("n1", "n2", "qkv_w", "qkv_b", "out_w", "out_b", "ff1_w", "ff1_b", "ff2_w", "ff2_b")
 VAE_WEIGHT_CACHE_TOP_KEYS = ("no_w", "no_b", "po_w", "po_b", "z_ext_w_f32")
 
@@ -163,11 +164,20 @@ _DTYPE_MAP = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32
 
 class _STReader:
     def __init__(self, path: str) -> None:
-        self.f = open(path, "rb")
-        n = struct.unpack("<Q", self.f.read(ST_HDR_BYTES))[0]
-        self.h = json.loads(self.f.read(n))
-        self.d0 = ST_HDR_BYTES + n
-        self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_COPY)
+        self.f = None
+        self.mm = None
+        try:
+            self.f = open(path, "rb")
+            hdr_raw = self.f.read(ST_HDR_BYTES)
+            if len(hdr_raw) != ST_HDR_BYTES:
+                raise ValueError(f"truncated safetensors header in {path}")
+            n = struct.unpack("<Q", hdr_raw)[0]
+            self.h = json.loads(self.f.read(n))
+            self.d0 = ST_HDR_BYTES + n
+            self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_COPY)
+        except BaseException:
+            self.close()
+            raise
 
     def get(self, key: str) -> torch.Tensor:
         e = self.h[key]
@@ -205,138 +215,149 @@ class H3FastVAEDecoder:
         verbose: bool = True,
     ) -> None:
         self.ckpt = ckpt
-        self.st = _STReader(ckpt)
-        spec = detect_vae_decoder_spec(self.st.h)
-        self.dim = int(spec["dim"])
-        self.heads = int(spec["heads"])
-        self.ff = int(spec["ff"])
-        self.nblocks = int(spec["blocks"]) if blocks is None else int(blocks)
-        self.rot_ratio = float(spec["rot_ratio"])
-        self.rot_half = int(spec["rot_half"])
-        self.is_image_2d = bool(spec["is_image_2d"])
-        self.hi_prec = bool(self.is_image_2d and os.environ.get("H7_IMG_VAE_HI_PREC", "0").strip() == "1")
-        self.lofi_blk_start = self.nblocks if self.hi_prec else VAE_LOFI_BLK_START
-        self.lofi_blk_end = -1 if self.hi_prec else max(self.lofi_blk_start, self.nblocks - 2)
-        self.max_batch_per_card = VAE_IMG_MAX_BATCH_PER_CARD if self.is_image_2d else VAE_MAX_BATCH_PER_CARD
-        self.use_halfsplit_rope = bool(
-            os.environ.get("H7_VAE_HALFSPLIT_ROPE", "0").strip() == "1"
-            and halfsplit_head_perm is not None
-            and to_halfsplit_rope is not None
-        )
-        self.use_lofi_sdpa = os.environ.get("H7_VAE_LOFI_SDPA", "0").strip() == "1"
-        self.hs_hgrp = VAE_HS_HGRP_IMAGE if self.is_image_2d else VAE_HS_HGRP_VIDEO
-        self.latents_mean = (
-            self.st.get("latents_mean").float().clone()
-            if "latents_mean" in self.st.h
-            else torch.tensor(H3_LATENTS_MEAN, dtype=torch.float32)
-        )
-        self.latents_std = (
-            self.st.get("latents_std").float().clone()
-            if "latents_std" in self.st.h
-            else torch.tensor(H3_LATENTS_STD, dtype=torch.float32)
-        )
-        self.verbose = verbose
-        self._own_mesh = mesh is None
-        if mesh is None:
-            fabric_cfg = ttnn.FabricConfig.FABRIC_1D_RING if tp == 4 else ttnn.FabricConfig.FABRIC_1D
-            ttnn.set_fabric_config(fabric_cfg)
-            mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, tp), l1_small_size=l1_small_size)
-        self.mesh = mesh
-        self.grid = mesh.compute_with_storage_grid_size()
-        self.tp = int(mesh.get_num_devices())
-        self.layout = f"fused_dp{self.tp}_081"
-
-        self.ck_hifi2 = ttnn.init_device_compute_kernel_config(
-            mesh.arch(),
-            math_fidelity=ttnn.MathFidelity.HiFi2,
-            math_approx_mode=False,
-            fp32_dest_acc_en=False,
-            packer_l1_acc=True,
-        )
-        self.ck_hifi4 = ttnn.init_device_compute_kernel_config(
-            mesh.arch(),
-            math_fidelity=ttnn.MathFidelity.HiFi4,
-            math_approx_mode=False,
-            fp32_dest_acc_en=True,
-            packer_l1_acc=True,
-        )
-        self.ck_lofi = ttnn.init_device_compute_kernel_config(
-            mesh.arch(),
-            math_fidelity=ttnn.MathFidelity.LoFi,
-            math_approx_mode=False,
-            fp32_dest_acc_en=False,
-            packer_l1_acc=True,
-        )
-        self.mm_cfg_small = ttnn.MinimalMatmulConfig(
-            M_block_size=VAE_MM_M_BLK,
-            K_block_size=VAE_MM_K_BLK,
-            N_block_size=VAE_MM_N_BLK,
-            subblock_h=VAE_MM_SB_H,
-            subblock_w=VAE_MM_SB_W,
-            compute_with_storage_grid_size=self.grid,
-        )
-        self.mm_cfg_large = ttnn.MinimalMatmulConfig(
-            M_block_size=VAE_MM_M_BLK_LARGE,
-            K_block_size=VAE_MM_K_BLK,
-            N_block_size=VAE_MM_N_BLK,
-            subblock_h=VAE_MM_SB_H,
-            subblock_w=VAE_MM_SB_W,
-            compute_with_storage_grid_size=self.grid,
-        )
-        self.mm_cfg_qkv_large = ttnn.MinimalMatmulConfig(
-            M_block_size=VAE_MM_M_BLK_QKV_LARGE,
-            K_block_size=VAE_MM_K_BLK,
-            N_block_size=VAE_MM_N_BLK,
-            subblock_h=VAE_MM_SB_H,
-            subblock_w=VAE_MM_SB_W,
-            compute_with_storage_grid_size=self.grid,
-        )
-        self.mm_cfg_ff1_large = ttnn.MinimalMatmulConfig(
-            M_block_size=VAE_MM_M_BLK_FF1_LARGE,
-            K_block_size=VAE_MM_K_BLK,
-            N_block_size=VAE_MM_N_BLK_FF1_LARGE,
-            subblock_h=VAE_MM_SB_H,
-            subblock_w=VAE_MM_SB_W,
-            compute_with_storage_grid_size=self.grid,
-        )
-        self.bh_kernels = H3BlackholeKernels(self.mesh, dim=self.dim, eps=VAE_EPS)
-        self.tmat_tt = self._rep(get_rot_transformation_mat())
-        self.ones_gate = self._rep(torch.ones(1, 1, 1, self.dim))
-        self.ones_qk32 = self._rep(torch.ones(1, 1, TILE, VAE_HDIM))
-
-        self._ctx_sig = None
-        self.S = 0
-        self.S_pad = 0
-        self.cos_tt: ttnn.Tensor | None = None
-        self.sin_tt: ttnn.Tensor | None = None
-        self.pc_sdpa: ttnn.SDPAProgramConfig | None = None
-        self.pc_sdpa_large = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=self.grid,
-            q_chunk_size=VAE_SDPA_Q_LARGE,
-            k_chunk_size=VAE_SDPA_K_LARGE,
-            exp_approx_mode=False,
-        )
-        self.pc_sdpa_q160 = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=self.grid,
-            q_chunk_size=VAE_SDPA_Q_TILE_MULT,
-            k_chunk_size=VAE_SDPA_K_LARGE,
-            exp_approx_mode=False,
-        )
+        self._own_mesh = False
+        self.mesh = None
+        self.st = None
         self._batch_ctx: dict[tuple, tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]] = {}
         self._z_tmpl_cache: dict[tuple[int, int, int], torch.Tensor] = {}
-        self.use_trace = os.environ.get("H7_VAE_TRACE", "1").strip() != "0"
         self._traces: dict[tuple, tuple[int, ttnn.Tensor, ttnn.Tensor]] = {}
         self._warmed_trace_keys: set[tuple] = set()
-        self._d2h_pool: concurrent.futures.ThreadPoolExecutor | None = (
-            concurrent.futures.ThreadPoolExecutor(max_workers=self.tp) if self.tp >= 2 else None
-        )
+        self._d2h_pool: concurrent.futures.ThreadPoolExecutor | None = None
+        self._copy_coord_pool: concurrent.futures.ThreadPoolExecutor | None = None
         self._d2h_host_bufs: OrderedDict[tuple[int, int, int, int], ttnn.Tensor] = OrderedDict()
         self._d2h_host_tensors: dict[tuple[int, int, int, int], torch.Tensor] = {}
-        self._shard_mapper = ttnn.ShardTensorToMesh(self.mesh, dim=0) if hasattr(ttnn, "ShardTensorToMesh") else None
-        self.z_ext_w_f32: ttnn.Tensor | None = None
-
         self.W: list[dict[str, ttnn.Tensor]] = []
-        self._load()
+        self.bh_kernels = None
+        self.cos_tt: ttnn.Tensor | None = None
+        self.sin_tt: ttnn.Tensor | None = None
+        self.tmat_tt = None
+        self.ones_gate = None
+        self.ones_qk32 = None
+        self.z_ext_w_f32: ttnn.Tensor | None = None
+        try:
+            self.st = _STReader(ckpt)
+            spec = detect_vae_decoder_spec(self.st.h)
+            self.dim = int(spec["dim"])
+            self.heads = int(spec["heads"])
+            self.ff = int(spec["ff"])
+            self.nblocks = int(spec["blocks"]) if blocks is None else int(blocks)
+            self.rot_ratio = float(spec["rot_ratio"])
+            self.rot_half = int(spec["rot_half"])
+            self.is_image_2d = bool(spec["is_image_2d"])
+            self.hi_prec = bool(self.is_image_2d and os.environ.get("H7_IMG_VAE_HI_PREC", "0").strip() == "1")
+            self.lofi_blk_start = self.nblocks if self.hi_prec else VAE_LOFI_BLK_START
+            self.lofi_blk_end = -1 if self.hi_prec else max(self.lofi_blk_start, self.nblocks - 2)
+            self.max_batch_per_card = VAE_IMG_MAX_BATCH_PER_CARD if self.is_image_2d else VAE_MAX_BATCH_PER_CARD
+            self.use_halfsplit_rope = bool(
+                os.environ.get("H7_VAE_HALFSPLIT_ROPE", "0").strip() == "1"
+                and halfsplit_head_perm is not None
+                and to_halfsplit_rope is not None
+            )
+            self.use_lofi_sdpa = os.environ.get("H7_VAE_LOFI_SDPA", "0").strip() == "1"
+            self.hs_hgrp = VAE_HS_HGRP_IMAGE if self.is_image_2d else VAE_HS_HGRP_VIDEO
+            self.latents_mean = (
+                self.st.get("latents_mean").float().clone()
+                if "latents_mean" in self.st.h
+                else torch.tensor(H3_LATENTS_MEAN, dtype=torch.float32)
+            )
+            self.latents_std = (
+                self.st.get("latents_std").float().clone()
+                if "latents_std" in self.st.h
+                else torch.tensor(H3_LATENTS_STD, dtype=torch.float32)
+            )
+            self.verbose = verbose
+            if mesh is None:
+                fabric_cfg = ttnn.FabricConfig.FABRIC_1D_RING if tp == VAE_RING_FABRIC_TP else ttnn.FabricConfig.FABRIC_1D
+                ttnn.set_fabric_config(fabric_cfg)
+                mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, tp), l1_small_size=l1_small_size)
+                self._own_mesh = True
+            self.mesh = mesh
+            self.grid = mesh.compute_with_storage_grid_size()
+            self.tp = int(mesh.get_num_devices())
+            self.layout = f"fused_dp{self.tp}_081"
+
+            self.ck_hifi2 = ttnn.init_device_compute_kernel_config(
+                mesh.arch(),
+                math_fidelity=ttnn.MathFidelity.HiFi2,
+                math_approx_mode=False,
+                fp32_dest_acc_en=False,
+                packer_l1_acc=True,
+            )
+            self.ck_hifi4 = ttnn.init_device_compute_kernel_config(
+                mesh.arch(),
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=True,
+            )
+            self.ck_lofi = ttnn.init_device_compute_kernel_config(
+                mesh.arch(),
+                math_fidelity=ttnn.MathFidelity.LoFi,
+                math_approx_mode=False,
+                fp32_dest_acc_en=False,
+                packer_l1_acc=True,
+            )
+            self.mm_cfg_small = ttnn.MinimalMatmulConfig(
+                M_block_size=VAE_MM_M_BLK,
+                K_block_size=VAE_MM_K_BLK,
+                N_block_size=VAE_MM_N_BLK,
+                subblock_h=VAE_MM_SB_H,
+                subblock_w=VAE_MM_SB_W,
+                compute_with_storage_grid_size=self.grid,
+            )
+            self.mm_cfg_large = ttnn.MinimalMatmulConfig(
+                M_block_size=VAE_MM_M_BLK_LARGE,
+                K_block_size=VAE_MM_K_BLK,
+                N_block_size=VAE_MM_N_BLK,
+                subblock_h=VAE_MM_SB_H,
+                subblock_w=VAE_MM_SB_W,
+                compute_with_storage_grid_size=self.grid,
+            )
+            self.mm_cfg_qkv_large = ttnn.MinimalMatmulConfig(
+                M_block_size=VAE_MM_M_BLK_QKV_LARGE,
+                K_block_size=VAE_MM_K_BLK,
+                N_block_size=VAE_MM_N_BLK,
+                subblock_h=VAE_MM_SB_H,
+                subblock_w=VAE_MM_SB_W,
+                compute_with_storage_grid_size=self.grid,
+            )
+            self.mm_cfg_ff1_large = ttnn.MinimalMatmulConfig(
+                M_block_size=VAE_MM_M_BLK_FF1_LARGE,
+                K_block_size=VAE_MM_K_BLK,
+                N_block_size=VAE_MM_N_BLK_FF1_LARGE,
+                subblock_h=VAE_MM_SB_H,
+                subblock_w=VAE_MM_SB_W,
+                compute_with_storage_grid_size=self.grid,
+            )
+            self.bh_kernels = H3BlackholeKernels(self.mesh, dim=self.dim, eps=VAE_EPS)
+            self.tmat_tt = self._rep(get_rot_transformation_mat())
+            self.ones_gate = self._rep(torch.ones(1, 1, 1, self.dim))
+            self.ones_qk32 = self._rep(torch.ones(1, 1, TILE, VAE_HDIM))
+
+            self._ctx_sig = None
+            self.S = 0
+            self.S_pad = 0
+            self.pc_sdpa: ttnn.SDPAProgramConfig | None = None
+            self.pc_sdpa_large = ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=self.grid,
+                q_chunk_size=VAE_SDPA_Q_LARGE,
+                k_chunk_size=VAE_SDPA_K_LARGE,
+                exp_approx_mode=False,
+            )
+            self.pc_sdpa_q160 = ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=self.grid,
+                q_chunk_size=VAE_SDPA_Q_TILE_MULT,
+                k_chunk_size=VAE_SDPA_K_LARGE,
+                exp_approx_mode=False,
+            )
+            self.use_trace = os.environ.get("H7_VAE_TRACE", "1").strip() != "0"
+            self._d2h_pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.tp) if self.tp >= 2 else None
+            self._shard_mapper = ttnn.ShardTensorToMesh(self.mesh, dim=0) if hasattr(ttnn, "ShardTensorToMesh") else None
+
+            self._load()
+        except BaseException:
+            self.close()
+            raise
 
     def _rep(self, t: torch.Tensor, dt: ttnn.DataType = ttnn.bfloat16) -> ttnn.Tensor:
         tt = ttnn.from_torch(
@@ -577,7 +598,7 @@ class H3FastVAEDecoder:
             ttnn.deallocate(sin_b)
             ttnn.deallocate(cu)
         self._batch_ctx.clear()
-        self._ctx_sig = sig
+        self._ctx_sig = None
         self.S = S
         self.S_pad = _align_up(S, TILE)
         rot_h = int(c_raw.shape[-1])
@@ -593,8 +614,18 @@ class H3FastVAEDecoder:
         )
         if getattr(self, "use_halfsplit_rope", False):
             cos_v, sin_v = to_halfsplit_rope(cos_v, sin_v)
-        self.cos_tt = self._rep(cos_v.reshape(1, 1, self.S_pad, VAE_HDIM), ttnn.float32)
-        self.sin_tt = self._rep(sin_v.reshape(1, 1, self.S_pad, VAE_HDIM), ttnn.float32)
+        cos_tt = self._rep(cos_v.reshape(1, 1, self.S_pad, VAE_HDIM), ttnn.float32)
+        try:
+            sin_tt = self._rep(sin_v.reshape(1, 1, self.S_pad, VAE_HDIM), ttnn.float32)
+        except BaseException:
+            try:
+                ttnn.deallocate(cos_tt)
+            except Exception:
+                pass
+            raise
+        self.cos_tt = cos_tt
+        self.sin_tt = sin_tt
+        self._ctx_sig = sig
 
         if S >= VAE_LARGE_S_THRESH:
             qc, kc = VAE_SDPA_Q_LARGE, VAE_SDPA_K_LARGE
@@ -791,7 +822,7 @@ class H3FastVAEDecoder:
         finally:
             if not succeeded:
                 seen_ids: set[int] = set()
-                for _t in (h, q_1, k_1, v_1, q, k, v, v_h, at, at_in, o_p, h2, f1, f2):
+                for _t in (h, q_1, k_1, v_1, q, k, v, v_h, at, at_in, o_p, h2, f1, f2, ln):
                     if _t is not None and id(_t) not in seen_ids:
                         seen_ids.add(id(_t))
                         try:
@@ -830,17 +861,35 @@ class H3FastVAEDecoder:
     def _embed_z_from_dev(self, z_tt: ttnn.Tensor, *, dealloc_z: bool = True) -> ttnn.Tensor:
         z_in = z_tt
         dealloc_in = dealloc_z
-        if getattr(z_tt, "layout", None) == ttnn.ROW_MAJOR_LAYOUT and hasattr(ttnn, "tilize"):
-            z_in = ttnn.tilize(z_tt, use_multicore=True)
-            if dealloc_z:
-                ttnn.deallocate(z_tt)
-            dealloc_in = True
-        xf = ttnn.linear(z_in, self.z_ext_w_f32, compute_kernel_config=self.ck_hifi4)
-        if dealloc_in:
-            ttnn.deallocate(z_in)
-        xb = ttnn.typecast(xf, ttnn.bfloat16)
-        ttnn.deallocate(xf)
-        return xb
+        xf = None
+        try:
+            if getattr(z_tt, "layout", None) == ttnn.ROW_MAJOR_LAYOUT and hasattr(ttnn, "tilize"):
+                z_in = ttnn.tilize(z_tt, use_multicore=True)
+                if dealloc_z:
+                    ttnn.deallocate(z_tt)
+                dealloc_in = True
+            xf = ttnn.linear(z_in, self.z_ext_w_f32, compute_kernel_config=self.ck_hifi4)
+            if dealloc_in:
+                ttnn.deallocate(z_in)
+                z_in = None
+                dealloc_in = False
+            xb = ttnn.typecast(xf, ttnn.bfloat16)
+            ttnn.deallocate(xf)
+            xf = None
+            return xb
+        finally:
+            if dealloc_in and z_in is not None:
+                try:
+                    if not hasattr(z_in, "is_allocated") or z_in.is_allocated():
+                        ttnn.deallocate(z_in)
+                except Exception:
+                    pass
+            if xf is not None:
+                try:
+                    if not hasattr(xf, "is_allocated") or xf.is_allocated():
+                        ttnn.deallocate(xf)
+                except Exception:
+                    pass
 
     def _run_z_wave_traced(
         self, z_slice: torch.Tensor, b_card: int, n_patch: int, n_active: int
@@ -848,7 +897,7 @@ class H3FastVAEDecoder:
         """Zero-allocation hot path: copy_host_to_device_tensor -> traced (tilize + z_embed + 36 blocks + untilize)."""
         tmpl = self._get_z_tmpl(b_card, n_patch)
         if n_active == self.tp:
-            tmpl[:, :, :n_patch, :VAE_Z_CHANNELS] = z_slice.view(self.tp, b_card, n_patch, VAE_Z_CHANNELS).float()
+            tmpl[:, :, :n_patch, :VAE_Z_CHANNELS] = z_slice.reshape(self.tp, b_card, n_patch, VAE_Z_CHANNELS).float()
         else:
             tmpl = tmpl.clone()
             tmpl[n_active:] = 0.0
@@ -1049,10 +1098,11 @@ class H3FastVAEDecoder:
         if tmpl is None:
             if len(cache) >= 4:
                 cache.clear()
-            tmpl = torch.zeros(self.tp, b_card, self.S_pad, VAE_Z_EMBED_K, dtype=torch.float32)
-            tmpl[:, :, :n_patch, VAE_Z_CHANNELS] = 1.0
-            for r in range(VAE_NUM_SUFFIX_TOKENS):
-                tmpl[:, :, n_patch + r, VAE_Z_CHANNELS + 1 + r] = 1.0
+            with torch.inference_mode(False):
+                tmpl = torch.zeros(self.tp, b_card, self.S_pad, VAE_Z_EMBED_K, dtype=torch.float32)
+                tmpl[:, :, :n_patch, VAE_Z_CHANNELS] = 1.0
+                for r in range(VAE_NUM_SUFFIX_TOKENS):
+                    tmpl[:, :, n_patch + r, VAE_Z_CHANNELS + 1 + r] = 1.0
             cache[key] = tmpl
         return tmpl
 
@@ -1060,7 +1110,7 @@ class H3FastVAEDecoder:
         """On-device K=32 HiFi4 matmul: post_quant_conv + x_embedder + bias + suffix tokens (~1.8ms vs 87ms CPU!)."""
         tmpl = self._get_z_tmpl(b_card, n_patch)
         if n_active == self.tp:
-            tmpl[:, :, :n_patch, :VAE_Z_CHANNELS] = z_slice.view(self.tp, b_card, n_patch, VAE_Z_CHANNELS).float()
+            tmpl[:, :, :n_patch, :VAE_Z_CHANNELS] = z_slice.reshape(self.tp, b_card, n_patch, VAE_Z_CHANNELS).float()
         else:
             tmpl = tmpl.clone()
             tmpl[n_active:] = 0.0
@@ -1073,11 +1123,23 @@ class H3FastVAEDecoder:
             device=self.mesh,
             mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
         )
-        xf = ttnn.linear(z_tt, self.z_ext_w_f32, compute_kernel_config=self.ck_hifi4)
-        ttnn.deallocate(z_tt)
-        xb = ttnn.typecast(xf, ttnn.bfloat16)
-        ttnn.deallocate(xf)
-        return xb
+        xf = None
+        try:
+            xf = ttnn.linear(z_tt, self.z_ext_w_f32, compute_kernel_config=self.ck_hifi4)
+            ttnn.deallocate(z_tt)
+            z_tt = None
+            xb = ttnn.typecast(xf, ttnn.bfloat16)
+            ttnn.deallocate(xf)
+            xf = None
+            return xb
+        finally:
+            for _t in (z_tt, xf):
+                if _t is not None:
+                    try:
+                        if not hasattr(_t, "is_allocated") or _t.is_allocated():
+                            ttnn.deallocate(_t)
+                    except Exception:
+                        pass
 
     def _get_d2h_host_buf(self, b_card: int, slot: int = 0) -> ttnn.Tensor:
         """Return a persistent pre-faulted ROW_MAJOR host mesh tensor (2-slot ping-pong) for fast D2H."""
@@ -1127,10 +1189,17 @@ class H3FastVAEDecoder:
         src_tt = out_tt
         dealloc_src = own_out
         is_rm = bool(already_rm)
+        in_inf_mode = torch.is_inference_mode_enabled()
         if (not already_rm) and hasattr(ttnn, "untilize"):
-            src_tt = ttnn.untilize(out_tt, use_multicore=True)
-            if own_out:
-                ttnn.deallocate(out_tt)
+            try:
+                src_tt = ttnn.untilize(out_tt, use_multicore=True)
+            finally:
+                if own_out:
+                    try:
+                        if not hasattr(out_tt, "is_allocated") or out_tt.is_allocated():
+                            ttnn.deallocate(out_tt)
+                    except Exception:
+                        pass
             dealloc_src = True
             is_rm = True
         try:
@@ -1149,16 +1218,17 @@ class H3FastVAEDecoder:
                 hdevs = ttnn.get_device_tensors(host_buf)[:n_active]
 
                 def _fetch_host(args: tuple[int, ttnn.Tensor]) -> torch.Tensor | None:
-                    c_idx, h_t = args
-                    t_raw = h_t.to_torch() if hasattr(h_t, "to_torch") else ttnn.to_torch(h_t)
-                    oc = t_raw.reshape(b_card, self.S_pad, self.out_dim)[:, :n_patch, :]
-                    if out_packed is not None:
-                        dst0 = pos + c_idx * b_card
-                        dst1 = min(int(out_packed.shape[0]), dst0 + b_card)
-                        if dst1 > dst0:
-                            out_packed[dst0:dst1].copy_(oc[: dst1 - dst0])
-                        return None
-                    return oc.clone()
+                    with torch.inference_mode(in_inf_mode):
+                        c_idx, h_t = args
+                        t_raw = h_t.to_torch() if hasattr(h_t, "to_torch") else ttnn.to_torch(h_t)
+                        oc = t_raw.reshape(b_card, self.S_pad, self.out_dim)[:, :n_patch, :]
+                        if out_packed is not None:
+                            dst0 = pos + c_idx * b_card
+                            dst1 = min(int(out_packed.shape[0]), dst0 + b_card)
+                            if dst1 > dst0:
+                                out_packed[dst0:dst1].copy_(oc[: dst1 - dst0])
+                            return None
+                        return oc.clone()
 
                 pool = getattr(self, "_d2h_pool", None)
                 if pool is None:
@@ -1177,15 +1247,16 @@ class H3FastVAEDecoder:
             devs = ttnn.get_device_tensors(src_tt)[:n_active]
 
             def _fetch(args: tuple[int, ttnn.Tensor]) -> torch.Tensor | None:
-                c_idx, d_t = args
-                oc = ttnn.to_torch(d_t).reshape(b_card, self.S_pad, self.out_dim)[:, :n_patch, :]
-                if out_packed is not None:
-                    dst0 = pos + c_idx * b_card
-                    dst1 = min(int(out_packed.shape[0]), dst0 + b_card)
-                    if dst1 > dst0:
-                        out_packed[dst0:dst1].copy_(oc[: dst1 - dst0])
-                    return None
-                return oc
+                with torch.inference_mode(in_inf_mode):
+                    c_idx, d_t = args
+                    oc = ttnn.to_torch(d_t).reshape(b_card, self.S_pad, self.out_dim)[:, :n_patch, :]
+                    if out_packed is not None:
+                        dst0 = pos + c_idx * b_card
+                        dst1 = min(int(out_packed.shape[0]), dst0 + b_card)
+                        if dst1 > dst0:
+                            out_packed[dst0:dst1].copy_(oc[: dst1 - dst0])
+                        return None
+                    return oc
 
             items = list(enumerate(devs))
             if n_active > 1:
@@ -1381,5 +1452,6 @@ class H3FastVAEDecoder:
         self.W.clear()
         if getattr(self, "st", None) is not None:
             self.st.close()
-        if self._own_mesh:
+        if getattr(self, "_own_mesh", False) and getattr(self, "mesh", None) is not None:
             ttnn.close_mesh_device(self.mesh)
+            self.mesh = None

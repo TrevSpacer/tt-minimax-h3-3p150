@@ -385,3 +385,39 @@ def test_floor16_polyphase_true_peak_stereo_hiss_and_nan_guards() -> None:
     nan_sig[0, 10] = float("nan")
     with pytest.raises(ValueError, match="non-finite"):
         ag.compare_waveforms(nan_sig, sig)
+
+
+def test_floor17_audio_gate_batch_lufs_stft_chunk_and_validation(tmp_path: Path) -> None:
+    """Floor 17 #22-#24: per-item [B>1] LUFS norm, scaled quiet_gate, video_duration_s guard, low-SR guard, hidden dirs."""
+    sr = 32000
+    t = np.arange(sr, dtype=np.float32) / float(sr)
+    loud = np.stack([0.4 * np.sin(2.0 * np.pi * 440.0 * t)] * 2, axis=0)
+    quiet = np.stack([0.04 * np.sin(2.0 * np.pi * 440.0 * t)] * 2, axis=0)
+    batch = np.stack([loud, quiet], axis=0)  # [2, 2, L]
+    normed, _info = ag.normalize_waveform_lufs(batch, sample_rate=sr, target_lufs=-16.0)
+    assert normed.shape == batch.shape
+    l0 = ag.measure_integrated_lufs(normed[0], sr)
+    l1 = ag.measure_integrated_lufs(normed[1], sr)
+    assert abs(l0 - (-16.0)) < 1.5 and abs(l1 - (-16.0)) < 1.5
+
+    with pytest.raises(ValueError, match="video_duration_s"):
+        ag.evaluate_waveform(loud, sample_rate=sr, video_duration_s=-1.0)
+    with pytest.raises(ValueError, match="video_duration_s"):
+        ag.evaluate_waveform(loud, sample_rate=sr, video_duration_s=float("nan"))
+
+    # Low sample rate below 2 * KWEIGHT_S1_F0_HZ fails cleanly with Nyquist ValueError
+    low_t = np.arange(3000, dtype=np.float32) / 3000.0
+    low_sig = np.stack([0.2 * np.sin(2.0 * np.pi * 220.0 * low_t)] * 2, axis=0)
+    with pytest.raises(ValueError, match="Nyquist"):
+        ag.measure_integrated_lufs(low_sig, sample_rate=3000)
+
+    # Hidden subdirs excluded in expand_audio_media_paths
+    vis = tmp_path / "vis.wav"
+    hid_dir = tmp_path / ".hidden"
+    hid_dir.mkdir()
+    hid = hid_dir / "secret.wav"
+    vis.write_bytes(b"RIFF")
+    hid.write_bytes(b"RIFF")
+    found = ag.expand_audio_media_paths([tmp_path])
+    assert vis in found and hid not in found
+

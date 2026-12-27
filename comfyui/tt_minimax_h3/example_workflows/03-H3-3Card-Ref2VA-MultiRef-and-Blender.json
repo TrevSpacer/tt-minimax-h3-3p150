@@ -25,9 +25,9 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## MiniMax H3 4x P150 K4 \u2014 Multi-Ref (`<=9` Pics, `<=3` Vids, `<=3` Audios) & Blender Playblast\n\n- **Instant DMA hot-swap:** `TTMiniMaxH3StackLoader` (`mode=ref2va`, `auto_switch_ckpt=True`) hot-swaps the resident DiT weights in **`~0.62 s`** \u2014 zero restart, zero SSH required!\n- **Verified 4x P150 K4 speed (`1280x704x141f`):** 4-ref + 39f Blender + audio **`~65\u201372 s`** \u00b7 Max-load B2 (9 pics + 3 vids + 3 audios) **`~112 s`** hot (on-card FP32 ViT + NVMe ref cache + prefix KV reuse).\n- **Fast 5-frame Look-Dev:** Change ONE dropdown (`duration` on Node 1) to `0.2s Look-Dev Still (5 frames)` to dial faces/styles/traits, then switch back to `141f` or `243f`.\n- **Hero `<Picture 1>` & Blender Rules:** Put your primary face in `<Picture 1>` (match its head angle to the key frontal beat, or pre-bake a composite portrait in MiniMax-H3-Image `:8199`). Export Blender playblasts at exact **`17k+5`** frames (`22, 39, 56, 73, 141`), press **`Ctrl+B`** on `LoadVideo`+`GetVideoComponents` to enable `<Video 1>`, and keep `blender_anti_clay=True` (`0%` clay leakage)."
+        "## MiniMax H3 4x P150 K4 — Multi-Ref (`<=9` Pics, `<=3` Vids, `<=3` Audios) & Blender Playblast\n\n- **Instant DMA hot-swap:** `TTMiniMaxH3StackLoader` (`mode=ref2va`, `auto_switch_ckpt=True`) hot-swaps the resident DiT weights in **`~0.62 s`** — zero restart, zero SSH required!\n- **Verified 4x P150 K4 speed (`1280x704x141f`):** 4-ref + 39f Blender + audio **`~65–72 s`** · Max-load B2 (9 pics + 3 vids + 3 audios) **`~112 s`** hot (on-card FP32 ViT + NVMe ref cache + prefix KV reuse).\n- **Fast 5-frame Look-Dev:** Change ONE dropdown (`duration` on Node 1) to `0.2s Look-Dev Still (5 frames)` to dial faces/styles/traits, then switch back to `141f` or `243f`.\n- **Hero `<Picture 1>` & Blender Rules:** Put your primary face in `<Picture 1>` (match its head angle to the key frontal beat, or pre-bake a composite portrait in MiniMax-H3-Image `:8199`). Export Blender playblasts at exact **`17k+5`** frames (`22, 39, 56, 73, 141`), press **`Ctrl+B`** on `LoadVideo`+`GetVideoComponents` to enable `<Video 1>`, and keep `blender_anti_clay=True` (`0%` clay leakage)."
       ],
-      "title": "03 \u00b7 H3 3-Card Ref2VA + Blender Guide"
+      "title": "03 · H3 4-Card Ref2VA + Blender Guide"
     },
     {
       "id": 2,
@@ -120,8 +120,8 @@
         "Node name for S&R": "TTMiniMaxH3StackLoader"
       },
       "widgets_values": [
-        "ref2va \u2014 Multi-Ref (<=9 pics, <=3 vids, <=3 audios) + Blender",
-        "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
+        "ref2va — Multi-Ref (<=9 pics, <=3 vids, <=3 audios) + Blender",
+        "bfp8_sparse — Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
         "HD Widescreen 16:9 (1280x704) [Default]",
         "5.9s Standard Cinema (141 frames, ~90s) [Default]",
         true,
@@ -135,7 +135,7 @@
         "http://127.0.0.1:8198",
         180
       ],
-      "title": "1. H3 3-Card Stack (ref2va \u00b7 Auto-Switch \u00b7 bfp8_sparse v3)"
+      "title": "1. H3 4-Card Stack (ref2va · Auto-Switch · bfp8_sparse v3)"
     },
     {
       "id": 3,
@@ -177,7 +177,7 @@
         "bakeoff_bible_face_closeup.png",
         "image"
       ],
-      "title": "Ref 1 \u00b7 Hero Face (<Picture 1>)"
+      "title": "Ref 1 · Hero Face (<Picture 1>)"
     },
     {
       "id": 4,
@@ -219,7 +219,7 @@
         "bakeoff_anime_action_duel.png",
         "image"
       ],
-      "title": "Ref 2 \u00b7 Trait / Style Donor (<Picture 2>)"
+      "title": "Ref 2 · Trait / Style Donor (<Picture 2>)"
     },
     {
       "id": 5,
@@ -255,7 +255,7 @@
       "widgets_values": [
         "m6_blender_rope_141f_832x448.mp4"
       ],
-      "title": "Optional Blender Playblast (<Video 1> \u2014 Ctrl+B)"
+      "title": "Optional Blender Playblast (<Video 1> — Ctrl+B)"
     },
     {
       "id": 6,
@@ -357,7 +357,7 @@
       "widgets_values": [
         "e3cls_L164_stereo.wav"
       ],
-      "title": "Optional Reference Audio (<Audio 1> \u2014 Ctrl+B)"
+      "title": "Optional Reference Audio (<Audio 1> — Ctrl+B)"
     },
     {
       "id": 8,
@@ -396,7 +396,7 @@
         "Node name for S&R": "TTMiniMaxH3PromptBuilder"
       },
       "widgets_values": [
-        "<Picture 1> is the primary character face identity: preserve his exact masculine bone structure, square jaw, weathered skin, nose, deep-set brow, and full dark beard.\nFrom <Picture 2>, graft ONLY the dramatic rim-lit cloak fabric texture and warm/cool palette contrast \u2014 do NOT copy <Picture 2>'s face shape or background.\nFrom 0.0 to 3.0 seconds, he steps steadily through drifting mist on wet dark stone while turning toward the lens.\nFrom 3.0 to 5.9 seconds, he raises his gaze steadily into the wind as his cloak ripples across his shoulders.",
+        "<Picture 1> is the primary character face identity: preserve his exact masculine bone structure, square jaw, weathered skin, nose, deep-set brow, and full dark beard.\nFrom <Picture 2>, graft ONLY the dramatic rim-lit cloak fabric texture and warm/cool palette contrast — do NOT copy <Picture 2>'s face shape or background.\nFrom 0.0 to 3.0 seconds, he steps steadily through drifting mist on wet dark stone while turning toward the lens.\nFrom 3.0 to 5.9 seconds, he raises his gaze steadily into the wind as his cloak ripples across his shoulders.",
         "Live-action 35mm anamorphic cinema footage, natural overcast cool rim light with warm practical bounce, authentic skin texture, fine film grain. Nobody speaks. No readable text.",
         "Steady outdoor coastal wind across heavy cloth, subtle gravel footsteps, calm breath. No voices, no speech.",
         "N/A",
@@ -778,7 +778,8 @@
         "Node name for S&R": "SamplerCustomAdvanced",
         "cnr_id": "comfy-core"
       },
-      "widgets_values": []
+      "widgets_values": [],
+      "title": "Denoise DiT (SamplerCustomAdvanced)"
     },
     {
       "id": 13,
@@ -956,7 +957,8 @@
         "sRGB",
         "auto",
         "none"
-      ]
+      ],
+      "title": "Assemble MP4 Video (24fps + Stereo Audio)"
     },
     {
       "id": 16,
@@ -995,7 +997,8 @@
         "video/h3_ref2va_multiref_v3",
         "auto",
         "auto"
-      ]
+      ],
+      "title": "Save Video MP4"
     }
   ],
   "links": [

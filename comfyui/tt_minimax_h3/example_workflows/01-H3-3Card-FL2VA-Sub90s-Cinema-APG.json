@@ -25,9 +25,9 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## MiniMax H3 4x P150 K4 \u2014 Fast-48s Cinema Master (FL2VA I2V + Audio)\n\n- **Verified speed (`host` 4x Blackhole P150 K4, `bfp8_sparse`):** **`~46\u201348 s`** for `1280x704x141f` (5.9s @ 24fps + Audio) \u00b7 **`~87 s`** for `243f` (10.1s).\n- **Zero setup:** `TTMiniMaxH3StackLoader` auto-checks `fl2va` + `bfp8_sparse` (`0.62 s` instant DMA hot-swap), connects on-card TP=4 Qwen3-VL (0 host RAM), skips unused CPU UNET & Video VAE weights, and keeps Positive/Negative resolution & frame count locked in sync.\n- **Optional Last Frame:** Select `Optional Last Frame (<Picture 2>)`, press **`Ctrl+B`** to un-bypass, and enable `last_frame_anchor` on `TTMiniMaxH3PromptBuilder` (keep matching lens/lighting/aspect ratio).\n- **Extreme fast 2D action?** Switch `TTMiniMaxH3CinemaSampler` tier to `Smart-12 Cinema Master` or `Cinema Master 16st Extreme Action` + `bfp8_fast`."
+        "## MiniMax H3 4x P150 K4 — Fast-48s Cinema Master (FL2VA I2V + Audio)\n\n- **Verified speed (`host` 4x Blackhole P150 K4, `bfp8_sparse`):** **`~46–48 s`** for `1280x704x141f` (5.9s @ 24fps + Audio) · **`~87 s`** for `243f` (10.1s).\n- **Zero setup:** `TTMiniMaxH3StackLoader` auto-checks `fl2va` + `bfp8_sparse` (`0.62 s` instant DMA hot-swap), connects on-card TP=4 Qwen3-VL (0 host RAM), skips unused CPU UNET & Video VAE weights, and keeps Positive/Negative resolution & frame count locked in sync.\n- **Optional Last Frame:** Select `Optional Last Frame (<Picture 2>)`, press **`Ctrl+B`** to un-bypass, and enable `last_frame_anchor` on `TTMiniMaxH3PromptBuilder` (keep matching lens/lighting/aspect ratio).\n- **Extreme fast 2D action?** Switch `TTMiniMaxH3CinemaSampler` tier to `Smart-12 Cinema Master` or `Cinema Master 16st Extreme Action` + `bfp8_fast`."
       ],
-      "title": "01 \u00b7 H3 3-Card Sub-90s FL2VA Guide"
+      "title": "01 · H3 4-Card Sub-90s FL2VA Guide"
     },
     {
       "id": 2,
@@ -118,8 +118,8 @@
         "Node name for S&R": "TTMiniMaxH3StackLoader"
       },
       "widgets_values": [
-        "fl2va \u2014 Image / Text / First+Last to Video (Sub-90s) [Default]",
-        "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
+        "fl2va — Image / Text / First+Last to Video (Sub-90s) [Default]",
+        "bfp8_sparse — Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
         "HD Widescreen 16:9 (1280x704) [Default]",
         "5.9s Standard Cinema (141 frames, ~90s) [Default]",
         true,
@@ -133,7 +133,7 @@
         "http://127.0.0.1:8198",
         180
       ],
-      "title": "1. H3 3-Card Stack (fl2va \u00b7 bfp8_sparse v3)"
+      "title": "1. H3 4-Card Stack (fl2va · bfp8_sparse v3)"
     },
     {
       "id": 3,
@@ -219,7 +219,7 @@
         "bakeoff_bible_face_closeup.png",
         "image"
       ],
-      "title": "Optional Last Frame (<Picture 2> \u2014 Ctrl+B)"
+      "title": "Optional Last Frame (<Picture 2> — Ctrl+B)"
     },
     {
       "id": 5,
@@ -608,7 +608,8 @@
         "Node name for S&R": "SamplerCustomAdvanced",
         "cnr_id": "comfy-core"
       },
-      "widgets_values": []
+      "widgets_values": [],
+      "title": "Denoise DiT (SamplerCustomAdvanced)"
     },
     {
       "id": 10,
@@ -786,7 +787,8 @@
         "sRGB",
         "auto",
         "none"
-      ]
+      ],
+      "title": "Assemble MP4 Video (24fps + Stereo Audio)"
     },
     {
       "id": 13,
@@ -825,7 +827,8 @@
         "video/h3_fl2va_sub90s_v3",
         "auto",
         "auto"
-      ]
+      ],
+      "title": "Save Video MP4"
     }
   ],
   "links": [

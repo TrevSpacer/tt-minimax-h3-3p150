@@ -25,9 +25,9 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## MiniMax H3 4x P150 K4 \u2014 2-Shot Storyboard Continuity (Shot 1 -> Last Frame -> Shot 2)\n\n- **One-wire shot continuity:** `TTMiniMaxH3ExtractFrame (mode='last')` feeds Shot 1's final decoded frame directly into Shot 2's `first_frame` anchor with zero manual batch math.\n- **Single StackLoader:** Both shots share one `TTMiniMaxH3StackLoader` (`~46\u201348 s/shot` at `1280x704x141f`), saving both `shot1` and `shot2` MP4s after passing `TTMiniMaxH3QualityGate`."
+        "## MiniMax H3 4x P150 K4 — 2-Shot Storyboard Continuity (Shot 1 -> Last Frame -> Shot 2)\n\n- **One-wire shot continuity:** `TTMiniMaxH3ExtractFrame (mode='last')` feeds Shot 1's final decoded frame directly into Shot 2's `first_frame` anchor with zero manual batch math.\n- **Single StackLoader:** Both shots share one `TTMiniMaxH3StackLoader` (`~46–48 s/shot` at `1280x704x141f`), saving both `shot1` and `shot2` MP4s after passing `TTMiniMaxH3QualityGate`."
       ],
-      "title": "09 \u00b7 H3 2-Shot Storyboard Continuity Guide"
+      "title": "09 · H3 2-Shot Storyboard Continuity Guide"
     },
     {
       "id": 2,
@@ -131,8 +131,8 @@
         "Node name for S&R": "TTMiniMaxH3StackLoader"
       },
       "widgets_values": [
-        "fl2va \u2014 Image / Text / First+Last to Video (Sub-90s) [Default]",
-        "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
+        "fl2va — Image / Text / First+Last to Video (Sub-90s) [Default]",
+        "bfp8_sparse — Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
         "HD Widescreen 16:9 (1280x704) [Default]",
         "5.9s Standard Cinema (141 frames, ~90s) [Default]",
         true,
@@ -146,7 +146,7 @@
         "http://127.0.0.1:8198",
         180
       ],
-      "title": "1. H3 3-Card Stack (fl2va \u00b7 bfp8_sparse v3)"
+      "title": "1. H3 4-Card Stack (fl2va · bfp8_sparse v3)"
     },
     {
       "id": 3,
@@ -232,7 +232,7 @@
         "bakeoff_bible_face_closeup.png",
         "image"
       ],
-      "title": "Optional Last Frame (<Picture 2> \u2014 Ctrl+B)"
+      "title": "Optional Last Frame (<Picture 2> — Ctrl+B)"
     },
     {
       "id": 5,
@@ -621,7 +621,8 @@
         "Node name for S&R": "SamplerCustomAdvanced",
         "cnr_id": "comfy-core"
       },
-      "widgets_values": []
+      "widgets_values": [],
+      "title": "Denoise DiT (SamplerCustomAdvanced)"
     },
     {
       "id": 10,
@@ -666,8 +667,7 @@
           "type": "IMAGE",
           "slot_index": 1,
           "links": [
-            35,
-            39
+            35
           ]
         },
         {
@@ -721,7 +721,8 @@
           "type": "IMAGE",
           "slot_index": 0,
           "links": [
-            37
+            37,
+            39
           ]
         },
         {
@@ -800,7 +801,8 @@
         "sRGB",
         "auto",
         "none"
-      ]
+      ],
+      "title": "Assemble MP4 Video (24fps + Stereo Audio)"
     },
     {
       "id": 13,
@@ -839,7 +841,8 @@
         "video/H3_Storyboard_Shot1",
         "auto",
         "auto"
-      ]
+      ],
+      "title": "Save Video MP4"
     },
     {
       "id": 20,
@@ -878,7 +881,8 @@
       "widgets_values": [
         "last",
         0
-      ]
+      ],
+      "title": "Extract Shot-1 Last Frame (Continuity)"
     },
     {
       "id": 21,
@@ -925,7 +929,8 @@
         "Cinema Default (Anti-Artifact + Anti-Freeze)",
         "",
         false
-      ]
+      ],
+      "title": "Shot 2 · Multimodal Prompt Builder"
     },
     {
       "id": 22,
@@ -1014,7 +1019,8 @@
         1280,
         704,
         141
-      ]
+      ],
+      "title": "Shot 2 · Positive Conditioning (FL2VA)"
     },
     {
       "id": 23,
@@ -1101,7 +1107,8 @@
         1280,
         704,
         141
-      ]
+      ],
+      "title": "Shot 2 · Negative Conditioning (FL2VA)"
     },
     {
       "id": 24,
@@ -1178,7 +1185,8 @@
         0.0,
         "inherit",
         0
-      ]
+      ],
+      "title": "Shot 2 · Cinema Sampler"
     },
     {
       "id": 25,
@@ -1237,7 +1245,8 @@
       ],
       "properties": {
         "Node name for S&R": "SamplerCustomAdvanced"
-      }
+      },
+      "title": "Denoise DiT (SamplerCustomAdvanced)"
     },
     {
       "id": 26,
@@ -1298,7 +1307,8 @@
       "widgets_values": [
         24.0,
         0.0
-      ]
+      ],
+      "title": "Shot 2 · Parallel Video+Audio VAE Decode"
     },
     {
       "id": 28,
@@ -1411,7 +1421,8 @@
         "sRGB",
         "auto",
         "none"
-      ]
+      ],
+      "title": "Assemble MP4 Video (24fps + Stereo Audio)"
     },
     {
       "id": 27,
@@ -1442,7 +1453,8 @@
         "video/H3_Storyboard_Shot2",
         "auto",
         "auto"
-      ]
+      ],
+      "title": "Save Video MP4"
     }
   ],
   "links": [
@@ -1704,8 +1716,8 @@
     ],
     [
       39,
-      10,
-      1,
+      11,
+      0,
       20,
       0,
       "IMAGE"

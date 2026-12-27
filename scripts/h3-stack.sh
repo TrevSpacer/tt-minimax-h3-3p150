@@ -22,6 +22,7 @@ FLAG="${2:-}"
 UNIT_FLUX3="h6-card-fast.service"
 UNIT_H3IMG="h6-card-h3family.service"
 H3_DIR="${H3_DIR:-./tt_minimax_h3}"
+SHM_DIR="${H3_SHM_DIR:-/dev/shm}"
 COMFY_DIR="${H3_COMFY_DIR:-./comfy}"
 FRIEND_DIR="${H3_COMFYFRIEND_DIR:-./comfy_remote}"
 READY="${H3_READY_FILE:-${H3_DIR}/h6.ready}"
@@ -526,11 +527,31 @@ check_comfy_idle() {
   fi
   local comfy_url="${H3_COMFY_URL:-}"
   if [ -z "$comfy_url" ]; then
-    local host
-    host="$(grep -E '^COMFY_LISTEN=' "$HOME/.config/comfyui-node.env" 2>/dev/null | cut -d= -f2 || echo 127.0.0.1)"
-    [ -z "$host" ] && host="127.0.0.1"
-    [ "$host" = "0.0.0.0" ] && host="127.0.0.1"
-    comfy_url="http://${host}:8188"
+    comfy_url="$(python3 - "$HOME/.config/comfyui-node.env" <<'PY'
+import os, sys
+env_p = sys.argv[1]
+host = "127.0.0.1"
+if os.path.isfile(env_p):
+    try:
+        with open(env_p, "r", encoding="utf-8") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s or s.startswith("#") or not s.startswith("COMFY_LISTEN="):
+                    continue
+                val = s.split("=", 1)[1].strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1].strip()
+                if val:
+                    host = val
+    except OSError:
+        pass
+if host in ("", "0.0.0.0", "::", "[::]"):
+    host = "127.0.0.1"
+elif ":" in host and not host.startswith("["):
+    host = f"[{host}]"
+print(f"http://{host}:8188")
+PY
+)"
   fi
   python3 - "$comfy_url" "$IMAGE_HEALTH_URL" "$IMAGE_METRICS_URL" "$VIDEO_METRICS_URL" <<'PY'
 import json, sys, urllib.error, urllib.request
@@ -702,7 +723,7 @@ cmd_cache() {
       *) echo "ERROR: unknown cache flag '$arg' (want --prune-stale|--prune-metal-cache|--force|--json)" >&2; exit 2 ;;
     esac
   done
-  if [ "$prune_metal" = "1" ]; then
+  if [ "$prune" = "1" ] || [ "$prune_metal" = "1" ]; then
     acquire_stack_op_lock
     check_comfy_idle
   fi
@@ -826,7 +847,7 @@ if prune_metal and os.path.isdir(metal_dir) and not os.path.islink(metal_dir):
 
     remaining = []
     for cand in candidates:
-        if cand[0] < cutoff:
+        if cand[0] < cutoff and cand[0] < protect_cutoff:
             reclaimed = _delete_cand(cand)
             if reclaimed is not None:
                 metal_pruned_dirs += 1
@@ -910,16 +931,15 @@ cmd_verify_deploy() {
   done
   local fail=0
   local _v_log
-  _v_log="$(mktemp "${TMPDIR:-/tmp}/.h3_verify_deploy_XXXXXX.jsonl")"
-  trap 'rm -f "$_v_log"' RETURN
+  _v_log="$(mktemp "${TMPDIR:-/tmp}/.h3_verify_deploy_XXXXXX.tsv")"
+  trap "rm -f $(printf '%q' "$_v_log")" EXIT RETURN
 
   _record_chk() {
     local status="$1" label="$2" msg="$3"
-    python3 - "$_v_log" "$status" "$label" "$msg" <<'PY'
-import json, sys
-with open(sys.argv[1], "a", encoding="utf-8") as fh:
-    fh.write(json.dumps({"ok": sys.argv[2] == "OK", "label": sys.argv[3], "detail": sys.argv[4]}) + "\n")
-PY
+    local clean_msg
+    clean_msg="${msg//$'\t'/ }"
+    clean_msg="${clean_msg//$'\n'/ }"
+    printf '%s\t%s\t%s\n' "$status" "$label" "$clean_msg" >> "$_v_log"
     if [ "$as_json" != "1" ]; then
       if [ "$status" = "OK" ]; then
         echo "[OK]   ${label}: ${msg}"
@@ -1105,18 +1125,28 @@ PY
   if [ "$as_json" = "1" ]; then
     python3 - "$_v_log" "$fail" <<'PY'
 import json, sys
-rows = [json.loads(ln) for ln in open(sys.argv[1], encoding="utf-8") if ln.strip()]
+rows = []
+with open(sys.argv[1], encoding="utf-8") as fh:
+    for ln in fh:
+        ln = ln.rstrip("\n")
+        if not ln:
+            continue
+        parts = ln.split("\t", 2)
+        if len(parts) == 3:
+            rows.append({"ok": parts[0] == "OK", "label": parts[1], "detail": parts[2]})
 print(json.dumps({"ok": sys.argv[2] == "0", "checks": rows}, indent=2))
 PY
   fi
   if [ "$fail" -ne 0 ]; then
     rm -f "$_v_log"
+    trap - EXIT RETURN
     if [ "$as_json" != "1" ]; then
       echo "[h3-stack] verify-deploy FAILED" >&2
     fi
     exit 1
   fi
   rm -f "$_v_log"
+  trap - EXIT RETURN
   if [ "$as_json" != "1" ]; then
     echo "[h3-stack] verify-deploy PASSED"
   fi
@@ -1137,24 +1167,25 @@ cmd_clean_tmp() {
     acquire_stack_op_lock
     check_comfy_idle
   fi
-  python3 - "${COMFY_DIR}/input" "$apply" "$as_json" <<'PY'
+  python3 - "${COMFY_DIR}/input" "$SHM_DIR" "$apply" "$as_json" <<'PY'
 import json, os, re, stat, sys, time
 comfy_in = sys.argv[1]
-apply = sys.argv[2] == "1"
-as_json = sys.argv[3] == "1"
-min_age_s = 600.0
+shm_dir = sys.argv[2]
+apply = sys.argv[3] == "1"
+as_json = sys.argv[4] == "1"
 now = time.time()
 my_uid = os.getuid()
 targets = [
-    ("/tmp", re.compile(r"^(?:h3_stream_|_h3api_res_)[A-Za-z0-9._-]+\.mp4$")),
-    (comfy_in, re.compile(r"^_h3api_[A-Za-z0-9._-]+$")),
+    ("/tmp", re.compile(r"^(?:h3_stream_|_h3api_res_)[A-Za-z0-9._-]+\.mp4$"), 600.0),
+    (comfy_in, re.compile(r"^_h3api_[A-Za-z0-9._-]+$"), 600.0),
+    (shm_dir, re.compile(r"^h3_qwen3vl_resp_[A-Za-z0-9._-]+\.bin$"), 3600.0),
 ]
 found = 0
 removed = 0
 bytes_matched = 0
 bytes_reclaimed = 0
 items = []
-for base_dir, pat in targets:
+for base_dir, pat, min_age_s in targets:
     if not os.path.isdir(base_dir) or os.path.islink(base_dir):
         continue
     dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -1505,7 +1536,11 @@ PY
     needs_dmc="$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1])["verdict"]["needs_dmc_reset"] else "0")' "$out_json")"
     if [ "$needs_reset" = "1" ]; then
       check_auto_reset_cooldown
-      reset_cards_safely "$needs_dmc" "1"
+      if [ "$as_json" = "1" ]; then
+        reset_cards_safely "$needs_dmc" "1" >&2
+      else
+        reset_cards_safely "$needs_dmc" "1"
+      fi
       return 0
     fi
   fi

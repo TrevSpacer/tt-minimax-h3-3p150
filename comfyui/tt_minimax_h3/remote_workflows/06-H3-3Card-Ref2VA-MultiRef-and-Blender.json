@@ -25,9 +25,9 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## MiniMax H3 Video (4x Blackhole P150 K4) \u2014 Multi-Ref + Blender Clay + Voice Ref2VA (up to 9p+3v+3a)\n\n- **Instant `~0.6 s` DMA hot-swap:** Automatically switches the 4x P150 engine to `ref2va` in **`~0.6 s`** with zero service restarts.\n- **Full 9p + 3v + 3a Inputs:** Wire up to 9 reference images (`ref_image_1..9`, Hero face in `Ref 1`), up to 3 Blender/reference videos (`ref_video_1..3`, `17k+5` frames), and up to 3 reference voices/audios (`ref_audio_1..3`).\n- **Live Progress, Cancel & LUFS:** Live step progress bar + instant safe Cancel; `cfg_audio_override = -1.0` uses `2.5` APG; set `normalize_lufs = -16.0` for broadcast loudness."
+        "## MiniMax H3 Video (4x Blackhole P150 K4) — Multi-Ref + Blender Clay + Voice Ref2VA (up to 9p+3v+3a)\n\n- **Instant `~0.6 s` DMA hot-swap:** Automatically switches the 4x P150 engine to `ref2va` in **`~0.6 s`** with zero service restarts.\n- **Full 9p + 3v + 3a Inputs:** Wire up to 9 reference images (`ref_image_1..9`, Hero face in `Ref 1`), up to 3 Blender/reference videos (`ref_video_1..3`, `17k+5` frames), and up to 3 reference voices/audios (`ref_audio_1..3`).\n- **Live Progress, Cancel & LUFS:** Live step progress bar + instant safe Cancel; `cfg_audio_override = -1.0` uses `2.5` APG; set `normalize_lufs = -16.0` for broadcast loudness."
       ],
-      "title": "06 \u00b7 MiniMax H3 v3 Ref2VA & Blender Guide"
+      "title": "06 · MiniMax H3 v3 Ref2VA & Blender Guide"
     },
     {
       "id": 2,
@@ -68,7 +68,7 @@
         "example.png",
         "image"
       ],
-      "title": "Ref 1 \u00b7 Hero Face (<Picture 1>)"
+      "title": "Ref 1 · Hero Face (<Picture 1>)"
     },
     {
       "id": 3,
@@ -111,7 +111,7 @@
         "example.png",
         "image"
       ],
-      "title": "Ref 2 \u00b7 Costume / Style (<Picture 2> \u2014 Ctrl+B)"
+      "title": "Ref 2 · Costume / Style (<Picture 2> — Ctrl+B)"
     },
     {
       "id": 4,
@@ -147,7 +147,7 @@
       "widgets_values": [
         ""
       ],
-      "title": "Optional Blender Playblast (<Video 1> \u2014 Ctrl+B)"
+      "title": "Optional Blender Playblast (<Video 1> — Ctrl+B)"
     },
     {
       "id": 5,
@@ -183,7 +183,7 @@
       "widgets_values": [
         ""
       ],
-      "title": "Optional Ref Audio (<Audio 1> \u2014 Ctrl+B)"
+      "title": "Optional Ref Audio (<Audio 1> — Ctrl+B)"
     },
     {
       "id": 6,
@@ -244,7 +244,7 @@
       ],
       "size": [
         470,
-        500
+        620
       ],
       "flags": {},
       "order": 6,
@@ -307,8 +307,8 @@
         "Node name for S&R": "TTMiniMaxH3GenerateRemote"
       },
       "widgets_values": [
-        "ref2va \u2014 Multi-Ref (<=9 pics + Blender video + audio)",
-        "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
+        "ref2va — Multi-Ref (<=9 pics + Blender video + audio)",
+        "bfp8_sparse — Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
         "Ref2VA 5f Rapid Look-Dev (10st res_2m, sh=8.0, APG [0.75,0.96] stride=1)",
         "HD Widescreen 16:9 (1280x704) [Default]",
         "0.2s Look-Dev Still (5 frames, ~20s)",

@@ -2590,8 +2590,11 @@ def test_h6_server_partial_timeout_drops_and_profile_file_updates_ready():
     import types
     from pathlib import Path
 
+    ttnn_stub = types.ModuleType("ttnn")
+    ttnn_stub.__file__ = ""
+    ttnn_stub.__getattr__ = lambda _n: object()  # type: ignore[method-assign]
     stubs = {
-        "ttnn": types.ModuleType("ttnn"),
+        "ttnn": ttnn_stub,
         "h6_stack_fast": types.SimpleNamespace(CTX_CACHE_MAX=4, DEFAULT_RS_NUM_LINKS=6, H3FastStack=object, ONCARD_MODES=("off", "final", "both"), PROFILES=("bfp8_sparse",)),
         "h7_vae_fast": types.SimpleNamespace(H3FastVAEDecoder=object),
         "h7_vae_enc_fast": types.SimpleNamespace(H3FastVAEEncoder=object),
@@ -2653,7 +2656,10 @@ def test_h6_server_partial_timeout_drops_and_profile_file_updates_ready():
         pf_start = src.index("if os.path.exists(profile_file):")
         pf_end = src.index("return False", pf_start)
         pf_body = src[pf_start:pf_end]
-        assert 'ready_info["profile"] = eng.profile' in pf_body and "_atomic_write_json(a.ready, ready_info)" in pf_body
+        assert 'ready_info["profile"] = eng.profile' in pf_body and (
+            "_atomic_write_json(a.ready, ready_info)" in pf_body
+            or "_atomic_write_json(a.ready, ready_snap)" in pf_body
+        )
     finally:
         for k, v in saved.items():
             if v is None:
@@ -6420,6 +6426,7 @@ def test_floor12_public_sync_audit_detects_private_drift_and_spdx(tmp_path: Path
     r2 = tmp_path / "r2"
     for r in (r1, r2):
         (r / "tt_minimax_h3").mkdir(parents=True)
+        (r / "LICENSE").write_text("Apache License 2.0\n", encoding="utf-8")
         (r / "tt_minimax_h3" / "mod.py").write_text(
             "# Copyright 2026 TrevSpacer\n# SPDX-License-Identifier: Apache-2.0\nX = 1\n",
             encoding="utf-8",
@@ -6891,8 +6898,11 @@ def test_floor14_core_stability_locks_shm_kernels_vae_skip_and_caches(tmp_path: 
     import h3_weight_cache as wc
 
     # 1. h6_server_fast: PriorityDeviceLock supports release_traces_only + mark_closed; _VaeShmPool oneshot + release_writer
+    ttnn_stub = types.ModuleType("ttnn")
+    ttnn_stub.__file__ = ""
+    ttnn_stub.__getattr__ = lambda _n: object()  # type: ignore[method-assign]
     stubs = {
-        "ttnn": types.ModuleType("ttnn"),
+        "ttnn": ttnn_stub,
         "h6_stack_fast": types.SimpleNamespace(CTX_CACHE_MAX=4, DEFAULT_RS_NUM_LINKS=6, H3FastStack=object, ONCARD_MODES=("off", "final", "both"), PROFILES=("bfp8_sparse",)),
         "h7_vae_fast": types.SimpleNamespace(H3FastVAEDecoder=object),
         "h7_vae_enc_fast": types.SimpleNamespace(H3FastVAEEncoder=object),
@@ -7272,3 +7282,181 @@ def test_floor16_wave1_wave2_kernels_stack_vae_qwen_and_cache(tmp_path) -> None:
     assert len(insp["stale_weight_dirs"]) == 1
     assert insp["stale_weight_dirs"][0]["reason"] == "schema_version_mismatch"
     assert inspect.isfunction(wc.get_ref_nvme_max_entries)
+
+
+def test_floor17_wave1_wave2_core_kernels_qwen_cache_and_nodes(tmp_path) -> None:
+    """Floor 17 #1-#15/#20-#21/#25/#32/#35: source & unit checks for kernels, safetensors, qwen shm, weight cache, server."""
+    import importlib
+    import json
+    import os
+    from pathlib import Path
+    import struct
+    import time
+    import types
+    import warnings
+    import torch
+
+    def _pkg(name: str):
+        m = types.ModuleType(name)
+        m.__path__ = []  # type: ignore[attr-defined]
+        return m
+
+    ttnn_stub = types.ModuleType("ttnn")
+    ttnn_stub.__file__ = ""
+    ttnn_stub.__getattr__ = lambda _n: object()  # type: ignore[method-assign]
+    stubs = {
+        "ttnn": ttnn_stub,
+        "h7_vae_fast": types.SimpleNamespace(H3FastVAEDecoder=object),
+        "h7_vae_enc_fast": types.SimpleNamespace(H3FastVAEEncoder=object),
+        "models": _pkg("models"),
+        "models.tt_dit": _pkg("models.tt_dit"),
+        "models.tt_dit.models": _pkg("models.tt_dit.models"),
+        "models.tt_dit.models.transformers": _pkg("models.tt_dit.models.transformers"),
+        "models.tt_dit.models.transformers.minimax_h3": _pkg("models.tt_dit.models.transformers.minimax_h3"),
+        "models.tt_dit.models.transformers.minimax_h3.adaln_tilerow": types.SimpleNamespace(tilerow_remap=lambda *a, **k: None),
+        "models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3": types.SimpleNamespace(
+            prepare_rope_tables=lambda *a, **k: None, rope_channel_permutation=lambda *a, **k: None
+        ),
+        "models.tt_dit.utils": _pkg("models.tt_dit.utils"),
+        "models.tt_dit.utils.mochi": types.SimpleNamespace(get_rot_transformation_mat=lambda *a, **k: None),
+        "models.tt_dit.utils.tensor": types.SimpleNamespace(prepare_for_fused_swiglu=lambda *a, **k: None),
+    }
+    saved_ttnn = {k: sys.modules.get(k) for k in stubs}
+    sys.modules.update(stubs)
+    try:
+        import h3_weight_cache as wc
+        import h3_qwen3vl_card2 as qwen_mod
+        import h3_bh_kernels as bhk
+        import h6_stack_fast as h6_stk
+        import h6_server_fast as h6_srv
+        importlib.reload(bhk)
+        importlib.reload(h6_stk)
+        importlib.reload(h6_srv)
+
+        # 1. #6 Zero deprecated noc_async_{read,write}_tile calls in h3_bh_kernels.py + noc_async_writes_flushed in KV writer
+        bhk_src = Path(bhk.__file__).read_text(encoding="utf-8")
+        assert "noc_async_read_tile(" not in bhk_src
+        assert "noc_async_write_tile(" not in bhk_src
+        assert "noc_async_writes_flushed()" in bhk._KV_GATHER_WRITER_CPP
+        assert "gelu_tanh_fp32_v2" in bhk_src and "qkv_nrs_v3" in bhk_src
+
+        # 2. #7/#8 SafetensorsMmap ACCESS_COPY emits zero non-writable UserWarning; shared ENV_SDPA_LOFI_RANGE
+        assert h6_stk.ENV_SDPA_LOFI_RANGE == "H6_SDPA_LOFI_RANGE"
+        st_path = tmp_path / "tiny.safetensors"
+        hdr = json.dumps({"w": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}).encode("utf-8")
+        st_path.write_bytes(struct.pack("<Q", len(hdr)) + hdr + (b"\x00" * 16))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            reader = h6_stk.SafetensorsMmap(str(st_path))
+            try:
+                t = reader.get("w")
+                assert t.shape == (4,)
+                del t
+            finally:
+                reader.close()
+                reader.close()  # idempotent close
+        assert not any("not writable" in str(w.message) for w in caught)
+
+        # VULN-1: Client h3_3card_nodes._read_qwen_shm_response handles exact_delta (cond_nbytes==0) & refuses symlinks without unlinking
+        import h3_3card_nodes as c3_mod
+        exact_shm = tmp_path / "h3_qwen3vl_resp_exact.bin"
+        tags_raw = torch.tensor([[1, 2, 3, 4]], dtype=torch.int64)
+        exact_shm.write_bytes(tags_raw.numpy().tobytes())
+        parent_c = torch.ones((1, 4, 8), dtype=torch.bfloat16)
+        old_c3_dir, old_c3_pref = c3_mod.QWEN_SHM_DIR, c3_mod.QWEN_SHM_PREFIX
+        c3_mod.QWEN_SHM_DIR = str(tmp_path.resolve())
+        c3_mod.QWEN_SHM_PREFIX = str(tmp_path.resolve() / "h3_qwen3vl_resp_")
+        try:
+            got_ex = c3_mod._read_qwen_shm_response(
+                {
+                    "shm_path": str(exact_shm),
+                    "cond_shape": [1, 0, 8],
+                    "tags_shape": [1, 4],
+                    "cond_nbytes": 0,
+                    "tags_nbytes": 32,
+                    "delta_prefix_len": 4,
+                    "seq_len": 4,
+                    "seq_pad": 32,
+                },
+                parent_cond=parent_c,
+            )
+            assert got_ex["cond"].shape == (1, 4, 8) and not exact_shm.exists()
+            # VULN-5: picture_label rejects huge width DoS format string
+            assert not qwen_mod.SAFE_PICTURE_LABEL_RE.fullmatch("%100000000d")
+            assert qwen_mod.SAFE_PICTURE_LABEL_RE.fullmatch(qwen_mod.DEFAULT_PICTURE_LABEL)
+        finally:
+            c3_mod.QWEN_SHM_DIR = old_c3_dir
+            c3_mod.QWEN_SHM_PREFIX = old_c3_pref
+
+        # 3. #11 h6_server_fast _raw_views rejects unaligned offset
+        with pytest.raises(ValueError, match="aligned"):
+            h6_srv._raw_views(
+                [["x", "float32", [1], 1, 4]],
+                torch.zeros(16, dtype=torch.uint8),
+            )
+
+        # 4. #15 read_qwen_shm_response refuses symlink WITHOUT unlinking target
+        real_shm = tmp_path / "h3_qwen3vl_resp_real.bin"
+        real_shm.write_bytes(b"\x00" * 10)
+        sym_shm = tmp_path / "h3_qwen3vl_resp_sym.bin"
+        sym_shm.symlink_to(real_shm)
+        old_dir, old_pref = qwen_mod.QWEN_SHM_DIR, qwen_mod.QWEN_SHM_PREFIX
+        qwen_mod.QWEN_SHM_DIR = str(tmp_path.resolve())
+        qwen_mod.QWEN_SHM_PREFIX = str(tmp_path.resolve() / "h3_qwen3vl_resp_")
+        try:
+            with pytest.raises(ValueError, match="symlink"):
+                qwen_mod.read_qwen_shm_response({
+                    "shm_path": str(sym_shm),
+                    "cond_shape": [1, 1],
+                    "tags_shape": [1],
+                    "cond_nbytes": 2,
+                    "tags_nbytes": 8,
+                })
+        finally:
+            qwen_mod.QWEN_SHM_DIR = old_dir
+            qwen_mod.QWEN_SHM_PREFIX = old_pref
+        assert real_shm.exists() and sym_shm.is_symlink()
+
+        # 5. #20/#21 inspect_and_prune_weight_caches catches corrupt missing shard files & reaps stale .manifest_*.tmp; NvmeTensorDiskCache guards
+        wroot = tmp_path / "wroot_f17"
+        src_f = tmp_path / "src_f17.safetensors"
+        src_f.write_bytes(b"weights")
+        st_s = src_f.stat()
+        cdir = wroot / "corrupt_entry"
+        cdir.mkdir(parents=True)
+        (cdir / wc.MANIFEST_FILENAME).write_text(
+            json.dumps({
+                "schema_version": wc.CACHE_SCHEMA_VERSION,
+                "complete": True,
+                "source_real": str(src_f.resolve()),
+                "source_size": st_s.st_size,
+                "source_mtime_ns": st_s.st_mtime_ns,
+                "files": {"missing.bin": {"path": "missing.bin", "nbytes": 16}},
+            }),
+            encoding="utf-8",
+        )
+        stale_tmp = cdir / ".manifest_stale.tmp"
+        stale_tmp.write_text("partial", encoding="utf-8")
+        old_t = time.time() - 7200.0
+        os.utime(stale_tmp, (old_t, old_t))
+        insp = wc.inspect_and_prune_weight_caches(weight_root=wroot, ref_root=tmp_path / "r_empty_f17", prune_stale=True)
+        assert any(d["reason"] == "tensor_files_corrupt" for d in insp["stale_weight_dirs"])
+        assert not cdir.exists()
+
+        dc = wc.NvmeTensorDiskCache(str(tmp_path / "disk_cache_f17"), namespace="test")
+        with pytest.raises(ValueError):
+            dc.put("0123456789abcdef0123456789abcdef", {})
+        with pytest.raises(ValueError):
+            dc.put(
+                "abcdef0123456789abcdef0123456789",
+                {"t": torch.zeros((1,) * (wc.DISK_CACHE_MAX_NDIM + 1))},
+            )
+        sum_dc = wc.summarize_ref_nvme_cache(str(tmp_path / "disk_cache_f17"))
+        assert "tmp_files" in sum_dc and "tmp_bytes" in sum_dc
+    finally:
+        for k, old_v in saved_ttnn.items():
+            if old_v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = old_v
+

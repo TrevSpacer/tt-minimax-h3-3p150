@@ -117,11 +117,17 @@ DEFAULT_MAX_INTERIOR_CLICK_RMS_MULT = 12.0
 DEFAULT_MAX_AV_START_SKEW_S = 0.15
 
 
+LUFS_IR_PAD_S = 0.15
+STFT_CHUNK_FRAMES = 512
+
+
 def _kweight_biquads(sample_rate: int) -> tuple[tuple[float, float, float, float, float], tuple[float, float, float, float, float]]:
     """Compute exact bilinear-transformed ITU-R BS.1770-4 Stage 1 + Stage 2 biquad coeffs for any fs."""
     fs = float(sample_rate)
-    if fs <= 0.0:
-        raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+    if not math.isfinite(fs) or fs <= 2.0 * KWEIGHT_S1_F0_HZ:
+        raise ValueError(
+            f"sample_rate must be > {2.0 * KWEIGHT_S1_F0_HZ:.1f} Hz (Nyquist for K-weighting), got {sample_rate}"
+        )
     # Stage 1: pre-filter high-shelf
     vh = 10.0 ** (KWEIGHT_S1_GAIN_DB / DB_AMPLITUDE_FACTOR)
     vb = vh ** KWEIGHT_S1_VB_EXP
@@ -147,7 +153,8 @@ def _kweight_biquads(sample_rate: int) -> tuple[tuple[float, float, float, float
 def _apply_kweight_fft(arr_2d: np.ndarray, sample_rate: int) -> np.ndarray:
     """Apply cascaded ITU-R BS.1770-4 K-weighting via analytical FFT response (~2 ms, zero scipy dep)."""
     n = int(arr_2d.shape[1])
-    n_fft = 1 << (n + LUFS_IR_PAD_SAMPLES - 1).bit_length()
+    ir_pad = max(LUFS_IR_PAD_SAMPLES, int(math.ceil(LUFS_IR_PAD_S * float(sample_rate))))
+    n_fft = 1 << (n + ir_pad - 1).bit_length()
     (b0_1, b1_1, b2_1, a1_1, a2_1), (b0_2, b1_2, b2_2, a1_2, a2_2) = _kweight_biquads(sample_rate)
     omega = 2.0 * np.pi * np.fft.rfftfreq(n_fft, d=1.0)
     z1 = np.exp(-1j * omega)
@@ -266,6 +273,25 @@ def normalize_waveform_lufs(
     mx_gain = float(max_gain_db)
     if not math.isfinite(mx_gain) or mx_gain < 0.0:
         raise ValueError(f"max_gain_db must be finite and >= 0.0, got {max_gain_db!r}")
+    if orig.ndim == AUDIO_3D_NDIM and orig.shape[0] > 1:
+        outs: list[np.ndarray] = []
+        items_meta: list[dict[str, Any]] = []
+        for b_i in range(int(orig.shape[0])):
+            ob, mb = normalize_waveform_lufs(
+                orig[b_i],
+                sample_rate=sample_rate,
+                target_lufs=tgt,
+                peak_ceiling_db=pk_ceil,
+                max_gain_db=mx_gain,
+            )
+            outs.append(ob)
+            items_meta.append(mb)
+        stacked = np.stack(outs, axis=0)
+        summary = dict(items_meta[0])
+        summary["batch_size"] = len(items_meta)
+        summary["peak_limited"] = any(bool(m.get("peak_limited")) for m in items_meta)
+        summary["batch_items"] = items_meta
+        return stacked, summary
     arr_2d = _normalize_waveform_2d(orig)
     in_lufs = measure_integrated_lufs(orig, sample_rate)
     pk = float(np.max(np.abs(arr_2d))) if arr_2d.size else 0.0
@@ -410,28 +436,47 @@ def _spectral_summary(mono: np.ndarray, sample_rate: int) -> tuple[float, float,
     n_fft = min(STFT_N_FFT, max(MIN_STFT_N_FFT, 1 << (n.bit_length() - 1))) if n < STFT_N_FFT else STFT_N_FFT
     hop = max(1, min(STFT_HOP, n_fft // STFT_HOP_DIVISOR))
     win = np.hanning(n_fft)
-    n_frames = max(1, (n - n_fft) // hop + 1)
-    # Vectorized strided STFT frame extraction
-    if n < n_fft:
-        frames = np.pad(mono, (0, n_fft - n))[None, :]
-    else:
-        idx = np.arange(n_fft)[None, :] + (np.arange(n_frames) * hop)[:, None]
-        frames = mono[idx]
-    power = np.abs(np.fft.rfft(frames * win[None, :], axis=1)) ** 2
     freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sample_rate))
-    tot = float(power.sum()) + EPS
-    sub_pct = float(power[:, freqs < BAND_SUB_MAX_HZ].sum()) / tot * PCT_SCALE
-    voice_pct = float(power[:, (freqs >= BAND_VOICE_MIN_HZ) & (freqs <= BAND_VOICE_MAX_HZ)].sum()) / tot * PCT_SCALE
-    midhi_pct = float(power[:, (freqs > BAND_VOICE_MAX_HZ) & (freqs <= BAND_MIDHI_MAX_HZ)].sum()) / tot * PCT_SCALE
+    sub_mask = freqs < BAND_SUB_MAX_HZ
+    voice_mask = (freqs >= BAND_VOICE_MIN_HZ) & (freqs <= BAND_VOICE_MAX_HZ)
+    midhi_mask = (freqs > BAND_VOICE_MAX_HZ) & (freqs <= BAND_MIDHI_MAX_HZ)
     hf_mask = freqs > BAND_MIDHI_MAX_HZ
-    hf_power = power[:, hf_mask]
-    hf8k_pct = float(hf_power.sum()) / tot * PCT_SCALE if hf_power.size else 0.0
-    if hf_power.size:
-        hf_mean_spec = hf_power.mean(axis=0) + EPS
+    has_hf = bool(np.any(hf_mask))
+    tot = 0.0
+    sub_sum = 0.0
+    voice_sum = 0.0
+    midhi_sum = 0.0
+    hf_spec_sum = np.zeros(int(np.count_nonzero(hf_mask)), dtype=np.float64) if has_hf else None
+    n_frames_acc = 0
+
+    if n < n_fft:
+        view = np.pad(mono, (0, n_fft - n))[None, :]
+    else:
+        view = np.lib.stride_tricks.sliding_window_view(mono, n_fft)[::hop]
+    total_frames = int(view.shape[0])
+    for start in range(0, total_frames, STFT_CHUNK_FRAMES):
+        chunk = view[start : start + STFT_CHUNK_FRAMES]
+        power = np.abs(np.fft.rfft(chunk * win[None, :], axis=1)) ** 2
+        tot += float(power.sum())
+        sub_sum += float(power[:, sub_mask].sum())
+        voice_sum += float(power[:, voice_mask].sum())
+        midhi_sum += float(power[:, midhi_mask].sum())
+        if hf_spec_sum is not None:
+            hf_spec_sum += power[:, hf_mask].sum(axis=0)
+        n_frames_acc += int(chunk.shape[0])
+
+    tot_eps = tot + EPS
+    sub_pct = sub_sum / tot_eps * PCT_SCALE
+    voice_pct = voice_sum / tot_eps * PCT_SCALE
+    midhi_pct = midhi_sum / tot_eps * PCT_SCALE
+    if hf_spec_sum is not None and hf_spec_sum.size and n_frames_acc > 0:
+        hf8k_pct = float(hf_spec_sum.sum()) / tot_eps * PCT_SCALE
+        hf_mean_spec = (hf_spec_sum / float(n_frames_acc)) + EPS
         geo_mean = float(np.exp(np.mean(np.log(hf_mean_spec))))
         arith_mean = float(np.mean(hf_mean_spec))
         hf_flatness = min(1.0, max(0.0, geo_mean / (arith_mean + EPS)))
     else:
+        hf8k_pct = 0.0
         hf_flatness = 0.0
     return sub_pct, voice_pct, midhi_pct, hf8k_pct, hf_flatness
 
@@ -451,7 +496,13 @@ def evaluate_waveform(
     if sr <= 0:
         raise ValueError(f"sample_rate must be positive, got {sample_rate!r}")
     dur_s = float(n_samples) / float(sr)
-    av_diff = abs(dur_s - float(video_duration_s)) if video_duration_s is not None else None
+    if video_duration_s is not None:
+        vd_f = float(video_duration_s)
+        if not math.isfinite(vd_f) or vd_f < 0.0:
+            raise ValueError(f"video_duration_s must be finite and >= 0, got {video_duration_s!r}")
+        av_diff = abs(dur_s - vd_f)
+    else:
+        av_diff = None
     start_skew = abs(float(av_start_skew_s)) if av_start_skew_s is not None and math.isfinite(float(av_start_skew_s)) else None
 
     failures: list[str] = []
@@ -619,8 +670,16 @@ def evaluate_waveform(
                 thresholds.max_interior_click_step,
                 blk_rms * thresholds.max_interior_click_rms_mult,
             )
+            quiet_floor = (
+                INTERIOR_CLICK_QUIET_FLOOR
+                if thresholds.max_interior_click_step <= DEFAULT_MAX_INTERIOR_CLICK_STEP
+                else max(
+                    INTERIOR_CLICK_QUIET_FLOOR,
+                    INTERIOR_CLICK_QUIET_FLOOR * (thresholds.max_interior_click_step / DEFAULT_MAX_INTERIOR_CLICK_STEP),
+                )
+            )
             quiet_gate = np.maximum(
-                INTERIOR_CLICK_QUIET_FLOOR,
+                min(quiet_floor, thresholds.max_interior_click_step),
                 blk_rms * thresholds.max_interior_click_rms_mult,
             )
             med_gate = np.maximum(blk_med, ZERO_DROPOUT_ABS_EPS) * INTERIOR_CLICK_MEDIAN_MULT
@@ -638,7 +697,18 @@ def evaluate_waveform(
             t_med = np.median(tail_d, axis=-1)
             t_rms = np.sqrt(np.mean(tail_sig * tail_sig, axis=-1))
             t_hard = np.maximum(thresholds.max_interior_click_step, t_rms * thresholds.max_interior_click_rms_mult)
-            t_quiet = np.maximum(INTERIOR_CLICK_QUIET_FLOOR, t_rms * thresholds.max_interior_click_rms_mult)
+            t_quiet_floor = (
+                INTERIOR_CLICK_QUIET_FLOOR
+                if thresholds.max_interior_click_step <= DEFAULT_MAX_INTERIOR_CLICK_STEP
+                else max(
+                    INTERIOR_CLICK_QUIET_FLOOR,
+                    INTERIOR_CLICK_QUIET_FLOOR * (thresholds.max_interior_click_step / DEFAULT_MAX_INTERIOR_CLICK_STEP),
+                )
+            )
+            t_quiet = np.maximum(
+                min(t_quiet_floor, thresholds.max_interior_click_step),
+                t_rms * thresholds.max_interior_click_rms_mult,
+            )
             t_med_g = np.maximum(t_med, ZERO_DROPOUT_ABS_EPS) * INTERIOR_CLICK_MEDIAN_MULT
             t_exceed = (t_step > t_hard) | ((t_step > t_quiet) & (t_step > t_med_g))
             interior_click_max = max(interior_click_max, float(t_step.max()))
@@ -709,17 +779,21 @@ def compare_waveforms(
     n_fft = min(STFT_N_FFT, max(MIN_STFT_N_FFT, 1 << (n.bit_length() - 1))) if n < STFT_N_FFT else STFT_N_FFT
     hop = max(1, min(STFT_HOP, n_fft // STFT_HOP_DIVISOR))
     win = np.hanning(n_fft)
-    n_frames = max(1, (n - n_fft) // hop + 1)
     if n < n_fft:
-        fa = np.pad(am, (0, n_fft - n))[None, :]
-        fb = np.pad(bm, (0, n_fft - n))[None, :]
+        va = np.pad(am, (0, n_fft - n))[None, :]
+        vb = np.pad(bm, (0, n_fft - n))[None, :]
     else:
-        idx = np.arange(n_fft)[None, :] + (np.arange(n_frames) * hop)[:, None]
-        fa = am[idx]
-        fb = bm[idx]
-    sa = np.abs(np.fft.rfft(fa * win[None, :], axis=1)) ** 2 + POWER_EPS
-    sb = np.abs(np.fft.rfft(fb * win[None, :], axis=1)) ** 2 + POWER_EPS
-    lsd = float(np.mean(np.sqrt(np.mean((DB_POWER_FACTOR * np.log10(sa / sb)) ** 2, axis=1))))
+        va = np.lib.stride_tricks.sliding_window_view(am, n_fft)[::hop]
+        vb = np.lib.stride_tricks.sliding_window_view(bm, n_fft)[::hop]
+    lsd_sum = 0.0
+    n_fr_tot = int(va.shape[0])
+    for start in range(0, n_fr_tot, STFT_CHUNK_FRAMES):
+        fa = va[start : start + STFT_CHUNK_FRAMES]
+        fb = vb[start : start + STFT_CHUNK_FRAMES]
+        sa = np.abs(np.fft.rfft(fa * win[None, :], axis=1)) ** 2 + POWER_EPS
+        sb = np.abs(np.fft.rfft(fb * win[None, :], axis=1)) ** 2 + POWER_EPS
+        lsd_sum += float(np.sum(np.sqrt(np.mean((DB_POWER_FACTOR * np.log10(sa / sb)) ** 2, axis=1))))
+    lsd = lsd_sum / float(max(1, n_fr_tot))
 
     step = max(1, int(round(float(sample_rate) * ENV_FRAME_MS / MS_PER_SEC)))
     n_env = n // step
@@ -767,7 +841,7 @@ def probe_media_audio(path: str | Path) -> tuple[np.ndarray, int, float | None, 
             "-v",
             "error",
             "-show_entries",
-            "stream=index,codec_type,codec_name,sample_rate,channels,bit_rate,duration,start_time:format=duration",
+            "stream=index,codec_type,codec_name,sample_rate,channels,bit_rate,duration,start_time:stream_disposition=attached_pic:format=duration",
             "-of",
             "json",
             str(p),
@@ -779,7 +853,11 @@ def probe_media_audio(path: str | Path) -> tuple[np.ndarray, int, float | None, 
     probe_obj = json.loads(probe_raw)
     streams = probe_obj.get("streams") or []
     a_streams = [s for s in streams if s.get("codec_type") == "audio"]
-    v_streams = [s for s in streams if s.get("codec_type") == "video"]
+    v_streams = [
+        s
+        for s in streams
+        if s.get("codec_type") == "video" and int((s.get("disposition") or {}).get("attached_pic", 0)) != 1
+    ]
     if not a_streams:
         raise ValueError(f"No audio stream found in {p}")
     a_info = a_streams[0]
@@ -844,14 +922,13 @@ def probe_media_audio(path: str | Path) -> tuple[np.ndarray, int, float | None, 
     )
     if len(raw_pcm) == 0:
         raise ValueError(f"Decoded empty PCM audio stream from {p}")
-    aligned_n = (len(raw_pcm) // PCM_F32_BYTES) * PCM_F32_BYTES
-    if aligned_n < ch * PCM_F32_BYTES:
-        raise ValueError(f"Decoded truncated PCM audio stream ({len(raw_pcm)} B) from {p}")
-    arr = np.frombuffer(raw_pcm[:aligned_n], dtype=np.float32)
-    usable = (arr.size // ch) * ch
-    if usable < ch:
-        raise ValueError(f"Decoded empty PCM audio stream from {p}")
-    wf = arr[:usable].reshape(-1, ch).T.copy()
+    frame_bytes = ch * PCM_F32_BYTES
+    if (len(raw_pcm) % frame_bytes) != 0:
+        raise ValueError(
+            f"Decoded truncated PCM audio stream ({len(raw_pcm)} B, not divisible by {frame_bytes}) from {p}"
+        )
+    arr = np.frombuffer(raw_pcm, dtype=np.float32)
+    wf = arr.reshape(-1, ch).T.copy()
     return wf, sr, v_dur, a_info
 
 
@@ -884,7 +961,7 @@ def expand_audio_media_paths(inputs: Sequence[str], *, recursive: bool = False) 
             base_real = p.resolve()
             it = p.rglob("*") if recursive else p.iterdir()
             for child in sorted(it):
-                if child.is_symlink() or not child.is_file() or child.name.startswith("."):
+                if child.is_symlink() or not child.is_file() or any(part.startswith(".") for part in child.relative_to(p).parts):
                     continue
                 if child.suffix.lower() in AUDIO_GATE_MEDIA_EXTENSIONS:
                     rp = child.resolve()

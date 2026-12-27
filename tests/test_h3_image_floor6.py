@@ -2193,3 +2193,61 @@ def test_floor16_image_engine_clamping_ranking_and_peek_consume() -> None:
     c3, _p3 = store.peek_result(jid)
     assert c3 == 410
     store.close()
+
+
+def test_floor17_image_engine_pil_exif_async_store_and_openai_compat(tmp_path: Path) -> None:
+    """Floor 17 #16-#19: 16-bit/RGBA PIL normalize, quality gate effective_seed+retry stage, store protect/closed, EXIF WebP/JPEG, OpenAI refs."""
+    import base64
+    import io
+    import json as _json
+    import numpy as np
+    from PIL import Image
+
+    ie = _load_mod_with_stubs("_h3_img_f17_suite", TOOLS_DIR / "h3_image_engine.py")
+
+    # 1. #16 _normalize_pil_to_rgb handles 16-bit I;16 and RGBA alpha compositing onto white
+    im16 = Image.fromarray(np.full((16, 16), 32768, dtype=np.uint16))
+    rgb16 = np.asarray(ie._normalize_pil_to_rgb(im16), dtype=np.uint8)
+    assert rgb16.shape == (16, 16, 3) and 125 <= int(rgb16[0, 0, 0]) <= 130
+    im_rgba = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+    rgb_comp = np.asarray(ie._normalize_pil_to_rgb(im_rgba), dtype=np.uint8)
+    assert int(rgb_comp[0, 0, 0]) == 255
+
+    # 2. #18 _AsyncImageJobStore raises ImageStoreClosedError after close()
+    import contextlib as _cl
+    store = ie._AsyncImageJobStore(object(), lambda: _cl.nullcontext())
+    store.close()
+    parsed = ie._parse_image_http_request("application/json", _json.dumps({"prompt": "hi"}).encode("utf-8"), "/v1/images/jobs")
+    with pytest.raises(ie.ImageStoreClosedError):
+        store.submit(parsed)
+
+    # 3. #19 WebP/JPEG EXIF 0x010E metadata + OpenAI image_url/b64_json + invalid base64 + null num_inference_steps
+    rgb_arr = np.full((32, 32, 3), 100, dtype=np.uint8)
+    jpg_b = ie.encode_image_output(rgb_arr, output_format="jpeg", text_chunks=[("seed", "42")])
+    with Image.open(io.BytesIO(jpg_b)) as im_chk:
+        exif = im_chk.getexif()
+        assert '"seed":"42"' in str(exif.get(ie.EXIF_IMAGE_DESCRIPTION_TAG) or "")
+
+    im_rgb = Image.fromarray(rgb_arr, mode="RGB")
+    buf_png = io.BytesIO()
+    im_rgb.save(buf_png, format="PNG")
+    b64_png = base64.b64encode(buf_png.getvalue()).decode("ascii")
+    req_oai = ie._parse_image_http_request(
+        "application/json",
+        _json.dumps({
+            "prompt": "test",
+            "num_inference_steps": None,
+            "steps": 6,
+            "images": [{"b64_json": b64_png}, {"image_url": {"url": f"data:image/png;base64,{b64_png}"}}],
+        }).encode("utf-8"),
+        "/v1/images/edits",
+    )
+    assert req_oai["steps"] == 6 and len(req_oai["ref_imgs"]) == 2
+
+    with pytest.raises(ValueError):
+        ie._parse_image_http_request(
+            "application/json",
+            _json.dumps({"prompt": "test", "images": ["!!!not_valid_base64!!!"]}).encode("utf-8"),
+            "/v1/images/edits",
+        )
+

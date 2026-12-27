@@ -835,7 +835,15 @@ def reset_all_card_client_state(sock_path: str | None = None) -> None:
         _CARD2_LAST_COND_BY_URL.clear()
     seen_cards: set[int] = set()
     for mod_name, h6_mod in list(sys.modules.items()):
-        if h6_mod is None or not (mod_name == "h6_nodes" or mod_name.endswith(".h6_nodes")):
+        if h6_mod is None:
+            continue
+        mod_file = os.path.basename(str(getattr(h6_mod, "__file__", "") or ""))
+        if not (
+            mod_name == "h6_nodes"
+            or mod_name.endswith(".h6_nodes")
+            or "/h6_nodes" in mod_name
+            or mod_file == "h6_nodes.py"
+        ):
             continue
         card = getattr(h6_mod, "_Card", None)
         if card is None or id(card) in seen_cards:
@@ -917,10 +925,14 @@ def _read_qwen_shm_response(meta: dict, *, parent_cond: torch.Tensor | None = No
     raw_path = str(meta.get("shm_path", ""))
     if not raw_path or ".." in raw_path.split(os.sep):
         raise ValueError(f"Refusing invalid shm_path: {raw_path!r}")
-    real_p = os.path.realpath(raw_path)
+    norm_p = os.path.normpath(raw_path)
+    if os.path.islink(norm_p):
+        raise ValueError(f"Refusing symlink shm_path: {raw_path!r}")
+    real_p = os.path.realpath(norm_p)
     if os.path.dirname(real_p) != QWEN_SHM_DIR or not real_p.startswith(QWEN_SHM_PREFIX):
         raise ValueError(f"Refusing shm_path outside {QWEN_SHM_PREFIX}: {raw_path!r}")
     fd = -1
+    can_unlink = False
     try:
         cond_shape = tuple(int(v) for v in meta["cond_shape"])
         tags_shape = tuple(int(v) for v in meta["tags_shape"])
@@ -938,6 +950,7 @@ def _read_qwen_shm_response(meta: dict, *, parent_cond: torch.Tensor | None = No
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
             raise ValueError(f"SHM file failed regular-file/uid check: {real_p}")
+        can_unlink = True
         if st.st_size != total_nbytes:
             raise ValueError(f"SHM file size mismatch: {st.st_size} != {total_nbytes}")
         if total_nbytes == 0:
@@ -945,28 +958,35 @@ def _read_qwen_shm_response(meta: dict, *, parent_cond: torch.Tensor | None = No
             tags = torch.empty(tags_shape, dtype=torch.int64)
         else:
             with mmap.mmap(fd, total_nbytes, access=mmap.ACCESS_COPY) as mm:
-                cond = (
-                    torch.frombuffer(mm, dtype=torch.uint8, count=cond_nbytes, offset=0)
-                    .view(torch.bfloat16)
-                    .reshape(cond_shape)
-                    .clone()
-                )
-                tags = (
-                    torch.frombuffer(mm, dtype=torch.uint8, count=tags_nbytes, offset=cond_nbytes)
-                    .view(torch.int64)
-                    .reshape(tags_shape)
-                    .clone()
-                )
+                if cond_nbytes == 0:
+                    cond = torch.empty(cond_shape, dtype=torch.bfloat16)
+                else:
+                    cond = (
+                        torch.frombuffer(mm, dtype=torch.uint8, count=cond_nbytes, offset=0)
+                        .view(torch.bfloat16)
+                        .reshape(cond_shape)
+                        .clone()
+                    )
+                if tags_nbytes == 0:
+                    tags = torch.empty(tags_shape, dtype=torch.int64)
+                else:
+                    tags = (
+                        torch.frombuffer(mm, dtype=torch.uint8, count=tags_nbytes, offset=cond_nbytes)
+                        .view(torch.int64)
+                        .reshape(tags_shape)
+                        .clone()
+                    )
     finally:
         if fd >= 0:
             try:
                 os.close(fd)
             except OSError:
                 pass
-        try:
-            os.unlink(real_p)
-        except OSError:
-            pass
+        if can_unlink:
+            try:
+                os.unlink(real_p)
+            except OSError:
+                pass
     delta_prefix_len = int(meta.get("delta_prefix_len", 0))
     if delta_prefix_len > 0:
         if parent_cond is None or int(parent_cond.shape[1]) < delta_prefix_len:
@@ -1075,8 +1095,8 @@ class _TTCard2CLIP:
                         if not raw_p:
                             return
                         real_p = os.path.realpath(raw_p)
-                        shm_root = os.path.realpath("/dev/shm")
-                        if real_p.startswith(shm_root + os.sep) and os.path.basename(real_p).startswith("h3_qwen_"):
+                        shm_root = os.path.realpath(QWEN_SHM_DIR)
+                        if os.path.dirname(real_p) == shm_root and real_p.startswith(QWEN_SHM_PREFIX):
                             st_a = os.lstat(real_p)
                             if stat.S_ISREG(st_a.st_mode) and st_a.st_uid == os.getuid():
                                 os.unlink(real_p)
@@ -1856,6 +1876,7 @@ IMGS_NHWC_NDIM = 4
 YUV420_H_NUM = 3
 YUV420_H_DEN = 2
 STREAM_MP4_FPS = 24
+FPS_MATCH_EPS = 1e-6
 STREAM_MP4_THREADS = 4
 STREAM_MP4_CACHE_MAX = 2
 STREAM_MP4_DIGEST_BYTES = 16
@@ -2687,7 +2708,7 @@ def _make_av_guider(
 
         def predict_noise(self, x, timestep, model_options=None, seed=None):
             opts = self.model_options if model_options is None else model_options
-            sig = float(timestep[0].item()) if torch.is_tensor(timestep) else float(timestep)
+            sig = float(timestep.reshape(-1)[0].item()) if torch.is_tensor(timestep) else float(timestep)
             prev_sig = reuse_state["prev_sig"]
             if prev_sig is None or sig > float(prev_sig) + UNCOND_RESET_EPS:
                 reuse_state["guided_idx"] = 0
@@ -3663,11 +3684,13 @@ def _install_fast_video_save() -> bool:
                 os.close(fd)
                 mux_target = tmp_stage_path
             if hasattr(vt, "mp4_output_open_kwargs"):
-                open_kwargs = vt.mp4_output_open_kwargs(mux_target, format, codec)
+                open_kwargs = dict(vt.mp4_output_open_kwargs(mux_target, format, codec))
             elif hasattr(vt, "get_open_write_kwargs"):
-                open_kwargs = vt.get_open_write_kwargs(mux_target, "mp4", format)
+                open_kwargs = dict(vt.get_open_write_kwargs(mux_target, "mp4", format))
             else:
                 open_kwargs = {"mode": "w", "options": {"movflags": "use_metadata_tags+faststart"}}
+            if not isinstance(mux_target, (str, os.PathLike)) and "format" not in open_kwargs:
+                open_kwargs["format"] = "mp4"
 
             n_frames = int(images.shape[0])
             imgs_cpu = images.detach().cpu()
@@ -4199,8 +4222,14 @@ def _hydrate_skipped_vae_encoder(model) -> None:
         return
     vae_path = getattr(model, "_h3_vae_skipped_path", None)
     enc = getattr(model, "encoder", None)
-    if not vae_path or enc is None:
-        return
+    if not vae_path:
+        raise RuntimeError(
+            "Cannot lazy-hydrate MiniMaxH3VideoVAE encoder.*: _h3_vae_skipped_path is unset (fail-closed)"
+        )
+    if enc is None:
+        raise RuntimeError(
+            "Cannot lazy-hydrate MiniMaxH3VideoVAE encoder.*: model.encoder is missing (fail-closed)"
+        )
     with _VAE_HYDRATE_LOCK:
         if getattr(model, "_h3_vae_encoder_loaded", True):
             return
@@ -4223,10 +4252,20 @@ def _hydrate_skipped_vae_encoder(model) -> None:
                         sub = k[len("encoder.") :]
                         t_dev, t_dt = existing.get(sub, (default_dev, default_dt))
                         enc_sd[sub] = sf.get_tensor(k).to(device=t_dev, dtype=t_dt)
+            if not enc_sd:
+                raise RuntimeError(
+                    f"Lazy-hydration failed: no encoder.* tensors found in {vae_path} (fail-closed)"
+                )
             try:
-                enc.load_state_dict(enc_sd, strict=False, assign=True)
+                res = enc.load_state_dict(enc_sd, strict=False, assign=True)
             except TypeError:
-                enc.load_state_dict(enc_sd, strict=False)
+                res = enc.load_state_dict(enc_sd, strict=False)
+            missing = list(getattr(res, "missing_keys", ()) or ())
+            if missing:
+                raise RuntimeError(
+                    f"Lazy-hydration failed: {len(missing)} encoder.* key(s) missing from {vae_path}: "
+                    f"{missing[:VAE_SKIP_ERR_PREVIEW]}"
+                )
         handle = getattr(model, "_h3_vae_enc_guard_handle", None)
         if handle is not None:
             try:
@@ -4540,6 +4579,10 @@ class TTMiniMaxH3DecodeAV:
                 _CONCURRENT_AV_STATE.active = False
 
         t0 = time.perf_counter()
+        prev_sup = bool(getattr(_SHARED_RT.suppress_stream_pipe_tl, "active", False))
+        non_24fps = abs(float(fps) - float(STREAM_MP4_FPS)) > FPS_MATCH_EPS
+        if non_24fps and not prev_sup:
+            set_suppress_stream_pipe(True)
         try:
             with _CpuThreadCap(VAE_DECODE_CONCURRENT_THREADS):
                 with ThreadPoolExecutor(max_workers=DECODE_AV_WORKERS, thread_name_prefix="h3-dec-av") as pool:
@@ -4549,6 +4592,9 @@ class TTMiniMaxH3DecodeAV:
         except BaseException:
             discard_preencoded_streams()
             raise
+        finally:
+            if non_24fps and not prev_sup:
+                set_suppress_stream_pipe(False)
         dt = time.perf_counter() - t0
         print(
             f"[h3-3card] Concurrent AV decode ({int(images.shape[0])}f: "

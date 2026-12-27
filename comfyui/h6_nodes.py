@@ -603,6 +603,7 @@ class _Card:
         cls.frame = None
         cls.srv_oncard = cls.oncard = _OC["okinds"] = _OC["ofin"] = None
         cls.srv_ctx_lru = 0
+        cls.srv_ctx_raw = False
         cls.srv_txt_key = False
         cls.srv_token_refiner = False
         cls.ctx_lru = []
@@ -610,25 +611,42 @@ class _Card:
         cls.txt_hash_cache = []
         _OC["known_kinds"] = []
         t0 = time.time()
-        # the server spends minutes sharding 37.46 GiB onto the mesh before it binds
-        while not os.path.exists(ready) or not os.path.exists(path):
+        # the server spends minutes sharding 37.46 GiB onto the mesh before it binds;
+        # fold connect() + ready JSON load into the retry loop so service restarts never race.
+        s = None
+        ident_now = None
+        rinfo = None
+        last_err: Exception | None = None
+        while True:
             _check_comfy_interrupted()
+            if os.path.exists(ready) and os.path.exists(path):
+                cand = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    cand.settimeout(cls.H6_RPC_DEFAULT_TIMEOUT_S)
+                    cand.connect(path)
+                    ident_now = _ident()
+                    with open(ready, "r", encoding="utf-8") as rfh:
+                        rinfo = json.load(rfh)
+                    if not isinstance(rinfo, dict):
+                        raise ValueError("ready JSON is not an object")
+                    s = cand
+                    break
+                except (FileNotFoundError, ConnectionRefusedError, json.JSONDecodeError, ValueError, OSError) as exc:
+                    last_err = exc
+                    try:
+                        cand.close()
+                    except OSError:
+                        pass
+                except BaseException:
+                    try:
+                        cand.close()
+                    except OSError:
+                        pass
+                    raise
             if time.time() - t0 > timeout_s:
-                raise RuntimeError(f"h6 server never became ready at {path}")
+                detail = f" (last error: {last_err})" if last_err is not None else ""
+                raise RuntimeError(f"h6 server never became ready at {path}{detail}")
             time.sleep(cls.H6_CONNECT_POLL_S)
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            s.settimeout(cls.H6_RPC_DEFAULT_TIMEOUT_S)
-            s.connect(path)
-            ident_now = _ident()
-            with open(ready, "r", encoding="utf-8") as rfh:
-                rinfo = json.load(rfh)
-        except BaseException:
-            try:
-                s.close()
-            except OSError:
-                pass
-            raise
         # 🔴 Re-read the identity AFTER the wait: on a cold start the file did not exist when we
         #    sampled it above, and caching `None` would make every later call miss and rotate.
         cls.sock, cls.path, cls.ident = s, path, ident_now
@@ -690,8 +708,12 @@ class _Card:
 
     @classmethod
     def rope_sig(cls, tag, tensor):
-        raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
-        return f"{tag}:{hashlib.blake2b(raw, digest_size=cls.ROPE_SIG_DIGEST_BYTES).hexdigest()}"
+        arr = tensor.detach().cpu().contiguous().view(torch.uint8).numpy()
+        mv = memoryview(arr)
+        try:
+            return f"{tag}:{hashlib.blake2b(mv, digest_size=cls.ROPE_SIG_DIGEST_BYTES).hexdigest()}"
+        finally:
+            mv.release()
 
     @classmethod
     def txt_sig(cls, src_tensor, txt_bf16, t_rows):
@@ -753,19 +775,27 @@ class _Card:
 
     @classmethod
     def _send_raw(cls, s, header, tensors):
-        tensors = {k: t.detach().contiguous() for k, t in tensors.items()}
+        tensors = {k: t.detach().cpu().contiguous() for k, t in tensors.items()}
         spec, off = [], 0
         for k, t in tensors.items():
             nb = t.numel() * t.element_size()
             spec.append([k, str(t.dtype).replace("torch.", ""), list(t.shape), off, nb])
             off += -(-nb // cls.RAW_ALIGN) * cls.RAW_ALIGN
         hb = json.dumps(dict(header, raw=spec)).encode()
-        s.sendall(struct.pack("<I", len(hb)) + struct.pack("<Q", off) + hb)
-        for (_, _, _, _, nb), t in zip(spec, tensors.values()):
-            if nb:
-                s.sendall(t.reshape(-1).view(torch.uint8).numpy())
-            if -nb % cls.RAW_ALIGN:
-                s.sendall(bytes(-nb % cls.RAW_ALIGN))
+        prev_to = s.gettimeout()
+        s.settimeout(cls.H6_RPC_DEFAULT_TIMEOUT_S)
+        try:
+            s.sendall(struct.pack("<I", len(hb)) + struct.pack("<Q", off) + hb)
+            for (_, _, _, _, nb), t in zip(spec, tensors.values()):
+                if nb:
+                    s.sendall(t.reshape(-1).view(torch.uint8).numpy())
+                if -nb % cls.RAW_ALIGN:
+                    s.sendall(bytes(-nb % cls.RAW_ALIGN))
+        finally:
+            try:
+                s.settimeout(prev_to)
+            except OSError:
+                pass
         return off
 
     @classmethod
@@ -837,6 +867,7 @@ class _Card:
         cls.srv_oncard = None
         cls.oncard = None
         cls.srv_ctx_lru = 0
+        cls.srv_ctx_raw = False
         cls.srv_txt_key = False
         cls.srv_token_refiner = False
         cls.ctx_lru = []
@@ -1213,10 +1244,13 @@ def _oc_install(dit):
                 return orig_preproc(text_states)
             x0 = text_states[0] if text_states.ndim == _Card.TEXT_STATES_BATCHED_NDIM else text_states
             x_bf = x0.detach().cpu().to(torch.bfloat16).contiguous()
-            h_key = (
-                tuple(x_bf.shape),
-                hashlib.blake2b(x_bf.view(torch.uint8).numpy().tobytes(), digest_size=preproc_hash_bytes).digest(),
-            )
+            x_arr = x_bf.view(torch.uint8).numpy()
+            x_mv = memoryview(x_arr)
+            try:
+                h_dig = hashlib.blake2b(x_mv, digest_size=preproc_hash_bytes).digest()
+            finally:
+                x_mv.release()
+            h_key = (tuple(x_bf.shape), h_dig)
             hit = preproc_lru.get(h_key)
             if hit is not None:
                 preproc_lru.move_to_end(h_key)

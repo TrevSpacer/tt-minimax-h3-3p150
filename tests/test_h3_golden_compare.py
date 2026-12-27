@@ -491,3 +491,65 @@ def test_floor16_golden_regressions_strict_complete_and_public_audit_rules(tmp_p
         assert any("bad_compile.py" in e for e in syn_errs)
         arts = psa.scan_repo_artifacts(repo)
         assert any(a["issue"] == "symlink" for a in arts)
+
+
+def test_floor17_golden_compare_and_public_sync_audit(tmp_path: Path, monkeypatch) -> None:
+    """Floor 17 #37/#38/#46: hf/chroma flicker opt gates, empty pillars error, compact pcie_links, audio probe fail-closed, public sync audit."""
+    import importlib.util
+    import os
+    import pytest
+    import h3_golden_compare as gc
+
+    # 1. Optional hf/chroma flicker regression thresholds
+    gold = {"passed": True, "max_p16": 1.0, "max_p8": 1.5, "min_detail_3f": 0.9, "max_hf_flicker": 2.0, "max_chroma_flicker": 1.0}
+    cand = {"passed": True, "max_p16": 1.0, "max_p8": 1.5, "min_detail_3f": 0.9, "max_hf_flicker": 5.5, "max_chroma_flicker": 4.2}
+    res = gc.compare_against_golden(cand, gold, max_hf_flicker_regression=2.0, max_chroma_flicker_regression=2.0)
+    assert res["regressed"] is True
+    assert any("hf_flicker_regression" in r for r in res["regression_reasons"])
+    assert any("chroma_flicker_regression" in r for r in res["regression_reasons"])
+
+    # 2. Markdown report shows Overall FAIL & missing_in_cand; family gate compacts pcie_links
+    md = gc.format_markdown_report([], missing_in_cand=["missing_clip.mp4"], ok=False)
+    assert "**Overall:** FAIL" in md and "missing_clip.mp4" in md
+    fg_md = gc.format_family_gate_markdown({
+        "passed": True,
+        "pillars": {
+            "hw_safety": {
+                "passed": True,
+                "pcie_links": [{"speed": "16.0 GT/s", "width": "16"}] * 4,
+                "failures": [],
+            }
+        },
+    })
+    assert "4/4 16.0 GT/s x16" in fg_md and "{'speed'" not in fg_md
+
+    # 3. run_h3_family_gate raises ValueError on empty pillars list
+    with pytest.raises(ValueError, match="No family gate pillars selected"):
+        gc.run_h3_family_gate(out_dir=tmp_path / "fg_empty", pillars=[])
+
+    # 4. #46 h3_public_sync_audit enhancements (internal repo only)
+    audit_path = Path(__file__).resolve().parent / "h3_public_sync_audit.py"
+    if audit_path.is_file():
+        spec = importlib.util.spec_from_file_location("h3_public_sync_audit_f17", audit_path)
+        assert spec is not None and spec.loader is not None
+        psa = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(psa)
+        assert ("h3_switch_ckpt.sh", "scripts/h3-ckpt.sh") in psa.CORE_SYNC_MAP
+        assert "127.0.0.1" not in psa.sanitize_public_text("host=127.0.0.1", "tt_minimax_h3/x.py")
+
+        r1 = tmp_path / "repo_a"
+        r2 = tmp_path / "repo_b"
+        (r1 / "scripts").mkdir(parents=True)
+        (r2 / "scripts").mkdir(parents=True)
+        (r1 / "scripts" / "run.sh").write_text("#!/usr/bin/env bash\n# SPDX-License-Identifier: Apache-2.0\necho ok\n", encoding="utf-8")
+        os.chmod(r1 / "scripts" / "run.sh", 0o644)
+        arts = psa.scan_repo_artifacts(r1)
+        issue_kinds = {a["issue"] for a in arts}
+        assert "missing_license" in issue_kinds and "script_not_executable" in issue_kinds
+
+        # Stray single-repo file under SHARED_PREFIXES triggers drift
+        (r1 / "tt_minimax_h3").mkdir()
+        (r1 / "tt_minimax_h3" / "stray_only_here.py").write_text("# SPDX-License-Identifier: Apache-2.0\n", encoding="utf-8")
+        drifts = psa.check_cross_repo_drift({"Minimaxh3-Flux3-4p150": r1, "Minimaxh3-Video-Image-4p150": r2})
+        assert any(d["file"] == "tt_minimax_h3/stray_only_here.py" for d in drifts)
+

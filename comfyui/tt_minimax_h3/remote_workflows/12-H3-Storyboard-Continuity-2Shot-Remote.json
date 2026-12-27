@@ -27,7 +27,7 @@
       "widgets_values": [
         "## Remote 2-Shot Storyboard Continuity (Shot 1 -> ExtractVideoFrame -> Shot 2)\n\n- Uses `TTMiniMaxH3ExtractVideoFrame (mode='last')` to grab Shot 1's final frame directly from `VIDEO` via PyAV seek and wire it straight into Shot 2's `first_frame`."
       ],
-      "title": "12 \u00b7 Remote 2-Shot Storyboard Continuity Guide"
+      "title": "12 · Remote 2-Shot Storyboard Continuity Guide"
     },
     {
       "id": 2,
@@ -111,7 +111,7 @@
         "example.png",
         "image"
       ],
-      "title": "Optional Last Frame (<Picture 2> \u2014 Ctrl+B)"
+      "title": "Optional Last Frame (<Picture 2> — Ctrl+B)"
     },
     {
       "id": 4,
@@ -172,7 +172,7 @@
       ],
       "size": [
         470,
-        460
+        620
       ],
       "flags": {},
       "order": 4,
@@ -226,8 +226,8 @@
         "Node name for S&R": "TTMiniMaxH3GenerateRemote"
       },
       "widgets_values": [
-        "fl2va \u2014 First / Last Frame to Video (Sub-90s) [Default]",
-        "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
+        "fl2va — First / Last Frame to Video (Sub-90s) [Default]",
+        "bfp8_sparse — Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
         "Fast-48s Pristine (10st res_2m, sh=8.0, APG [0.75,0.96] stride=1) [Default]",
         "HD Widescreen 16:9 (1280x704) [Default]",
         "5.9s Standard Cinema (141 frames, ~90s) [Default]",
@@ -251,7 +251,7 @@
         0.0,
         0.0
       ],
-      "title": "3. MiniMax H3 v3 Generator (3x P150 \u00b7 Sub-90s)"
+      "title": "3. MiniMax H3 v3 Generator (4x P150 · Sub-90s)"
     },
     {
       "id": 6,
@@ -329,7 +329,8 @@
       "widgets_values": [
         "last",
         0
-      ]
+      ],
+      "title": "Extract Shot-1 Last Frame from VIDEO"
     },
     {
       "id": 21,
@@ -376,7 +377,8 @@
         "Cinema Default (Anti-Artifact + Anti-Freeze)",
         "",
         false
-      ]
+      ],
+      "title": "Shot 2 · Multimodal Prompt Builder"
     },
     {
       "id": 22,
@@ -433,8 +435,8 @@
         "Node name for S&R": "TTMiniMaxH3GenerateRemote"
       },
       "widgets_values": [
-        "fl2va \u2014 First / Last Frame to Video (Sub-90s) [Default]",
-        "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
+        "fl2va — First / Last Frame to Video (Sub-90s) [Default]",
+        "bfp8_sparse — Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
         "Fast-48s Pristine (10st res_2m, sh=8.0, APG [0.75,0.96] stride=1) [Default]",
         "HD Widescreen 16:9 (1280x704) [Default]",
         "5.9s Standard Cinema (141 frames, ~90s) [Default]",
@@ -457,7 +459,8 @@
         "inherit",
         0.0,
         0.0
-      ]
+      ],
+      "title": "Shot 2 · Generate H3 Video (Remote 4x P150)"
     },
     {
       "id": 23,
@@ -488,7 +491,8 @@
         "video/H3_Remote_Storyboard_Shot2",
         "auto",
         "auto"
-      ]
+      ],
+      "title": "Save Video MP4"
     }
   ],
   "links": [

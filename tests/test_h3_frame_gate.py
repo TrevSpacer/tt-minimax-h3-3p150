@@ -301,3 +301,36 @@ def test_floor16_single_frame_collapse_flat_anchor_and_float_scale(tmp_path: Pat
     import pytest
     with pytest.raises(ValueError, match="Unsafe export prefix"):
         fg.export_worst_frames(tex, rep_f0, tmp_path / "worst_out", prefix="../bad/name")
+
+
+def test_floor17_frame_gate_small_uint16_nan_3d_and_hidden_dirs(tmp_path: Path) -> None:
+    """Floor 17 #24: H/W<3 guard, uint16 scaling, NaN worst_frames, 3D export unsqueeze, hidden subdir exclusion."""
+    import pytest
+    from PIL import Image
+
+    with pytest.raises(ValueError, match="minimum 3x3"):
+        fg.evaluate_frames(np.zeros((1, 2, 2, 3), dtype=np.uint8))
+
+    u16 = np.full((2, 64, 64, 3), 32768, dtype=np.uint16)
+    rep_u16 = fg.evaluate_frames(u16)
+    assert rep_u16.num_frames == 2
+
+    nan_fr = np.full((3, 64, 64, 3), 0.5, dtype=np.float32)
+    nan_fr[2, 5, 5, 0] = float("nan")
+    rep_nan = fg.evaluate_frames(nan_fr)
+    assert rep_nan.passed is False and 2 in rep_nan.worst_frames
+
+    single_3d = np.full((64, 64, 3), 120, dtype=np.uint8)
+    rep_3d = fg.evaluate_frames(single_3d)
+    exported = fg.export_worst_frames(single_3d, rep_3d, tmp_path / "exp3d", prefix="ok3d")
+    assert len(exported) == 1 and Image.open(exported[0]).size == (64, 64)
+
+    vis = tmp_path / "ok.png"
+    hid_d = tmp_path / ".secret"
+    hid_d.mkdir()
+    hid = hid_d / "hidden.png"
+    Image.new("RGB", (16, 16), (10, 20, 30)).save(vis)
+    Image.new("RGB", (16, 16), (10, 20, 30)).save(hid)
+    found = fg.expand_media_paths([tmp_path])
+    assert vis in found and hid not in found
+

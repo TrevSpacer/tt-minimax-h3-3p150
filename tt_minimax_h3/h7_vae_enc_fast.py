@@ -116,35 +116,41 @@ class H3FastVAEEncoder:
         self._prep_bufs: dict[tuple[int, int, int, int], list[torch.Tensor]] = {}
         self._d2h_host_bufs: dict[tuple[int, int, int, int], ttnn.Tensor] = {}
         self._in_dev_cache: collections.OrderedDict[tuple[int, int, int, int], ttnn.Tensor] = collections.OrderedDict()
+        self.enc_1f = None
+        self.enc_17f = None
 
         t0 = time.perf_counter()
-        raw_sd = st.load_file(ckpt)
-        enc_state = _translate_comfy_encoder_state(raw_sd)
-        del raw_sd
-
-        # Suppress harmless models.tt_dit.utils.conv3d fallback config chatter during encoder init (keeps errors loud).
-        _loguru_logger = None
-        if os.environ.get("H7_QUIET_CONV3D_FALLBACK", "1").strip() != "0":
-            try:
-                from loguru import logger as _loguru_logger
-                _loguru_logger.disable("models.tt_dit.utils.conv3d")
-            except Exception:
-                _loguru_logger = None
         try:
-            # temporal_taps=1 has zero cross-frame coupling, so packing 4 tiles along T runs 8 tiles/DP=2 wave (2.5x faster)!
-            self.enc_1f = self._build(num_frames=IMAGE_BATCH_FRAMES, temporal_taps=IMAGE_TAPS)
-            self.enc_1f.load_torch_state_dict(dict(enc_state))
+            raw_sd = st.load_file(ckpt)
+            enc_state = _translate_comfy_encoder_state(raw_sd)
+            del raw_sd
 
-            self.enc_17f = None
-            if load_video_encoder:
-                self.enc_17f = self._build(num_frames=VIDEO_CLIP_FRAMES, temporal_taps=VIDEO_TAPS)
-                self.enc_17f.load_torch_state_dict(dict(enc_state))
-        finally:
-            if _loguru_logger is not None:
+            # Suppress harmless models.tt_dit.utils.conv3d fallback config chatter during encoder init (keeps errors loud).
+            _loguru_logger = None
+            if os.environ.get("H7_QUIET_CONV3D_FALLBACK", "1").strip() != "0":
                 try:
-                    _loguru_logger.enable("models.tt_dit.utils.conv3d")
+                    from loguru import logger as _loguru_logger
+                    _loguru_logger.disable("models.tt_dit.utils.conv3d")
                 except Exception:
-                    pass
+                    _loguru_logger = None
+            try:
+                # temporal_taps=1 has zero cross-frame coupling, so packing 4 tiles along T runs 8 tiles/DP=2 wave (2.5x faster)!
+                self.enc_1f = self._build(num_frames=IMAGE_BATCH_FRAMES, temporal_taps=IMAGE_TAPS)
+                self.enc_1f.load_torch_state_dict(dict(enc_state))
+
+                self.enc_17f = None
+                if load_video_encoder:
+                    self.enc_17f = self._build(num_frames=VIDEO_CLIP_FRAMES, temporal_taps=VIDEO_TAPS)
+                    self.enc_17f.load_torch_state_dict(dict(enc_state))
+            finally:
+                if _loguru_logger is not None:
+                    try:
+                        _loguru_logger.enable("models.tt_dit.utils.conv3d")
+                    except Exception:
+                        pass
+        except BaseException:
+            self.close()
+            raise
 
         self.load_s = time.perf_counter() - t0
         if verbose:
@@ -188,10 +194,11 @@ class H3FastVAEEncoder:
             self._prep_bufs = bufs
         pair = bufs.get(key)
         if pair is None:
-            pair = [
-                torch.zeros(shape, dtype=torch.bfloat16),
-                torch.zeros(shape, dtype=torch.bfloat16),
-            ]
+            with torch.inference_mode(False):
+                pair = [
+                    torch.zeros(shape, dtype=torch.bfloat16),
+                    torch.zeros(shape, dtype=torch.bfloat16),
+                ]
             bufs[key] = pair
         return pair[slot & 1]
 
@@ -321,6 +328,11 @@ class H3FastVAEEncoder:
     def encode_tiles_batch(self, tiles_bcthw: list[torch.Tensor] | torch.Tensor) -> list[torch.Tensor]:
         """Encode normalized [1, 3, T, 256, 256] tiles (or packed [N, 3, T, 256, 256]) across Cards 0..N-1."""
         if torch.is_tensor(tiles_bcthw):
+            if tiles_bcthw.ndim != TILE_BCTHW_NDIM:
+                raise ValueError(
+                    f"H3FastVAEEncoder expected {TILE_BCTHW_NDIM}D packed tensor [N, {IN_CHANNELS}, T, {TILE_HW}, {TILE_HW}], "
+                    f"got shape {tuple(tiles_bcthw.shape)}"
+                )
             if tiles_bcthw.shape[0] == 0:
                 return []
             tiles_list = [tiles_bcthw[i : i + 1] for i in range(int(tiles_bcthw.shape[0]))]
@@ -328,6 +340,11 @@ class H3FastVAEEncoder:
             if not tiles_bcthw:
                 return []
             tiles_list = tiles_bcthw
+        if tiles_list[0].ndim != TILE_BCTHW_NDIM:
+            raise ValueError(
+                f"H3FastVAEEncoder tile[0] shape {tuple(tiles_list[0].shape)} must be {TILE_BCTHW_NDIM}D "
+                f"(1, {IN_CHANNELS}, T, {TILE_HW}, {TILE_HW})"
+            )
         _, _, t_len, h_len, w_len = tiles_list[0].shape
         for ti, tile in enumerate(tiles_list):
             if (

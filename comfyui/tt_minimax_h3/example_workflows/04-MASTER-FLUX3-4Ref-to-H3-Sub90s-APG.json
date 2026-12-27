@@ -25,9 +25,9 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## 04 MASTER PIPELINE \u2014 FLUX 3 Ultra-v2 (`127.0.0.1:8199`, `h3-stack flux3`) -> MiniMax H3 Video (`4x P150 K4`)\n\n1. **Stage 1 (Co-Resident FLUX 3 on `127.0.0.1:8199`, `2.1\u20135.7 s`):** Requires `h3-stack flux3` (`h6-card-fast.service`). Compose Face A + Traits B + Merged Styles 1 & 2 (`ultra` `~2.1 s` 2K T2I, `~2.5 s` 1-ref, `~5.7 s` 10-ref; `Ctrl+B` to enable Refs 2\u20134).\n2. **Optional Studio Push (`Ctrl+B`):** Un-bypass `UGP Project -> UGP Shot -> UGP Use Picture` to upload the 2K still straight into UGP Production Studio.\n3. **Stage 2 (MiniMax H3 Video, `~48 s` `141f` / `~185 s` `243f`):** `TTMiniMaxH3StackLoader` (`fl2va`, `bfp8_sparse`) animates the locked FLUX 3 keyframe at 24fps + 32 kHz stereo audio (`cfg_audio=2.5` APG, optional `-16 LUFS`)."
+        "## 04 MASTER PIPELINE — FLUX 3 Ultra-v2 (`127.0.0.1:8199`, `h3-stack flux3`) -> MiniMax H3 Video (`4x P150 K4`)\n\n1. **Stage 1 (Co-Resident FLUX 3 on `127.0.0.1:8199`, `2.1–5.7 s`):** Requires `h3-stack flux3` (`h6-card-fast.service`). Compose Face A + Traits B + Merged Styles 1 & 2 (`ultra` `~2.1 s` 2K T2I, `~2.5 s` 1-ref, `~5.7 s` 10-ref; `Ctrl+B` to enable Refs 2–4).\n2. **Optional Studio Push (`Ctrl+B`):** Un-bypass `UGP Project -> UGP Shot -> UGP Use Picture` to upload the 2K still straight into UGP Production Studio.\n3. **Stage 2 (MiniMax H3 Video, `~48 s` `141f` / `~87 s` `243f`):** `TTMiniMaxH3StackLoader` (`fl2va`, `bfp8_sparse`) animates the locked FLUX 3 keyframe at 24fps + 32 kHz stereo audio (`cfg_audio=2.5` APG, optional `-16 LUFS`)."
       ],
-      "title": "04 \u00b7 Master Pipeline Guide (FLUX 3 -> H3 v3)"
+      "title": "04 · Master Pipeline Guide (FLUX 3 -> H3 v3)"
     },
     {
       "id": 2,
@@ -70,7 +70,7 @@
         "bakeoff_bible_face_closeup.png",
         "image"
       ],
-      "title": "Ref 1 \u00b7 Primary Face / 2x2 Turnaround (Image 1)"
+      "title": "Ref 1 · Primary Face / 2x2 Turnaround (Image 1)"
     },
     {
       "id": 3,
@@ -113,7 +113,7 @@
         "bakeoff_bible_face_closeup.png",
         "image"
       ],
-      "title": "Ref 2 \u00b7 Trait Donor (Image 2 \u2014 Ctrl+B)"
+      "title": "Ref 2 · Trait Donor (Image 2 — Ctrl+B)"
     },
     {
       "id": 4,
@@ -156,7 +156,7 @@
         "bakeoff_bible_face_closeup.png",
         "image"
       ],
-      "title": "Ref 3 \u00b7 Style 1 Texture & Light (Image 3 \u2014 Ctrl+B)"
+      "title": "Ref 3 · Style 1 Texture & Light (Image 3 — Ctrl+B)"
     },
     {
       "id": 5,
@@ -199,7 +199,7 @@
         "bakeoff_bible_face_closeup.png",
         "image"
       ],
-      "title": "Ref 4 \u00b7 Style 2 Linework & Palette (Image 4 \u2014 Ctrl+B)"
+      "title": "Ref 4 · Style 2 Linework & Palette (Image 4 — Ctrl+B)"
     },
     {
       "id": 6,
@@ -267,7 +267,7 @@
       },
       "widgets_values": [
         "ONE single continuous live-action cinema still photograph (never a split-screen or collage grid). A weathered bearded traveler stands on a wet basalt cliff overlooking an overcast Atlantic cove, caught mid-stride as wind lifts loose strands of his dark damp hair and tugs the coarse wool hem of his mantle. Image 1 is the primary face identity: preserve his exact facial bone structure, nose, brow, jaw, and beard while unlocking his pose, gaze, and lighting to fit this outdoor scene. Rain droplets glisten on worn leather shoulder straps and wet stone. Cool steel-blue overcast sky meets warm distant harbor lantern glow. Full-frame 35mm anamorphic prime lens at f/2.8, natural skin grain, authentic fabric weave, fine shadow noise.",
-        "ultra \u2014 Best Quality (16 steps, ~9.2s 2K) [Default]",
+        "ultra — Best Quality (16 steps, ~9.2s 2K) [Default]",
         "2K Widescreen 16:9 (2048x1120) [Default]",
         9130,
         "fixed",
@@ -275,11 +275,11 @@
         2048,
         1120,
         512,
-        "Auto \u2014 Smart Safe (768\u00b2 for 1-4 square, 512\u00b2 for 5+ or wide) [Default]",
+        "Auto — Smart Safe (768² for 1-4 square, 512² for 5+ or wide) [Default]",
         "http://127.0.0.1:8199",
         180
       ],
-      "title": "Stage 1 \u00b7 FLUX 3 Ultra-v2 Keyframe (127.0.0.1:8199)"
+      "title": "Stage 1 · FLUX 3 Ultra-v2 Keyframe (127.0.0.1:8199)"
     },
     {
       "id": 7,
@@ -528,8 +528,8 @@
         "Node name for S&R": "TTMiniMaxH3StackLoader"
       },
       "widgets_values": [
-        "fl2va \u2014 Image / Text / First+Last to Video (Sub-90s) [Default]",
-        "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
+        "fl2va — Image / Text / First+Last to Video (Sub-90s) [Default]",
+        "bfp8_sparse — Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
         "HD Widescreen 16:9 (1280x704) [Default]",
         "5.9s Standard Cinema (141 frames, ~90s) [Default]",
         true,
@@ -543,7 +543,7 @@
         "http://127.0.0.1:8198",
         180
       ],
-      "title": "Stage 2 \u00b7 H3 3-Card Stack (fl2va \u00b7 bfp8_sparse v3)"
+      "title": "Stage 2 · H3 4-Card Stack (fl2va · bfp8_sparse v3)"
     },
     {
       "id": 12,
@@ -593,7 +593,7 @@
         "",
         false
       ],
-      "title": "Stage 2 \u00b7 H3 Cinema Prompt Builder"
+      "title": "Stage 2 · H3 Cinema Prompt Builder"
     },
     {
       "id": 13,
@@ -686,7 +686,7 @@
         704,
         141
       ],
-      "title": "Stage 2 \u00b7 H3 Positive (FL2VA)"
+      "title": "Stage 2 · H3 Positive (FL2VA)"
     },
     {
       "id": 14,
@@ -777,7 +777,7 @@
         704,
         141
       ],
-      "title": "Stage 2 \u00b7 H3 Negative (APG Anchor)"
+      "title": "Stage 2 · H3 Negative (APG Anchor)"
     },
     {
       "id": 15,
@@ -859,7 +859,7 @@
         "inherit",
         0
       ],
-      "title": "Stage 2 \u00b7 24fps Cinema Sampler (Sub-90s v3)"
+      "title": "Stage 2 · 24fps Cinema Sampler (Sub-90s v3)"
     },
     {
       "id": 16,
@@ -922,7 +922,8 @@
         "Node name for S&R": "SamplerCustomAdvanced",
         "cnr_id": "comfy-core"
       },
-      "widgets_values": []
+      "widgets_values": [],
+      "title": "Denoise DiT (SamplerCustomAdvanced)"
     },
     {
       "id": 17,
@@ -1100,7 +1101,8 @@
         "sRGB",
         "auto",
         "none"
-      ]
+      ],
+      "title": "Assemble MP4 Video (24fps + Stereo Audio)"
     },
     {
       "id": 20,
@@ -1139,7 +1141,8 @@
         "video/master_flux3_to_h3_sub90s_v3",
         "auto",
         "auto"
-      ]
+      ],
+      "title": "Save Video MP4"
     }
   ],
   "links": [

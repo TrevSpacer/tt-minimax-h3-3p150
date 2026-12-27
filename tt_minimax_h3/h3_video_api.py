@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
 from dataclasses import dataclass
 import glob
 import hashlib
@@ -196,6 +197,10 @@ WS_PONG_MAX_PAYLOAD = 125
 WS_DEFAULT_HTTP_PORT = 80
 WS_DEFAULT_HTTPS_PORT = 443
 WS_THREAD_JOIN_TIMEOUT_S = 2.0
+WS_EARLY_EVENT_BUFFER_MAX = 64
+WS_RECONNECT_BASE_S = 0.5
+WS_RECONNECT_MAX_S = 4.0
+WS_RECONNECT_MAX_ATTEMPTS = 6
 CANCEL_DRAIN_MAX_BYTES = 65536
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 HTTP_ACCEPTED = 202
@@ -718,8 +723,17 @@ def format_h3_positive_prompt(
 ) -> str:
     """Wrap plain fl2va/t2va prompts in MiniMax H3's native multimodal schema (preserves structured prompts verbatim)."""
     body = prompt.strip()
-    if mode == "ref2va" or STRUCTURED_PROMPT_MARKER in body:
+    if STRUCTURED_PROMPT_MARKER in body:
         return body
+    if mode == "ref2va":
+        if soundscape is None and music is None:
+            return body
+        ref_sections: list[str] = [body]
+        if soundscape is not None and "overall_soundscape:" not in body:
+            ref_sections.append(f"overall_soundscape:\n{soundscape}")
+        if music is not None and "non_diegetic_music:" not in body:
+            ref_sections.append(f"non_diegetic_music:\n{music}")
+        return "\n\n".join(ref_sections)
     shot_line = body if body.startswith("[Shot") else f"[Shot 1] {body}"
     sections: list[str] = []
     if mode == "fl2va" and "<Picture 1>" not in body:
@@ -834,7 +848,15 @@ def build_comfy_graph(
             graph[aid] = {"class_type": "LoadAudio", "inputs": {"audio": fname}}
             ref_inputs[f"ref_audios.ref_audio_{idx}"] = [aid, 0]
 
-        cond_nodes = (("4", req.positive_prompt),) if is_unguided else (("4", req.positive_prompt), ("5", req.negative_prompt))
+        ref_pos_fmt = format_h3_positive_prompt(
+            req.positive_prompt,
+            mode=req.mode,
+            has_first_frame=False,
+            has_last_frame=False,
+            soundscape=req.soundscape,
+            music=req.music,
+        )
+        cond_nodes = (("4", ref_pos_fmt),) if is_unguided else (("4", ref_pos_fmt), ("5", req.negative_prompt))
         for nid, prompt_txt in cond_nodes:
             inputs = {
                 "clip": ["1", 1],
@@ -947,13 +969,36 @@ def _safe_read_under(root_dir: Path, subfolder: str, filename: str) -> bytes | N
 def _safe_unlink_under(root_dir: Path, subfolder: str, filename: str) -> None:
     if not filename or not filename.startswith(TEMP_PREFIX):
         return
+    if "/" in filename or "\\" in filename or "\x00" in filename or "\x00" in subfolder:
+        return
+    sub_parts = Path(subfolder).parts if subfolder else ()
+    if (
+        (subfolder and Path(subfolder).is_absolute())
+        or any(p in ("", ".", "..", "/") or "\\" in p for p in sub_parts)
+    ):
+        return
     root = root_dir.resolve()
-    candidate = (root / subfolder / filename).resolve() if subfolder else (root / filename).resolve()
-    if candidate.is_relative_to(root) and candidate.is_file():
-        try:
-            candidate.unlink()
-        except OSError:
-            pass
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    nofollow_dir_flags = dir_flags | getattr(os, "O_NOFOLLOW", 0)
+    cur_fd = -1
+    try:
+        cur_fd = os.open(root, dir_flags)
+        for part in sub_parts:
+            next_fd = os.open(part, nofollow_dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+        st = os.lstat(filename, dir_fd=cur_fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return
+        os.unlink(filename, dir_fd=cur_fd)
+    except OSError:
+        return
+    finally:
+        if cur_fd >= 0:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
 
 
 def _http_get_json(url: str, timeout_s: float) -> dict[str, Any]:
@@ -1265,6 +1310,9 @@ def _ws_read_frame(
     return res[1], res[2]
 
 
+SAFE_CONTENT_LENGTH_TOKEN_RE = re.compile(r"^[0-9]+$")
+
+
 class _ComfyWsProgressMonitor:
     """Pure-stdlib RFC 6455 WebSocket listener forwarding ComfyUI progress events for a single prompt_id."""
 
@@ -1279,7 +1327,10 @@ class _ComfyWsProgressMonitor:
         self._client_id = client_id
         self._on_progress = on_progress
         self._wakeup = wakeup_event
+        self._dispatch_lock = threading.Lock()
+        self._lock = threading.Lock()
         self._prompt_id: str | None = None
+        self._early_events: deque[tuple[str, dict[str, Any]]] = deque(maxlen=WS_EARLY_EVENT_BUFFER_MAX)
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._rx_buf = bytearray()
@@ -1290,15 +1341,62 @@ class _ComfyWsProgressMonitor:
     def is_connected(self) -> bool:
         return bool(self._connected and self._thread is not None and self._thread.is_alive())
 
-    def set_prompt_id(self, prompt_id: str) -> None:
-        self._prompt_id = str(prompt_id)
+    def _dispatch_event(self, etype: str, data: dict[str, Any], target_pid: str) -> bool:
+        ev_pid = data.get("prompt_id")
+        if ev_pid is None or str(ev_pid) != target_pid:
+            return False
+        if etype == "progress":
+            try:
+                v = int(data.get("value", 0))
+                m = int(data.get("max", 0))
+            except (TypeError, ValueError):
+                return False
+            self._on_progress(v, m, None, False)
+            return False
+        if etype == "executing":
+            node_id = data.get("node")
+            if node_id is not None:
+                nid_s = str(node_id)
+                if nid_s in COMFY_NODE_STAGES:
+                    stage = COMFY_NODE_STAGES[nid_s]
+                elif nid_s.isdigit() and int(nid_s) >= REF_MEDIA_NODE_ID_MIN:
+                    stage = "Loading Reference Media"
+                else:
+                    stage = f"Node {nid_s}"
+                self._on_progress(None, None, stage, False)
+            elif self._wakeup is not None:
+                self._wakeup.set()
+            return False
+        if etype == "execution_error":
+            self._on_progress(None, None, "Execution Error", False)
+            if self._wakeup is not None:
+                self._wakeup.set()
+            return True
+        if etype == "execution_interrupted":
+            self._on_progress(None, None, "Cancelled", True)
+            if self._wakeup is not None:
+                self._wakeup.set()
+            return True
+        return False
 
-    def start(self) -> None:
+    def set_prompt_id(self, prompt_id: str) -> None:
+        pid = str(prompt_id)
+        with self._dispatch_lock:
+            with self._lock:
+                self._prompt_id = pid
+                buffered = list(self._early_events)
+                self._early_events.clear()
+            for etype, data in buffered:
+                if self._dispatch_event(etype, data, pid):
+                    self._stop.set()
+                    break
+
+    def _connect_once(self) -> tuple[socket.socket, bytearray] | None:
         parsed = urllib.parse.urlparse(self._comfy_url)
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or (WS_DEFAULT_HTTPS_PORT if parsed.scheme == "https" else WS_DEFAULT_HTTP_PORT)
         if parsed.scheme not in ("http", "ws"):
-            return
+            return None
         sock: socket.socket | None = None
         try:
             sock = socket.create_connection((host, port), timeout=WS_CONNECT_TIMEOUT_S)
@@ -1321,153 +1419,179 @@ class _ComfyWsProgressMonitor:
                 resp += c
             if b"\r\n\r\n" not in resp:
                 sock.close()
-                return
+                return None
             hdr_bytes, leftover = resp.split(b"\r\n\r\n", 1)
             expected_accept = base64.b64encode(
                 hashlib.sha1((key + WS_MAGIC_GUID).encode("ascii")).digest()
             ).decode("ascii")
             if b" 101 " not in hdr_bytes.split(b"\r\n", 1)[0] or expected_accept.encode("ascii") not in hdr_bytes:
                 sock.close()
-                return
-            self._rx_buf = bytearray(leftover)
+                return None
             sock.settimeout(WS_READ_TIMEOUT_S)
-            self._sock = sock
-            self._connected = True
-            self._thread = threading.Thread(target=self._loop, name=f"h3-ws-{self._client_id[:8]}", daemon=True)
-            self._thread.start()
+            return sock, bytearray(leftover)
         except Exception:
-            self._connected = False
-            if sock is not None and self._sock is None:
+            if sock is not None:
                 try:
                     sock.close()
                 except OSError:
                     pass
-            if self._sock is not None:
-                try:
-                    self._sock.close()
-                except OSError:
-                    pass
-                self._sock = None
+            return None
+
+    def start(self) -> None:
+        conn = self._connect_once()
+        if conn is None:
+            self._connected = False
+            return
+        sock, rx_buf = conn
+        with self._lock:
+            self._sock = sock
+            self._rx_buf = rx_buf
+            self._connected = True
+        self._thread = threading.Thread(target=self._loop, name=f"h3-ws-{self._client_id[:8]}", daemon=True)
+        self._thread.start()
 
     def _loop(self) -> None:
-        sock = self._sock
-        if sock is None:
-            return
-        frag_buf: bytearray | None = None
-        frag_oversized = False
+        reconnect_attempts = 0
+        backoff_s = WS_RECONNECT_BASE_S
         try:
             while not self._stop.is_set():
-                frame = _ws_read_frame_ex(sock, self._stop, self._rx_buf)
-                if frame is None:
+                with self._lock:
+                    sock = self._sock
+                    rx_buf = self._rx_buf
+                if sock is None:
                     break
-                fin, opcode, payload = frame
-                if opcode == WS_OPCODE_CLOSE:
-                    break
-                if opcode == WS_OPCODE_PING:
-                    if payload is None:
-                        continue
-                    mk = os.urandom(WS_MASK_KEY_BYTES)
-                    pl = payload[:WS_PONG_MAX_PAYLOAD]
-                    masked_pl = bytes(b ^ mk[i & WS_MASK_INDEX_MASK] for i, b in enumerate(pl))
-                    try:
-                        sock.sendall(bytes([WS_FIN_MASK | WS_OPCODE_PONG, WS_MASK_BIT | len(pl)]) + mk + masked_pl)
-                    except OSError:
-                        break
-                    continue
-                if opcode == WS_OPCODE_PONG:
-                    continue
-                if opcode == WS_OPCODE_TEXT:
-                    if payload is None:
-                        frag_buf = None
-                        frag_oversized = not fin
-                        continue
-                    if not fin:
-                        frag_buf = bytearray(payload)
-                        frag_oversized = False
-                        continue
-                    msg_bytes = payload
-                elif opcode == WS_OPCODE_CONT:
-                    if frag_oversized or frag_buf is None or payload is None:
-                        if fin:
-                            frag_buf = None
-                            frag_oversized = False
-                        continue
-                    if len(frag_buf) + len(payload) > WS_MAX_FRAME_BYTES:
-                        frag_buf = None
-                        frag_oversized = not fin
-                        continue
-                    frag_buf.extend(payload)
-                    if not fin:
-                        continue
-                    msg_bytes = bytes(frag_buf)
-                    frag_buf = None
-                else:
-                    if not fin:
-                        frag_buf = None
-                        frag_oversized = True
-                    continue
+                frag_buf: bytearray | None = None
+                frag_oversized = False
+                terminal_event = False
                 try:
-                    ev = json.loads(msg_bytes.decode("utf-8"))
-                except Exception:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
-                etype = ev.get("type")
-                data = ev.get("data") or {}
-                if not isinstance(data, dict):
-                    continue
-                target_pid = self._prompt_id
-                if target_pid is None:
-                    continue
-                ev_pid = data.get("prompt_id")
-                if ev_pid is None or str(ev_pid) != target_pid:
-                    continue
-                if etype == "progress":
-                    try:
-                        v = int(data.get("value", 0))
-                        m = int(data.get("max", 0))
-                    except (TypeError, ValueError):
-                        continue
-                    self._on_progress(v, m, None, False)
-                elif etype == "executing":
-                    node_id = data.get("node")
-                    if node_id is not None:
-                        nid_s = str(node_id)
-                        if nid_s in COMFY_NODE_STAGES:
-                            stage = COMFY_NODE_STAGES[nid_s]
-                        elif nid_s.isdigit() and int(nid_s) >= REF_MEDIA_NODE_ID_MIN:
-                            stage = "Loading Reference Media"
+                    while not self._stop.is_set():
+                        frame = _ws_read_frame_ex(sock, self._stop, rx_buf)
+                        if frame is None:
+                            break
+                        fin, opcode, payload = frame
+                        if opcode == WS_OPCODE_CLOSE:
+                            break
+                        if opcode == WS_OPCODE_PING:
+                            if payload is None:
+                                continue
+                            mk = os.urandom(WS_MASK_KEY_BYTES)
+                            pl = payload[:WS_PONG_MAX_PAYLOAD]
+                            masked_pl = bytes(b ^ mk[i & WS_MASK_INDEX_MASK] for i, b in enumerate(pl))
+                            try:
+                                sock.sendall(bytes([WS_FIN_MASK | WS_OPCODE_PONG, WS_MASK_BIT | len(pl)]) + mk + masked_pl)
+                            except OSError:
+                                break
+                            continue
+                        if opcode == WS_OPCODE_PONG:
+                            continue
+                        if opcode == WS_OPCODE_TEXT:
+                            if payload is None:
+                                frag_buf = None
+                                frag_oversized = not fin
+                                continue
+                            if not fin:
+                                frag_buf = bytearray(payload)
+                                frag_oversized = False
+                                continue
+                            msg_bytes = payload
+                        elif opcode == WS_OPCODE_CONT:
+                            if frag_oversized or frag_buf is None or payload is None:
+                                if fin:
+                                    frag_buf = None
+                                    frag_oversized = False
+                                continue
+                            if len(frag_buf) + len(payload) > WS_MAX_FRAME_BYTES:
+                                frag_buf = None
+                                frag_oversized = not fin
+                                continue
+                            frag_buf.extend(payload)
+                            if not fin:
+                                continue
+                            msg_bytes = bytes(frag_buf)
+                            frag_buf = None
                         else:
-                            stage = f"Node {nid_s}"
-                        self._on_progress(None, None, stage, False)
-                    elif self._wakeup is not None:
-                        self._wakeup.set()
-                elif etype == "execution_error":
-                    self._on_progress(None, None, "Execution Error", False)
-                    if self._wakeup is not None:
-                        self._wakeup.set()
+                            if not fin:
+                                frag_buf = None
+                                frag_oversized = True
+                            continue
+                        try:
+                            ev = json.loads(msg_bytes.decode("utf-8"))
+                        except Exception:
+                            continue
+                        if not isinstance(ev, dict):
+                            continue
+                        etype = ev.get("type")
+                        data = ev.get("data") or {}
+                        if not isinstance(etype, str) or not isinstance(data, dict):
+                            continue
+                        with self._dispatch_lock:
+                            with self._lock:
+                                target_pid = self._prompt_id
+                                if target_pid is None:
+                                    self._early_events.append((etype, data))
+                                    continue
+                            reconnect_attempts = 0
+                            backoff_s = WS_RECONNECT_BASE_S
+                            if self._dispatch_event(etype, data, target_pid):
+                                terminal_event = True
+                                break
+                finally:
+                    with self._lock:
+                        if self._sock is sock:
+                            self._sock = None
+                        self._connected = False
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                if terminal_event or self._stop.is_set():
                     break
-                elif etype == "execution_interrupted":
-                    self._on_progress(None, None, "Cancelled", True)
-                    if self._wakeup is not None:
-                        self._wakeup.set()
+                reconnected = False
+                while not self._stop.is_set() and reconnect_attempts < WS_RECONNECT_MAX_ATTEMPTS:
+                    reconnect_attempts += 1
+                    if self._stop.wait(backoff_s):
+                        break
+                    backoff_s = min(WS_RECONNECT_MAX_S, backoff_s * 2.0)
+                    conn = self._connect_once()
+                    if conn is None:
+                        continue
+                    new_sock, new_rx = conn
+                    with self._lock:
+                        if self._stop.is_set():
+                            try:
+                                new_sock.close()
+                            except OSError:
+                                pass
+                            break
+                        self._sock = new_sock
+                        self._rx_buf = new_rx
+                        self._connected = True
+                    reconnected = True
+                    break
+                if not reconnected:
                     break
         finally:
-            self._connected = False
-            try:
-                sock.close()
-            except OSError:
-                pass
+            with self._lock:
+                sock_left = self._sock
+                self._sock = None
+                self._connected = False
+            if sock_left is not None:
+                try:
+                    sock_left.close()
+                except OSError:
+                    pass
 
     def stop(self) -> None:
         self._stop.set()
-        if self._sock is not None:
+        with self._lock:
+            sock = self._sock
+        if sock is not None:
             try:
-                self._sock.shutdown(socket.SHUT_RDWR)
+                sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
             try:
-                self._sock.close()
+                sock.close()
             except OSError:
                 pass
         if self._thread is not None and self._thread.is_alive():
@@ -1754,9 +1878,17 @@ def _run_comfy_attempt(
 
         status = entry.get("status", {})
         if status.get("status_str") != "success":
-            if cancel_event is not None and cancel_event.is_set():
+            msgs = status.get("messages")
+            is_interrupted = status.get("status_str") == "interrupted" or (
+                isinstance(msgs, list)
+                and any(
+                    isinstance(item, (list, tuple)) and len(item) >= 1 and item[0] == "execution_interrupted"
+                    for item in msgs
+                )
+            )
+            if is_interrupted or (cancel_event is not None and cancel_event.is_set()):
                 raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
-            raise RuntimeError(f"ComfyUI H3 execution failed: {_format_comfy_execution_error(status.get('messages'))}")
+            raise RuntimeError(f"ComfyUI H3 execution failed: {_format_comfy_execution_error(msgs)}")
 
         save_out = entry.get("outputs", {}).get("11", {})
         items = save_out.get("images") or save_out.get("videos") or []
@@ -2853,6 +2985,7 @@ class _AsyncJobStore:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._idempotency_map: dict[str, str] = {}
         self._sync_jobs: dict[str, dict[str, Any]] = {}
+        self._terminating_jobs: dict[str, dict[str, Any]] = {}
         self._workers: set[threading.Thread] = set()
         self._state_path = _active_jobs_state_path(cfg)
         self._reaper_stop = threading.Event()
@@ -2886,6 +3019,9 @@ class _AsyncJobStore:
             rec["version"] = int(rec.get("version", 0)) + 1
         self._cond.notify_all()
 
+    def is_shutting_down(self) -> bool:
+        return self._reaper_stop.is_set()
+
     def _reaper_loop(self) -> None:
         while not self._reaper_stop.wait(JOB_REAPER_INTERVAL_S):
             try:
@@ -2895,13 +3031,13 @@ class _AsyncJobStore:
                         f"{TEMP_PREFIX}{jid}_"
                         for jid, rec in self._jobs.items()
                         if rec["status"] in ("queued", "running", "cancelling")
-                    ]
+                    ] + [f"{TEMP_PREFIX}{jid}_" for jid in self._terminating_jobs]
                     spool_prefixes = [
                         f"{RESULT_SPOOL_PREFIX}{jid}_"
                         for jid, rec in self._jobs.items()
                         if rec.get("mp4_path") is not None
                         or rec["status"] in ("queued", "running", "cancelling")
-                    ]
+                    ] + [f"{RESULT_SPOOL_PREFIX}{jid}_" for jid in self._terminating_jobs]
                     has_sync = bool(self._sync_jobs)
                 if not has_sync:
                     sweep_orphan_api_temps(
@@ -2918,6 +3054,9 @@ class _AsyncJobStore:
         pids: list[str] = []
         for r in self._jobs.values():
             if r["status"] in ("queued", "running", "cancelling") and r.get("prompt_id"):
+                pids.append(str(r["prompt_id"]))
+        for r in self._terminating_jobs.values():
+            if r.get("prompt_id"):
                 pids.append(str(r["prompt_id"]))
         for r in self._sync_jobs.values():
             if r.get("prompt_id"):
@@ -2985,8 +3124,10 @@ class _AsyncJobStore:
     def has_active_jobs(self) -> bool:
         with self._lock:
             self._prune_locked(time.monotonic())
-            return bool(self._sync_jobs) or any(
-                r["status"] in ("queued", "running", "cancelling") for r in self._jobs.values()
+            return (
+                bool(self._sync_jobs)
+                or bool(self._terminating_jobs)
+                or any(r["status"] in ("queued", "running", "cancelling") for r in self._jobs.values())
             )
 
     def metrics_snapshot(self) -> dict[str, Any]:
@@ -2994,6 +3135,7 @@ class _AsyncJobStore:
             self._prune_locked(time.monotonic())
             active = [r for r in self._jobs.values() if r["status"] in ("queued", "running", "cancelling")]
             n_sync = len(self._sync_jobs)
+            n_term = len(self._terminating_jobs)
             running = next((r for r in active if r["status"] in ("running", "cancelling")), None)
             if running is not None:
                 stage = str(running["stage"])
@@ -3001,10 +3143,12 @@ class _AsyncJobStore:
                 stage = "Queued"
             elif n_sync > 0:
                 stage = "Sync Generate"
+            elif n_term > 0:
+                stage = "Cancelling"
             else:
                 stage = "idle"
             return {
-                "active_jobs": len(active) + n_sync,
+                "active_jobs": len(active) + n_sync + n_term,
                 "active_job_stage": stage,
                 "jobs_submitted": int(self._jobs_submitted),
                 "jobs_completed": int(self._jobs_completed),
@@ -3057,6 +3201,11 @@ class _AsyncJobStore:
                 self._idempotency_map.pop(ik, None)
 
     @staticmethod
+    def _is_denoise_stage(stage: str) -> bool:
+        low = str(stage or "").strip().lower()
+        return "denois" in low or low in ("dit", "sampling")
+
+    @staticmethod
     def _running_eta_locked(r: dict[str, Any], now: float, avg_wall: float) -> float:
         step = int(r["step"])
         mx = max(1, int(r["max_steps"]))
@@ -3064,7 +3213,13 @@ class _AsyncJobStore:
         run_dt = max(0.0, now - started_at)
         denoise_at = r.get("denoise_started_at")
         base_step = int(r.get("denoise_base_step") or 0)
-        if denoise_at is not None and step > base_step and mx > 1 and step < mx:
+        if (
+            _AsyncJobStore._is_denoise_stage(str(r.get("stage") or ""))
+            and denoise_at is not None
+            and step > base_step
+            and mx > 1
+            and step < mx
+        ):
             denoise_dt = max(0.0, now - float(denoise_at))
             steps_done = float(step - base_step)
             if denoise_dt > 0.0 and steps_done > 0.0:
@@ -3148,7 +3303,10 @@ class _AsyncJobStore:
                             "Idempotency-Key was already used with a different request payload"
                         )
                     return existing_jid, self._status_dict_locked(existing_jid, existing_rec, now)
-            active = sum(1 for rec in self._jobs.values() if rec["status"] in ("queued", "running", "cancelling"))
+            active = (
+                sum(1 for rec in self._jobs.values() if rec["status"] in ("queued", "running", "cancelling"))
+                + len(self._terminating_jobs)
+            )
             if active >= MAX_ACTIVE_JOBS:
                 raise RuntimeError(f"Too many active jobs ({active} >= {MAX_ACTIVE_JOBS})")
             job_id = uuid.uuid4().hex[:JOB_ID_HEX_CHARS]
@@ -3173,7 +3331,10 @@ class _AsyncJobStore:
                             "Idempotency-Key was already used with a different request payload"
                         )
                     return existing_jid, self._status_dict_locked(existing_jid, existing_rec, now2)
-            active = sum(1 for rec in self._jobs.values() if rec["status"] in ("queued", "running", "cancelling"))
+            active = (
+                sum(1 for rec in self._jobs.values() if rec["status"] in ("queued", "running", "cancelling"))
+                + len(self._terminating_jobs)
+            )
             if active >= MAX_ACTIVE_JOBS:
                 for sp in staged_paths:
                     try:
@@ -3215,12 +3376,21 @@ class _AsyncJobStore:
 
         def _worker() -> None:
             def _on_pid(pid: str) -> None:
+                should_cancel_pid = False
                 with self._lock:
                     r = self._jobs.get(job_id)
                     if r is not None:
                         r["prompt_id"] = pid
                         self._sync_state_file_locked()
                         self._notify_locked(r)
+                    else:
+                        trec = self._terminating_jobs.get(job_id)
+                        if trec is not None:
+                            trec["prompt_id"] = pid
+                            self._sync_state_file_locked()
+                            should_cancel_pid = bool(trec["cancel_event"].is_set())
+                if should_cancel_pid:
+                    _cancel_comfy_prompt(self._cfg.comfy_url, pid)
 
             def _on_prog(v: int | None, m: int | None, s: str | None, att: int) -> None:
                 with self._lock:
@@ -3240,14 +3410,22 @@ class _AsyncJobStore:
                     if s is not None:
                         s_str = str(s)
                         r["stage"] = s_str
-                        if r["denoise_started_at"] is None and "denois" in s_str.lower():
-                            r["denoise_started_at"] = now_p
+                        if self._is_denoise_stage(s_str):
+                            if r["denoise_started_at"] is None:
+                                r["denoise_started_at"] = now_p
+                                r["denoise_base_step"] = 0
+                        else:
+                            r["denoise_started_at"] = None
                             r["denoise_base_step"] = 0
                     if m is not None and int(m) > 0:
                         r["max_steps"] = int(m)
                     if v is not None:
                         v_int = int(v)
-                        if v_int > 0 and r["denoise_started_at"] is None:
+                        if (
+                            v_int > 0
+                            and r["denoise_started_at"] is None
+                            and self._is_denoise_stage(str(r.get("stage") or ""))
+                        ):
                             r["denoise_started_at"] = now_p
                             r["denoise_base_step"] = v_int
                         r["step"] = v_int
@@ -3339,8 +3517,10 @@ class _AsyncJobStore:
                     except OSError:
                         pass
                 with self._lock:
+                    self._terminating_jobs.pop(job_id, None)
                     self._workers.discard(threading.current_thread())
                     self._sync_state_file_locked()
+                    self._cond.notify_all()
 
         th = threading.Thread(target=_worker, name=f"h3-job-{job_id}", daemon=True)
         with self._lock:
@@ -3403,6 +3583,10 @@ class _AsyncJobStore:
             if r["status"] not in ("done", "failed", "cancelled"):
                 r["cancel_event"].set()
                 pid_to_cancel = r.get("prompt_id")
+                self._terminating_jobs[job_id] = {
+                    "prompt_id": pid_to_cancel,
+                    "cancel_event": r["cancel_event"],
+                }
                 r["status"] = "cancelled"
                 r["stage"] = "Cancelled"
                 r["finished_at"] = time.monotonic()
@@ -3457,6 +3641,10 @@ class _AsyncJobStore:
                 if srec.get("prompt_id"):
                     pids.append(str(srec["prompt_id"]))
                 cancelled += 1
+            for trec in self._terminating_jobs.values():
+                trec["cancel_event"].set()
+                if trec.get("prompt_id"):
+                    pids.append(str(trec["prompt_id"]))
             self._sync_state_file_locked()
         for pid in pids:
             _cancel_comfy_prompt(self._cfg.comfy_url, pid)
@@ -3706,12 +3894,26 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                             break
                     next_ver, next_st = job_store.wait_next_event(jid, last_ver, timeout_s=SSE_KEEPALIVE_S)
                     if next_ver < 0:
+                        if not job_store.is_shutting_down():
+                            del_ev = (
+                                "event: deleted\n"
+                                f"data: {json.dumps({'ok': False, 'job_id': jid, 'status': 'deleted'}, separators=(',', ':'))}\n\n"
+                            ).encode("utf-8")
+                            self.wfile.write(del_ev)
+                            self.wfile.flush()
                         break
                     last_ver = next_ver
                     if next_st is None:
                         cur_v, cur_check = job_store.status_with_version(jid)
                         if cur_check is None or cur_check.get("status") in ("done", "failed", "cancelled"):
-                            if cur_check is not None and last_emitted_ver != cur_v:
+                            if cur_check is None and not job_store.is_shutting_down():
+                                del_ev = (
+                                    "event: deleted\n"
+                                    f"data: {json.dumps({'ok': False, 'job_id': jid, 'status': 'deleted'}, separators=(',', ':'))}\n\n"
+                                ).encode("utf-8")
+                                self.wfile.write(del_ev)
+                                self.wfile.flush()
+                            elif cur_check is not None and last_emitted_ver != cur_v:
                                 ev_bytes = (
                                     f"id: {cur_v}\nevent: status\n"
                                     f"data: {json.dumps(cur_check, separators=(',', ':'))}\n\n"
@@ -3729,6 +3931,33 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
             except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
                 self.close_connection = True
 
+        def _parse_strict_content_length(self, *, allow_zero: bool = False) -> int | None:
+            raw_vals = self.headers.get_all("Content-Length") or []
+            parsed: set[int] = set()
+            for v in raw_vals:
+                for tok in str(v).split(","):
+                    tok_s = tok.strip()
+                    if not SAFE_CONTENT_LENGTH_TOKEN_RE.fullmatch(tok_s):
+                        self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid Content-Length"}, close=True)
+                        return None
+                    parsed.add(int(tok_s))
+            if len(parsed) > 1:
+                self._send_json(
+                    HTTP_BAD_REQUEST,
+                    {"ok": False, "error": "conflicting duplicate Content-Length headers"},
+                    close=True,
+                )
+                return None
+            length = next(iter(parsed)) if parsed else 0
+            if not allow_zero and length <= 0:
+                self._send_json(
+                    HTTP_BAD_REQUEST,
+                    {"ok": False, "error": f"payload size {length} must be > 0"},
+                    close=True,
+                )
+                return None
+            return length
+
         def _parse_generate_request(self) -> GenerateRequest | None:
             if self.headers.get("Transfer-Encoding"):
                 self._send_json(
@@ -3737,17 +3966,8 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                     close=True,
                 )
                 return None
-            try:
-                content_len = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid Content-Length"}, close=True)
-                return None
-            if content_len <= 0:
-                self._send_json(
-                    HTTP_BAD_REQUEST,
-                    {"ok": False, "error": f"payload size {content_len} must be > 0"},
-                    close=True,
-                )
+            content_len = self._parse_strict_content_length(allow_zero=False)
+            if content_len is None:
                 return None
             if content_len > MAX_REQUEST_BYTES:
                 self._send_json(
@@ -3785,14 +4005,12 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                     close=True,
                 )
                 return None
-            try:
-                content_len = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid Content-Length"}, close=True)
+            content_len = self._parse_strict_content_length(allow_zero=False)
+            if content_len is None:
                 return None
-            if content_len <= 0 or content_len > max_bytes:
+            if content_len > max_bytes:
                 self._send_json(
-                    HTTP_PAYLOAD_TOO_LARGE if content_len > max_bytes else HTTP_BAD_REQUEST,
+                    HTTP_PAYLOAD_TOO_LARGE,
                     {"ok": False, "error": f"payload size {content_len} out of bounds (max {max_bytes})"},
                     close=True,
                 )
@@ -3960,13 +4178,15 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                     self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"})
                     return
                 # Drain any small request body cleanly for HTTP/1.1 keep-alive safety
+                clen = self._parse_strict_content_length(allow_zero=True)
+                if clen is None:
+                    return
                 try:
-                    clen = int(self.headers.get("Content-Length", "0"))
                     if 0 < clen <= CANCEL_DRAIN_MAX_BYTES:
                         self.rfile.read(clen)
                     elif clen > CANCEL_DRAIN_MAX_BYTES:
                         self.close_connection = True
-                except (ValueError, OSError):
+                except OSError:
                     self.close_connection = True
                 st = job_store.cancel(jid)
                 if st is None:

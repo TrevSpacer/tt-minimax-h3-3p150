@@ -73,6 +73,8 @@ DEFAULT_MIN_LR_DIFF_DB = -80.0
 DEFAULT_MAX_BOUNDARY_STEP = 0.65
 DEFAULT_MAX_BOUNDARY_STEP_RMS_MULT = 6.0
 DEFAULT_MAX_AV_DURATION_DIFF_S = 0.15
+ZERO_DROPOUT_ABS_EPS = 1e-6
+DEFAULT_MAX_ZERO_DROPOUT_S = 0.25
 ROUND_DIGITS = 4
 ROUND_LSD_DIGITS = 3
 ROUND_DB_DIGITS = 2
@@ -252,6 +254,7 @@ class AudioGateThresholds:
     max_boundary_step: float = DEFAULT_MAX_BOUNDARY_STEP
     max_boundary_step_rms_mult: float = DEFAULT_MAX_BOUNDARY_STEP_RMS_MULT
     max_av_duration_diff_s: float = DEFAULT_MAX_AV_DURATION_DIFF_S
+    max_zero_dropout_s: float = DEFAULT_MAX_ZERO_DROPOUT_S
 
 
 DEFAULT_AUDIO_THRESHOLDS = AudioGateThresholds()
@@ -282,6 +285,7 @@ class AudioGateReport:
     start_step_max: float
     end_step_max: float
     failures: list[str]
+    max_zero_dropout_s: float = 0.0
 
     def to_summary_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -412,6 +416,19 @@ def evaluate_waveform(
 
     if not thresholds.allow_silence and rms_db < thresholds.min_rms_db:
         failures.append(f"dead_audio_silence: rms={rms_db:.2f} dBFS < {thresholds.min_rms_db:.1f} dBFS")
+    zero_all_ch = np.all(np.abs(wf) <= ZERO_DROPOUT_ABS_EPS, axis=0)[None, :]
+    max_zero_run = _longest_true_run(zero_all_ch)
+    max_zero_dropout_s = float(max_zero_run) / float(sr)
+    if (
+        not thresholds.allow_silence
+        and rms_db >= thresholds.min_rms_db
+        and thresholds.max_zero_dropout_s > 0.0
+        and max_zero_dropout_s > thresholds.max_zero_dropout_s
+    ):
+        failures.append(
+            f"digital_zero_dropout: {max_zero_dropout_s:.3f}s ({max_zero_run} samples) > "
+            f"{thresholds.max_zero_dropout_s:.2f}s"
+        )
     if clip_pct > thresholds.max_clip_pct or max_clip_run > thresholds.max_clip_run:
         failures.append(
             f"clipping: {clip_pct:.3f}% (max_run={max_clip_run}) exceeds "
@@ -496,6 +513,7 @@ def evaluate_waveform(
         start_step_max=round(start_step, ROUND_DIGITS),
         end_step_max=round(end_step, ROUND_DIGITS),
         failures=failures,
+        max_zero_dropout_s=round(max_zero_dropout_s, ROUND_DIGITS),
     )
 
 
@@ -581,15 +599,17 @@ def probe_media_audio(path: str | Path) -> tuple[np.ndarray, int, float | None, 
             "-v",
             "error",
             "-show_entries",
-            "stream=index,codec_type,codec_name,sample_rate,channels,bit_rate,duration,start_time",
+            "stream=index,codec_type,codec_name,sample_rate,channels,bit_rate,duration,start_time:format=duration",
             "-of",
             "json",
             str(p),
         ],
+        stdin=subprocess.DEVNULL,
         text=True,
         timeout=SUBPROC_TIMEOUT_S,
     )
-    streams = json.loads(probe_raw).get("streams") or []
+    probe_obj = json.loads(probe_raw)
+    streams = probe_obj.get("streams") or []
     a_streams = [s for s in streams if s.get("codec_type") == "audio"]
     v_streams = [s for s in streams if s.get("codec_type") == "video"]
     if not a_streams:
@@ -608,13 +628,24 @@ def probe_media_audio(path: str | Path) -> tuple[np.ndarray, int, float | None, 
     if ch < 1:
         raise ValueError(f"Invalid audio channels in {p}: {ch}")
     v_dur = None
-    if v_streams and v_streams[0].get("duration") not in (None, "N/A"):
-        v_dur_raw = float(v_streams[0]["duration"])
-        if math.isfinite(v_dur_raw) and v_dur_raw >= 0.0:
-            v_dur = v_dur_raw
+    if v_streams:
+        for cand_dur in (
+            v_streams[0].get("duration"),
+            (probe_obj.get("format") or {}).get("duration"),
+        ):
+            if cand_dur in (None, "", "N/A"):
+                continue
+            try:
+                v_dur_raw = float(cand_dur)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(v_dur_raw) and v_dur_raw >= 0.0:
+                v_dur = v_dur_raw
+                break
     raw_pcm = subprocess.check_output(
         [
             "ffmpeg",
+            "-nostdin",
             "-v",
             "error",
             "-i",
@@ -627,6 +658,7 @@ def probe_media_audio(path: str | Path) -> tuple[np.ndarray, int, float | None, 
             "pcm_f32le",
             "-",
         ],
+        stdin=subprocess.DEVNULL,
         timeout=SUBPROC_TIMEOUT_S,
     )
     arr = np.frombuffer(raw_pcm, dtype=np.float32)
@@ -716,6 +748,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(records, indent=2, sort_keys=True))
     return 0 if all_ok else 1
 
+
+NODE_CLASS_MAPPINGS: dict = {}
+NODE_DISPLAY_NAME_MAPPINGS: dict = {}
 
 if __name__ == "__main__":
     raise SystemExit(main())

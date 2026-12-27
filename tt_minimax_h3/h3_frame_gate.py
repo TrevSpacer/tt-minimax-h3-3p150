@@ -41,6 +41,10 @@ DARK_DOT_DROP_THRESH = 18.0
 DARK_DOT_PCT_SCALE = 100.0
 FLASH_MIN_STD = 12.0
 FLASH_MAX_MEAN = 235.0
+MAX_FLASH_CONSECUTIVE_FRAMES = 2
+MAX_FLAT_POST_FRAME_FRAC = 0.15
+ROLLING_DETAIL_WINDOW = 3
+MEDIA_SUBPROC_TIMEOUT_S = 60.0
 NSH_STD_OFFSET = 4.0
 JUMP_RATIO_MIN_MAD = 28.0
 JUMP_RATIO_FLOOR = 1.0
@@ -292,6 +296,38 @@ def evaluate_frames(
     if n_frames <= 0:
         raise ValueError("Cannot evaluate empty frame sequence")
 
+    if frames_rgb.dtype != np.uint8 and not np.all(np.isfinite(frames_rgb)):
+        bad_n = int(np.count_nonzero(~np.isfinite(frames_rgb)))
+        return GateReport(
+            passed=False,
+            num_frames=n_frames,
+            width=width,
+            height=height,
+            max_p16=0.0,
+            worst_p16_frame=0,
+            max_p8=0.0,
+            worst_p8_frame=0,
+            max_s16=0.0,
+            worst_s16_frame=0,
+            max_s8=0.0,
+            worst_s8_frame=0,
+            min_detail_ratio=0.0,
+            min_detail_3f=0.0,
+            worst_detail_frame=0,
+            max_luma_flicker=0.0,
+            worst_luma_flicker_frame=0,
+            max_hf_flicker=0.0,
+            worst_hf_flicker_frame=0,
+            max_jump_mad=0.0,
+            max_jump_ratio=0.0,
+            worst_jump_frame=0,
+            max_dark_dot_delta_pct=0.0,
+            worst_dark_dot_frame=0,
+            worst_frames=[0],
+            failures=[f"non_finite_frames: {bad_n} NaN/Inf pixel value(s)"],
+            per_frame=[],
+        )
+
     scale = PIXEL_U8_MAX if (frames_rgb.dtype != np.uint8 and float(frames_rgb.max()) <= UNIT_FLOAT_MAX) else 1.0
     lumas = (
         LUMA_R * frames_rgb[..., 0].astype(np.float32)
@@ -321,19 +357,53 @@ def evaluate_frames(
     worst_s8_fm = max(per_frame, key=lambda m: m.s8)
     worst_dot_fm = max(per_frame, key=lambda m: m.dark_dot_pct - dot0)
 
-    # Detail loss after frame 0 (exclude pure flash frames from worst-frame detail collapse)
-    post_frames = [
-        m for m in per_frame[1:] if m.luma_std >= FLASH_MIN_STD and m.luma_mean <= FLASH_MAX_MEAN
+    # Detail loss after frame 0: only exclude brief <=2-frame flash bursts; fail on sustained flat/blank collapse
+    flat_flags = [
+        (m.luma_std < FLASH_MIN_STD or m.luma_mean > FLASH_MAX_MEAN) for m in per_frame[1:]
     ]
+    max_flat_run = 0
+    cur_flat_run = 0
+    brief_flash_indices: set[int] = set()
+    run_start = 0
+    for idx_rel, is_flat in enumerate(flat_flags):
+        if is_flat:
+            if cur_flat_run == 0:
+                run_start = idx_rel
+            cur_flat_run += 1
+            if cur_flat_run > max_flat_run:
+                max_flat_run = cur_flat_run
+        else:
+            if 0 < cur_flat_run <= MAX_FLASH_CONSECUTIVE_FRAMES:
+                for j in range(run_start, run_start + cur_flat_run):
+                    brief_flash_indices.add(j + 1)
+            cur_flat_run = 0
+    if 0 < cur_flat_run <= MAX_FLASH_CONSECUTIVE_FRAMES:
+        for j in range(run_start, run_start + cur_flat_run):
+            brief_flash_indices.add(j + 1)
+    flat_count = sum(1 for fl in flat_flags if fl)
+    flat_frac = (float(flat_count) / float(len(flat_flags))) if flat_flags else 0.0
+    flat_collapse = (
+        n_frames > 1
+        and (max_flat_run > MAX_FLASH_CONSECUTIVE_FRAMES or flat_frac > MAX_FLAT_POST_FRAME_FRAC)
+    )
+
+    post_frames = [m for m in per_frame[1:] if m.frame_idx not in brief_flash_indices]
     if post_frames:
         worst_det_fm = min(post_frames, key=lambda m: m.detail_ratio)
         min_detail_ratio = worst_det_fm.detail_ratio
         worst_detail_frame = worst_det_fm.frame_idx
-        min_detail_3f = min_detail_ratio
+        if len(post_frames) >= ROLLING_DETAIL_WINDOW:
+            ratios = [m.detail_ratio for m in post_frames]
+            min_detail_3f = min(
+                sum(ratios[i : i + ROLLING_DETAIL_WINDOW]) / float(ROLLING_DETAIL_WINDOW)
+                for i in range(len(ratios) - ROLLING_DETAIL_WINDOW + 1)
+            )
+        else:
+            min_detail_3f = min_detail_ratio
     else:
-        min_detail_ratio = 1.0
-        min_detail_3f = 1.0
-        worst_detail_frame = 0
+        min_detail_ratio = 0.0 if flat_collapse else 1.0
+        min_detail_3f = min_detail_ratio
+        worst_detail_frame = 1 if (flat_collapse and n_frames > 1) else 0
 
     interior = per_frame[1:-1] if n_frames >= MIN_INTERIOR_FRAMES else per_frame
     worst_lflk_fm = max(interior, key=lambda m: m.luma_flicker)
@@ -353,6 +423,10 @@ def evaluate_frames(
     if worst_p8_fm.p8 > thresholds.max_p8:
         failures.append(
             f"p8_dot_pattern: {worst_p8_fm.p8:.2f} > {thresholds.max_p8:.2f} at frame {worst_p8_fm.frame_idx}"
+        )
+    if flat_collapse:
+        failures.append(
+            f"flat_frame_collapse: max_run={max_flat_run} frames ({flat_count}/{len(flat_flags)} post-frames flat/blank)"
         )
     if n_frames > 1 and min_detail_ratio < thresholds.min_detail_ratio:
         failures.append(
@@ -418,7 +492,8 @@ def load_media_frames_rgb(path: str | Path) -> np.ndarray:
     """Load an MP4 video or PNG/JPG image into uint8 [T, H, W, 3] RGB."""
     p = Path(path)
     if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
-        arr = np.asarray(Image.open(p).convert("RGB"), dtype=np.uint8)
+        with Image.open(p) as im:
+            arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
         return arr[None, ...]
     try:
         import av  # type: ignore[import-not-found]
@@ -435,13 +510,17 @@ def load_media_frames_rgb(path: str | Path) -> np.ndarray:
                     "ffprobe", "-v", "error", "-select_streams", "v:0",
                     "-show_entries", "stream=width,height", "-of", "json", str(p),
                 ],
+                stdin=subprocess.DEVNULL,
                 text=True,
+                timeout=MEDIA_SUBPROC_TIMEOUT_S,
             )
         )
         w = int(probe["streams"][0]["width"])
         h = int(probe["streams"][0]["height"])
         raw = subprocess.check_output(
-            ["ffmpeg", "-v", "error", "-i", str(p), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(p), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            stdin=subprocess.DEVNULL,
+            timeout=MEDIA_SUBPROC_TIMEOUT_S,
         )
         arr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, h, w, RGB_CHANNELS)
         return arr.copy()
@@ -615,6 +694,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(out_records, indent=2, sort_keys=True))
     return 0 if all_ok else 1
 
+
+NODE_CLASS_MAPPINGS: dict = {}
+NODE_DISPLAY_NAME_MAPPINGS: dict = {}
 
 if __name__ == "__main__":
     raise SystemExit(main())

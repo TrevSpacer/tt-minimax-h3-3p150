@@ -1655,6 +1655,210 @@ def test_floor13_empty_200_cancel_and_api_prefix_routes(tmp_path: Path, capsys) 
     assert "{comfy_url}/queue" not in h3_stack_src
 
 
+def test_h3_stack_check_cards_passive_cli(tmp_path: Path) -> None:
+    """Red-first: h3-stack check-cards detects therm_trip red-light faults passively (rc=3) and passes healthy cards (rc=0)."""
+    import os
+    import subprocess
+
+    h3_stack_bin = TOOLS_DIR / "h3-stack"
+    if not h3_stack_bin.is_file():
+        h3_stack_bin = TOOLS_DIR.parent / "scripts" / "h3-stack.sh"
+
+    sysfs = tmp_path / "sysfs_tt"
+    node = sysfs / "tenstorrent!0"
+    dev = node / "device"
+    hw = dev / "hwmon" / "hwmon1"
+    hw.mkdir(parents=True)
+    (node / "tt_card_type").write_text("p150a\n", encoding="utf-8")
+    (node / "tt_therm_trip_count").write_text("0\n", encoding="utf-8")
+    (node / "tt_heartbeat").write_text("1234\n", encoding="utf-8")
+    (node / "tt_fw_bundle_ver").write_text("19.15.0.0\n", encoding="utf-8")
+    (dev / "current_link_speed").write_text("16.0 GT/s PCIe\n", encoding="utf-8")
+    (dev / "current_link_width").write_text("16\n", encoding="utf-8")
+    (dev / "max_link_speed").write_text("32.0 GT/s PCIe\n", encoding="utf-8")
+    (dev / "aer_dev_correctable").write_text("TOTAL_ERR_COR 0\n", encoding="utf-8")
+    (dev / "aer_dev_nonfatal").write_text("TOTAL_ERR_NONFATAL 0\n", encoding="utf-8")
+    (dev / "aer_dev_fatal").write_text("TOTAL_ERR_FATAL 0\n", encoding="utf-8")
+    (hw / "temp1_input").write_text("41000\n", encoding="utf-8")
+    (hw / "fan1_input").write_text("4067\n", encoding="utf-8")
+
+    env = dict(os.environ)
+    env["H3_DIR"] = str(TOOLS_DIR)
+    env["H3_SYSFS_TT_DIR"] = str(sysfs)
+    env["H3_HEARTBEAT_SAMPLE_S"] = "0"
+    env["H3_EDAC_GLOB"] = str(tmp_path / "no_edac")
+
+    ok_proc = subprocess.run(
+        ["bash", str(h3_stack_bin), "check-cards"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert ok_proc.returncode == 0, f"stdout={ok_proc.stdout} stderr={ok_proc.stderr}"
+    assert "CARD HEALTH: OK" in ok_proc.stdout
+
+    # Now trip therm_trip_count=2 on card 0 -> must exit 3 with DMC reset recommendation
+    (node / "tt_therm_trip_count").write_text("2\n", encoding="utf-8")
+    bad_proc = subprocess.run(
+        ["bash", str(h3_stack_bin), "check-cards"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert bad_proc.returncode == 3, f"expected rc=3, got {bad_proc.returncode}: {bad_proc.stdout} {bad_proc.stderr}"
+    assert "CARD HEALTH: FAULT" in bad_proc.stdout
+    assert "therm_trip_count=2" in bad_proc.stdout
+
+    # Active cooldown must block --auto-reset from looping every timer tick (returns rc=3 without invoking tt-reset-all)
+    import time
+
+    cd_file = tmp_path / "auto_reset.ts"
+    cd_file.write_text(f"{int(time.time())}\n", encoding="utf-8")
+    env["H3_AUTO_RESET_STATE_FILE"] = str(cd_file)
+    env["H3_AUTO_RESET_COOLDOWN_S"] = "3600"
+    env["TT_RESET_BIN"] = "/nonexistent/should_not_run"
+    cd_proc = subprocess.run(
+        ["bash", str(h3_stack_bin), "check-cards", "--auto-reset"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert cd_proc.returncode == 3, f"expected rc=3 under cooldown, got {cd_proc.returncode}: {cd_proc.stdout} {cd_proc.stderr}"
+    assert "cooldown" in (cd_proc.stdout + cd_proc.stderr).lower()
+
+    # Floor 14 #27: corrupt cooldown state file MUST fail closed (rc=3), never bypass cooldown
+    cd_file.write_text("corrupt-not-a-timestamp\n", encoding="utf-8")
+    corrupt_proc = subprocess.run(
+        ["bash", str(h3_stack_bin), "check-cards", "--auto-reset"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert corrupt_proc.returncode == 3, f"corrupt cooldown must fail closed rc=3, got {corrupt_proc.returncode}"
+
+
+def test_floor14_video_api_peek_result_cap_ws_frames_error_trunc_and_reconcile(tmp_path: Path, monkeypatch) -> None:
+    """Floor 14 #13/#18/#19/#20/#23/#24: peek_result/mark_result_consumed, 1GiB result cap, fragmented WS + skip binary, error truncation, orphan reconcile, compact metrics."""
+    import os
+    import struct
+    import threading
+    import time
+
+    # 1. _AsyncJobStore peek_result preserves bytes until mark_result_consumed; global result RAM cap evicts oldest
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=18197,
+        comfy_url="http://127.0.0.1:8188",
+        comfy_input_dir=tmp_path / "in",
+        comfy_output_dir=tmp_path / "out",
+        ready_file=tmp_path / "h6.ready",
+    )
+    cfg.comfy_input_dir.mkdir(parents=True)
+    cfg.comfy_output_dir.mkdir(parents=True)
+    monkeypatch.setattr(api, "JOB_STORE_MAX_RESULT_BYTES", 12)
+    store = api._AsyncJobStore(cfg)
+    try:
+        now = time.monotonic()
+        with store._lock:
+            store._jobs["aaaaaaaaaaaa"] = {
+                "job_id": "aaaaaaaaaaaa", "status": "done", "created_at": now - 2.0,
+                "finished_at": now - 2.0, "metrics": {"wall_s": 1.0}, "mp4_bytes": b"12345678",
+            }
+        peeked = store.peek_result("aaaaaaaaaaaa")
+        assert peeked[0] == 200 and peeked[1] == b"12345678"
+        assert store.peek_result("aaaaaaaaaaaa")[0] == 200
+        with store._lock:
+            store._jobs["bbbbbbbbbbbb"] = {
+                "job_id": "bbbbbbbbbbbb", "status": "done", "created_at": now - 1.0,
+                "finished_at": now - 1.0, "metrics": {"wall_s": 2.0}, "mp4_bytes": b"ABCDEFGH",
+            }
+            store._prune_locked(now)
+        # Total would be 16 > 12 -> oldest payload evicted to stay within cap
+        assert store.peek_result("aaaaaaaaaaaa")[0] != 200 and store.peek_result("bbbbbbbbbbbb")[0] == 200
+        store.mark_result_consumed("bbbbbbbbbbbb")
+        assert store.peek_result("bbbbbbbbbbbb")[0] != 200
+    finally:
+        store.close()
+
+    # 2. _ws_read_frame_ex skips oversized binary frame and reads following text frame cleanly
+    class _FakeSock:
+        def __init__(self, payload: bytes):
+            self._buf = bytearray(payload)
+
+        def recv(self, n: int) -> bytes:
+            out = bytes(self._buf[:n])
+            del self._buf[:n]
+            return out
+
+    monkeypatch.setattr(api, "WS_MAX_FRAME_BYTES", 8)
+    bin_hdr = bytes([0x82, 126]) + struct.pack("!H", 16) + (b"\x00" * 16)
+    frag1 = bytes([0x01, 4]) + b'{"ty'
+    frag2 = bytes([0x80, 7]) + b'pe": 1}'
+    fs = _FakeSock(bin_hdr + frag1 + frag2)
+    stop_ev = threading.Event()
+    fin1, op1, pl1 = api._ws_read_frame_ex(fs, stop_ev)
+    assert op1 == 0x2 and fin1 is True and pl1 is None
+    fin2, op2, pl2 = api._ws_read_frame_ex(fs, stop_ev)
+    fin3, op3, pl3 = api._ws_read_frame_ex(fs, stop_ev)
+    assert op2 == 0x1 and fin2 is False and op3 == 0x0 and fin3 is True
+    assert pl2 + pl3 == b'{"type": 1}'
+
+    # 3. _format_comfy_execution_error truncates giant traceback / tensor dumps to <= 1024 chars
+    giant_msgs = [
+        ["execution_error", {"node_id": "9", "node_type": "Sampler", "exception_type": "RuntimeError", "exception_message": "X" * 5000}],
+    ]
+    msg = api._format_comfy_execution_error(giant_msgs)
+    assert len(msg) <= api.COMFY_ERROR_MAX_CHARS and "Sampler | RuntimeError:" in msg
+
+    # 4. _compact_metrics_header stays <= 4096 bytes even with huge nested failure lists
+    huge_metrics = {"mode": "fl2va", "wall_s": 50.0, "failures": ["err_" + ("y" * 200) for _ in range(50)]}
+    hdr_s = api._compact_metrics_header(huge_metrics)
+    assert len(hdr_s.encode("utf-8")) <= api.METRICS_HEADER_MAX_BYTES
+
+    # 5. reconcile_orphan_prompts_on_startup cancels persisted active prompt IDs and clears file (in owner dir, not /tmp)
+    st_file = api._active_jobs_state_path(cfg)
+    assert st_file.parent == cfg.ready_file.parent
+    api._persist_active_prompts(st_file, ["orphan-pid-1"])
+    cancelled: list[str] = []
+    monkeypatch.setattr(api, "_cancel_comfy_prompt", lambda _url, pid: cancelled.append(str(pid)))
+    found = api.reconcile_orphan_prompts_on_startup(cfg)
+    assert found == ["orphan-pid-1"] and cancelled == ["orphan-pid-1"]
+    assert not st_file.exists()
+
+    # 6. /saudit VULN-5 & VULN-6: sweep_orphan_api_temps skips active job prefixes; metrics_snapshot counts active sync jobs
+    old_ts = time.time() - 3600.0
+    live_in = cfg.comfy_input_dir / "_h3api_live123_first.png"
+    stale_in = cfg.comfy_input_dir / "_h3api_dead999_first.png"
+    live_in.write_bytes(b"live")
+    stale_in.write_bytes(b"stale")
+    os.utime(live_in, (old_ts, old_ts))
+    os.utime(stale_in, (old_ts, old_ts))
+    swept = api.sweep_orphan_api_temps(cfg.comfy_input_dir, min_age_s=600.0, skip_prefixes=("_h3api_live123_",))
+    assert live_in.exists() and not stale_in.exists() and any("dead999" in s for s in swept)
+
+    store2 = api._AsyncJobStore(cfg)
+    try:
+        sid, _ev, _on_pid = store2.register_sync_job()
+        assert store2.has_active_jobs() is True
+        snap = store2.metrics_snapshot()
+        assert snap["active_jobs"] == 1 and snap["active_job_stage"] == "Sync Generate"
+        store2.unregister_sync_job(sid)
+        assert store2.has_active_jobs() is False and store2.metrics_snapshot()["active_jobs"] == 0
+    finally:
+        store2.close()
+
+
+
+
+
 
 
 

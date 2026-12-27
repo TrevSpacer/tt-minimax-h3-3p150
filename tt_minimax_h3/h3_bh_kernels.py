@@ -21,8 +21,11 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import hashlib
+import math
 import os
 import struct
+import stat
+import tempfile
 import torch
 import ttnn
 
@@ -30,12 +33,39 @@ import ttnn
 TILE_SIZE = 32
 KD_CACHE_MAX = 32
 MCAST_RLE_CACHE_MAX = 16
+META_CACHE_MAX = 512
+RT_TILES_CACHE_MAX = 512
+SPARSE_RT_CACHE_MAX = 256
+KERNEL_DIR_MODE = 0o700
+KERNEL_FILE_MODE = 0o600
 BF16_TILE_BYTES = 2048
 BFP8_TILE_BYTES = 1088
 FP32_TILE_BYTES = 4096
 DOUBLE_BUF = 2
 DEFAULT_EPS = 1e-5
-DEFAULT_KERNEL_DIR = "/tmp/h3_bh_kernels_cpp"
+
+
+def _default_kernel_dir() -> str:
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg and os.path.isdir(xdg) and not os.path.islink(xdg):
+        try:
+            st = os.lstat(xdg)
+            if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid():
+                return os.path.join(xdg, "h3_bh_kernels_cpp")
+        except OSError:
+            pass
+    cache_base = os.path.expanduser("~/.cache")
+    if os.path.isdir(cache_base) and not os.path.islink(cache_base):
+        try:
+            st = os.lstat(cache_base)
+            if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid():
+                return os.path.join(cache_base, "h3_bh_kernels_cpp")
+        except OSError:
+            pass
+    return f"/tmp/h3_bh_kernels_cpp_{os.getuid()}"
+
+
+DEFAULT_KERNEL_DIR = _default_kernel_dir()
 TTNN_PKG_DIR = os.path.dirname(getattr(ttnn, "__file__", "") or "")
 SDPA_COMPUTE_PATH = os.path.join(
     TTNN_PKG_DIR, "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sdpa.cpp"
@@ -7944,15 +7974,66 @@ _KERNEL_SOURCES = {
 
 
 def ensure_kernel_files(kernel_dir: str = DEFAULT_KERNEL_DIR) -> dict[str, str]:
-    """Materialize Blackhole C++ kernel sources on disk (idempotent)."""
-    os.makedirs(kernel_dir, exist_ok=True)
-    paths = {}
-    for fname, src in _KERNEL_SOURCES.items():
-        fpath = os.path.join(kernel_dir, fname)
-        if not os.path.exists(fpath) or open(fpath, "r", encoding="utf-8").read() != src:
-            with open(fpath, "w", encoding="utf-8") as fh:
-                fh.write(src)
-        paths[fname] = fpath
+    """Materialize Blackhole C++ kernel sources on disk atomically (dir_fd UID+O_NOFOLLOW verified)."""
+    if os.path.islink(kernel_dir):
+        raise RuntimeError(f"Refusing symlink kernel_dir: {kernel_dir}")
+    os.makedirs(kernel_dir, mode=KERNEL_DIR_MODE, exist_ok=True)
+    my_uid = os.getuid()
+    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dfd = os.open(kernel_dir, dflags)
+    try:
+        dst = os.fstat(dfd)
+        if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != my_uid:
+            raise RuntimeError(
+                f"Refusing kernel_dir not owned by uid {my_uid}: {kernel_dir} (uid={dst.st_uid})"
+            )
+        os.fchmod(dfd, KERNEL_DIR_MODE)
+        paths = {}
+        rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        for fname, src in _KERNEL_SOURCES.items():
+            fpath = os.path.join(kernel_dir, fname)
+            existing = None
+            rfd = -1
+            try:
+                rfd = os.open(fname, rflags, dir_fd=dfd)
+                fst = os.fstat(rfd)
+                if not stat.S_ISREG(fst.st_mode) or fst.st_uid != my_uid:
+                    raise RuntimeError(f"Refusing foreign/non-regular kernel file: {fpath}")
+                with os.fdopen(rfd, "r", encoding="utf-8") as fh:
+                    rfd = -1
+                    existing = fh.read()
+            except FileNotFoundError:
+                existing = None
+            finally:
+                if rfd >= 0:
+                    try:
+                        os.close(rfd)
+                    except OSError:
+                        pass
+            if existing != src:
+                fd, tmp_path = tempfile.mkstemp(prefix=".h3k_", suffix=".tmp", dir=kernel_dir)
+                try:
+                    os.fchmod(fd, KERNEL_FILE_MODE)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fd = -1
+                        fh.write(src)
+                        fh.flush()
+                    os.replace(tmp_path, fpath)
+                except BaseException:
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    raise
+            paths[fname] = fpath
+        return paths
+    finally:
+        os.close(dfd)
     return paths
 
 
@@ -8091,6 +8172,9 @@ def build_multiref_route_plan(
     else:
         k_early = SPARSE_K_HI_MAX if is_hi else SPARSE_K_EARLY_MAX
         k_mid = SPARSE_K_HI_MAX if is_hi else SPARSE_K_MID_MAX
+    # Never request more active KV chunks than exist (prevents uninitialized router L1 slots when k_active >= n_k).
+    k_early = max(1, min(int(k_early), n_k))
+    k_mid = max(1, min(int(k_mid), n_k))
 
     raw_segs: list[tuple[int, int, int, int]] = []
     if ref_meta:
@@ -8666,11 +8750,25 @@ class H3BlackholeKernels:
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
         self._sc_head_devs: dict[int, ttnn.Tensor] = {}
-        self._rt_tiles: dict[int, list] = {}
-        self._meta_cache: dict[tuple, tuple] = {}
+        self._rt_tiles: OrderedDict[int, list] = OrderedDict()
+        self._meta_cache: OrderedDict[tuple, tuple] = OrderedDict()
+        self._sparse_rt_cache: OrderedDict[tuple, tuple] = OrderedDict()
         self._kd_cache: OrderedDict[tuple, tuple] = OrderedDict()
         self._mcast_rle_cache: OrderedDict[int, tuple[list, tuple[list, list] | None]] = OrderedDict()
         self._dev_ranges: list | None = None
+
+    def _meta_get(self, key: tuple):
+        val = self._meta_cache.get(key)
+        if val is not None and isinstance(self._meta_cache, OrderedDict):
+            self._meta_cache.move_to_end(key)
+        return val
+
+    def _meta_put(self, key: tuple, val: tuple) -> None:
+        self._meta_cache[key] = val
+        if isinstance(self._meta_cache, OrderedDict):
+            self._meta_cache.move_to_end(key)
+            while len(self._meta_cache) > META_CACHE_MAX:
+                self._meta_cache.popitem(last=False)
 
     def _get_dev_ranges(self) -> list:
         rngs = getattr(self, "_dev_ranges", None)
@@ -8704,15 +8802,22 @@ class H3BlackholeKernels:
 
     def _tile_rt(self, total_tiles: int) -> list:
         rt = self._rt_tiles.get(total_tiles)
-        if rt is None:
-            base, rem = divmod(total_tiles, self.ncores)
-            rt, cur = [], 0
-            for y in range(self.ny):
-                for x in range(self.nx):
-                    nt = base + (1 if (y * self.nx + x) < rem else 0)
-                    rt.append((ttnn.CoreCoord(x, y), [cur, nt]))
-                    cur += nt
-            self._rt_tiles[total_tiles] = rt
+        if rt is not None:
+            if isinstance(self._rt_tiles, OrderedDict):
+                self._rt_tiles.move_to_end(total_tiles)
+            return rt
+        base, rem = divmod(total_tiles, self.ncores)
+        rt, cur = [], 0
+        for y in range(self.ny):
+            for x in range(self.nx):
+                nt = base + (1 if (y * self.nx + x) < rem else 0)
+                rt.append((ttnn.CoreCoord(x, y), [cur, nt]))
+                cur += nt
+        self._rt_tiles[total_tiles] = rt
+        if isinstance(self._rt_tiles, OrderedDict):
+            self._rt_tiles.move_to_end(total_tiles)
+            while len(self._rt_tiles) > RT_TILES_CACHE_MAX:
+                self._rt_tiles.popitem(last=False)
         return rt
 
     def build_rle_rt(self, tmap_host: torch.Tensor) -> tuple[list, list]:
@@ -9471,13 +9576,7 @@ class H3BlackholeKernels:
             self._cb(KV_CB_K, ttnn.bfloat8_b, BFP8_TILE_BYTES, KV_CB_PAGES),
             self._cb(KV_CB_V, ttnn.bfloat8_b, BFP8_TILE_BYTES, KV_CB_PAGES),
         ]
-        prog_hash = (
-            (HASH_TAG_KVGATHER << HASH_SHIFT_TAG)
-            | (st_in << HASH_SHIFT_ST)
-            | (st_out << HASH_SHIFT_WT)
-            | (len(spans) << HASH_SHIFT_DT)
-            | hd_t
-        )
+        prog_hash = _stable_prog_hash(("kvgather_bfp8", b_sz, nh, st_in, st_out, len(spans), hd_t))
         k_addrs, v_addrs = _dev_addrs(k_4d), _dev_addrs(v_4d)
         ok_addrs, ov_addrs = _dev_addrs(out_k), _dev_addrs(out_v)
         mpd = ttnn.MeshProgramDescriptor()
@@ -9520,8 +9619,8 @@ class H3BlackholeKernels:
             device=self.mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        key = ("pool256", valid_st, nh, dh_t)
-        cached = self._meta_cache.get(key)
+        key = ("pool256", b_sz, valid_st, nh, dh_t)
+        cached = self._meta_get(key)
         if cached is None:
             rt = self._tile_rt(b_sz * nh * n_blk)
             r_ct = (
@@ -9551,9 +9650,9 @@ class H3BlackholeKernels:
                     dst_full_sync_en=False,
                 ),
             )
-            prog_hash = _stable_prog_hash(("pool256_zchunk", valid_st, nh, dh_t))
+            prog_hash = _stable_prog_hash(("pool256_zchunk", b_sz, valid_st, nh, dh_t))
             cached = (rt, r_ct, w_ct, cbs, comp, prog_hash)
-            self._meta_cache[key] = cached
+            self._meta_put(key, cached)
         rt, r_ct, w_ct, cbs, comp, prog_hash = cached
         in_a, sc_a, o_a = _dev_addrs(x_4d), _dev_addrs(self.sc_pool256_dev), _dev_addrs(out)
         mpd = ttnn.MeshProgramDescriptor()
@@ -9600,8 +9699,8 @@ class H3BlackholeKernels:
             device=self.mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        key = ("topk", nh, n_q, n_q_pad, k_active, n_pref, f_lo, f_hi)
-        cached = self._meta_cache.get(key)
+        key = ("topk", b_sz, nh, n_q, n_q_pad, k_active, n_pref, f_lo, f_hi)
+        cached = self._meta_get(key)
         if cached is None:
             rt = self._tile_rt(nh * n_q)
             r_ct = (
@@ -9615,16 +9714,9 @@ class H3BlackholeKernels:
                 self._cb(TOPK_CB_SC, ttnn.bfloat16, s_page, 1),
                 self._cb(TOPK_CB_OUT, ttnn.uint32, o_page, 1),
             ]
-            prog_hash = (
-                (HASH_TAG_TOPK_ROUTE << HASH_SHIFT_TAG)
-                | (n_q << HASH_SHIFT_TOPK_NQ)
-                | (k_active << HASH_SHIFT_TOPK_KA)
-                | (n_pref << HASH_SHIFT_TOPK_PREF)
-                | (f_lo << HASH_SHIFT_TOPK_FLO)
-                | f_hi
-            )
+            prog_hash = _stable_prog_hash(key)
             cached = (rt, r_ct, cbs, prog_hash)
-            self._meta_cache[key] = cached
+            self._meta_put(key, cached)
         rt, r_ct, cbs, prog_hash = cached
         s_a, o_a = _dev_addrs(scores_rm), _dev_addrs(out)
         mpd = ttnn.MeshProgramDescriptor()
@@ -9659,8 +9751,21 @@ class H3BlackholeKernels:
 
     def close(self) -> None:
         for t in self._sc_head_devs.values():
-            ttnn.deallocate(t)
+            if t is not None and (not hasattr(t, "is_allocated") or t.is_allocated()):
+                ttnn.deallocate(t)
         self._sc_head_devs.clear()
+        for attr in ("sc_dev", "eps_dev", "sc_pool256_dev"):
+            t = getattr(self, attr, None)
+            if t is not None:
+                if not hasattr(t, "is_allocated") or t.is_allocated():
+                    ttnn.deallocate(t)
+                setattr(self, attr, None)
+        self._rt_tiles.clear()
+        self._meta_cache.clear()
+        if getattr(self, "_sparse_rt_cache", None) is not None:
+            self._sparse_rt_cache.clear()
+        self._kd_cache.clear()
+        self._mcast_rle_cache.clear()
 
     def pool_qk_256(self, q_4d: ttnn.Tensor, k_4d: ttnn.Tensor, s_logical: int | None = None) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """Single-launch fused 256-token mean pool of BOTH Q and K [B, H, S_tensor, D] BFP8 -> BF16 ROW_MAJOR."""
@@ -9912,6 +10017,15 @@ class H3BlackholeKernels:
         )
         is_tiled = scores_rm.layout == ttnn.TILE_LAYOUT
         n_k_t = (n_k_pad + TILE_SIZE - 1) // TILE_SIZE
+        if n_k > SPARSE_MAX_CHUNKS:
+            raise ValueError(f"topk_route_multiref_u32: n_k={n_k} exceeds SPARSE_MAX_CHUNKS={SPARSE_MAX_CHUNKS}")
+        if k_active > n_k:
+            raise ValueError(f"topk_route_multiref_u32: k_active={k_active} exceeds n_k={n_k}")
+        if is_tiled and n_k_t > TOPK_TILED_MAX_NKT:
+            raise ValueError(
+                f"topk_route_multiref_u32: TILE_LAYOUT scores with n_k_t={n_k_t} exceeds TOPK_TILED_MAX_NKT={TOPK_TILED_MAX_NKT}; "
+                "convert scores_rm to ROW_MAJOR_LAYOUT first"
+            )
         if is_tiled and n_k_t <= TOPK_TILED_MAX_NKT:
             rt = self._tile_rt(nh * q_num_chunks)
             rt_r = []
@@ -10136,6 +10250,23 @@ class H3BlackholeKernels:
                     eff_gmax = SPARSE_MCAST_GROUP_ADAPT_G4
                 elif (k_active % (DOUBLE_BUF * SPARSE_MCAST_GROUP_ADAPT)) == 0:
                     eff_gmax = SPARSE_MCAST_GROUP_ADAPT
+        # When dense Audio-Q is active, ensure n_k_total is evenly divisible by `group` so
+        # dense_k_super * group == n_k_total exactly (never drops 1..3 KV chunks on non-multiples of 4!).
+        if (
+            use_adapt == 1
+            and dense_q_range is not None
+            and os.environ.get("H3_SPARSE_DENSE_AUDIO_Q", "1").strip() != "0"
+        ):
+            _valid_st_pre = (int(s_logical) + TILE_SIZE - 1) // TILE_SIZE
+            _nk_pre = (_valid_st_pre + SPARSE_BLK_TILES - 1) // SPARSE_BLK_TILES
+            _g_cap = eff_gmax if eff_gmax is not None else SPARSE_GROUP_MAX
+            _common = math.gcd(int(k_active), _nk_pre)
+            _best_g = 1
+            for _cand_g in (SPARSE_MCAST_GROUP_ADAPT_G4, SPARSE_MCAST_GROUP_ADAPT, 1):
+                if _cand_g <= _g_cap and (_common % _cand_g) == 0:
+                    _best_g = _cand_g
+                    break
+            eff_gmax = _best_g
         g = sparse_sdpa_geometry(s_logical, s_tensor, k_active, sq_blk_tiles=sq_blk_tiles, group_max=eff_gmax)
         tensor_st = g["tensor_st"]
         valid_st_logical = g["valid_st_logical"]
@@ -10176,7 +10307,7 @@ class H3BlackholeKernels:
                 dq0, dq1 = cand_q0, cand_q1
                 comp_k_num_super = dense_k_super
                 comp_skt_eff = comp_k_num_super * sk_chunk_t
-                comp_valid_skt_eff = (comp_k_num_super - 1) * sk_chunk_t + last_valid_tiles
+                comp_valid_skt_eff = (comp_k_num_super * group - 1) * SPARSE_BLK_TILES + last_valid_tiles
         # ttnn 0.81.1 sdpa_pv_mm_setup re-records LoFi replay per shape, so SDPA_MATMUL_FIDELITY=0 works
         # directly for all even and odd valid_skt_eff (rem 1,3,5,7) and k_partial_col >= 0 (0 hangs, PCC=0.99943).
         allow_odd_lofi = os.environ.get("H3_SPARSE_ODD_LOFI", "1").strip() != "0"
@@ -10211,13 +10342,15 @@ class H3BlackholeKernels:
         )
         rt_cache = getattr(self, "_sparse_rt_cache", None)
         if rt_cache is None:
-            rt_cache = {}
+            rt_cache = OrderedDict()
             self._sparse_rt_cache = rt_cache
         rt_key = (
             b_sz, nqh, q_num_chunks, use_mcast_row, mc_sub_w if use_mcast_row else 0,
             use_adapt, pad_tasks, eff_dense_q,
         )
         rt_cached = rt_cache.get(rt_key)
+        if rt_cached is not None and isinstance(rt_cache, OrderedDict):
+            rt_cache.move_to_end(rt_key)
         if rt_cached is None:
             if use_mcast_row:
                 sub_w = mc_sub_w
@@ -10268,10 +10401,15 @@ class H3BlackholeKernels:
                 rt_w_meta = rt_reader
             rt_cached = (rt_reader, rt_comp, rt_w_meta)
             rt_cache[rt_key] = rt_cached
+            if isinstance(rt_cache, OrderedDict):
+                rt_cache.move_to_end(rt_key)
+                while len(rt_cache) > SPARSE_RT_CACHE_MAX:
+                    rt_cache.popitem(last=False)
         rt_reader, rt_comp, rt_w_meta = rt_cached
 
         key = (
             SPARSE_SDPA_CACHE_TAG,
+            b_sz,
             sq_chunk_t,
             nqh,
             dh_t,
@@ -10289,7 +10427,7 @@ class H3BlackholeKernels:
             mm_lofi_bit,
             (tensor_st, q_num_chunks) if use_legacy_writer else None,
         )
-        cached = self._meta_cache.get(key)
+        cached = self._meta_get(key)
         if cached is None:
             idx_page = ((idx_stick_bytes + CB_PAGE_ALIGN - 1) // CB_PAGE_ALIGN) * CB_PAGE_ALIGN
             if use_mcast_row:
@@ -11950,11 +12088,18 @@ class H3BlackholeKernels:
     ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """Exact FP32 Flash-SDPA via 3-term HiFi3 BF16 split + pure-SFPU/u32 online softmax -> concat-heads (oh, ol)."""
         bsz, nh_local, s_pad, hd_pad = [int(v) for v in qh.shape]
+        n_real_i = int(n_real)
+        if n_real_i <= 0 or n_real_i > s_pad:
+            raise ValueError(f"vit_flash_attn_fp32_split: n_real={n_real_i} out of bounds for s_pad={s_pad}")
+        s_t_valid = (n_real_i + TILE_SIZE - 1) // TILE_SIZE
         s_t = (s_pad + TILE_SIZE - 1) // TILE_SIZE
+        if s_t > s_t_valid:
+            raise ValueError(
+                f"vit_flash_attn_fp32_split: s_pad={s_pad} ({s_t} tiles) exceeds valid n_real={n_real_i} ({s_t_valid} tiles) "
+                "by >=1 full tile, which cannot be tail-masked safely"
+            )
         d_t = hd_pad // TILE_SIZE
-        tail_cols = n_real - (s_t - 1) * TILE_SIZE
-        if tail_cols <= 0 or tail_cols > TILE_SIZE:
-            tail_cols = TILE_SIZE
+        tail_cols = n_real_i - (s_t - 1) * TILE_SIZE
         n_bh = bsz * nh_local
         # Pick smallest bq_t <= VIT_FA_MAX_BQ_T so total Q-tiles / core is minimized across all ncores
         bq_t = min(VIT_FA_MAX_BQ_T, max(1, (s_t * n_bh + self.ncores - 1) // self.ncores))

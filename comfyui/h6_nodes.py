@@ -419,10 +419,17 @@ class _Card:
     srv_token_refiner = False  # server holds TP=2 BF16 condition_proj + token_refiner
     ctx_lru = []        # sigs currently resident in server's ctx LRU
     txt_key_lru = []    # (S, T, txt_key) triples resident in server's _txt_sp_cache
+    H6_CONNECT_DEFAULT_TIMEOUT_S = 120.0
+    H6_CONNECT_POLL_S = 0.25
+    H6_RPC_POLL_S = 1.0
+    H6_RPC_DEFAULT_TIMEOUT_S = 240.0
+    H6_RECV_CHUNK_BYTES = 1 << 20
+    TEXT_STATES_BATCHED_NDIM = 3
+    conn_gen = 0
     txt_hash_cache = [] # tiny 4-entry [(tensor_ref, data_ptr, T, hex_digest), ...]
 
     @classmethod
-    def connect(cls, path, timeout_s=1800):
+    def connect(cls, path, timeout_s=H6_CONNECT_DEFAULT_TIMEOUT_S):
         # ⚠️ THE DOCSTRING ABOVE SAID "reopened if the server restarts" AND THE CODE DID NOT DO
         #    THAT — it keyed the cache on the PATH ALONE, so a server restarted at the SAME path
         #    handed back a dead file descriptor. Sibling of `R-H20-SOCK` (see MiniMaxH3VAETTCard):
@@ -473,15 +480,27 @@ class _Card:
         t0 = time.time()
         # the server spends minutes sharding 37.46 GiB onto the mesh before it binds
         while not os.path.exists(ready) or not os.path.exists(path):
+            _check_comfy_interrupted()
             if time.time() - t0 > timeout_s:
                 raise RuntimeError(f"h6 server never became ready at {path}")
-            time.sleep(2.0)
+            time.sleep(cls.H6_CONNECT_POLL_S)
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.connect(path)
+        try:
+            s.settimeout(cls.H6_RPC_DEFAULT_TIMEOUT_S)
+            s.connect(path)
+            ident_now = _ident()
+            with open(ready, "r", encoding="utf-8") as rfh:
+                rinfo = json.load(rfh)
+        except BaseException:
+            try:
+                s.close()
+            except OSError:
+                pass
+            raise
         # 🔴 Re-read the identity AFTER the wait: on a cold start the file did not exist when we
         #    sampled it above, and caching `None` would make every later call miss and rotate.
-        cls.sock, cls.path, cls.ident = s, path, _ident()
-        rinfo = json.load(open(ready))
+        cls.sock, cls.path, cls.ident = s, path, ident_now
+        cls.conn_gen += 1
         if rinfo.get("wire"):
             cls.wire = rinfo["wire"]
         if rinfo.get("frame") == "raw":
@@ -493,20 +512,42 @@ class _Card:
         print(f"[h6] connected to card server {path} ({rinfo})", flush=True)
         return s
 
-    @staticmethod
-    def _send(s, header, blob=b""):
+    @classmethod
+    def _send(cls, s, header, blob=b""):
         hb = json.dumps(header).encode()
-        s.sendall(struct.pack("<I", len(hb)) + struct.pack("<Q", len(blob)) + hb + blob)
+        prev_to = s.gettimeout()
+        s.settimeout(cls.H6_RPC_DEFAULT_TIMEOUT_S)
+        try:
+            s.sendall(struct.pack("<I", len(hb)) + struct.pack("<Q", len(blob)) + hb + blob)
+        finally:
+            s.settimeout(prev_to)
 
-    @staticmethod
-    def _recvn(s, n):
+    @classmethod
+    def _recvn(cls, s, n, timeout_s=None):
+        rpc_to = float(cls.H6_RPC_DEFAULT_TIMEOUT_S if timeout_s is None else timeout_s)
+        deadline = time.monotonic() + rpc_to
+        prev_to = s.gettimeout()
         buf = bytearray()
-        while len(buf) < n:
-            c = s.recv(min(1 << 20, n - len(buf)))
-            if not c:
-                raise ConnectionError("h6 server closed the connection")
-            buf += c
-        return bytes(buf)
+        try:
+            while len(buf) < n:
+                _check_comfy_interrupted()
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise TimeoutError(f"h6 server read timed out after {rpc_to:.1f}s ({len(buf)}/{n} bytes)")
+                s.settimeout(min(cls.H6_RPC_POLL_S, rem))
+                try:
+                    c = s.recv(min(cls.H6_RECV_CHUNK_BYTES, n - len(buf)))
+                except socket.timeout:
+                    continue
+                if not c:
+                    raise ConnectionError("h6 server closed the connection")
+                buf += c
+            return bytes(buf)
+        finally:
+            try:
+                s.settimeout(prev_to)
+            except OSError:
+                pass
 
     # h3-hostgap: RAW FRAMING of the per-step `run` exchange -- the twin of h6_server.py's send_raw / _recvn_into / raw_views (copies, not an
     # import: this file is deployed alone into ComfyUI's custom_nodes; the seam test pins that the two agree). Same bytes on the wire as the
@@ -585,17 +626,34 @@ class _Card:
                 s.sendall(bytes(-nb % cls.RAW_ALIGN))
         return off
 
-    @staticmethod
-    def _recvn_into(s, n):
+    @classmethod
+    def _recvn_into(cls, s, n, timeout_s=None):
+        rpc_to = float(cls.H6_RPC_DEFAULT_TIMEOUT_S if timeout_s is None else timeout_s)
+        deadline = time.monotonic() + rpc_to
+        prev_to = s.gettimeout()
         buf = torch.empty(n, dtype=torch.uint8)
         mv = memoryview(buf.numpy())
         got = 0
-        while got < n:
-            k = s.recv_into(mv[got:], n - got)
-            if not k:
-                raise ConnectionError("h6 server closed the connection")
-            got += k
-        return buf
+        try:
+            while got < n:
+                _check_comfy_interrupted()
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise TimeoutError(f"h6 server raw read timed out after {rpc_to:.1f}s ({got}/{n} bytes)")
+                s.settimeout(min(cls.H6_RPC_POLL_S, rem))
+                try:
+                    k = s.recv_into(mv[got:], n - got)
+                except socket.timeout:
+                    continue
+                if not k:
+                    raise ConnectionError("h6 server closed the connection")
+                got += k
+            return buf
+        finally:
+            try:
+                s.settimeout(prev_to)
+            except OSError:
+                pass
 
     @staticmethod
     def _raw_views(spec, buf):
@@ -1006,8 +1064,9 @@ def _oc_install(dit):
                     _Card.connect(sock_path)
                     if _Card.srv_token_refiner:
                         _, resp = _Card.call(sock_path, "refine_text", {"x": x_bf})
-                        out = resp["x"].unsqueeze(0)
+                        out = resp["x"].unsqueeze(0) if text_states.ndim == _Card.TEXT_STATES_BATCHED_NDIM else resp["x"]
                 except Exception as exc:
+                    _check_comfy_interrupted()
                     print(f"[h6] card refine_text fallback to CPU: {exc}", flush=True)
                     out = None
             if out is None:
@@ -1523,9 +1582,9 @@ class MiniMaxH3TTCard:
                     rope_hash = _Card.rope_sig("rt", args["rope_freqs"])
                 sig = (S, n_rows, tuple(map(tuple, segs)), rope_hash)
                 _Card.connect(sock)
-                if sig != seen["sig"] or _Card.ident != seen["ident"]:
+                if sig != seen["sig"] or _Card.ident != seen["ident"] or seen.get("conn_gen") != _Card.conn_gen:
                     # RoPE table and the one-hot selector are per-GEOMETRY, not per-step; connection
-                    # was refreshed above so server restarts always invalidate ctx_lru & seen["ident"].
+                    # was refreshed above so server restarts or mid-render cancels always re-sync ctx.
                     use_fast_ctx = _Card.srv_ctx_lru >= _OC_LRU_MAX and sig in _Card.ctx_lru
                     rope_pay = None if (use_fast_ctx or args["rope_freqs"] is None) else args["rope_freqs"].cpu()
                     ch, _ = _Card.call(sock, "ctx", {"rope": rope_pay, "segs": segs,
@@ -1544,6 +1603,7 @@ class MiniMaxH3TTCard:
                         _Card.ctx_lru.pop(0)
                     seen["sig"] = sig
                     seen["ident"] = _Card.ident
+                    seen["conn_gen"] = _Card.conn_gen
                 # h3-oncard: `mode` is what THIS call asks the server to do: None = today's exchange, byte for byte. The embedder hooks already ran
                 # (or skipped) before block 0, so `both` is only possible if they skipped (cap["mode"]); a call that follows a fresh `octx` can still
                 # use `final`, because the host embedding it did was real.

@@ -1181,7 +1181,21 @@ def test_floor5_wave5_flux3_wpar_readback_zero_device_ops():
         if saved is None:
             sys.modules.pop("ttnn", None)
         else:
+            sys.modules.pop("ttnn", None)
             sys.modules["ttnn"] = saved
+
+
+def test_floor14_flux3_oom_uaf_preserved_and_trace_cleanup_on_error() -> None:
+    """Floor 14 #4b/#18b/#30d: FLUX 3 OOM recovery copies out_dev to host before clear_trace_cache, and all 4 trace captures release on error."""
+    from pathlib import Path
+
+    src = ((Path(__file__).resolve().parent.parent / "tt_minimax_h3") / "h3_flux3_tp4.py").read_text(encoding="utf-8")
+    oom_idx = src.index("out_host = out_dev.cpu()")
+    clr_idx = src.index("self.transformer.clear_trace_cache()", oom_idx)
+    assert oom_idx < clr_idx, "out_dev.cpu() must execute BEFORE clear_trace_cache()"
+    assert src.count("ttnn.release_trace(") >= 5
+    assert "timeout = HTTP_CLIENT_TIMEOUT_S" in src
+
 
 
 

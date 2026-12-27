@@ -6798,6 +6798,230 @@ def test_warmup_preserves_live_video_oncard_layout_and_ready_mtime(tmp_path, mon
     assert "img_2048_4mp" in updated.get("warmed_shapes", [])
 
 
+def test_passive_card_health_therm_trip_heartbeat_and_hw_safety(tmp_path: Path) -> None:
+    """Red-first: passive sysfs therm_trip_count/heartbeat/aer_fatal/fan-stall detection and hw_safety gate."""
+    import h3_golden_compare as gc
+    import h3_weight_cache as wc
+
+    def _make_card(
+        cls_dir: Path,
+        cid: int,
+        *,
+        card_type: str = "p150a",
+        therm_trip: int = 0,
+        hb: int = 1000,
+        fw: str = "19.15.0.0",
+        temp_mc: int = 42000,
+        fan_rpm: int | None = 4000,
+        aer_nf: int = 0,
+        aer_fatal: int = 0,
+    ) -> None:
+        node = cls_dir / f"tenstorrent!{cid}"
+        dev = node / "device"
+        hw = dev / "hwmon" / f"hwmon{cid + 1}"
+        hw.mkdir(parents=True, exist_ok=True)
+        (node / "tt_card_type").write_text(f"{card_type}\n", encoding="utf-8")
+        (node / "tt_therm_trip_count").write_text(f"{therm_trip}\n", encoding="utf-8")
+        (node / "tt_heartbeat").write_text(f"{hb}\n", encoding="utf-8")
+        (node / "tt_fw_bundle_ver").write_text(f"{fw}\n", encoding="utf-8")
+        (dev / "current_link_speed").write_text("16.0 GT/s PCIe\n", encoding="utf-8")
+        (dev / "current_link_width").write_text("16\n", encoding="utf-8")
+        (dev / "max_link_speed").write_text("32.0 GT/s PCIe\n", encoding="utf-8")
+        (dev / "aer_dev_correctable").write_text("TOTAL_ERR_COR 0\n", encoding="utf-8")
+        (dev / "aer_dev_nonfatal").write_text(f"TOTAL_ERR_NONFATAL {aer_nf}\n", encoding="utf-8")
+        (dev / "aer_dev_fatal").write_text(f"TOTAL_ERR_FATAL {aer_fatal}\n", encoding="utf-8")
+        (hw / "temp1_input").write_text(f"{temp_mc}\n", encoding="utf-8")
+        if fan_rpm is not None:
+            (hw / "fan1_input").write_text(f"{fan_rpm}\n", encoding="utf-8")
+
+    # 1. Healthy 2-card cluster (heartbeat advancing, therm_trip=0)
+    cls_ok = tmp_path / "sysfs_ok"
+    _make_card(cls_ok, 0, card_type="p150a", hb=100, fan_rpm=4067)
+    _make_card(cls_ok, 1, card_type="p150b", hb=200, fan_rpm=None)
+    t0 = wc.collect_passive_pcie_telemetry(str(cls_ok))
+    _make_card(cls_ok, 0, card_type="p150a", hb=105, fan_rpm=4067)
+    _make_card(cls_ok, 1, card_type="p150b", hb=205, fan_rpm=None)
+    t1 = wc.collect_passive_pcie_telemetry(str(cls_ok))
+    assert t1["therm_trip_total"] == 0
+    assert t1["aer_fatal_total"] == 0
+    verdict_ok = wc.evaluate_passive_card_faults(t1, prev_telemetry=t0, edac_ue=0, expected_cards=2)
+    assert verdict_ok["ok"] is True
+    assert verdict_ok["needs_reset"] is False
+    assert verdict_ok["needs_dmc_reset"] is False
+    assert verdict_ok["faults"] == []
+
+    # 2. Latched red-light therm_trip_count=2 triggers needs_dmc_reset + fails hw_safety
+    cls_trip = tmp_path / "sysfs_trip"
+    _make_card(cls_trip, 0, card_type="p150a", therm_trip=0, hb=500, fan_rpm=4067)
+    _make_card(cls_trip, 1, card_type="p150a", therm_trip=2, hb=501, fan_rpm=5106)
+    t_trip = wc.collect_passive_pcie_telemetry(str(cls_trip))
+    assert t_trip["therm_trip_total"] == 2
+    verdict_trip = wc.evaluate_passive_card_faults(t_trip, expected_cards=2)
+    assert verdict_trip["ok"] is False
+    assert verdict_trip["needs_reset"] is True
+    assert verdict_trip["needs_dmc_reset"] is True
+    assert any("therm_trip_count=2" in f for f in verdict_trip["faults"])
+
+    hw = gc.evaluate_hw_safety(temp_c=45.0, ue=0, a142=0, leaked=0, pcie=t_trip)
+    assert hw["passed"] is False
+    assert hw["therm_trip_total"] == 2
+    assert any("therm_trip_total=2" in f for f in hw["failures"])
+
+    # 3. Frozen heartbeat, stalled p150a fan, dead FW, fatal AER all detected
+    cls_bad = tmp_path / "sysfs_bad"
+    _make_card(cls_bad, 0, card_type="p150a", hb=777, fan_rpm=0, fw="255.255.255.255", aer_fatal=1)
+    t_bad_0 = wc.collect_passive_pcie_telemetry(str(cls_bad))
+    t_bad_1 = wc.collect_passive_pcie_telemetry(str(cls_bad))
+    v_bad = wc.evaluate_passive_card_faults(t_bad_1, prev_telemetry=t_bad_0, edac_ue=1, expected_cards=2)
+    assert v_bad["ok"] is False and v_bad["needs_reset"] is True and v_bad["needs_dmc_reset"] is True
+    joined = " ".join(v_bad["faults"])
+    for needle in ("missing_cards", "frozen_heartbeat", "fan_stalled_0rpm", "dead_fw", "aer_fatal=1", "edac_ue=1"):
+        assert needle in joined, f"Expected {needle} in {v_bad['faults']}"
+
+
+def test_floor14_core_stability_locks_shm_kernels_vae_skip_and_caches(tmp_path: Path, monkeypatch) -> None:
+    """Floor 14 #2/#3/#8/#9/#10/#17/#21/#22/#23/#24/#27/#29/#30 comprehensive regression check."""
+    import importlib
+    from pathlib import Path
+    import types
+    import torch
+    import torch.nn as nn
+    import safetensors.torch as st
+    import h3_3card_nodes as n3
+    import h3_weight_cache as wc
+
+    # 1. h6_server_fast: PriorityDeviceLock supports release_traces_only + mark_closed; _VaeShmPool oneshot + release_writer
+    stubs = {
+        "ttnn": types.ModuleType("ttnn"),
+        "h6_stack_fast": types.SimpleNamespace(CTX_CACHE_MAX=4, DEFAULT_RS_NUM_LINKS=6, H3FastStack=object, ONCARD_MODES=("off", "final", "both"), PROFILES=("bfp8_sparse",)),
+        "h7_vae_fast": types.SimpleNamespace(H3FastVAEDecoder=object),
+        "h7_vae_enc_fast": types.SimpleNamespace(H3FastVAEEncoder=object),
+    }
+    saved = {k: sys.modules.get(k) for k in stubs}
+    sys.modules.update(stubs)
+    try:
+        import h6_server_fast as srv
+        importlib.reload(srv)
+
+        lk = srv.PriorityDeviceLock()
+        events: list[str] = []
+        lk.set_on_acquire(srv.PRIO_MINIMAX, lambda: events.append("swap_hook"))
+        lk.set_vae_trace_release(lambda: events.append("vae_rel"))
+        lk.set_qwen_trace_release(lambda drop_large_kv=True: events.append(f"qwen_rel:{drop_large_kv}"))
+        with lk.acquire(srv.PRIO_MINIMAX, run_hooks=False, release_traces_only=True):
+            pass
+        assert events == ["vae_rel", "qwen_rel:True"]
+        lk.mark_closed()
+        with pytest.raises(RuntimeError, match="shutting down"):
+            with lk.acquire(srv.PRIO_MINIMAX):
+                pass
+        with lk.acquire(srv.PRIO_MINIMAX, run_hooks=False, allow_when_closed=True):
+            pass
+
+        # _raw_views rejects disallowed dtype and out-of-bounds slice
+        raw_buf = torch.zeros(16, dtype=torch.uint8)
+        with pytest.raises(ValueError, match="disallowed"):
+            srv._raw_views([["x", "complex64", [1], 0, 8]], raw_buf)
+        with pytest.raises(ValueError, match="out of bounds"):
+            srv._raw_views([["x", "float32", [8], 0, 32]], raw_buf)
+
+        # _VaeShmPool oneshot acquire + release_writer + client unlink + VULN-4 double-pop unlink on send failure
+        pool = srv._VaeShmPool()
+        slot = pool.acquire((1, 4, 4))
+        assert slot is not None
+        sname, sten = slot
+        sten.fill_(2.5)
+        pool.release_writer(sname)
+        view = n3._open_vae_shm_view({"name": sname, "shape": [1, 4, 4], "dtype": "bfloat16", "nbytes": 32, "oneshot": True})
+        assert float((view - 2.5).abs().max().item()) == 0.0
+        assert not (Path(n3.VAE_SHM_DIR) / sname).exists()
+        slot2 = pool.acquire((1, 4, 4))
+        assert slot2 is not None
+        sname2, _sten2 = slot2
+        pool.release_writer(sname2, unlink=False)
+        assert (Path(n3.VAE_SHM_DIR) / sname2).exists()
+        pool.release_writer(sname2, unlink=True)
+        assert not (Path(n3.VAE_SHM_DIR) / sname2).exists()
+        pool.close()
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+    # 2. h3_3card_nodes: thread-local vae_weight_mode_override, _enc_guard auto-hydrate under inference_mode, reset_all_card_client_state
+    monkeypatch.delenv("H3_VAE_WEIGHTS", raising=False)
+    assert n3._vae_weight_mode() == "load"
+    with n3.vae_weight_mode_override("skip"):
+        assert n3._vae_weight_mode() == "skip"
+    assert n3._vae_weight_mode() == "load"
+
+    vae_p = tmp_path / "toy_vae.safetensors"
+    st.save_file({"encoder.lin.weight": torch.full((4, 4), 0.75, dtype=torch.float16)}, str(vae_p))
+
+    class _ToyVae2(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.encoder = nn.Module()
+            self.encoder.lin = nn.Linear(4, 4, bias=False)
+            self.encoder.forward = lambda x: self.encoder.lin(x)
+
+    toy2 = _ToyVae2()
+    toy2._h3_vae_skipped_path = str(vae_p)
+    toy2._h3_vae_encoder_loaded = False
+    toy2._h3_vae_auto_hydrate_enc = True
+    n3._arm_vae_skip_guards(toy2, "H3_VAE_WEIGHTS=skip")
+    with torch.inference_mode():
+        y_enc = toy2.encoder(torch.ones((1, 4)))
+    assert toy2._h3_vae_encoder_loaded is True and y_enc.shape == (1, 4)
+    assert float((toy2.encoder.lin.weight - 0.75).abs().max().item()) == 0.0
+
+    # 3. h3_weight_cache: hex heartbeat parsing, aer_baseline delta prevents infinite reset loop, NvmeTensorDiskCache protects just-written entry, unmounted /mnt preserved
+    cls_hex = tmp_path / "sysfs_hex"
+    node0 = cls_hex / "tenstorrent!0"
+    dev0 = node0 / "device"
+    hw0 = dev0 / "hwmon" / "hwmon1"
+    hw0.mkdir(parents=True)
+    (node0 / "tt_card_type").write_text("p150a\n", encoding="utf-8")
+    (node0 / "tt_therm_trip_count").write_text("0\n", encoding="utf-8")
+    (node0 / "tt_heartbeat").write_text("0x1a2b\n", encoding="utf-8")
+    (node0 / "tt_fw_bundle_ver").write_text("19.15.0.0\n", encoding="utf-8")
+    (dev0 / "current_link_speed").write_text("16.0 GT/s PCIe\n", encoding="utf-8")
+    (dev0 / "current_link_width").write_text("16\n", encoding="utf-8")
+    (dev0 / "max_link_speed").write_text("32.0 GT/s PCIe\n", encoding="utf-8")
+    (dev0 / "aer_dev_correctable").write_text("TOTAL_ERR_COR 0\n", encoding="utf-8")
+    (dev0 / "aer_dev_nonfatal").write_text("TOTAL_ERR_NONFATAL 3\n", encoding="utf-8")
+    (dev0 / "aer_dev_fatal").write_text("TOTAL_ERR_FATAL 0\n", encoding="utf-8")
+    (hw0 / "temp1_input").write_text("42000\n", encoding="utf-8")
+    (hw0 / "fan1_input").write_text("4000\n", encoding="utf-8")
+    tel_hex = wc.collect_passive_pcie_telemetry(str(cls_hex))
+    assert tel_hex["pcie_links"][0]["heartbeat"] == 0x1A2B
+    v_base = wc.evaluate_passive_card_faults(tel_hex, aer_baseline={"cards": {"0": {"aer_nonfatal": 3, "aer_fatal": 0}}}, expected_cards=1)
+    assert v_base["ok"] is True
+    v_new = wc.evaluate_passive_card_faults(tel_hex, aer_baseline={"cards": {"0": {"aer_nonfatal": 2, "aer_fatal": 0}}}, expected_cards=1)
+    assert v_new["ok"] is False and any("aer_nonfatal=1" in f for f in v_new["faults"])
+
+    # Empty card list fails closed even when expected_cards=0
+    v_empty = wc.evaluate_passive_card_faults({"pcie_links": [], "fan_rpms": {}}, expected_cards=0)
+    assert v_empty["ok"] is False and v_empty["needs_dmc_reset"] is True
+
+    # NvmeTensorDiskCache clamps max_entry_bytes <= max_total_bytes and protects newly written entry
+    dc_small = wc.NvmeTensorDiskCache(tmp_path / "dc_small", namespace="ref_img", max_entries=1, max_total_bytes=4096, max_entry_bytes=65536)
+    assert dc_small.max_entry_bytes == 4096
+    p_kept = dc_small.put("a" * 32, {"z": torch.zeros(16, dtype=torch.bfloat16)})
+    assert p_kept.is_file()
+
+    # 4. h3_qwen3vl_card2 block_hashes truncation before fill_cache + h3_bh_kernels dense Audio-Q gcd/comp_valid_skt_eff
+    q_src = (Path(ENGINE_DIR if "ENGINE_DIR" in globals() else TOOLS_DIR) / "h3_qwen3vl_card2.py").read_text(encoding="utf-8")
+    assert 'pcache["block_hashes"] = list(pcache["block_hashes"])[: prefix_len // TILE_SIZE]' in q_src
+    bhk_src = (Path(ENGINE_DIR if "ENGINE_DIR" in globals() else TOOLS_DIR) / "h3_bh_kernels.py").read_text(encoding="utf-8")
+    assert "math.gcd(int(k_active), _nk_pre)" in bhk_src
+    assert "(comp_k_num_super * group - 1) * SPARSE_BLK_TILES + last_valid_tiles" in bhk_src
+
+
+
+
 
 
 

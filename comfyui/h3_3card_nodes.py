@@ -42,6 +42,7 @@ import types
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 
 import torch
 
@@ -175,37 +176,170 @@ def _get_mp4_yuv_pool() -> ThreadPoolExecutor:
             _MP4_YUV_POOL = ThreadPoolExecutor(max_workers=FAST_MP4_YUV_WORKERS, thread_name_prefix="h3-mp4-yuv")
         return _MP4_YUV_POOL
 PIXEL_U8_MAX = 255.0
+H6_RPC_POLL_S = 1.0
+H6_RPC_DEFAULT_TIMEOUT_S = 240.0
 
 
-def _recvn(sock: socket.socket, n: int) -> bytes:
+def _recvn(sock: socket.socket, n: int, timeout_s: float = H6_RPC_DEFAULT_TIMEOUT_S) -> bytes:
+    deadline = time.monotonic() + float(timeout_s)
+    prev_to = sock.gettimeout()
     buf = bytearray(n)
     mv = memoryview(buf)
     got = 0
-    while got < n:
-        k = sock.recv_into(mv[got:], n - got)
-        if not k:
-            raise ConnectionError("h6 fast server closed the connection")
-        got += k
-    return bytes(buf)
+    try:
+        while got < n:
+            _check_comfy_interrupted()
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise TimeoutError(f"h6 fast server read timed out after {timeout_s:.1f}s ({got}/{n} bytes)")
+            sock.settimeout(min(H6_RPC_POLL_S, rem))
+            try:
+                k = sock.recv_into(mv[got:], n - got)
+            except socket.timeout:
+                continue
+            if not k:
+                raise ConnectionError("h6 fast server closed the connection")
+            got += k
+        return bytes(buf)
+    finally:
+        try:
+            sock.settimeout(prev_to)
+        except OSError:
+            pass
 
 
-def _recvn_into(sock: socket.socket, n: int) -> torch.Tensor:
+def _recvn_into(sock: socket.socket, n: int, timeout_s: float = H6_RPC_DEFAULT_TIMEOUT_S) -> torch.Tensor:
+    deadline = time.monotonic() + float(timeout_s)
+    prev_to = sock.gettimeout()
     buf = torch.empty(n, dtype=torch.uint8)
     mv = memoryview(buf.numpy())
     got = 0
-    while got < n:
-        k = sock.recv_into(mv[got:], n - got)
-        if not k:
-            raise ConnectionError("h6 fast server closed the connection")
-        got += k
-    return buf
+    try:
+        while got < n:
+            _check_comfy_interrupted()
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise TimeoutError(f"h6 fast server raw read timed out after {timeout_s:.1f}s ({got}/{n} bytes)")
+            sock.settimeout(min(H6_RPC_POLL_S, rem))
+            try:
+                k = sock.recv_into(mv[got:], n - got)
+            except socket.timeout:
+                continue
+            if not k:
+                raise ConnectionError("h6 fast server closed the connection")
+            got += k
+        return buf
+    finally:
+        try:
+            sock.settimeout(prev_to)
+        except OSError:
+            pass
+
+
+def _close_vae_shm_entry(fd: int, mm: mmap.mmap, deferred: list[tuple[int, mmap.mmap]]) -> None:
+    try:
+        mm.close()
+    except BufferError:
+        deferred.append((fd, mm))
+        return
+    except Exception:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _drain_deferred_vae_shm(deferred: list[tuple[int, mmap.mmap]]) -> None:
+    if not deferred:
+        return
+    still: list[tuple[int, mmap.mmap]] = []
+    for fd, mm in deferred:
+        try:
+            mm.close()
+        except BufferError:
+            still.append((fd, mm))
+            continue
+        except Exception:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    deferred[:] = still
+
+
+def _frombuffer_readonly_silent(mm: mmap.mmap, dtype: torch.dtype, count: int, offset: int = 0) -> torch.Tensor:
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*given buffer is not writable.*", category=UserWarning)
+        return torch.frombuffer(mm, dtype=dtype, count=count, offset=offset)
+
+
+_SHARED_STATE_MOD_NAME = "_h3_3card_shared_runtime"
+NOISE_GEN_LOCK_CACHE_MAX = 64
+
+
+def _ensure_shared_core_fields(mod: types.ModuleType) -> types.ModuleType:
+    if not hasattr(mod, "h6_sock_lock"):
+        mod.h6_sock_lock = threading.RLock()
+    if not hasattr(mod, "h6_sock_pool"):
+        mod.h6_sock_pool = {}
+    if not hasattr(mod, "vae_shm_lock"):
+        mod.vae_shm_lock = threading.Lock()
+    if not hasattr(mod, "vae_shm_map"):
+        mod.vae_shm_map = OrderedDict()
+    if not hasattr(mod, "vae_shm_deferred"):
+        mod.vae_shm_deferred = []
+    if not hasattr(mod, "card2_last_cond_lock"):
+        mod.card2_last_cond_lock = threading.Lock()
+    if not hasattr(mod, "card2_last_cond_by_url"):
+        mod.card2_last_cond_by_url = {}
+    if not hasattr(mod, "noise_gen_locks_lock"):
+        mod.noise_gen_locks_lock = threading.Lock()
+    if not hasattr(mod, "noise_gen_locks"):
+        mod.noise_gen_locks = OrderedDict()
+    if not hasattr(mod, "vae_skip_tl"):
+        mod.vae_skip_tl = threading.local()
+    if not hasattr(mod, "vae_hydrate_lock"):
+        mod.vae_hydrate_lock = threading.Lock()
+    if not hasattr(mod, "atexit_vae_shm_registered"):
+        mod.atexit_vae_shm_registered = False
+    return mod
+
+
+def _get_shared_runtime_base() -> types.ModuleType:
+    mod = sys.modules.get(_SHARED_STATE_MOD_NAME)
+    if mod is None:
+        mod = types.ModuleType(_SHARED_STATE_MOD_NAME)
+        sys.modules[_SHARED_STATE_MOD_NAME] = mod
+    return _ensure_shared_core_fields(mod)
+
+
+_SHARED_RT = _get_shared_runtime_base()
+_VAE_SHM_LOCK = _SHARED_RT.vae_shm_lock
+_VAE_SHM_MAP: OrderedDict[str, tuple[int, mmap.mmap, int, int]] = _SHARED_RT.vae_shm_map
+_VAE_SHM_DEFERRED: list[tuple[int, mmap.mmap]] = _SHARED_RT.vae_shm_deferred
+
+
+def _close_all_vae_shm_mappings() -> None:
+    with _VAE_SHM_LOCK:
+        _drain_deferred_vae_shm(_VAE_SHM_DEFERRED)
+        for _p, (fd, mm, _sz, _ino) in list(_VAE_SHM_MAP.items()):
+            _close_vae_shm_entry(fd, mm, _VAE_SHM_DEFERRED)
+        _VAE_SHM_MAP.clear()
+        _drain_deferred_vae_shm(_VAE_SHM_DEFERRED)
+
+
+if not _SHARED_RT.atexit_vae_shm_registered:
+    atexit.register(_close_all_vae_shm_mappings)
+    _SHARED_RT.atexit_vae_shm_registered = True
 
 
 class _H6SockPool:
     """Persistent Unix-socket client pool keyed on (<sock_path>, <ready_mtime_ns>) for zero connect overhead."""
 
-    _lock = threading.Lock()
-    _pool: dict[str, tuple[socket.socket, int]] = {}
+    _lock = _SHARED_RT.h6_sock_lock
+    _pool: dict[str, tuple[socket.socket, int]] = _SHARED_RT.h6_sock_pool
 
     @classmethod
     def _ready_ident(cls, sock_path: str) -> int | None:
@@ -223,7 +357,7 @@ class _H6SockPool:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(SOCK_CONNECT_TIMEOUT_S)
             s.connect(sock_path)
-            s.settimeout(None)
+            s.settimeout(H6_RPC_DEFAULT_TIMEOUT_S)
             return s, False
         entry = cls._pool.get(sock_path)
         if entry is not None:
@@ -235,25 +369,35 @@ class _H6SockPool:
             except OSError:
                 pass
             cls._pool.pop(sock_path, None)
+            _close_all_vae_shm_mappings()
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(SOCK_CONNECT_TIMEOUT_S)
         s.connect(sock_path)
-        s.settimeout(None)
+        s.settimeout(H6_RPC_DEFAULT_TIMEOUT_S)
         cls._pool[sock_path] = (s, ident)
         return s, True
 
     @classmethod
     def drop(cls, sock_path: str) -> None:
-        entry = cls._pool.pop(sock_path, None)
-        if entry is not None:
-            try:
-                entry[0].close()
-            except OSError:
-                pass
+        with cls._lock:
+            entry = cls._pool.pop(sock_path, None)
+            if entry is not None:
+                try:
+                    entry[0].close()
+                except OSError:
+                    pass
+        _close_all_vae_shm_mappings()
 
-
-_VAE_SHM_LOCK = threading.Lock()
-_VAE_SHM_MAP: OrderedDict[str, tuple[int, mmap.mmap, int]] = OrderedDict()
+    @classmethod
+    def drop_all(cls) -> None:
+        with cls._lock:
+            for _sp, entry in list(cls._pool.items()):
+                try:
+                    entry[0].close()
+                except OSError:
+                    pass
+            cls._pool.clear()
+        _close_all_vae_shm_mappings()
 
 
 def _validate_vae_shm_name(name: str) -> str:
@@ -303,7 +447,40 @@ def _open_vae_shm_view(shm_info: dict) -> torch.Tensor:
     if nbytes <= 0 or nbytes != expected_bytes:
         raise ValueError(f"VAE SHM nbytes mismatch ({nbytes} != {expected_bytes})")
     my_uid = os.getuid()
+    oneshot = bool(shm_info.get("oneshot", False))
+    if oneshot:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = -1
+        try:
+            fd = os.open(path, flags)
+            st_fd = os.fstat(fd)
+            if not stat.S_ISREG(st_fd.st_mode) or st_fd.st_uid != my_uid:
+                raise RuntimeError(f"VAE SHM slot {path} failed S_ISREG/uid verification")
+            if st_fd.st_size < nbytes:
+                raise RuntimeError(f"VAE SHM slot {path} too small ({st_fd.st_size} < {nbytes})")
+            mm = mmap.mmap(fd, st_fd.st_size, access=mmap.ACCESS_READ)
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            # Close fd immediately; Linux keeps unlinked mmap backing alive until tensor/mmap is GC'd.
+            os.close(fd)
+            fd = -1
+            return _frombuffer_readonly_silent(mm, dt, numel).reshape(shape)
+        except BaseException:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
+
     with _VAE_SHM_LOCK:
+        _drain_deferred_vae_shm(_VAE_SHM_DEFERRED)
         entry = _VAE_SHM_MAP.get(path)
         st_cur = os.lstat(path)
         if not stat.S_ISREG(st_cur.st_mode) or st_cur.st_uid != my_uid:
@@ -312,15 +489,8 @@ def _open_vae_shm_view(shm_info: dict) -> torch.Tensor:
             fd, mm, sz, ino = entry
             if sz >= nbytes and ino == st_cur.st_ino:
                 _VAE_SHM_MAP.move_to_end(path)
-                return torch.frombuffer(mm, dtype=dt, count=numel).reshape(shape)
-            try:
-                mm.close()
-            except Exception:
-                pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+                return _frombuffer_readonly_silent(mm, dt, numel).reshape(shape)
+            _close_vae_shm_entry(fd, mm, _VAE_SHM_DEFERRED)
             del _VAE_SHM_MAP[path]
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(path, flags)
@@ -330,22 +500,15 @@ def _open_vae_shm_view(shm_info: dict) -> torch.Tensor:
                 raise RuntimeError(f"VAE SHM slot {path} failed S_ISREG/uid verification")
             if st_fd.st_size < nbytes:
                 raise RuntimeError(f"VAE SHM slot {path} too small ({st_fd.st_size} < {nbytes})")
-            mm = mmap.mmap(fd, st_fd.st_size, access=mmap.ACCESS_COPY)
+            mm = mmap.mmap(fd, st_fd.st_size, access=mmap.ACCESS_READ)
         except Exception:
             os.close(fd)
             raise
         while len(_VAE_SHM_MAP) >= VAE_SHM_CACHE_MAX:
             _old_p, (ofd, omm, _osz, _oino) = _VAE_SHM_MAP.popitem(last=False)
-            try:
-                omm.close()
-            except Exception:
-                pass
-            try:
-                os.close(ofd)
-            except OSError:
-                pass
+            _close_vae_shm_entry(ofd, omm, _VAE_SHM_DEFERRED)
         _VAE_SHM_MAP[path] = (fd, mm, st_fd.st_size, st_fd.st_ino)
-        return torch.frombuffer(mm, dtype=dt, count=numel).reshape(shape)
+        return _frombuffer_readonly_silent(mm, dt, numel).reshape(shape)
 
 
 def _check_comfy_interrupted() -> None:
@@ -409,7 +572,7 @@ def _call_h6_raw(
                 out[k] = buf[roff : roff + rnb].view(dt).reshape(shape) if rnb else torch.empty(shape, dtype=dt)
             return hdr, out
         raw_bytes = _recvn(s, bl)
-        return hdr, torch.load(io.BytesIO(raw_bytes), map_location="cpu", weights_only=False)
+        return hdr, torch.load(io.BytesIO(raw_bytes), map_location="cpu", weights_only=True)
 
     with _H6SockPool._lock:
         for attempt in range(2):
@@ -448,7 +611,7 @@ def _call_h6_pickle(
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(SOCK_CONNECT_TIMEOUT_S)
         s.connect(sock_path)
-        s.settimeout(None)
+        s.settimeout(H6_RPC_DEFAULT_TIMEOUT_S)
         s.sendall(frame)
         if blob:
             s.sendall(blob)
@@ -460,7 +623,7 @@ def _call_h6_pickle(
         raise RuntimeError(f"h6 fast server error on {op}: {hdr}")
     if not resp_blob:
         return hdr, None
-    return hdr, torch.load(io.BytesIO(resp_blob), map_location="cpu", weights_only=False)
+    return hdr, torch.load(io.BytesIO(resp_blob), map_location="cpu", weights_only=True)
 
 
 def _detach_cpu_float(tensor: torch.Tensor) -> torch.Tensor:
@@ -527,15 +690,13 @@ class _BoundedLRU:
             return len(self._data)
 
 
-_SHARED_STATE_MOD_NAME = "_h3_3card_shared_runtime"
 FAST_MEDIA_FALLBACK_DIRS = ("./tt_minimax_h3",)
 
 
 def _get_shared_runtime():
     """Return a single process-wide state object shared across dual-imported h3_3card_nodes copies."""
-    mod = sys.modules.get(_SHARED_STATE_MOD_NAME)
-    if mod is None:
-        mod = types.ModuleType(_SHARED_STATE_MOD_NAME)
+    mod = _get_shared_runtime_base()
+    if not hasattr(mod, "ref_img_cache"):
         mod.ref_img_cache = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
         mod.ref_vid_cache = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
         mod.ref_aud_cache = _BoundedLRU(REF_LATENT_CACHE_MAX_ITEMS)
@@ -550,14 +711,10 @@ def _get_shared_runtime():
         mod.preencoded_video_cache = OrderedDict()
         mod.preencoded_audio_lock = threading.Lock()
         mod.preencoded_audio_cache = OrderedDict()
-        mod.vae_hydrate_lock = threading.Lock()
-        sys.modules[_SHARED_STATE_MOD_NAME] = mod
     if not hasattr(mod, "preencoded_audio_lock"):
         mod.preencoded_audio_lock = threading.Lock()
     if not hasattr(mod, "preencoded_audio_cache"):
         mod.preencoded_audio_cache = OrderedDict()
-    if not hasattr(mod, "vae_hydrate_lock"):
-        mod.vae_hydrate_lock = threading.Lock()
     return mod
 
 
@@ -579,6 +736,32 @@ def clear_ref_conditioning_caches() -> None:
     _CARD2_COND_CACHE.clear()
     _CARD2_SERVER_MEDIA_KEYS.clear()
     _VAE_TILE_ENC_CACHE.clear()
+
+
+def reset_all_card_client_state(sock_path: str | None = None) -> None:
+    """Reset pooled Unix sockets, VAE SHM mappings, Card-2 delta state, and h6_nodes._Card on daemon/stack switch."""
+    if sock_path:
+        _H6SockPool.drop(sock_path)
+    else:
+        _H6SockPool.drop_all()
+    _CARD2_SERVER_MEDIA_KEYS.clear()
+    with _CARD2_LAST_COND_LOCK:
+        _CARD2_LAST_COND_BY_URL.clear()
+    for mod_name in ("h6_nodes", "custom_nodes.h6_nodes"):
+        h6_mod = sys.modules.get(mod_name)
+        card = getattr(h6_mod, "_Card", None) if h6_mod is not None else None
+        if card is None:
+            continue
+        c_sock = getattr(card, "sock", None)
+        if c_sock is not None:
+            try:
+                c_sock.close()
+            except OSError:
+                pass
+            card.sock = None
+        card.ident = None
+        if hasattr(card, "ctx_lru"):
+            card.ctx_lru = []
 
 
 def _pack_media_for_http(t: torch.Tensor) -> tuple[torch.Tensor, bytes]:
@@ -644,16 +827,16 @@ def _read_qwen_shm_response(meta: dict, *, parent_cond: torch.Tensor | None = No
     real_p = os.path.realpath(raw_path)
     if os.path.dirname(real_p) != QWEN_SHM_DIR or not real_p.startswith(QWEN_SHM_PREFIX):
         raise ValueError(f"Refusing shm_path outside {QWEN_SHM_PREFIX}: {raw_path!r}")
-    cond_shape = tuple(int(v) for v in meta["cond_shape"])
-    tags_shape = tuple(int(v) for v in meta["tags_shape"])
-    cond_nbytes = int(meta["cond_nbytes"])
-    tags_nbytes = int(meta["tags_nbytes"])
-    exp_cond = math.prod(cond_shape) * QWEN_SHM_COND_ELEM_BYTES
-    exp_tags = math.prod(tags_shape) * QWEN_SHM_TAG_ELEM_BYTES
-    if cond_nbytes != exp_cond or tags_nbytes != exp_tags or cond_nbytes < 0 or tags_nbytes < 0:
-        raise ValueError(f"SHM metadata byte mismatch: {cond_nbytes} vs {exp_cond}, {tags_nbytes} vs {exp_tags}")
-    total_nbytes = cond_nbytes + tags_nbytes
     try:
+        cond_shape = tuple(int(v) for v in meta["cond_shape"])
+        tags_shape = tuple(int(v) for v in meta["tags_shape"])
+        cond_nbytes = int(meta["cond_nbytes"])
+        tags_nbytes = int(meta["tags_nbytes"])
+        exp_cond = math.prod(cond_shape) * QWEN_SHM_COND_ELEM_BYTES
+        exp_tags = math.prod(tags_shape) * QWEN_SHM_TAG_ELEM_BYTES
+        if cond_nbytes != exp_cond or tags_nbytes != exp_tags or cond_nbytes < 0 or tags_nbytes < 0:
+            raise ValueError(f"SHM metadata byte mismatch: {cond_nbytes} vs {exp_cond}, {tags_nbytes} vs {exp_tags}")
+        total_nbytes = cond_nbytes + tags_nbytes
         st_size = os.stat(real_p).st_size
         if st_size != total_nbytes:
             raise ValueError(f"SHM file size mismatch: {st_size} != {total_nbytes}")
@@ -678,7 +861,7 @@ def _read_qwen_shm_response(meta: dict, *, parent_cond: torch.Tensor | None = No
     finally:
         try:
             os.unlink(real_p)
-        except FileNotFoundError:
+        except OSError:
             pass
     delta_prefix_len = int(meta.get("delta_prefix_len", 0))
     if delta_prefix_len > 0:
@@ -697,8 +880,8 @@ def _read_qwen_shm_response(meta: dict, *, parent_cond: torch.Tensor | None = No
     }
 
 
-_CARD2_LAST_COND_BY_URL: dict[str, tuple[str, torch.Tensor]] = {}
-_CARD2_LAST_COND_LOCK = threading.Lock()
+_CARD2_LAST_COND_BY_URL: dict[str, tuple[str, torch.Tensor]] = _SHARED_RT.card2_last_cond_by_url
+_CARD2_LAST_COND_LOCK = _SHARED_RT.card2_last_cond_lock
 
 
 def _card2_tokens_cache_key(url: str, tokens: dict) -> tuple:
@@ -798,7 +981,7 @@ class _TTCard2CLIP:
                     with _CARD2_LAST_COND_LOCK:
                         _CARD2_LAST_COND_BY_URL[self.url] = (fhash, res["cond"])
             else:
-                res = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=False)
+                res = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
             cond = res["cond"].to(torch.float32).contiguous()
             tags = res["minimax_token_tags"].to(torch.int64).contiguous()
             dt = time.perf_counter() - t0
@@ -1982,6 +2165,11 @@ class TTMiniMaxH3FastVAE:
         dec._h3_fast_sock = sock
         model._h3_fast_sock = sock
         model._h3_decode_tile_size = int(tile_size) if tile_size and tile_size > 0 else 0
+        model._h3_vae_auto_hydrate_enc = True
+        fast_cfg = getattr(model, "_h3_vae_fast_cfg", None)
+        if isinstance(fast_cfg, dict):
+            fast_cfg["sock"] = sock
+            fast_cfg["tile_size"] = int(tile_size)
         if getattr(model, "_h3_fast_patched", False):
             print(
                 f"[h3-3card] Fast DP=2 VAE already patched; socket -> {sock} "
@@ -2304,6 +2492,17 @@ def _make_av_guider(
     reuse_state: dict[str, object] = {"prev_sig": None, "guided_idx": 0, "cached_uncond": None}
 
     class _MiniMaxH3AVGuider(comfy.samplers.CFGGuider):
+        def sample(self, *args, **kwargs):
+            reuse_state["prev_sig"] = None
+            reuse_state["guided_idx"] = 0
+            reuse_state["cached_uncond"] = None
+            try:
+                return super().sample(*args, **kwargs)
+            finally:
+                reuse_state["prev_sig"] = None
+                reuse_state["guided_idx"] = 0
+                reuse_state["cached_uncond"] = None
+
         def predict_noise(self, x, timestep, model_options=None, seed=None):
             opts = self.model_options if model_options is None else model_options
             sig = float(timestep[0].item()) if torch.is_tensor(timestep) else float(timestep)
@@ -3463,13 +3662,46 @@ def _patch_noise_generator_module(mod) -> bool:
         return False
     patched_any = False
 
-    def _produce_one(size, dtype, layout, device, generator):
-        n = torch.randn(size, dtype=dtype, layout=layout, device=device, generator=generator)
+    def _get_noise_gen_lock(gen) -> threading.Lock:
+        gid = id(gen)
+        with _SHARED_RT.noise_gen_locks_lock:
+            lk = _SHARED_RT.noise_gen_locks.get(gid)
+            if lk is None:
+                lk = threading.Lock()
+                _SHARED_RT.noise_gen_locks[gid] = lk
+                while len(_SHARED_RT.noise_gen_locks) > NOISE_GEN_LOCK_CACHE_MAX:
+                    _SHARED_RT.noise_gen_locks.popitem(last=False)
+            else:
+                _SHARED_RT.noise_gen_locks.move_to_end(gid)
+            return lk
+
+    def _produce_one(size, dtype, layout, device, generator, gen_lock):
+        with gen_lock:
+            n = torch.randn(size, dtype=dtype, layout=layout, device=device, generator=generator)
         return (n - n.mean()) / n.std()
 
-    def _produce_packed(stream_specs, b_sz, generator):
-        parts = [_produce_one(sz, dt, lay, dev, generator).reshape(b_sz, 1, -1) for sz, dt, lay, dev in stream_specs]
+    def _produce_packed(stream_specs, b_sz, generator, gen_lock):
+        with gen_lock:
+            parts = []
+            for sz, dt, lay, dev in stream_specs:
+                n = torch.randn(sz, dtype=dt, layout=lay, device=dev, generator=generator)
+                parts.append(((n - n.mean()) / n.std()).reshape(b_sz, 1, -1))
         return torch.cat(parts, dim=-1)
+
+    def _drain_and_restore_gen(pending, gen, gen_lock) -> None:
+        if pending is None:
+            return
+        _psig, fut, pre_state = pending
+        try:
+            fut.result()
+        except Exception as exc:
+            print(f"[h3-3card] WARN: stale noise prefetch drain failed ({exc})", flush=True)
+        if gen is not None and pre_state is not None:
+            with gen_lock:
+                try:
+                    gen.set_state(pre_state)
+                except Exception as exc:
+                    print(f"[h3-3card] WARN: generator state restore failed ({exc})", flush=True)
 
     if not getattr(gng_cls.generate, "_h3_async_pf", False):
         orig_gen = gng_cls.generate
@@ -3478,42 +3710,41 @@ def _patch_noise_generator_module(mod) -> bool:
             if os.environ.get("H3_ASYNC_NOISE", "1").strip() == "0" or getattr(self, "_h3_in_packed", False):
                 return orig_gen(self, mean=mean, std=std, **kwargs)
             dev = getattr(self, "device", None)
+            gen = getattr(self, "generator", None)
             can_pf = (
                 mean is None
                 and std is None
                 and not kwargs
                 and dev is not None
                 and getattr(dev, "type", "") == "cpu"
-                and getattr(self, "generator", None) is not None
+                and gen is not None
             )
             pending = getattr(self, "_h3_pf_state", None)
+            gen_lock = _get_noise_gen_lock(gen) if gen is not None else None
             if not can_pf:
                 if pending is not None:
-                    try:
-                        pending[1].result()
-                    except Exception as exc:
-                        print(f"[h3-3card] WARN: noise prefetch drain failed ({exc})", flush=True)
+                    _drain_and_restore_gen(pending, gen, gen_lock)
                     self._h3_pf_state = None
                 return orig_gen(self, mean=mean, std=std, **kwargs)
 
-            sig = (tuple(self.size), self.dtype, self.layout, self.device, id(self.generator), int(self.last_seed))
+            sig = (tuple(self.size), self.dtype, self.layout, self.device, id(gen), int(self.last_seed))
             if pending is not None and pending[0] == sig:
                 out = pending[1].result()
                 self.last_seed += 1
             else:
                 if pending is not None:
-                    try:
-                        pending[1].result()
-                    except Exception as exc:
-                        print(f"[h3-3card] WARN: stale noise prefetch drain failed ({exc})", flush=True)
+                    _drain_and_restore_gen(pending, gen, gen_lock)
                 self._h3_pf_state = None
-                out = orig_gen(self, mean=mean, std=std, **kwargs)
+                with gen_lock:
+                    out = orig_gen(self, mean=mean, std=std, **kwargs)
 
-            next_sig = (tuple(self.size), self.dtype, self.layout, self.device, id(self.generator), int(self.last_seed))
+            next_sig = (tuple(self.size), self.dtype, self.layout, self.device, id(gen), int(self.last_seed))
+            with gen_lock:
+                pre_state = gen.get_state().clone()
             fut = _get_noise_prefetch_pool().submit(
-                _produce_one, self.size, self.dtype, self.layout, self.device, self.generator
+                _produce_one, self.size, self.dtype, self.layout, self.device, gen, gen_lock
             )
-            self._h3_pf_state = (next_sig, fut)
+            self._h3_pf_state = (next_sig, fut, pre_state)
             return out
 
         fast_gaussian_generate._h3_async_pf = True
@@ -3539,12 +3770,10 @@ def _patch_noise_generator_module(mod) -> bool:
                 and all(type(s) is gng_cls and getattr(s, "generator", None) is gen for s in streams)
             )
             pending = getattr(self, "_h3_pf_state", None)
+            gen_lock = _get_noise_gen_lock(gen) if gen is not None else None
             if not can_pf:
                 if pending is not None:
-                    try:
-                        pending[1].result()
-                    except Exception:
-                        pass
+                    _drain_and_restore_gen(pending, gen, gen_lock)
                     self._h3_pf_state = None
                 return orig_packed_call(self, **kwargs)
 
@@ -3557,16 +3786,16 @@ def _patch_noise_generator_module(mod) -> bool:
                     s.last_seed += 1
             else:
                 if pending is not None:
-                    try:
-                        pending[1].result()
-                    except Exception:
-                        pass
+                    _drain_and_restore_gen(pending, gen, gen_lock)
                 self._h3_pf_state = None
-                out = orig_packed_call(self, **kwargs)
+                with gen_lock:
+                    out = orig_packed_call(self, **kwargs)
 
             next_sig = (specs, id(gen), tuple(int(s.last_seed) for s in streams))
-            fut = _get_noise_prefetch_pool().submit(_produce_packed, specs, int(self.size[0]), gen)
-            self._h3_pf_state = (next_sig, fut)
+            with gen_lock:
+                pre_state = gen.get_state().clone()
+            fut = _get_noise_prefetch_pool().submit(_produce_packed, specs, int(self.size[0]), gen, gen_lock)
+            self._h3_pf_state = (next_sig, fut, pre_state)
             return out
 
         fast_packed_call._h3_async_pf = True
@@ -3622,11 +3851,31 @@ _VAE_ST_DTYPE_MAP: dict[str, torch.dtype] = {
     "I32": torch.int32,
     "U8": torch.uint8,
 }
-_VAE_SKIP_TL = threading.local()
+_VAE_SKIP_TL = _SHARED_RT.vae_skip_tl
 _VAE_HYDRATE_LOCK = _SHARED_RT.vae_hydrate_lock
 
 
+@contextlib.contextmanager
+def vae_weight_mode_override(mode: str | None):
+    """Thread-local override for _vae_weight_mode() without mutating process-wide os.environ."""
+    if mode is not None:
+        norm = str(mode).strip().lower()
+        if norm not in VAE_WEIGHT_MODES:
+            raise ValueError(f"H3_VAE_WEIGHTS override={mode!r} is not one of {sorted(VAE_WEIGHT_MODES)}")
+    else:
+        norm = None
+    prev = getattr(_VAE_SKIP_TL, "mode_override", None)
+    _VAE_SKIP_TL.mode_override = norm
+    try:
+        yield
+    finally:
+        _VAE_SKIP_TL.mode_override = prev
+
+
 def _vae_weight_mode() -> str:
+    override = getattr(_VAE_SKIP_TL, "mode_override", None)
+    if override is not None:
+        return override
     val = os.environ.get("H3_VAE_WEIGHTS", DEFAULT_VAE_WEIGHT_MODE).strip().lower() or DEFAULT_VAE_WEIGHT_MODE
     if val not in VAE_WEIGHT_MODES:
         raise ValueError(f"H3_VAE_WEIGHTS={val!r} is not one of {sorted(VAE_WEIGHT_MODES)}")
@@ -3709,6 +3958,9 @@ def _arm_vae_skip_guards(model, reason: str) -> None:
     enc = getattr(model, "encoder", None)
     if enc is not None and not getattr(enc, "_h3_vae_skip_guarded", False):
         def _enc_guard(_mod, _args):
+            if getattr(model, "_h3_vae_auto_hydrate_enc", False):
+                _hydrate_skipped_vae_encoder(model)
+                return None
             raise RuntimeError(
                 f"MiniMaxH3VideoVAE encoder called on CPU while weights were skipped ({reason}). "
                 "Route encode through TTMiniMaxH3FastVAE (auto-hydrates unsupported shapes) or re-run with H3_VAE_WEIGHTS=load."
@@ -3733,15 +3985,26 @@ def _hydrate_skipped_vae_encoder(model) -> None:
         import safetensors
 
         t0 = time.perf_counter()
-        target_param = next(enc.parameters(), None)
-        target_dtype = target_param.dtype if target_param is not None else torch.float32
-        target_device = target_param.device if target_param is not None else torch.device("cpu")
-        enc_sd: dict[str, torch.Tensor] = {}
-        with safetensors.safe_open(str(vae_path), framework="pt", device="cpu") as sf:
-            for k in sf.keys():
-                if k.startswith("encoder."):
-                    enc_sd[k[len("encoder.") :]] = sf.get_tensor(k).to(device=target_device, dtype=target_dtype)
-        enc.load_state_dict(enc_sd, strict=False)
+        with torch.inference_mode(False), torch.no_grad():
+            existing: dict[str, tuple[torch.device, torch.dtype]] = {}
+            for pname, param in enc.named_parameters(recurse=True):
+                dev = param.device if param.device.type != "meta" else torch.device("cpu")
+                existing[pname] = (dev, param.dtype)
+            for bname, buf in enc.named_buffers(recurse=True):
+                dev = buf.device if buf.device.type != "meta" else torch.device("cpu")
+                existing[bname] = (dev, buf.dtype)
+            default_dev, default_dt = next(iter(existing.values()), (torch.device("cpu"), torch.float32))
+            enc_sd: dict[str, torch.Tensor] = {}
+            with safetensors.safe_open(str(vae_path), framework="pt", device="cpu") as sf:
+                for k in sf.keys():
+                    if k.startswith("encoder."):
+                        sub = k[len("encoder.") :]
+                        t_dev, t_dt = existing.get(sub, (default_dev, default_dt))
+                        enc_sd[sub] = sf.get_tensor(k).to(device=t_dev, dtype=t_dt)
+            try:
+                enc.load_state_dict(enc_sd, strict=False, assign=True)
+            except TypeError:
+                enc.load_state_dict(enc_sd, strict=False)
         handle = getattr(model, "_h3_vae_enc_guard_handle", None)
         if handle is not None:
             try:
@@ -3758,11 +4021,55 @@ def _hydrate_skipped_vae_encoder(model) -> None:
         )
 
 
+def _build_lean_vae_instance(vae_path: str, metadata: dict[str, str] | None = None, device=None):
+    """Construct a lean MiniMaxH3VideoVAE instance with skipped decoder blocks + guarded lazy encoder."""
+    import comfy.sd as _sd  # type: ignore[import-not-found]
+
+    sd, meta_loaded, skipped, nbytes = _lean_h3_video_vae_sd(vae_path)
+    eff_meta = metadata if metadata is not None else meta_loaded
+    _VAE_SKIP_TL.active = True
+    try:
+        vae = _sd.VAE(sd=sd, metadata=eff_meta, device=device) if device is not None else _sd.VAE(sd=sd, metadata=eff_meta)
+    finally:
+        _VAE_SKIP_TL.active = False
+    vae.throw_exception_if_invalid()
+    fsm = vae.first_stage_model
+    named = dict(fsm.named_parameters(recurse=True))
+    named.update(dict(fsm.named_buffers(recurse=True)))
+    bad = []
+    for k, (shape, _dt) in skipped.items():
+        p = named.get(k)
+        if p is None:
+            bad.append(f"{k}: skipped, missing from constructed MiniMaxH3VideoVAE")
+        elif tuple(p.shape) != shape:
+            bad.append(f"{k}: constructed {tuple(p.shape)} != checkpoint {shape}")
+    if bad:
+        raise RuntimeError(
+            f"H3_VAE_WEIGHTS=skip refused ({len(bad)} mismatches): " + "; ".join(bad[:VAE_SKIP_ERR_PREVIEW])
+        )
+    fast_cfg: dict[str, Any] = {}
+    fsm._h3_vae_skipped_path = str(vae_path)
+    fsm._h3_vae_encoder_loaded = False
+    fsm._h3_vae_fast_cfg = fast_cfg
+    _arm_vae_skip_guards(fsm, "H3_VAE_WEIGHTS=skip")
+    vae.patcher.cached_patcher_init = (_reload_lean_vae_patcher, (str(vae_path), eff_meta, device, fast_cfg))
+    return vae, len(sd), len(skipped), nbytes
+
+
+def _reload_lean_vae_patcher(vae_path: str, metadata=None, device=None, fast_cfg: dict[str, Any] | None = None):
+    """ComfyUI cached_patcher_init factory keeping reloaded H3 Video VAE lean and card-routed."""
+    vae, _nt, _ns, _nb = _build_lean_vae_instance(vae_path, metadata=metadata, device=device)
+    if isinstance(fast_cfg, dict) and fast_cfg.get("sock"):
+        vae = TTMiniMaxH3FastVAE().run(
+            vae, str(fast_cfg["sock"]), int(fast_cfg.get("tile_size", DEFAULT_DECODE_TILE_SIZE))
+        )[0]
+    return vae.patcher
+
+
 def _install_lean_vae_loader() -> bool:
     """Idempotently hook ComfyUI VAELoader for opt-in H3_VAE_WEIGHTS=skip (~9.7 GiB CPU RAM cut)."""
     try:
         import comfy.ldm.minimax.vae as _mm_vae  # type: ignore[import-not-found]
-        import comfy.sd as _sd  # type: ignore[import-not-found]
         import folder_paths  # type: ignore[import-not-found]
         import nodes as _comfy_nodes  # type: ignore[import-not-found]
     except Exception:
@@ -3815,32 +4122,7 @@ def _install_lean_vae_loader() -> bool:
             return orig_load_vae(self, vae_name)
 
         t0 = time.perf_counter()
-        sd, metadata, skipped, nbytes = _lean_h3_video_vae_sd(vae_path)
-        n_total, n_skip = len(sd), len(skipped)
-        _VAE_SKIP_TL.active = True
-        try:
-            vae = _sd.VAE(sd=sd, metadata=metadata)
-        finally:
-            _VAE_SKIP_TL.active = False
-        vae.throw_exception_if_invalid()
-        fsm = vae.first_stage_model
-        named = dict(fsm.named_parameters(recurse=True))
-        named.update(dict(fsm.named_buffers(recurse=True)))
-        bad = []
-        for k, (shape, _dt) in skipped.items():
-            p = named.get(k)
-            if p is None:
-                bad.append(f"{k}: skipped, missing from constructed MiniMaxH3VideoVAE")
-            elif tuple(p.shape) != shape:
-                bad.append(f"{k}: constructed {tuple(p.shape)} != checkpoint {shape}")
-        if bad:
-            raise RuntimeError(
-                f"H3_VAE_WEIGHTS=skip refused ({len(bad)} mismatches): " + "; ".join(bad[:VAE_SKIP_ERR_PREVIEW])
-            )
-        fsm._h3_vae_skipped_path = str(vae_path)
-        fsm._h3_vae_encoder_loaded = False
-        _arm_vae_skip_guards(fsm, "H3_VAE_WEIGHTS=skip")
-        vae.patcher.cached_patcher_init = (_sd.load_vae_patcher, (vae_path, metadata, None))
+        vae, n_total, n_skip, nbytes = _build_lean_vae_instance(str(vae_path))
         print(
             f"[h3-3card] H3_VAE_WEIGHTS=skip: SKIPPED {n_skip} Video VAE tensors = "
             f"{nbytes / VAE_SKIP_GIB_DIV:.3f} GiB FP16 (~{nbytes * VAE_SKIP_FP32_FACTOR / VAE_SKIP_GIB_DIV:.2f} GiB FP32) "

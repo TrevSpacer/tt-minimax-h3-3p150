@@ -24,6 +24,7 @@ import math
 import mmap
 import os
 import signal
+import stat
 import struct
 import tempfile
 import threading
@@ -145,6 +146,9 @@ QWEN_SHM_MIME = "application/vnd.h3-shm+json"
 QWEN_SHM_HEADER = "X-H3-Shm"
 QWEN_SHM_HAVE_COND_HEADER = "X-H3-Have-Cond"
 QWEN_SHM_FILE_MODE = 0o600
+QWEN_SHM_TTL_S = 120.0
+QWEN_SHM_SWEEP_INTERVAL_S = 30.0
+QWEN_HTTP_CONN_TIMEOUT_S = 60.0
 QWEN_SHM_COND_ELEM_BYTES = 2
 QWEN_SHM_TAG_ELEM_BYTES = 8
 TENSOR_4D_RANK = 4
@@ -241,6 +245,42 @@ def get_prefix_kv_retain_max() -> int:
     return max(PREFIX_KV_MIN_MATCH, min(PREFIX_KV_MAX_LEN, val))
 
 
+_QWEN_SHM_LAST_SWEEP_MONO = [0.0]
+
+
+def sweep_stale_qwen_shm(*, max_age_s: float = QWEN_SHM_TTL_S, force: bool = False) -> int:
+    """Reap orphaned UID-owned /dev/shm/h3_qwen3vl_resp_*.bin files older than max_age_s."""
+    now_mono = time.monotonic()
+    if (not force) and (now_mono - _QWEN_SHM_LAST_SWEEP_MONO[0]) < QWEN_SHM_SWEEP_INTERVAL_S:
+        return 0
+    _QWEN_SHM_LAST_SWEEP_MONO[0] = now_mono
+    if not os.path.isdir(QWEN_SHM_DIR):
+        return 0
+    uid = os.getuid()
+    now_wall = time.time()
+    removed = 0
+    try:
+        for fname in os.listdir(QWEN_SHM_DIR):
+            if not (fname.startswith("h3_qwen3vl_resp_") and fname.endswith(".bin")):
+                continue
+            fpath = os.path.join(QWEN_SHM_DIR, fname)
+            try:
+                st = os.lstat(fpath)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+                continue
+            if (now_wall - st.st_mtime) >= max_age_s:
+                try:
+                    os.unlink(fpath)
+                    removed += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return removed
+
+
 def write_qwen_shm_response(
     res: dict[str, Any],
     *,
@@ -248,6 +288,7 @@ def write_qwen_shm_response(
     parent_hash: str = "",
 ) -> dict[str, Any]:
     """Write raw contiguous BF16 cond (full or prefix-delta suffix) + int64 tags into /dev/shm via mmap."""
+    sweep_stale_qwen_shm()
     cond_raw = res["cond"]
     if delta_prefix_len > 0 and not res.get("cond_is_delta", False):
         cond_raw = cond_raw[:, delta_prefix_len:, :]
@@ -2623,283 +2664,305 @@ class OnCardMiniMaxQwen3VL:
                 return out_t
             return ttnn.rms_norm(x_t, epsilon=LM_EPS, weight=w_t, compute_kernel_config=kc)
 
+        # Truncate block_hashes BEFORE fill_cache overwrites [prefix_len..prefix_len+run_pad) in-place,
+        # so a future prompt extending an earlier prompt can never silently attend to overwritten K/V slots.
+        if use_prefix and use_fill_cache and pcache is not None and "block_hashes" in pcache:
+            pcache["block_hashes"] = list(pcache["block_hashes"])[: prefix_len // TILE_SIZE]
+
         pre_n = None
+        h2 = None
         n_layers = len(self.lm_layers)
-        for i, ly in enumerate(self.lm_layers):
-            ly_kc = ly["kc"]
-            ly_kc_mlp = ly.get("kc_mlp", ly_kc)
-            ly_cfg = self.mm_cfg_small_m if use_small_m else (self.mm_cfg_long if use_long_m else ly["cfg"])
-            ly_cfg_mlp = (
-                self.mm_cfg_small_m
-                if use_small_m
-                else (self.mm_cfg_long_mlp if (use_long_m and not ly.get("is_exact", False)) else ly_cfg)
-            )
-            if pre_n is not None:
-                n = pre_n
-                pre_n = None
-            elif use_sp:
-                n_sp = _rms_norm(h, ly["in_norm"], ly_kc)
-                n = self._all_gather_sp(n_sp)
-                ttnn.deallocate(n_sp)
-            else:
-                n = _rms_norm(h, ly["in_norm"], ly_kc)
-            qkv = _mm_lin(n, ly["w_qkv"], ly_kc, ly_cfg, "qkv")
-            if use_sp:
-                self._release_ag(n)
-            else:
-                ttnn.deallocate(n)
-
-            if use_gqa_fused:
-                qr, kr, v = self.bh_kernels.qwen_gqa_qkv_nrs(
-                    qkv,
-                    ly["q_norm32"],
-                    ly["k_norm32"],
-                    cos_d,
-                    sin_d,
-                    self.lm_heads_local,
-                    self.lm_kv_heads_local,
-                    out_dtype=ttnn.bfloat16,
+        succeeded = False
+        try:
+            for i, ly in enumerate(self.lm_layers):
+                ly_kc = ly["kc"]
+                ly_kc_mlp = ly.get("kc_mlp", ly_kc)
+                ly_cfg = self.mm_cfg_small_m if use_small_m else (self.mm_cfg_long if use_long_m else ly["cfg"])
+                ly_cfg_mlp = (
+                    self.mm_cfg_small_m
+                    if use_small_m
+                    else (self.mm_cfg_long_mlp if (use_long_m and not ly.get("is_exact", False)) else ly_cfg)
                 )
-                ttnn.deallocate(qkv)
-            else:
-                q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-                    qkv,
-                    num_heads=self.lm_heads_local,
-                    num_kv_heads=self.lm_kv_heads_local,
-                    transpose_k_heads=False,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                )
-                ttnn.deallocate(qkv)
-
-                qn = ttnn.rms_norm(q, epsilon=LM_EPS, weight=ly["q_norm"], compute_kernel_config=ly_kc)
-                ttnn.deallocate(q)
-                kn = ttnn.rms_norm(k, epsilon=LM_EPS, weight=ly["k_norm"], compute_kernel_config=ly_kc)
-                ttnn.deallocate(k)
-
-                qj = ttnn.matmul(qn, self.lm_jrot, compute_kernel_config=self.kc_exact)
-                qa = ttnn.mul(qn, cos_d)
-                qb = ttnn.mul(qj, sin_d)
-                ttnn.deallocate(qn)
-                ttnn.deallocate(qj)
-                qr = ttnn.add(qa, qb)
-                ttnn.deallocate(qa)
-                ttnn.deallocate(qb)
-
-                kj = ttnn.matmul(kn, self.lm_jrot, compute_kernel_config=self.kc_exact)
-                ka = ttnn.mul(kn, cos_d)
-                kb = ttnn.mul(kj, sin_d)
-                ttnn.deallocate(kn)
-                ttnn.deallocate(kj)
-                kr = ttnn.add(ka, kb)
-                ttnn.deallocate(ka)
-                ttnn.deallocate(kb)
-
-            if use_prefix and pcache is not None:
-                kp_full = pcache["k_list"][i]
-                vp_full = pcache["v_list"][i]
-                if use_fill_cache:
-                    ttnn.fill_cache(kp_full, kr, 0, update_idx=prefix_len)
-                    ttnn.fill_cache(vp_full, v, 0, update_idx=prefix_len)
-                    ttnn.deallocate(kr)
-                    ttnn.deallocate(v)
-                    attn_flat = ttnn.transformer.scaled_dot_product_attention(
-                        qr, kp_full, vp_full,
-                        attn_mask=suf_mask_d,
-                        is_causal=False,
-                        scale=lm_scale,
-                        program_config=sdpa_pc,
-                        compute_kernel_config=self.kc_sdpa,
-                        output_concat_heads=True,
-                    )
-                    ttnn.deallocate(qr)
+                if pre_n is not None:
+                    n = pre_n
+                    pre_n = None
+                elif use_sp:
+                    n_sp = _rms_norm(h, ly["in_norm"], ly_kc)
+                    n = self._all_gather_sp(n_sp)
+                    ttnn.deallocate(n_sp)
                 else:
-                    if int(kp_full.shape[2]) > prefix_len:
-                        kp = ttnn.slice(kp_full, [0, 0, 0, 0], [1, self.lm_kv_heads_local, prefix_len, LM_HEAD_DIM])
-                        vp = ttnn.slice(vp_full, [0, 0, 0, 0], [1, self.lm_kv_heads_local, prefix_len, LM_HEAD_DIM])
-                        k_all = ttnn.concat([kp, kr], dim=2)
-                        v_all = ttnn.concat([vp, v], dim=2)
-                        ttnn.deallocate(kp)
-                        ttnn.deallocate(vp)
-                    else:
-                        k_all = ttnn.concat([kp_full, kr], dim=2)
-                        v_all = ttnn.concat([vp_full, v], dim=2)
-                    ttnn.deallocate(kr)
-                    ttnn.deallocate(v)
-                    attn_flat = ttnn.transformer.scaled_dot_product_attention(
-                        qr, k_all, v_all,
-                        attn_mask=suf_mask_d,
-                        is_causal=False,
-                        scale=lm_scale,
-                        program_config=sdpa_pc,
-                        compute_kernel_config=self.kc_sdpa,
-                        output_concat_heads=True,
-                    )
-                    ttnn.deallocate(qr)
-                    ttnn.deallocate(k_all)
-                    ttnn.deallocate(v_all)
-            else:
-                attn_flat = ttnn.transformer.scaled_dot_product_attention(
-                    qr, kr, v,
-                    is_causal=True,
-                    scale=lm_scale,
-                    program_config=sdpa_pc,
-                    compute_kernel_config=self.kc_sdpa,
-                    output_concat_heads=True,
-                )
-                ttnn.deallocate(qr)
-                if save_prefix:
-                    kv_cap = bucket_prefix_kv_cap(run_pad, save_p)
-                    if reuse_kv_lists is not None and len(reuse_kv_lists[0]) > i:
-                        k_buf = reuse_kv_lists[0][i]
-                        v_buf = reuse_kv_lists[1][i]
-                        ttnn.fill_cache(k_buf, kr, 0, update_idx=0)
-                        ttnn.fill_cache(v_buf, v, 0, update_idx=0)
-                        ttnn.deallocate(kr)
-                        ttnn.deallocate(v)
-                        new_k_list.append(k_buf)
-                        new_v_list.append(v_buf)
-                    elif kv_cap == run_pad:
-                        new_k_list.append(kr)
-                        new_v_list.append(v)
-                    else:
-                        k_buf = ttnn.zeros(
-                            (1, self.lm_kv_heads_local, kv_cap, LM_HEAD_DIM),
-                            dtype=ttnn.bfloat16,
-                            layout=ttnn.TILE_LAYOUT,
-                            device=self.device,
-                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                        )
-                        v_buf = ttnn.zeros(
-                            (1, self.lm_kv_heads_local, kv_cap, LM_HEAD_DIM),
-                            dtype=ttnn.bfloat16,
-                            layout=ttnn.TILE_LAYOUT,
-                            device=self.device,
-                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                        )
-                        ttnn.fill_cache(k_buf, kr, 0, update_idx=0)
-                        ttnn.fill_cache(v_buf, v, 0, update_idx=0)
-                        ttnn.deallocate(kr)
-                        ttnn.deallocate(v)
-                        new_k_list.append(k_buf)
-                        new_v_list.append(v_buf)
-                else:
-                    ttnn.deallocate(kr)
-                    ttnn.deallocate(v)
-
-            o_proj = _mm_lin(attn_flat, ly["w_o"], ly_kc, ly_cfg, "wo")
-            ttnn.deallocate(attn_flat)
-            ly_fused_arms = bool(use_fused_arms and not ly.get("is_exact", False))
-            if use_sp:
-                o_red = self._reduce_scatter_sp(o_proj, slot=0)
-                ttnn.deallocate(o_proj)
-                if ly_fused_arms:
-                    h2, n2_sp = self.bh_kernels.add_rmsnorm_bfp8(h, o_red, ly["post_norm"], out_dtype=ttnn.bfloat16)
-                    ttnn.deallocate(h)
-                    self._release_rs(o_red)
-                else:
-                    h2 = ttnn.add(h, o_red)
-                    ttnn.deallocate(h)
-                    self._release_rs(o_red)
-                    n2_sp = _rms_norm(h2, ly["post_norm"], ly_kc)
-                n2 = self._all_gather_sp(n2_sp)
-                ttnn.deallocate(n2_sp)
-            else:
-                if self.tp > 1:
-                    o_proj_ar = ttnn.all_reduce(
-                        o_proj, cluster_axis=1, num_links=self.ccl_num_links, topology=ttnn.Topology.Ring
-                    )
-                    ttnn.deallocate(o_proj)
-                    o_proj = o_proj_ar
-                if ly_fused_arms:
-                    h2, n2 = self.bh_kernels.add_rmsnorm_bfp8(h, o_proj, ly["post_norm"], out_dtype=ttnn.bfloat16)
-                    ttnn.deallocate(h)
-                    ttnn.deallocate(o_proj)
-                else:
-                    h2 = ttnn.add(h, o_proj)
-                    ttnn.deallocate(h)
-                    ttnn.deallocate(o_proj)
-                    n2 = _rms_norm(h2, ly["post_norm"], ly_kc)
-            if self.fuse_swiglu:
-                gu_pc1d = self._neg_1d_pcs.get(("gu", run_pad)) if use_neg_mm else None
-                if gu_pc1d is not None and self.bh_kernels is not None:
-                    gu_raw = ttnn.matmul(n2, ly["w_gu"], program_config=gu_pc1d, compute_kernel_config=ly_kc_mlp)
-                    if use_sp:
-                        self._release_ag(n2)
-                    else:
-                        ttnn.deallocate(n2)
-                    sw = self.bh_kernels.qwen_swiglu_tilepairs(gu_raw)
-                    ttnn.deallocate(gu_raw)
-                else:
-                    sw = self._lm_mm(n2, ly["w_gu"], kc=ly_kc_mlp, cfg=neg_gu_cfg if use_neg_mm else ly_cfg_mlp, fuse_swiglu=True)
-                    if use_sp:
-                        self._release_ag(n2)
-                    else:
-                        ttnn.deallocate(n2)
-            else:
-                gate = _mm_lin(n2, ly["w_gate"], ly_kc_mlp, ly_cfg_mlp, "gate")
-                up = _mm_lin(n2, ly["w_up"], ly_kc_mlp, ly_cfg_mlp, "up")
+                    n = _rms_norm(h, ly["in_norm"], ly_kc)
+                qkv = _mm_lin(n, ly["w_qkv"], ly_kc, ly_cfg, "qkv")
                 if use_sp:
-                    self._release_ag(n2)
+                    self._release_ag(n)
                 else:
-                    ttnn.deallocate(n2)
-                sw = ttnn.mul(
-                    gate,
-                    up,
-                    input_tensor_a_activations=[ttnn._ttnn.activation.EltwiseUnaryWithParam(ttnn.UnaryOpType.SILU)],
+                    ttnn.deallocate(n)
+
+                if use_gqa_fused:
+                    qr, kr, v = self.bh_kernels.qwen_gqa_qkv_nrs(
+                        qkv,
+                        ly["q_norm32"],
+                        ly["k_norm32"],
+                        cos_d,
+                        sin_d,
+                        self.lm_heads_local,
+                        self.lm_kv_heads_local,
+                        out_dtype=ttnn.bfloat16,
+                    )
+                    ttnn.deallocate(qkv)
+                else:
+                    q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+                        qkv,
+                        num_heads=self.lm_heads_local,
+                        num_kv_heads=self.lm_kv_heads_local,
+                        transpose_k_heads=False,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    ttnn.deallocate(qkv)
+
+                    qn = ttnn.rms_norm(q, epsilon=LM_EPS, weight=ly["q_norm"], compute_kernel_config=ly_kc)
+                    ttnn.deallocate(q)
+                    kn = ttnn.rms_norm(k, epsilon=LM_EPS, weight=ly["k_norm"], compute_kernel_config=ly_kc)
+                    ttnn.deallocate(k)
+
+                    qj = ttnn.matmul(qn, self.lm_jrot, compute_kernel_config=self.kc_exact)
+                    qa = ttnn.mul(qn, cos_d)
+                    qb = ttnn.mul(qj, sin_d)
+                    ttnn.deallocate(qn)
+                    ttnn.deallocate(qj)
+                    qr = ttnn.add(qa, qb)
+                    ttnn.deallocate(qa)
+                    ttnn.deallocate(qb)
+
+                    kj = ttnn.matmul(kn, self.lm_jrot, compute_kernel_config=self.kc_exact)
+                    ka = ttnn.mul(kn, cos_d)
+                    kb = ttnn.mul(kj, sin_d)
+                    ttnn.deallocate(kn)
+                    ttnn.deallocate(kj)
+                    kr = ttnn.add(ka, kb)
+                    ttnn.deallocate(ka)
+                    ttnn.deallocate(kb)
+
+                if use_prefix and pcache is not None:
+                    kp_full = pcache["k_list"][i]
+                    vp_full = pcache["v_list"][i]
+                    if use_fill_cache:
+                        ttnn.fill_cache(kp_full, kr, 0, update_idx=prefix_len)
+                        ttnn.fill_cache(vp_full, v, 0, update_idx=prefix_len)
+                        ttnn.deallocate(kr)
+                        ttnn.deallocate(v)
+                        attn_flat = ttnn.transformer.scaled_dot_product_attention(
+                            qr, kp_full, vp_full,
+                            attn_mask=suf_mask_d,
+                            is_causal=False,
+                            scale=lm_scale,
+                            program_config=sdpa_pc,
+                            compute_kernel_config=self.kc_sdpa,
+                            output_concat_heads=True,
+                        )
+                        ttnn.deallocate(qr)
+                    else:
+                        if int(kp_full.shape[2]) > prefix_len:
+                            kp = ttnn.slice(kp_full, [0, 0, 0, 0], [1, self.lm_kv_heads_local, prefix_len, LM_HEAD_DIM])
+                            vp = ttnn.slice(vp_full, [0, 0, 0, 0], [1, self.lm_kv_heads_local, prefix_len, LM_HEAD_DIM])
+                            k_all = ttnn.concat([kp, kr], dim=2)
+                            v_all = ttnn.concat([vp, v], dim=2)
+                            ttnn.deallocate(kp)
+                            ttnn.deallocate(vp)
+                        else:
+                            k_all = ttnn.concat([kp_full, kr], dim=2)
+                            v_all = ttnn.concat([vp_full, v], dim=2)
+                        ttnn.deallocate(kr)
+                        ttnn.deallocate(v)
+                        attn_flat = ttnn.transformer.scaled_dot_product_attention(
+                            qr, k_all, v_all,
+                            attn_mask=suf_mask_d,
+                            is_causal=False,
+                            scale=lm_scale,
+                            program_config=sdpa_pc,
+                            compute_kernel_config=self.kc_sdpa,
+                            output_concat_heads=True,
+                        )
+                        ttnn.deallocate(qr)
+                        ttnn.deallocate(k_all)
+                        ttnn.deallocate(v_all)
+                else:
+                    attn_flat = ttnn.transformer.scaled_dot_product_attention(
+                        qr, kr, v,
+                        is_causal=True,
+                        scale=lm_scale,
+                        program_config=sdpa_pc,
+                        compute_kernel_config=self.kc_sdpa,
+                        output_concat_heads=True,
+                    )
+                    ttnn.deallocate(qr)
+                    if save_prefix:
+                        kv_cap = bucket_prefix_kv_cap(run_pad, save_p)
+                        if reuse_kv_lists is not None and len(reuse_kv_lists[0]) > i:
+                            k_buf = reuse_kv_lists[0][i]
+                            v_buf = reuse_kv_lists[1][i]
+                            ttnn.fill_cache(k_buf, kr, 0, update_idx=0)
+                            ttnn.fill_cache(v_buf, v, 0, update_idx=0)
+                            ttnn.deallocate(kr)
+                            ttnn.deallocate(v)
+                            new_k_list.append(k_buf)
+                            new_v_list.append(v_buf)
+                        elif kv_cap == run_pad:
+                            new_k_list.append(kr)
+                            new_v_list.append(v)
+                        else:
+                            k_buf = ttnn.zeros(
+                                (1, self.lm_kv_heads_local, kv_cap, LM_HEAD_DIM),
+                                dtype=ttnn.bfloat16,
+                                layout=ttnn.TILE_LAYOUT,
+                                device=self.device,
+                                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                            )
+                            v_buf = ttnn.zeros(
+                                (1, self.lm_kv_heads_local, kv_cap, LM_HEAD_DIM),
+                                dtype=ttnn.bfloat16,
+                                layout=ttnn.TILE_LAYOUT,
+                                device=self.device,
+                                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                            )
+                            ttnn.fill_cache(k_buf, kr, 0, update_idx=0)
+                            ttnn.fill_cache(v_buf, v, 0, update_idx=0)
+                            ttnn.deallocate(kr)
+                            ttnn.deallocate(v)
+                            new_k_list.append(k_buf)
+                            new_v_list.append(v_buf)
+                    else:
+                        ttnn.deallocate(kr)
+                        ttnn.deallocate(v)
+
+                o_proj = _mm_lin(attn_flat, ly["w_o"], ly_kc, ly_cfg, "wo")
+                ttnn.deallocate(attn_flat)
+                ly_fused_arms = bool(use_fused_arms and not ly.get("is_exact", False))
+                if use_sp:
+                    o_red = self._reduce_scatter_sp(o_proj, slot=0)
+                    ttnn.deallocate(o_proj)
+                    if ly_fused_arms:
+                        h2, n2_sp = self.bh_kernels.add_rmsnorm_bfp8(h, o_red, ly["post_norm"], out_dtype=ttnn.bfloat16)
+                        ttnn.deallocate(h)
+                        self._release_rs(o_red)
+                    else:
+                        h2 = ttnn.add(h, o_red)
+                        ttnn.deallocate(h)
+                        self._release_rs(o_red)
+                        n2_sp = _rms_norm(h2, ly["post_norm"], ly_kc)
+                    n2 = self._all_gather_sp(n2_sp)
+                    ttnn.deallocate(n2_sp)
+                else:
+                    if self.tp > 1:
+                        o_proj_ar = ttnn.all_reduce(
+                            o_proj, cluster_axis=1, num_links=self.ccl_num_links, topology=ttnn.Topology.Ring
+                        )
+                        ttnn.deallocate(o_proj)
+                        o_proj = o_proj_ar
+                    if ly_fused_arms:
+                        h2, n2 = self.bh_kernels.add_rmsnorm_bfp8(h, o_proj, ly["post_norm"], out_dtype=ttnn.bfloat16)
+                        ttnn.deallocate(h)
+                        ttnn.deallocate(o_proj)
+                    else:
+                        h2 = ttnn.add(h, o_proj)
+                        ttnn.deallocate(h)
+                        ttnn.deallocate(o_proj)
+                        n2 = _rms_norm(h2, ly["post_norm"], ly_kc)
+                if self.fuse_swiglu:
+                    gu_pc1d = self._neg_1d_pcs.get(("gu", run_pad)) if use_neg_mm else None
+                    if gu_pc1d is not None and self.bh_kernels is not None:
+                        gu_raw = ttnn.matmul(n2, ly["w_gu"], program_config=gu_pc1d, compute_kernel_config=ly_kc_mlp)
+                        if use_sp:
+                            self._release_ag(n2)
+                        else:
+                            ttnn.deallocate(n2)
+                        sw = self.bh_kernels.qwen_swiglu_tilepairs(gu_raw)
+                        ttnn.deallocate(gu_raw)
+                    else:
+                        sw = self._lm_mm(n2, ly["w_gu"], kc=ly_kc_mlp, cfg=neg_gu_cfg if use_neg_mm else ly_cfg_mlp, fuse_swiglu=True)
+                        if use_sp:
+                            self._release_ag(n2)
+                        else:
+                            ttnn.deallocate(n2)
+                else:
+                    gate = _mm_lin(n2, ly["w_gate"], ly_kc_mlp, ly_cfg_mlp, "gate")
+                    up = _mm_lin(n2, ly["w_up"], ly_kc_mlp, ly_cfg_mlp, "up")
+                    if use_sp:
+                        self._release_ag(n2)
+                    else:
+                        ttnn.deallocate(n2)
+                    sw = ttnn.mul(
+                        gate,
+                        up,
+                        input_tensor_a_activations=[ttnn._ttnn.activation.EltwiseUnaryWithParam(ttnn.UnaryOpType.SILU)],
+                    )
+                    ttnn.deallocate(gate)
+                    ttnn.deallocate(up)
+
+                down = _mm_lin(sw, ly["w_down"], ly_kc_mlp, ly_cfg, "dn")
+                ttnn.deallocate(sw)
+                has_ds_here = bool(ds_devs is not None and i < len(ds_devs) and ds_devs[i] is not None)
+                can_fuse_next = bool(
+                    use_fused_arms
+                    and (not has_ds_here)
+                    and (i + 1 < n_layers)
+                    and (not self.lm_layers[i + 1].get("is_exact", False))
                 )
-                ttnn.deallocate(gate)
-                ttnn.deallocate(up)
-
-            down = _mm_lin(sw, ly["w_down"], ly_kc_mlp, ly_cfg, "dn")
-            ttnn.deallocate(sw)
-            has_ds_here = bool(ds_devs is not None and i < len(ds_devs) and ds_devs[i] is not None)
-            can_fuse_next = bool(
-                use_fused_arms
-                and (not has_ds_here)
-                and (i + 1 < n_layers)
-                and (not self.lm_layers[i + 1].get("is_exact", False))
-            )
-            if use_sp:
-                down_red = self._reduce_scatter_sp(down, slot=1)
-                ttnn.deallocate(down)
-                if can_fuse_next:
-                    h, n_next_sp = self.bh_kernels.add_rmsnorm_bfp8(
-                        h2, down_red, self.lm_layers[i + 1]["in_norm"], out_dtype=ttnn.bfloat16
-                    )
-                    ttnn.deallocate(h2)
-                    self._release_rs(down_red)
-                    pre_n = self._all_gather_sp(n_next_sp)
-                    ttnn.deallocate(n_next_sp)
+                if use_sp:
+                    down_red = self._reduce_scatter_sp(down, slot=1)
+                    ttnn.deallocate(down)
+                    if can_fuse_next:
+                        h, n_next_sp = self.bh_kernels.add_rmsnorm_bfp8(
+                            h2, down_red, self.lm_layers[i + 1]["in_norm"], out_dtype=ttnn.bfloat16
+                        )
+                        ttnn.deallocate(h2)
+                        h2 = None
+                        self._release_rs(down_red)
+                        pre_n = self._all_gather_sp(n_next_sp)
+                        ttnn.deallocate(n_next_sp)
+                    else:
+                        h = ttnn.add(h2, down_red)
+                        ttnn.deallocate(h2)
+                        h2 = None
+                        self._release_rs(down_red)
                 else:
-                    h = ttnn.add(h2, down_red)
-                    ttnn.deallocate(h2)
-                    self._release_rs(down_red)
-            else:
-                if self.tp > 1:
-                    down_ar = ttnn.all_reduce(
-                        down, cluster_axis=1, num_links=self.ccl_num_links, topology=ttnn.Topology.Ring
-                    )
-                    ttnn.deallocate(down)
-                    down = down_ar
-                if can_fuse_next:
-                    h, pre_n = self.bh_kernels.add_rmsnorm_bfp8(
-                        h2, down, self.lm_layers[i + 1]["in_norm"], out_dtype=ttnn.bfloat16
-                    )
-                    ttnn.deallocate(h2)
-                    ttnn.deallocate(down)
-                else:
-                    h = ttnn.add(h2, down)
-                    ttnn.deallocate(h2)
-                    ttnn.deallocate(down)
+                    if self.tp > 1:
+                        down_ar = ttnn.all_reduce(
+                            down, cluster_axis=1, num_links=self.ccl_num_links, topology=ttnn.Topology.Ring
+                        )
+                        ttnn.deallocate(down)
+                        down = down_ar
+                    if can_fuse_next:
+                        h, pre_n = self.bh_kernels.add_rmsnorm_bfp8(
+                            h2, down, self.lm_layers[i + 1]["in_norm"], out_dtype=ttnn.bfloat16
+                        )
+                        ttnn.deallocate(h2)
+                        h2 = None
+                        ttnn.deallocate(down)
+                    else:
+                        h = ttnn.add(h2, down)
+                        ttnn.deallocate(h2)
+                        h2 = None
+                        ttnn.deallocate(down)
 
-            if has_ds_here and ds_devs is not None:
-                h_ds = ttnn.add(h, ds_devs[i])
-                ttnn.deallocate(h)
-                if dealloc_ds:
-                    ttnn.deallocate(ds_devs[i])
-                    ds_devs[i] = None
-                h = h_ds
-        return h
+                if has_ds_here and ds_devs is not None:
+                    h_ds = ttnn.add(h, ds_devs[i])
+                    ttnn.deallocate(h)
+                    if dealloc_ds:
+                        ttnn.deallocate(ds_devs[i])
+                        ds_devs[i] = None
+                    h = h_ds
+            succeeded = True
+            return h
+        finally:
+            if not succeeded:
+                for _t in (pre_n, h2, h):
+                    if _t is not None:
+                        try:
+                            if not hasattr(_t, "is_allocated") or _t.is_allocated():
+                                ttnn.deallocate(_t)
+                        except Exception:
+                            pass
 
     def _init_vit_nvme_cache(self):
         try:
@@ -3681,6 +3744,8 @@ class OnCardMiniMaxQwen3VL:
                         for dt_h, dt_dev in zip(ds_pad_list, tc["ds_in"]):
                             ttnn.copy_host_to_device_tensor(self._to_host_replicated(dt_h, ttnn.bfloat16), dt_dev)
                         tc["last_ds_sig"] = ds_sig
+                    if use_fill_cache and pcache is not None and "block_hashes" in pcache:
+                        pcache["block_hashes"] = list(pcache["block_hashes"])[: prefix_len // TILE_SIZE]
                     ttnn.execute_trace(self.device, tc["tid"], cq_id=0, blocking=False)
                     h_read = ttnn.get_device_tensors(tc["h_out"])[0] if self.tp > 1 else tc["h_out"]
                     out_run = ttnn.to_torch(h_read).reshape(-1, LM_DIM)[:run_len].to(torch.bfloat16)
@@ -3714,8 +3779,10 @@ class OnCardMiniMaxQwen3VL:
                         ds_4d = ds_t.reshape(1, 1, run_pad, LM_DIM)
                         ds_devs.append(self._put_sp(ds_4d, ttnn.bfloat16) if use_sp else self._put(ds_4d, ttnn.bfloat16))
 
+                h_in_lm = h
+                h = None
                 h = self._run_lm_layers(
-                    h, cos_d, sin_d,
+                    h_in_lm, cos_d, sin_d,
                     run_pad=run_pad, use_prefix=use_prefix, prefix_len=prefix_len,
                     pcache=pcache, use_fill_cache=use_fill_cache, suf_mask_d=suf_mask_d,
                     sdpa_pc=sdpa_pc, ds_devs=ds_devs, save_prefix=save_prefix, save_p=save_p,
@@ -3752,32 +3819,33 @@ class OnCardMiniMaxQwen3VL:
                         new_v_list = []
                         reuse_kv_lists = None
         finally:
-            if h is not None:
-                ttnn.deallocate(h)
-            if cos_d is not None:
-                ttnn.deallocate(cos_d)
-            if sin_d is not None:
-                ttnn.deallocate(sin_d)
-            if suf_mask_d is not None:
-                ttnn.deallocate(suf_mask_d)
+            def _safe_dealloc(t: Any) -> None:
+                if t is not None:
+                    try:
+                        if not hasattr(t, "is_allocated") or t.is_allocated():
+                            ttnn.deallocate(t)
+                    except Exception:
+                        pass
+
+            _safe_dealloc(h)
+            _safe_dealloc(cos_d)
+            _safe_dealloc(sin_d)
+            _safe_dealloc(suf_mask_d)
             if ds_devs is not None:
                 for ds_t in ds_devs:
-                    if ds_t is not None:
-                        ttnn.deallocate(ds_t)
+                    _safe_dealloc(ds_t)
             if reuse_kv_lists is not None:
                 self.release_traces(drop_large_kv=False)
                 seen_ids: set[int] = set()
                 for t in (*new_k_list, *new_v_list, *reuse_kv_lists[0], *reuse_kv_lists[1]):
                     if t is not None and id(t) not in seen_ids:
                         seen_ids.add(id(t))
-                        ttnn.deallocate(t)
+                        _safe_dealloc(t)
             else:
                 for t in new_k_list:
-                    if t is not None:
-                        ttnn.deallocate(t)
+                    _safe_dealloc(t)
                 for t in new_v_list:
-                    if t is not None:
-                        ttnn.deallocate(t)
+                    _safe_dealloc(t)
         t_lm = time.perf_counter() - t_lm0
         total_s = time.perf_counter() - t0
         return {
@@ -3866,20 +3934,32 @@ def _build_qwen_http_server(
             return device_lock.acquire(prio, keep_qwen_trace=True)
         return device_lock
 
+    sweep_stale_qwen_shm(force=True)
+
+    class _ReusableQwenHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
     class Handler(BaseHTTPRequestHandler):
+        timeout = QWEN_HTTP_CONN_TIMEOUT_S
+
         def log_message(self, fmt, *args):
             print(f"[h3-qwen3vl-http] {self.address_string()} - {fmt % args}", flush=True)
 
-        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+        def _send_json(self, code: int, payload: dict[str, Any], *, close: bool = False) -> None:
             raw = json.dumps(payload).encode("utf-8")
+            if close:
+                self.close_connection = True
             try:
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
+                if close:
+                    self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(raw)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                self.close_connection = True
 
         def do_GET(self):
             if self.path == "/health":
@@ -3920,12 +4000,21 @@ def _build_qwen_http_server(
                     self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid Content-Length header"})
                     return
                 if length <= 0 or length > MAX_HTTP_BODY_BYTES:
-                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid Content-Length {length}"})
+                    self._send_json(
+                        HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid Content-Length {length}"}, close=True
+                    )
                     return
                 body = self.rfile.read(length)
+                if len(body) != length:
+                    self._send_json(
+                        HTTP_BAD_REQUEST,
+                        {"ok": False, "error": f"truncated request body ({len(body)}/{length} bytes)"},
+                        close=True,
+                    )
+                    return
                 ct = self.headers.get("Content-Type", "")
                 if "application/octet-stream" in ct:
-                    req = torch.load(io.BytesIO(body), map_location="cpu", weights_only=False)
+                    req = torch.load(io.BytesIO(body), map_location="cpu", weights_only=True)
                 else:
                     req = json.loads(body.decode("utf-8"))
 
@@ -4004,7 +4093,8 @@ def _build_qwen_http_server(
                         self.send_header("X-Seq-Len", str(res["seq_len"]))
                         self.end_headers()
                         self.wfile.write(out_bytes)
-                    except (BrokenPipeError, ConnectionResetError):
+                    except OSError:
+                        self.close_connection = True
                         try:
                             os.unlink(meta["shm_path"])
                         except FileNotFoundError:
@@ -4023,7 +4113,7 @@ def _build_qwen_http_server(
             except Exception as exc:
                 self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return _ReusableQwenHTTPServer((host, port), Handler)
 
 
 def start_http_background(

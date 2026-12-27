@@ -200,3 +200,30 @@ def test_floor12_frame_gate_directory_batch_scan_and_json(tmp_path: Path, capsys
     assert [r["file"] for r in recs_bad] == ["a_clean.png", "b_clean.png", "c_bad.png"]
     assert recs_bad[2]["passed"] is False
 
+
+def test_floor14_frame_gate_rejects_nan_and_sustained_flat_collapse() -> None:
+    """Floor 14 #12/#25: reject NaN/Inf frames, allow <=2f flash bursts, fail >=3f flat collapse, and export empty ComfyUI mappings."""
+    assert fg.NODE_CLASS_MAPPINGS == {} and fg.NODE_DISPLAY_NAME_MAPPINGS == {}
+
+    # 1. NaN/Inf float32 frame fails cleanly
+    nan_frames = _make_clean_frames(n_frames=4).astype(np.float32) / 255.0
+    nan_frames[2, 10, 10, 0] = np.nan
+    rep_nan = fg.evaluate_frames(nan_frames)
+    assert rep_nan.passed is False
+    assert any("non_finite_frames" in f for f in rep_nan.failures)
+
+    # 2. Sustained >=3 consecutive black/flat post-frames must fail with flat_frame_collapse
+    flat_frames = _make_clean_frames(n_frames=10)
+    flat_frames[3:7] = 0
+    rep_flat = fg.evaluate_frames(flat_frames)
+    assert rep_flat.passed is False
+    assert any("flat_frame_collapse" in f for f in rep_flat.failures)
+    assert rep_flat.min_detail_3f < rep_flat.min_detail_ratio + 1.0
+
+    # 3. Single 1-frame flash burst in a 10-frame clip stays excluded from detail_loss (not flat_frame_collapse)
+    flash_frames = _make_clean_frames(n_frames=10)
+    flash_frames[5] = 250
+    rep_flash = fg.evaluate_frames(flash_frames)
+    assert not any("flat_frame_collapse" in f for f in rep_flash.failures)
+
+

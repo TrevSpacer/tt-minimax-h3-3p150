@@ -1754,6 +1754,75 @@ def test_stack_switch_client_timeout_margin_and_remote_client_template_verify_de
     (friend_dir / "custom_nodes" / "tt_minimax_h3" / "example_workflows" / "01-Direct.json").write_text(direct_wf, encoding="utf-8")
     bad_res = subprocess.run([str(h3_stack_bin), "verify-deploy"], env=env, capture_output=True, text=True, timeout=15)
     assert bad_res.returncode != 0, f"verify-deploy failed to catch direct-card workflow in remote-client:\n{bad_res.stdout}"
+    (friend_dir / "custom_nodes" / "tt_minimax_h3" / "example_workflows" / "01-Direct.json").unlink()
+
+    # Floor 14 #30: direct-card template in remote-client user/default/workflows MUST ALSO FAIL verify-deploy!
+    (friend_dir / "user" / "default" / "workflows" / "01-Direct.json").write_text(direct_wf, encoding="utf-8")
+    bad_user = subprocess.run([str(h3_stack_bin), "verify-deploy"], env=env, capture_output=True, text=True, timeout=15)
+    assert bad_user.returncode != 0, f"verify-deploy failed to catch direct-card workflow in user/default/workflows:\n{bad_user.stdout}"
+
+
+def test_floor14_nodes_stability_async_retry_timeout_probe_and_video_b64(monkeypatch) -> None:
+    """Floor 14 #13/#22/#23/#24: VideoFromComponents save_to + BytesIO rewind, transient 503 poll retry, no cancel after terminal, timeout probe guard, skip unwrapped lean VAE."""
+    import base64
+    import io
+
+    # 1. _video_input_to_b64 supports VideoFromComponents.save_to AND rewinds BytesIO
+    class _FakeVideoComponents:
+        def get_stream_source(self):
+            return None
+
+        def save_to(self, buf):
+            buf.write(b"MP4DATA")
+
+    assert base64.b64decode(h3_pack._video_input_to_b64(_FakeVideoComponents())) == b"MP4DATA"
+    bio = io.BytesIO(b"BIO_BYTES")
+    assert base64.b64decode(h3_pack._video_input_to_b64(bio)) == b"BIO_BYTES"
+    assert bio.tell() == 0
+
+    # 2. _remote_post_via_async_jobs retries transient 503 on poll and does NOT send /cancel after terminal status
+    calls: list[tuple[str, str]] = []
+    poll_n = [0]
+
+    def _http_transient(method: str, url: str, body=None, timeout_s: int = 30):
+        calls.append((method, url))
+        if method == "POST" and url.endswith("/jobs"):
+            return 202, json.dumps({"job_id": "j1"}).encode(), {}
+        if method == "GET" and url.endswith("/jobs/j1"):
+            poll_n[0] += 1
+            if poll_n[0] == 1:
+                return 503, b"busy", {}
+            return 200, json.dumps({"status": "failed", "error": "boom"}).encode(), {}
+        raise AssertionError(f"Unexpected call {method} {url}")
+
+    monkeypatch.setattr(h3_pack.time, "sleep", lambda _s: None)
+    with pytest.raises(RuntimeError, match="boom"):
+        h3_pack._remote_post_via_async_jobs("http://127.0.0.1:8197", {"mode": "t2va"}, 30, http_fn=_http_transient, poll_interval_s=0.0)
+    assert not any(u.endswith("/cancel") for _, u in calls)
+
+    # 3. _ensure_local_image_stack refuses to fire /stack on TimeoutError health probe
+    stack_called = [False]
+
+    def _http_timeout(method: str, url: str, body=None, timeout_s: float = 30.0, headers=None):
+        if url.endswith("/health"):
+            raise TimeoutError("backend busy")
+        stack_called[0] = True
+        return 200, b'{"ok":true}', {}
+
+    with pytest.raises(RuntimeError, match="refusing automatic stack switch"):
+        h3_pack._ensure_local_image_stack("http://127.0.0.1:8199", http_fn=_http_timeout)
+    assert stack_called[0] is False
+
+    # 4. _QualityGateRetryingGuider never falls back to unwrapped lean _STACK_SHELL_CACHE["video_vae"]
+    h3_pack.clear_stack_cache()
+    h3_pack._STACK_SHELL_CACHE["video_vae"] = "UNWRAPPED_LEAN_VAE"
+    h3_pack._STACK_SHELL_CACHE["video_vae_skipped"] = True
+    g = h3_pack._QualityGateRetryingGuider(
+        object(), model=object(), hooks=h3_pack._SamplerHooks(*(lambda *a, **k: None,) * 6), eta=0.25, base_seed=1, retries=1
+    )
+    assert g._get_gate_vaes() is None
+    h3_pack.clear_stack_cache()
+
 
 
 

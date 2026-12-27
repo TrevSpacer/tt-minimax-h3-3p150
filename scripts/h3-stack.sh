@@ -6,7 +6,9 @@
 #   - h3image       : h6-card-h3family.service (MiniMax H3 Video + MiniMax H3 Image 16-Ref 4-16MP)
 #   - lock [reason] : pin active stack against non-forced / remote switches (atomic 0644 JSON lock)
 #   - unlock        : release operator stack pin
-#   - status        : show active stack, lock state, h6.ready, :8198/:8199 health (--deep adds passive sysfs PCIe/AER/fan/EDAC, live stats RPC, /metrics)
+#   - status        : show active stack, lock state, h6.ready, :8198/:8199 health (--deep adds passive sysfs PCIe/AER/therm_trip/fan/EDAC, live stats RPC, /metrics)
+#   - check-cards   : 100% passive card fault/red-light check (therm_trip, heartbeat, PCIe, AER, fan, temp, EDAC; --auto-reset safely resets when idle)
+#   - reset-cards   : idle-guarded graceful stop -> refcnt==0 -> tt-reset-all [--dmc] -> restart active stack
 #   - cache         : inspect h3_tt_weights/ + h3_ref_nvme/ sizes (pass --prune-stale to remove stale flatbuffer dirs)
 #   - verify-deploy : deterministically check byte parity across local & remote ComfyUI nodes/templates + anchor dimensions
 #   - clean-tmp     : inspect expired /tmp/h3_stream_*.mp4 & _h3api_* temp orphans (dry-run by default; pass --apply when idle)
@@ -25,9 +27,131 @@ FRIEND_DIR="${H3_COMFYFRIEND_DIR:-./comfy_remote}"
 READY="${H3_READY_FILE:-${H3_DIR}/h6.ready}"
 SOCK="${H3_SOCK_FILE:-${H3_DIR}/h6.sock}"
 LOCK_FILE="${H3_STACK_LOCK_FILE:-${H3_DIR}/h3_stack.lock}"
+STACK_OP_FLOCK="${H3_STACK_OP_FLOCK:-${H3_DIR}/.h3_stack_op.flock}"
+LAST_STACK_FILE="${H3_LAST_STACK_FILE:-${H3_DIR}/.h3_last_stack}"
+AER_BASELINE_FILE="${H3_AER_BASELINE_FILE:-${H3_DIR}/.h3_aer_baseline.json}"
+VIDEO_METRICS_URL="${H3_VIDEO_METRICS_URL:-http://127.0.0.1:8197/metrics}"
 IMAGE_HEALTH_URL="${H3_IMAGE_HEALTH_URL:-http://127.0.0.1:8199/health}"
 IMAGE_METRICS_URL="${H3_IMAGE_METRICS_URL:-http://127.0.0.1:8199/metrics}"
 REFCNT_FILE="/sys/module/tenstorrent/refcnt"
+TT_RESET_BIN="${TT_RESET_BIN:-./scripts/tt-reset-all}"
+SYSFS_TT_DIR="${H3_SYSFS_TT_DIR:-/sys/class/tenstorrent}"
+HEARTBEAT_SAMPLE_S="${H3_HEARTBEAT_SAMPLE_S:-0.6}"
+EDAC_GLOB="${H3_EDAC_GLOB:-/sys/devices/system/edac/mc/mc*/ue_count}"
+EDAC_SYSFS_DIR="${H3_EDAC_SYSFS_DIR:-/sys/devices/system/edac/mc}"
+if [ -n "${H3_EXPECTED_CARDS:-}" ]; then
+  EXPECTED_CARDS="${H3_EXPECTED_CARDS}"
+elif [ "$SYSFS_TT_DIR" = "/sys/class/tenstorrent" ]; then
+  EXPECTED_CARDS="4"
+else
+  EXPECTED_CARDS="0"
+fi
+AUTO_RESET_COOLDOWN_S="${H3_AUTO_RESET_COOLDOWN_S:-3600}"
+AUTO_RESET_STATE_FILE="${H3_AUTO_RESET_STATE_FILE:-${H3_DIR}/.h3_card_auto_reset.ts}"
+OP_LOCK_HELD="0"
+
+acquire_stack_op_lock() {
+  if [ "$OP_LOCK_HELD" = "1" ]; then
+    return 0
+  fi
+  mkdir -p "$(dirname "$STACK_OP_FLOCK")" 2>/dev/null || true
+  exec 9>"$STACK_OP_FLOCK"
+  if ! flock -w 30 9; then
+    echo "ERROR: another h3-stack / h3-ckpt / tt-ensure-eth operation holds $STACK_OP_FLOCK" >&2
+    exit 4
+  fi
+  OP_LOCK_HELD="1"
+}
+
+save_last_stack() {
+  local name="$1"
+  python3 - "$LAST_STACK_FILE" "$name" <<'PY' 2>/dev/null || true
+import os, stat, sys, tempfile
+path, val = sys.argv[1], sys.argv[2].strip()
+parent = os.path.dirname(os.path.abspath(path))
+if os.path.islink(parent) or not os.path.isdir(parent):
+    sys.exit(0)
+try:
+    lst = os.lstat(path)
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        sys.exit(0)
+except FileNotFoundError:
+    pass
+fd, tmp = tempfile.mkstemp(prefix=".h3_last_stack_", dir=parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(val + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+PY
+}
+
+read_last_stack() {
+  if [ -f "$LAST_STACK_FILE" ] && [ ! -L "$LAST_STACK_FILE" ]; then
+    tr -d '[:space:]' < "$LAST_STACK_FILE" 2>/dev/null || true
+  fi
+}
+
+write_aer_baseline() {
+  python3 - "$H3_DIR" "$SYSFS_TT_DIR" "$EDAC_SYSFS_DIR" "$AER_BASELINE_FILE" <<'PY' 2>/dev/null || true
+import json, os, stat, sys, tempfile, time
+sys.path.insert(0, sys.argv[1])
+import h3_weight_cache as wc
+sysfs_dir, edac_dir, out_path = sys.argv[2], sys.argv[3], sys.argv[4]
+parent = os.path.dirname(os.path.abspath(out_path))
+if os.path.islink(parent) or not os.path.isdir(parent):
+    sys.exit(0)
+try:
+    lst = os.lstat(out_path)
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        sys.exit(0)
+except FileNotFoundError:
+    pass
+tel = wc.collect_passive_pcie_telemetry(sysfs_dir)
+edac = wc.collect_edac_counts(edac_dir)
+cards = {
+    str(lk["dev_id"]): {
+        "aer_nonfatal": int(lk.get("aer_nonfatal", 0) or 0),
+        "aer_fatal": int(lk.get("aer_fatal", 0) or 0),
+    }
+    for lk in tel.get("pcie_links") or ()
+}
+payload = {"recorded_at": int(time.time()), "cards": cards, "edac_ce_total": int(edac.get("ce_total", 0))}
+fd, tmp = tempfile.mkstemp(prefix=".h3_aer_base_", dir=parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, sort_keys=True)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, out_path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+PY
+}
+
+stop_unit_unconditional() {
+  local unit="$1"
+  local st
+  st="$(systemctl --user is-active "$unit" 2>/dev/null || true)"
+  if [ "$st" != "inactive" ] && [ -n "$st" ]; then
+    echo "[h3-stack] Stopping ${unit} (state=${st})..."
+    systemctl --user stop "$unit" || true
+  fi
+  if [ "$st" = "failed" ]; then
+    systemctl --user reset-failed "$unit" 2>/dev/null || true
+  fi
+}
 
 show_lock_line() {
   python3 - "$LOCK_FILE" <<'PY'
@@ -203,22 +327,26 @@ show_status() {
         echo "  $(basename "$d") blackhole temp1=$(($(cat "$d/temp1_input") / 1000))C"
       fi
     done
-    python3 - "$H3_DIR" <<'PY' 2>/dev/null || true
+    python3 - "$H3_DIR" "$SYSFS_TT_DIR" <<'PY' 2>/dev/null || true
 import json, sys
 sys.path.insert(0, sys.argv[1])
 import h3_weight_cache as wc
-tel = wc.collect_passive_pcie_telemetry()
+tel = wc.collect_passive_pcie_telemetry(sys.argv[2])
 for lk in tel["pcie_links"]:
     rpm = tel["fan_rpms"].get(str(lk["dev_id"]))
     rpm_s = f"{rpm} RPM" if rpm is not None else "n/a"
-    tag = "DEGRADED" if lk["degraded"] else "OK"
+    tag = "DEGRADED" if lk["degraded"] else ("TRIP" if lk.get("therm_trip_count", 0) > 0 else "OK")
     print(
-        f"  card {lk['dev_id']} [{tag}] link={lk['current_link_speed']} x{lk['current_link_width']} "
-        f"(max={lk['max_link_speed']}) aer_cor={lk['aer_cor']} aer_nf={lk['aer_nonfatal']} fan={rpm_s}"
+        f"  card {lk['dev_id']} [{tag}] type={lk.get('card_type') or 'n/a'} link={lk['current_link_speed']} x{lk['current_link_width']} "
+        f"(max={lk['max_link_speed']}) aer_cor={lk['aer_cor']} aer_nf={lk['aer_nonfatal']} aer_f={lk.get('aer_fatal', 0)} "
+        f"therm_trip={lk.get('therm_trip_count', 0)} hb={lk.get('heartbeat')} fan={rpm_s}"
     )
+verdict = wc.evaluate_passive_card_faults(tel)
 print(
     f"  pcie_summary degraded_links={tel['degraded_links']} "
-    f"aer_cor_total={tel['aer_cor_total']} aer_nonfatal_total={tel['aer_nonfatal_total']}"
+    f"aer_cor_total={tel['aer_cor_total']} aer_nonfatal_total={tel['aer_nonfatal_total']} "
+    f"aer_fatal_total={tel.get('aer_fatal_total', 0)} therm_trip_total={tel.get('therm_trip_total', 0)} "
+    f"card_health={'OK' if verdict['ok'] else 'FAULT(' + ','.join(verdict['faults']) + ')'}"
 )
 PY
     for u in /sys/devices/system/edac/mc/mc*/ue_count; do
@@ -263,6 +391,13 @@ check_comfy_idle() {
   if [ "$FLAG" = "--force" ]; then
     return 0
   fi
+  local st_flux st_img
+  st_flux="$(systemctl --user is-active "$UNIT_FLUX3" 2>/dev/null || true)"
+  st_img="$(systemctl --user is-active "$UNIT_H3IMG" 2>/dev/null || true)"
+  if [ "$st_flux" = "activating" ] || [ "$st_flux" = "reloading" ] || [ "$st_img" = "activating" ] || [ "$st_img" = "reloading" ]; then
+    echo "ERROR: Card service is currently starting/reloading (${UNIT_FLUX3}=${st_flux}, ${UNIT_H3IMG}=${st_img}). Wait or pass --force." >&2
+    exit 3
+  fi
   local comfy_url="${H3_COMFY_URL:-}"
   if [ -z "$comfy_url" ]; then
     local host
@@ -271,9 +406,9 @@ check_comfy_idle() {
     [ "$host" = "0.0.0.0" ] && host="127.0.0.1"
     comfy_url="http://${host}:8188"
   fi
-  python3 - "$comfy_url" "$IMAGE_HEALTH_URL" "$IMAGE_METRICS_URL" <<'PY'
+  python3 - "$comfy_url" "$IMAGE_HEALTH_URL" "$IMAGE_METRICS_URL" "$VIDEO_METRICS_URL" <<'PY'
 import json, sys, urllib.error, urllib.request
-comfy_url, img_health, img_metrics = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3]
+comfy_url, img_health, img_metrics, vid_metrics = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3], sys.argv[4]
 
 def _is_refused(exc):
     cur = exc
@@ -304,6 +439,24 @@ except SystemExit:
 except Exception as exc:
     if not _is_refused(exc):
         print(f"ERROR: ComfyUI :8188 queue probe failed ({exc}); refusing to interrupt (pass --force).", file=sys.stderr)
+        sys.exit(3)
+
+try:
+    with urllib.request.urlopen(vid_metrics, timeout=2.0) as r:
+        vm = json.loads(r.read().decode("utf-8"))
+    v_jobs = vm.get("jobs") if isinstance(vm.get("jobs"), dict) else {}
+    v_active = int(vm.get("active_jobs", v_jobs.get("running", 0)) or 0) + int(vm.get("queue_depth", v_jobs.get("queued", 0)) or 0)
+    if v_active > 0:
+        print(
+            f"ERROR: Video API :8197 has active/queued jobs (active={v_active}). Wait for idle or pass --force.",
+            file=sys.stderr,
+        )
+        sys.exit(3)
+except SystemExit:
+    raise
+except Exception as exc:
+    if not _is_refused(exc):
+        print(f"ERROR: Video API :8197/metrics probe failed ({exc}); refusing to interrupt (pass --force).", file=sys.stderr)
         sys.exit(3)
 
 try:
@@ -361,6 +514,8 @@ switch_to() {
   local label="$3"
   local expected_svc="$4"
 
+  acquire_stack_op_lock
+
   if systemctl --user is-active --quiet "$target_unit" && [ -f "$READY" ] && is_8199_matching "$expected_svc"; then
     echo "[h3-stack] Already running ${label} (${target_unit})."
     show_status
@@ -370,12 +525,15 @@ switch_to() {
   check_stack_lock
   check_comfy_idle
 
-  if systemctl --user is-active --quiet "$other_unit"; then
-    echo "[h3-stack] Stopping ${other_unit} gracefully..."
-    systemctl --user stop "$other_unit"
-  fi
+  stop_unit_unconditional "$other_unit"
+  stop_unit_unconditional "$target_unit"
   wait_refcnt_zero
 
+  if [ "$target_unit" = "$UNIT_H3IMG" ]; then
+    save_last_stack "h3image"
+  else
+    save_last_stack "flux3"
+  fi
   echo "[h3-stack] Starting ${target_unit} (${label})..."
   systemctl --user daemon-reload
   systemctl --user start "$target_unit"
@@ -467,40 +625,67 @@ cmd_verify_deploy() {
   fi
 
   local _friend_ex="${FRIEND_DIR}/custom_nodes/tt_minimax_h3/example_workflows"
+  local _friend_user_wf="${FRIEND_DIR}/user/default/workflows"
   local _py_cmd=(python3)
   if [ ! -r "$_friend_ex" ] && sudo -n test -d "$_friend_ex" 2>/dev/null; then
     _py_cmd=(sudo -n python3)
   fi
   if [ -d "$_friend_ex" ] || sudo -n test -d "$_friend_ex" 2>/dev/null; then
-    if ! "${_py_cmd[@]}" - "$_friend_ex" <<'PY'
+    if ! "${_py_cmd[@]}" - "$_friend_ex" "$_friend_user_wf" <<'PY'
 import glob, json, os, sys
-ex_dir = sys.argv[1]
+ex_dir, user_dir = sys.argv[1], sys.argv[2]
 forbidden = {"TTMiniMaxH3StackLoader", "TTMiniMaxH3CinemaSampler", "TTMiniMaxH3DecodeAV"}
 bad = []
-checked = 0
-for p in sorted(glob.glob(os.path.join(ex_dir, "*.json"))):
-    checked += 1
-    try:
-        d = json.loads(open(p, encoding="utf-8").read())
-    except Exception as exc:
-        bad.append((os.path.basename(p), f"invalid-json:{exc}"))
+checked_ex = 0
+checked_user = 0
+for label, scan_dir in (("example_workflows", ex_dir), ("user/default/workflows", user_dir)):
+    if not os.path.isdir(scan_dir):
         continue
-    found = sorted({n.get("type", "") for n in d.get("nodes", []) if n.get("type", "") in forbidden})
-    if found:
-        bad.append((os.path.basename(p), ",".join(found)))
+    for p in sorted(glob.glob(os.path.join(scan_dir, "*.json"))):
+        if label == "example_workflows":
+            checked_ex += 1
+        else:
+            checked_user += 1
+        try:
+            d = json.loads(open(p, encoding="utf-8").read())
+        except Exception as exc:
+            bad.append((f"{label}/{os.path.basename(p)}", f"invalid-json:{exc}"))
+            continue
+        found = sorted({n.get("type", "") for n in d.get("nodes", []) if n.get("type", "") in forbidden})
+        if found:
+            bad.append((f"{label}/{os.path.basename(p)}", ",".join(found)))
+if checked_ex == 0:
+    print(f"[FAIL] remote-client/example_workflows: 0 remote template(s) found in {ex_dir}")
+    sys.exit(1)
 if bad:
     for name, reason in bad:
-        print(f"[FAIL] remote-client/example_workflows/{name}: direct-card node(s) forbidden on remote client ({reason})")
+        print(f"[FAIL] remote-client/{name}: direct-card node(s) forbidden on remote client ({reason})")
     sys.exit(1)
-print(f"[OK]   remote-client/example_workflows ({checked} remote template(s), 0 direct-card nodes)")
+print(
+    f"[OK]   remote-client workflows ({checked_ex} example + {checked_user} user template(s), 0 direct-card nodes)"
+)
 PY
     then
       fail=1
     fi
+  else
+    echo "[FAIL] remote-client/example_workflows missing: ${_friend_ex}"
+    fail=1
   fi
 
   if [ -f "${H3_DIR}/h3_fast_media.abi3.so" ]; then
-    echo "[OK]   h3_fast_media.abi3.so present"
+    if [ "${H3_VERIFY_FAST_MEDIA_IMPORT:-0}" = "1" ] || [ "$H3_DIR" = "./tt_minimax_h3" ]; then
+      local _fm_py="./comfyvenv-050/bin/python"
+      [ -x "$_fm_py" ] || _fm_py="python3"
+      if "$_fm_py" -c 'import sys; sys.path.insert(0, sys.argv[1]); import h3_fast_media' "${H3_DIR}" 2>/dev/null; then
+        echo "[OK]   h3_fast_media.abi3.so present & importable"
+      else
+        echo "[FAIL] h3_fast_media.abi3.so failed import check in ${H3_DIR}"
+        fail=1
+      fi
+    else
+      echo "[OK]   h3_fast_media.abi3.so present"
+    fi
   else
     echo "[FAIL] h3_fast_media.abi3.so missing in ${H3_DIR}"
     fail=1
@@ -544,6 +729,7 @@ cmd_clean_tmp() {
   local apply="0"
   if [ "$FLAG" = "--apply" ]; then
     apply="1"
+    acquire_stack_op_lock
     check_comfy_idle
   elif [ -n "$FLAG" ]; then
     echo "ERROR: unknown clean-tmp flag '$FLAG' (want --apply)" >&2
@@ -599,9 +785,268 @@ print(f"[h3-stack] clean-tmp ({mode}): matched={found}, removed={removed}")
 PY
 }
 
+reset_cards_safely() {
+  local use_dmc="${1:-0}"
+  acquire_stack_op_lock
+  if [ ! -x "$TT_RESET_BIN" ]; then
+    echo "ERROR: reset helper not executable: $TT_RESET_BIN" >&2
+    exit 1
+  fi
+  check_stack_lock
+  check_comfy_idle
+  if [ "${2:-0}" = "1" ]; then
+    record_auto_reset_ts
+  fi
+
+  local prev_stack=""
+  local st_img st_flux
+  st_img="$(systemctl --user is-active "$UNIT_H3IMG" 2>/dev/null || true)"
+  st_flux="$(systemctl --user is-active "$UNIT_FLUX3" 2>/dev/null || true)"
+  if [ "$st_img" = "active" ] || [ "$st_img" = "activating" ] || [ "$st_img" = "reloading" ]; then
+    prev_stack="h3image"
+  elif [ "$st_flux" = "active" ] || [ "$st_flux" = "activating" ] || [ "$st_flux" = "reloading" ]; then
+    prev_stack="flux3"
+  else
+    prev_stack="$(read_last_stack)"
+  fi
+  if [ -n "$prev_stack" ]; then
+    save_last_stack "$prev_stack"
+  fi
+  stop_unit_unconditional "$UNIT_H3IMG"
+  stop_unit_unconditional "$UNIT_FLUX3"
+  wait_refcnt_zero
+
+  if [ "$use_dmc" = "1" ]; then
+    echo "[h3-stack] Running synchronized ASIC+DMC card reset (--dmc --arc-settle 20 --restore-fan 80)..."
+    "$TT_RESET_BIN" --dmc --arc-settle 20 --restore-fan 80
+  else
+    echo "[h3-stack] Running synchronized ASIC card reset (--arc-settle 15 --restore-fan 80)..."
+    "$TT_RESET_BIN" --arc-settle 15 --restore-fan 80
+  fi
+  write_aer_baseline
+
+  if [ "$prev_stack" = "h3image" ]; then
+    switch_to "$UNIT_H3IMG" "$UNIT_FLUX3" "h3image (Video + MiniMax-H3-Image)" "minimax-h3-image-4p150"
+  elif [ "$prev_stack" = "flux3" ]; then
+    switch_to "$UNIT_FLUX3" "$UNIT_H3IMG" "flux3 (Video + FLUX 3)" "h3-flux3-tp4-coresident"
+  fi
+}
+
+check_auto_reset_cooldown() {
+  if [ "$FLAG" = "--force" ] || [ "${AUTO_RESET_COOLDOWN_S}" = "0" ]; then
+    return 0
+  fi
+  python3 - "$AUTO_RESET_STATE_FILE" "$AUTO_RESET_COOLDOWN_S" <<'PY'
+import math, os, stat, sys, time
+path, cd_s = sys.argv[1], max(0.0, float(sys.argv[2]))
+if cd_s <= 0.0:
+    sys.exit(0)
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+try:
+    fd = os.open(path, flags)
+except FileNotFoundError:
+    sys.exit(0)
+except OSError as exc:
+    print(f"[h3-stack] AUTO-RESET COOLDOWN state unreadable ({exc}); refusing auto-reset.", file=sys.stderr)
+    sys.exit(3)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        print(f"[h3-stack] AUTO-RESET COOLDOWN state non-regular ({path}); refusing auto-reset.", file=sys.stderr)
+        sys.exit(3)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        raw = fh.read(64).strip()
+    if not raw:
+        print(f"[h3-stack] AUTO-RESET COOLDOWN state empty/corrupt ({path}); refusing auto-reset.", file=sys.stderr)
+        sys.exit(3)
+    last_ts = float(raw)
+    if not math.isfinite(last_ts) or last_ts <= 0.0:
+        print(f"[h3-stack] AUTO-RESET COOLDOWN state invalid timestamp ({raw!r}); refusing auto-reset.", file=sys.stderr)
+        sys.exit(3)
+    rem = cd_s - (time.time() - last_ts)
+    if rem > 0.0:
+        print(f"[h3-stack] AUTO-RESET COOLDOWN ACTIVE ({rem:.0f}s remaining; pass --force to override).", file=sys.stderr)
+        sys.exit(3)
+except SystemExit:
+    raise
+except Exception as exc:
+    print(f"[h3-stack] AUTO-RESET COOLDOWN state corrupt ({exc}); refusing auto-reset.", file=sys.stderr)
+    sys.exit(3)
+PY
+}
+
+record_auto_reset_ts() {
+  python3 - "$AUTO_RESET_STATE_FILE" <<'PY'
+import os, stat, sys, tempfile, time
+path = sys.argv[1]
+parent = os.path.dirname(os.path.abspath(path))
+if os.path.islink(parent) or not os.path.isdir(parent):
+    sys.exit(0)
+try:
+    lst = os.lstat(path)
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        sys.exit(0)
+except FileNotFoundError:
+    pass
+data = f"{int(time.time())}\n".encode("utf-8")
+fd, tmp = tempfile.mkstemp(prefix=".h3_autoreset_", dir=parent)
+try:
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+}
+
+cmd_check_cards() {
+  local auto_reset="0"
+  shift || true
+  for arg in "$@"; do
+    case "$arg" in
+      --auto-reset) auto_reset="1" ;;
+      --force) FLAG="--force" ;;
+      "") ;;
+      *) echo "ERROR: unknown check-cards flag '$arg' (want --auto-reset|--force)" >&2; exit 2 ;;
+    esac
+  done
+
+  local rc=0
+  local out_json=""
+  out_json="$(python3 - "$H3_DIR" "$SYSFS_TT_DIR" "$HEARTBEAT_SAMPLE_S" "$EDAC_GLOB" "$EXPECTED_CARDS" "$EDAC_SYSFS_DIR" "$AER_BASELINE_FILE" <<'PY'
+import glob, json, os, stat, sys, time
+sys.path.insert(0, sys.argv[1])
+import h3_weight_cache as wc
+
+sysfs_dir = sys.argv[2]
+sample_s = float(sys.argv[3])
+edac_glob = sys.argv[4]
+expected = int(sys.argv[5])
+edac_dir = sys.argv[6]
+base_path = sys.argv[7]
+
+t0 = wc.collect_passive_pcie_telemetry(sysfs_dir)
+if sample_s > 0.0 and t0["pcie_links"]:
+    time.sleep(sample_s)
+    t1 = wc.collect_passive_pcie_telemetry(sysfs_dir)
+    prev = t0
+else:
+    t1 = t0
+    prev = None
+
+edac_ue = 0
+for p in glob.glob(edac_glob):
+    try:
+        edac_ue += int(open(p, encoding="utf-8").read().strip())
+    except OSError:
+        pass
+edac_info = wc.collect_edac_counts(edac_dir) if os.path.isdir(edac_dir) else {"ce_total": 0, "ue_total": edac_ue}
+aer_baseline = None
+try:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(base_path, flags)
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode) and st.st_size <= 65536:
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                fd = -1
+                cand = json.load(fh)
+            if isinstance(cand, dict):
+                aer_baseline = cand
+    finally:
+        if fd >= 0:
+            os.close(fd)
+except Exception:
+    aer_baseline = None
+
+ce_total = int(edac_info.get("ce_total", 0) or 0)
+base_ce = int(aer_baseline.get("edac_ce_total", ce_total) or 0) if isinstance(aer_baseline, dict) else ce_total
+ce_delta = max(0, ce_total - base_ce) if ce_total >= base_ce else ce_total
+
+verdict = wc.evaluate_passive_card_faults(
+    t1,
+    prev_telemetry=prev,
+    edac_ue=edac_ue,
+    edac_ce_delta=ce_delta,
+    aer_baseline=aer_baseline,
+    expected_cards=expected,
+)
+print(json.dumps({"telemetry": t1, "edac_ue": edac_ue, "edac_ce": ce_total, "verdict": verdict}))
+PY
+)"
+  python3 - "$out_json" <<'PY' || rc=$?
+import json, sys
+obj = json.loads(sys.argv[1])
+tel = obj["telemetry"]
+v = obj["verdict"]
+for lk in tel["pcie_links"]:
+    rpm = tel["fan_rpms"].get(str(lk["dev_id"]))
+    rpm_s = f"{rpm} RPM" if rpm is not None else "n/a"
+    temp_s = f"{lk['temp_c']}C" if lk.get("temp_c") is not None else "n/a"
+    print(
+        f"  card {lk['dev_id']} ({lk.get('card_type') or 'n/a'}): temp={temp_s} fan={rpm_s} "
+        f"link={lk['current_link_speed']} x{lk['current_link_width']} "
+        f"therm_trip={lk.get('therm_trip_count')} hb={lk.get('heartbeat')} "
+        f"aer_nf={lk['aer_nonfatal']} aer_f={lk.get('aer_fatal', 0)}"
+    )
+if v.get("warnings"):
+    print(f"CARD HEALTH WARNINGS: {', '.join(v['warnings'])}")
+if v["ok"]:
+    print(f"CARD HEALTH: OK ({v['card_count']} card(s), edac_ue={obj['edac_ue']}, edac_ce={obj.get('edac_ce', 0)})")
+    sys.exit(0)
+mode_hint = "--dmc" if v["needs_dmc_reset"] else ""
+print(f"CARD HEALTH: FAULT ({', '.join(v['faults'])}) | needs_reset={v['needs_reset']} needs_dmc_reset={v['needs_dmc_reset']}")
+if v["needs_reset"]:
+    print(f"  Suggested recovery: ./scripts/h3-stack reset-cards {mode_hint}".rstrip())
+sys.exit(3)
+PY
+  if [ "$rc" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$auto_reset" = "1" ]; then
+    acquire_stack_op_lock
+    local needs_reset needs_dmc
+    needs_reset="$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1])["verdict"]["needs_reset"] else "0")' "$out_json")"
+    needs_dmc="$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1])["verdict"]["needs_dmc_reset"] else "0")' "$out_json")"
+    if [ "$needs_reset" = "1" ]; then
+      check_auto_reset_cooldown
+      reset_cards_safely "$needs_dmc" "1"
+      return 0
+    fi
+  fi
+  exit "$rc"
+}
+
+cmd_reset_cards() {
+  local use_dmc="0"
+  shift || true
+  for arg in "$@"; do
+    case "$arg" in
+      --dmc) use_dmc="1" ;;
+      --force) FLAG="--force" ;;
+      "") ;;
+      *) echo "ERROR: unknown reset-cards flag '$arg' (want --dmc|--force)" >&2; exit 2 ;;
+    esac
+  done
+  reset_cards_safely "$use_dmc"
+}
+
 case "$CMD" in
   status)
     show_status
+    ;;
+  check-cards)
+    cmd_check_cards "$@"
+    ;;
+  reset-cards)
+    cmd_reset_cards "$@"
     ;;
   flux3)
     switch_to "$UNIT_FLUX3" "$UNIT_H3IMG" "flux3 (Video + FLUX 3)" "h3-flux3-tp4-coresident"
@@ -625,10 +1070,10 @@ case "$CMD" in
     cmd_clean_tmp
     ;;
   -h|--help)
-    echo "Usage: $(basename "$0") {flux3|h3image|lock [reason]|unlock|status|cache|verify-deploy|clean-tmp} [--force|--deep|--prune-stale|--apply]"
+    echo "Usage: $(basename "$0") {flux3|h3image|lock [reason]|unlock|status|check-cards|reset-cards|cache|verify-deploy|clean-tmp} [--force|--deep|--auto-reset|--dmc|--prune-stale|--apply]"
     ;;
   *)
-    echo "ERROR: unknown command '$CMD' (want flux3|h3image|lock|unlock|status|cache|verify-deploy|clean-tmp)" >&2
+    echo "ERROR: unknown command '$CMD' (want flux3|h3image|lock|unlock|status|check-cards|reset-cards|cache|verify-deploy|clean-tmp)" >&2
     exit 2
     ;;
 esac

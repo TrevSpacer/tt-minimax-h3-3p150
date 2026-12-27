@@ -1120,17 +1120,31 @@ class H3FastStack:
         if not self._host_swap_w:
             raise RuntimeError("offload_blocks_to_host must be called before load_blocks_from_host")
         t0 = time.perf_counter()
-        for i, hw in enumerate(self._host_swap_w):
-            dst_slot = target_slots[i] if target_slots is not None else None
-            for k, ht in hw.items():
-                if dst_slot is not None and k in dst_slot:
-                    ttnn.copy_host_to_device_tensor(ht, dst_slot[k])
-                    self.W[i][k] = dst_slot[k]
-                else:
-                    self.W[i][k] = ht.to(self.mesh)
-        ttnn.synchronize_device(self.mesh)
-        self._blocks_on_device = True
-        return time.perf_counter() - t0
+        newly_allocated: list[tuple[int, str, ttnn.Tensor]] = []
+        try:
+            for i, hw in enumerate(self._host_swap_w):
+                dst_slot = target_slots[i] if target_slots is not None else None
+                for k, ht in hw.items():
+                    if dst_slot is not None and k in dst_slot:
+                        ttnn.copy_host_to_device_tensor(ht, dst_slot[k])
+                        self.W[i][k] = dst_slot[k]
+                    else:
+                        dev_t = ht.to(self.mesh)
+                        self.W[i][k] = dev_t
+                        newly_allocated.append((i, k, dev_t))
+            ttnn.synchronize_device(self.mesh)
+            self._blocks_on_device = True
+            return time.perf_counter() - t0
+        except BaseException:
+            for i, k, dev_t in reversed(newly_allocated):
+                if self.W[i].get(k) is dev_t:
+                    self.W[i].pop(k, None)
+                try:
+                    if not hasattr(dev_t, "is_allocated") or dev_t.is_allocated():
+                        ttnn.deallocate(dev_t)
+                except Exception:
+                    pass
+            raise
 
     def _load_host_side_weights_from_st(self, st: SafetensorsMmap) -> dict:
         """Read tiny host-side FP32 AdaLN, static norms, and patch/final weights from safetensors mmap (~0.04s)."""
@@ -1765,6 +1779,9 @@ class H3FastStack:
         def _acq():
             if dev_lock is None:
                 yield
+            elif getattr(dev_lock, "supports_release_traces_only", False):
+                with dev_lock.acquire(prio, run_hooks=False, release_traces_only=True):
+                    yield
             elif getattr(dev_lock, "is_priority_lock", False) or (
                 hasattr(dev_lock, "acquire") and not hasattr(dev_lock, "__enter__")
             ):
@@ -1904,44 +1921,61 @@ class H3FastStack:
         self.release_traces()
         ttnn.synchronize_device(self.mesh)
 
-        # In-place host -> device DMA across all resident tensors (0 device allocations, 0 DRAM fragmentation)
-        for i, blk_dev in enumerate(self.W):
-            blk_h = target["W"][i]
-            for k, dev_t in blk_dev.items():
-                ttnn.copy_host_to_device_tensor(blk_h[k], dev_t)
+        def _dma_bundle_to_device(bundle: dict) -> None:
+            for i, blk_dev in enumerate(self.W):
+                blk_h = bundle["W"][i]
+                for k, dev_t in blk_dev.items():
+                    ttnn.copy_host_to_device_tensor(blk_h[k], dev_t)
+            if self.oc_level != "off" and self.oc_dev:
+                oc_h = bundle["oc_dev"]
+                for k, dev_v in self.oc_dev.items():
+                    if k in ("vw_pdd", "vb_pdd"):
+                        for j, dev_t in enumerate(dev_v):
+                            ttnn.copy_host_to_device_tensor(oc_h[k][j], dev_t)
+                    elif k in ("vw", "vb") and "vw_pdd" in self.oc_dev:
+                        continue
+                    elif k in oc_h:
+                        ttnn.copy_host_to_device_tensor(oc_h[k], dev_v)
+            if self.tr_w and bundle.get("tr_w"):
+                tr_h = bundle["tr_w"]
+                for k in ("cond_w", "cond_b", "final_n"):
+                    if k in self.tr_w and k in tr_h:
+                        ttnn.copy_host_to_device_tensor(tr_h[k], self.tr_w[k])
+                for bi, tb_dev in enumerate(self.tr_w.get("blocks", [])):
+                    tb_h = tr_h["blocks"][bi]
+                    for k, dev_t in tb_dev.items():
+                        if k in tb_h:
+                            ttnn.copy_host_to_device_tensor(tb_h[k], dev_t)
+            ttnn.synchronize_device(self.mesh)
+
+        # In-place host -> device DMA across all resident tensors (0 device allocations, 0 DRAM fragmentation).
+        # Mark _ckpt_dirty before touching device memory and attempt rollback on mid-DMA failure so half-swapped
+        # Franken-weights can never silently run.
+        self._ckpt_dirty = True
+        try:
+            _dma_bundle_to_device(target)
+        except BaseException as dma_exc:
+            cur_bundle = bundles.get(cur_real)
+            if cur_bundle is not None:
+                try:
+                    _dma_bundle_to_device(cur_bundle)
+                    self._ckpt_dirty = False
+                except Exception as rb_exc:
+                    raise RuntimeError(
+                        f"switch_ckpt DMA failed ({dma_exc}) AND rollback to {os.path.basename(cur_real)} failed ({rb_exc})"
+                    ) from dma_exc
+            raise
+
         if (not getattr(self, "_blocks_on_device", True)) or bool(getattr(self, "_host_swap_w", None)):
             self._host_swap_w = [
                 {k: blk_h[k] for k in SWAP_BLOCK_WEIGHT_KEYS if k in blk_h}
                 for blk_h in target["W"]
             ]
 
-        if self.oc_level != "off" and self.oc_dev:
-            oc_h = target["oc_dev"]
-            for k, dev_v in self.oc_dev.items():
-                if k in ("vw_pdd", "vb_pdd"):
-                    for j, dev_t in enumerate(dev_v):
-                        ttnn.copy_host_to_device_tensor(oc_h[k][j], dev_t)
-                elif k in ("vw", "vb") and "vw_pdd" in self.oc_dev:
-                    continue
-                elif k in oc_h:
-                    ttnn.copy_host_to_device_tensor(oc_h[k], dev_v)
-
-        if self.tr_w and target.get("tr_w"):
-            tr_h = target["tr_w"]
-            for k in ("cond_w", "cond_b", "final_n"):
-                if k in self.tr_w and k in tr_h:
-                    ttnn.copy_host_to_device_tensor(tr_h[k], self.tr_w[k])
-            for bi, tb_dev in enumerate(self.tr_w.get("blocks", [])):
-                tb_h = tr_h["blocks"][bi]
-                for k, dev_t in tb_dev.items():
-                    if k in tb_h:
-                        ttnn.copy_host_to_device_tensor(tb_h[k], dev_t)
-
-        ttnn.synchronize_device(self.mesh)
-
         # Atomic host-side swap + invalidate weight-dependent device caches (keep _ctx_cache, CCL bufs, ProgramCache!)
         self._apply_host_side_weights(target)
         self.ckpt = alt_real
+        self._ckpt_dirty = False
         self._reopen_st(alt_real)
         self._free_route_cache()
         for cache_attr in ("_mod_dev_cache", "_mod_rm_dev_cache", "_txt_sp_cache"):
@@ -2497,149 +2531,204 @@ class H3FastStack:
             _old_sig, old_entry = next(iter(self._ctx_cache.items()))
             del self._ctx_cache[_old_sig]
             self._free_ctx_entry(old_entry)
-        self._sig = sig
 
         S = int(S)
         n_rows = int(n_rows)
-        self.S = S
-        self.S_tile = _align_up(S, TILE)
-        self.S_pad = _align_up(S, self.tp * TILE)
-        self.S_half = self.S_pad // self.tp
-        self.n_rows = n_rows
+        s_tile = _align_up(S, TILE)
+        s_pad = _align_up(S, self.tp * TILE)
+        s_half = s_pad // self.tp
         # Reserve row `n_rows` as an all-zero modulation slot for padding rows [S..S_pad).
         # Keeping pad rows identically 0.0 across all 50 blocks unlocks 64-aligned S_pad LoFi SDPA
         # for 100% of prompt lengths at zero runtime cost.
-        eff_rows = n_rows + 1 if self.S_pad > S else n_rows
-        self.npad = _align_up(max(1, eff_rows), TILE)
+        eff_rows = n_rows + 1 if s_pad > S else n_rows
+        npad = _align_up(max(1, eff_rows), TILE)
 
-        # Interleaved FP32 RoPE tables at S_tile (and S_pad when S_pad > S_tile for 64-aligned LoFi SDPA)
-        r = rope_table.float()
-        c_base = r[0, :, 0, :, 0, 0]  # [S, HALF]
-        s_base = r[0, :, 0, :, 1, 0]  # [S, HALF]
-        c_raw = (
-            torch.cat([c_base, torch.ones(self.S_tile - S, HALF, dtype=c_base.dtype)], dim=0)
-            if self.S_tile > S
-            else c_base
-        )
-        s_raw = (
-            torch.cat([s_base, torch.zeros(self.S_tile - S, HALF, dtype=s_base.dtype)], dim=0)
-            if self.S_tile > S
-            else s_base
-        )
-        cos_int, sin_int = prepare_rope_tables(
-            torch.cat([c_raw, c_raw], dim=-1),
-            torch.cat([s_raw, s_raw], dim=-1),
-            HDIM,
-        )
-        if getattr(self, "use_halfsplit_rope", False):
-            cos_int, sin_int = to_halfsplit_rope(cos_int, sin_int)
-        self.cos_tt = self._rep(cos_int.reshape(1, 1, self.S_tile, HDIM), ttnn.float32)
-        self.sin_tt = self._rep(sin_int.reshape(1, 1, self.S_tile, HDIM), ttnn.float32)
-        if self.S_pad > self.S_tile:
-            c_pad = torch.cat([c_base, torch.ones(self.S_pad - S, HALF, dtype=c_base.dtype)], dim=0)
-            s_pad = torch.cat([s_base, torch.zeros(self.S_pad - S, HALF, dtype=s_base.dtype)], dim=0)
-            cos_p, sin_p = prepare_rope_tables(
-                torch.cat([c_pad, c_pad], dim=-1),
-                torch.cat([s_pad, s_pad], dim=-1),
+        # Validate mod_segments bounds before allocating any device tensors.
+        norm_segs: list[tuple[int, int, int]] = []
+        for a, b, row_id in mod_segments:
+            ai, bi, ri = int(a), int(b), int(row_id)
+            if ai < 0 or bi < ai or bi > s_pad or ri < 0 or ri >= npad:
+                raise ValueError(
+                    f"set_context mod_segment ({ai}, {bi}, {ri}) out of bounds for S_pad={s_pad}, npad={npad}"
+                )
+            norm_segs.append((ai, bi, ri))
+
+        staged_devs: list[ttnn.Tensor] = []
+
+        def _track(t: ttnn.Tensor | None) -> ttnn.Tensor | None:
+            if t is not None:
+                staged_devs.append(t)
+            return t
+
+        try:
+            # Interleaved FP32 RoPE tables at S_tile (and S_pad when S_pad > S_tile for 64-aligned LoFi SDPA)
+            r = rope_table.float()
+            c_base = r[0, :, 0, :, 0, 0]  # [S, HALF]
+            s_base = r[0, :, 0, :, 1, 0]  # [S, HALF]
+            c_raw = (
+                torch.cat([c_base, torch.ones(s_tile - S, HALF, dtype=c_base.dtype)], dim=0)
+                if s_tile > S
+                else c_base
+            )
+            s_raw = (
+                torch.cat([s_base, torch.zeros(s_tile - S, HALF, dtype=s_base.dtype)], dim=0)
+                if s_tile > S
+                else s_base
+            )
+            cos_int, sin_int = prepare_rope_tables(
+                torch.cat([c_raw, c_raw], dim=-1),
+                torch.cat([s_raw, s_raw], dim=-1),
                 HDIM,
             )
             if getattr(self, "use_halfsplit_rope", False):
-                cos_p, sin_p = to_halfsplit_rope(cos_p, sin_p)
-            self.cos_pad_tt = self._rep(cos_p.reshape(1, 1, self.S_pad, HDIM), ttnn.float32)
-            self.sin_pad_tt = self._rep(sin_p.reshape(1, 1, self.S_pad, HDIM), ttnn.float32)
-        else:
-            self.cos_pad_tt = self.cos_tt
-            self.sin_pad_tt = self.sin_tt
+                cos_int, sin_int = to_halfsplit_rope(cos_int, sin_int)
+            cos_tt = _track(self._rep(cos_int.reshape(1, 1, s_tile, HDIM), ttnn.float32))
+            sin_tt = _track(self._rep(sin_int.reshape(1, 1, s_tile, HDIM), ttnn.float32))
+            if s_pad > s_tile:
+                c_pad = torch.cat([c_base, torch.ones(s_pad - S, HALF, dtype=c_base.dtype)], dim=0)
+                s_pad_t = torch.cat([s_base, torch.zeros(s_pad - S, HALF, dtype=s_base.dtype)], dim=0)
+                cos_p, sin_p = prepare_rope_tables(
+                    torch.cat([c_pad, c_pad], dim=-1),
+                    torch.cat([s_pad_t, s_pad_t], dim=-1),
+                    HDIM,
+                )
+                if getattr(self, "use_halfsplit_rope", False):
+                    cos_p, sin_p = to_halfsplit_rope(cos_p, sin_p)
+                cos_pad_tt = _track(self._rep(cos_p.reshape(1, 1, s_pad, HDIM), ttnn.float32))
+                sin_pad_tt = _track(self._rep(sin_p.reshape(1, 1, s_pad, HDIM), ttnn.float32))
+            else:
+                cos_pad_tt = cos_tt
+                sin_pad_tt = sin_tt
 
-        # Per-token AdaLN segment index array [S_pad] (padding rows [S..S_pad) -> all-zero row `n_rows`)
-        adaln_idx = torch.full((self.S_pad,), n_rows if self.S_pad > S else 0, dtype=torch.int32)
-        for a, b, row_id in mod_segments:
-            adaln_idx[int(a) : int(b)] = int(row_id)
+            # Per-token AdaLN segment index array [S_pad] (padding rows [S..S_pad) -> all-zero row `n_rows`)
+            adaln_idx = torch.full((s_pad,), n_rows if s_pad > S else 0, dtype=torch.int32)
+            for ai, bi, ri in norm_segs:
+                adaln_idx[ai:bi] = ri
 
-        # One-hot selector sharded along rows for residual gate gathers (ga, gm) and fallback
-        sel_host = torch.zeros(self.S_pad, self.npad, dtype=torch.bfloat16)
-        sel_host[torch.arange(self.S_pad), adaln_idx.long()] = 1.0
-        self.sel_sp = ttnn.from_torch(
-            sel_host.reshape(1, 1, self.S_pad, self.npad),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.mesh,
-            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=2),
-        )
+            # One-hot selector sharded along rows for residual gate gathers (ga, gm) and fallback
+            sel_host = torch.zeros(s_pad, npad, dtype=torch.bfloat16)
+            sel_host[torch.arange(s_pad), adaln_idx.long()] = 1.0
+            sel_sp = _track(
+                ttnn.from_torch(
+                    sel_host.reshape(1, 1, s_pad, npad),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.mesh,
+                    mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=2),
+                )
+            )
 
-        # Build tight SRAM tile-row remap + tiny on-device one-hot expander (avoids multi-GB CPU staging!)
-        self.use_tilerow = False
-        self.n_tilerows = 0
+            # Build tight SRAM tile-row remap + tiny on-device one-hot expander (avoids multi-GB CPU staging!)
+            use_tilerow = False
+            n_tilerows = 0
+            n_mixed = 0
+            exp_onehot_sp = None
+            tmap_tt = None
+            mix_rows_tt = None
+            rle_pair = None
+            try:
+                tiles_idx = adaln_idx.reshape(self.tp, -1, TILE)
+                actual_mixed = int((tiles_idx != tiles_idx[..., :1]).any(dim=-1).sum(dim=-1).max())
+                if actual_mixed > DEFAULT_MAX_MIXED_TILES:
+                    raise ValueError(f"{actual_mixed} mixed tiles > {DEFAULT_MAX_MIXED_TILES}")
+                n_mixed = max(1, actual_mixed)
+                tmap_h, exp_idx_h = tilerow_remap(
+                    adaln_idx,
+                    num_rows=eff_rows,
+                    sp_factor=self.tp,
+                    max_mixed_tiles=n_mixed,
+                )
+                n_tilerows = eff_rows + n_mixed
+                exp_rows = n_tilerows * TILE
+                exp_idx_2 = exp_idx_h.reshape(self.tp, exp_rows).long()
+                exp_oh = torch.zeros(self.tp, 1, exp_rows, npad, dtype=torch.bfloat16)
+                row_arange = torch.arange(exp_rows)
+                for d in range(self.tp):
+                    exp_oh[d, 0, row_arange, exp_idx_2[d]] = 1.0
+                exp_onehot_sp = _track(
+                    ttnn.from_torch(
+                        exp_oh,
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=self.mesh,
+                        mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+                    )
+                )
+                tmap_tt = _track(
+                    ttnn.from_torch(
+                        tmap_h.reshape(self.tp, 1, 1, -1),
+                        dtype=ttnn.uint32,
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                        device=self.mesh,
+                        mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+                    )
+                )
+                mix_rows_h = exp_idx_h.reshape(self.tp, n_tilerows, TILE)[:, eff_rows:, :].to(torch.int32).contiguous()
+                mix_rows_tt = _track(
+                    ttnn.from_torch(
+                        mix_rows_h.reshape(self.tp, 1, n_mixed, TILE),
+                        dtype=ttnn.uint32,
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                        device=self.mesh,
+                        mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+                    )
+                )
+                if self.bh_kernels is not None:
+                    rle_pair = self.bh_kernels.build_rle_rt(tmap_h.reshape(self.tp, -1).long())
+                use_tilerow = True
+            except ValueError as exc:
+                if self.verbose:
+                    print(f"[h3-fast] tilerow fallback to one-hot gather: {exc}", flush=True)
+
+            qc, kc = _select_sdpa_chunks(S, self.sdpa_q_override, self.sdpa_k_override)
+            bookend_zeros_at = (
+                _track(
+                    self._rep(torch.zeros(1, 1, s_pad - s_tile, self.hd_c, dtype=torch.bfloat16), ttnn.bfloat8_b)
+                )
+                if (getattr(self, "is_bfp8", False) and s_pad > s_tile)
+                else None
+            )
+            pc_sdpa = ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=self.grid,
+                q_chunk_size=qc,
+                k_chunk_size=kc,
+                exp_approx_mode=False,
+            )
+        except BaseException:
+            for dev_t in reversed(staged_devs):
+                try:
+                    if not hasattr(dev_t, "is_allocated") or dev_t.is_allocated():
+                        ttnn.deallocate(dev_t)
+                except Exception:
+                    pass
+            raise
+
+        # Atomic commit only after every device allocation succeeded.
+        self.S = S
+        self.S_tile = s_tile
+        self.S_pad = s_pad
+        self.S_half = s_half
+        self.n_rows = n_rows
+        self.npad = npad
+        self.cos_tt = cos_tt
+        self.sin_tt = sin_tt
+        self.cos_pad_tt = cos_pad_tt
+        self.sin_pad_tt = sin_pad_tt
+        self.sel_sp = sel_sp
+        self.use_tilerow = use_tilerow
+        self.n_tilerows = n_tilerows
         self.eff_rows = eff_rows
-        self.n_mixed = 0
-        self.exp_onehot_sp = None
-        self.tmap_tt = None
-        self.mix_rows_tt = None
-        self.rle_pair = None
-        try:
-            tiles_idx = adaln_idx.reshape(self.tp, -1, TILE)
-            actual_mixed = int((tiles_idx != tiles_idx[..., :1]).any(dim=-1).sum(dim=-1).max())
-            if actual_mixed > DEFAULT_MAX_MIXED_TILES:
-                raise ValueError(f"{actual_mixed} mixed tiles > {DEFAULT_MAX_MIXED_TILES}")
-            n_mixed = max(1, actual_mixed)
-            tmap_h, exp_idx_h = tilerow_remap(
-                adaln_idx,
-                num_rows=eff_rows,
-                sp_factor=self.tp,
-                max_mixed_tiles=n_mixed,
-            )
-            self.n_tilerows = eff_rows + n_mixed
-            self.n_mixed = n_mixed
-            exp_rows = self.n_tilerows * TILE
-            exp_idx_2 = exp_idx_h.reshape(self.tp, exp_rows).long()
-            exp_oh = torch.zeros(self.tp, 1, exp_rows, self.npad, dtype=torch.bfloat16)
-            row_arange = torch.arange(exp_rows)
-            for d in range(self.tp):
-                exp_oh[d, 0, row_arange, exp_idx_2[d]] = 1.0
-            self.exp_onehot_sp = ttnn.from_torch(
-                exp_oh,
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                device=self.mesh,
-                mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
-            )
-            self.tmap_tt = ttnn.from_torch(
-                tmap_h.reshape(self.tp, 1, 1, -1),
-                dtype=ttnn.uint32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=self.mesh,
-                mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
-            )
-            mix_rows_h = exp_idx_h.reshape(self.tp, self.n_tilerows, TILE)[:, eff_rows:, :].to(torch.int32).contiguous()
-            self.mix_rows_tt = ttnn.from_torch(
-                mix_rows_h.reshape(self.tp, 1, n_mixed, TILE),
-                dtype=ttnn.uint32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=self.mesh,
-                mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
-            )
-            if self.bh_kernels is not None:
-                self.rle_pair = self.bh_kernels.build_rle_rt(tmap_h.reshape(self.tp, -1).long())
-            self.use_tilerow = True
-        except ValueError as exc:
-            if self.verbose:
-                print(f"[h3-fast] tilerow fallback to one-hot gather: {exc}", flush=True)
-
-        qc, kc = _select_sdpa_chunks(S, self.sdpa_q_override, self.sdpa_k_override)
+        self.n_mixed = n_mixed
+        self.exp_onehot_sp = exp_onehot_sp
+        self.tmap_tt = tmap_tt
+        self.mix_rows_tt = mix_rows_tt
+        self.rle_pair = rle_pair
         self.sdpa_chunks = (qc, kc)
-        self._last_mod_segments = [(int(a), int(b), int(r)) for a, b, r in mod_segments]
+        self._last_mod_segments = norm_segs
         self._rebuild_sparse_plan()
-        self.bookend_zeros_at = (
-            self._rep(torch.zeros(1, 1, self.S_pad - self.S_tile, self.hd_c, dtype=torch.bfloat16), ttnn.bfloat8_b)
-            if (getattr(self, "is_bfp8", False) and self.S_pad > self.S_tile)
-            else None
-        )
-        self.pc_sdpa = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=self.grid,
-            q_chunk_size=qc,
-            k_chunk_size=kc,
-            exp_approx_mode=False,
-        )
+        self.bookend_zeros_at = bookend_zeros_at
+        self.pc_sdpa = pc_sdpa
+        self._sig = sig
         self._ctx_cache[sig] = {
             "bookend_zeros_at": self.bookend_zeros_at,
             "S": self.S,
@@ -3495,40 +3584,57 @@ class H3FastStack:
         owned_mod_dev = False
         mod_blk0: ttnn.Tensor | None = None
         defer_full_mods = False
-        if mod_dev is None:
-            assert t_emb is not None
-            mod_blk0, is_cached = self._stage_step_mods_rm_blk0(t_emb)
-            if is_cached:
-                mod_dev = mod_blk0
-                mod_blk0 = None
-            else:
-                mod_dev = mod_blk0
-                defer_full_mods = True
+        dw1: ttnn.Tensor | None = None
+        db1: ttnn.Tensor | None = None
+        h: ttnn.Tensor | None = None
+        pre_ok = False
+        try:
+            if mod_dev is None:
+                assert t_emb is not None
+                mod_blk0, is_cached = self._stage_step_mods_rm_blk0(t_emb)
+                if is_cached:
+                    mod_dev = mod_blk0
+                    mod_blk0 = None
+                else:
+                    mod_dev = mod_blk0
+                    defer_full_mods = True
 
-        use_rm_mod = (
-            getattr(self, "mix_rows_tt", None) is not None
-            and getattr(mod_dev, "layout", None) == ttnn.ROW_MAJOR_LAYOUT
-            and int(getattr(self, "eff_rows", 0)) > 0
-        )
-        eff_r = int(getattr(self, "eff_rows", 0))
-        n_mix = int(getattr(self, "n_mixed", 0))
-        n_tr = int(self.n_tilerows)
-        if use_rm_mod:
-            dw1, db1 = bh.expand_mod_rows(
-                mod_dev, self.mix_rows_tt, (MOD_SC_MSA * eff_r, MOD_SH_MSA * eff_r),
-                eff_rows=eff_r, n_mixed=n_mix, n_tilerows=n_tr,
+            use_rm_mod = (
+                getattr(self, "mix_rows_tt", None) is not None
+                and getattr(mod_dev, "layout", None) == ttnn.ROW_MAJOR_LAYOUT
+                and int(getattr(self, "eff_rows", 0)) > 0
             )
-        else:
-            dw1 = self._expand_mod_row(mod_dev, 0, MOD_SC_MSA)
-            db1 = self._expand_mod_row(mod_dev, 0, MOD_SH_MSA)
-        h = ttnn.experimental.dit_fused_distributed_rmsnorm(
-            x_sp, None, self.mesh, [],
-            topology=ttnn.Topology.Linear, epsilon=EPS,
-            weight=dw1, bias=db1, affine_tile_row_map=self.tmap_tt,
-            dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
-        )
-        ttnn.deallocate(dw1)
-        ttnn.deallocate(db1)
+            eff_r = int(getattr(self, "eff_rows", 0))
+            n_mix = int(getattr(self, "n_mixed", 0))
+            n_tr = int(self.n_tilerows)
+            if use_rm_mod:
+                dw1, db1 = bh.expand_mod_rows(
+                    mod_dev, self.mix_rows_tt, (MOD_SC_MSA * eff_r, MOD_SH_MSA * eff_r),
+                    eff_rows=eff_r, n_mixed=n_mix, n_tilerows=n_tr,
+                )
+            else:
+                dw1 = self._expand_mod_row(mod_dev, 0, MOD_SC_MSA)
+                db1 = self._expand_mod_row(mod_dev, 0, MOD_SH_MSA)
+            h = ttnn.experimental.dit_fused_distributed_rmsnorm(
+                x_sp, None, self.mesh, [],
+                topology=ttnn.Topology.Linear, epsilon=EPS,
+                weight=dw1, bias=db1, affine_tile_row_map=self.tmap_tt,
+                dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+            )
+            ttnn.deallocate(dw1)
+            dw1 = None
+            ttnn.deallocate(db1)
+            db1 = None
+            pre_ok = True
+        finally:
+            if not pre_ok:
+                for _t in (dw1, db1, h, mod_blk0, x_sp):
+                    if _t is not None:
+                        try:
+                            if not hasattr(_t, "is_allocated") or _t.is_allocated():
+                                ttnn.deallocate(_t)
+                        except Exception:
+                            pass
 
         sq_bt = plan.get("sq_blk_tiles") if plan is not None else None
         g_max = plan.get("group_max") if plan is not None else None
@@ -3547,6 +3653,7 @@ class H3FastStack:
             else self.cfg_fc1_lofi
         )
 
+        succeeded = False
         try:
             for i in range(self.nblocks):
                 w = self.W[i]
@@ -3823,11 +3930,26 @@ class H3FastStack:
                     ttnn.deallocate(dgm)
                     ttnn.deallocate(x_sp)
                     x_sp = z
+            succeeded = True
         finally:
+            if not succeeded and x_sp is not None:
+                try:
+                    if not hasattr(x_sp, "is_allocated") or x_sp.is_allocated():
+                        ttnn.deallocate(x_sp)
+                except Exception:
+                    pass
             if h is not None:
-                ttnn.deallocate(h)
+                try:
+                    if not hasattr(h, "is_allocated") or h.is_allocated():
+                        ttnn.deallocate(h)
+                except Exception:
+                    pass
             if mod_blk0 is not None:
-                ttnn.deallocate(mod_blk0)
+                try:
+                    if not hasattr(mod_blk0, "is_allocated") or mod_blk0.is_allocated():
+                        ttnn.deallocate(mod_blk0)
+                except Exception:
+                    pass
             if owned_mod_dev:
                 self._release_mod_dev(mod_dev)
         return x_sp
@@ -3839,18 +3961,32 @@ class H3FastStack:
         sigma_v: float | None = None,
         t_emb: torch.Tensor | None = None,
     ) -> ttnn.Tensor:
-        if self._can_use_bh_fast(sigma_v=sigma_v):
-            return self._run_blocks_bh_fast(x_sp, mod_dev, sigma_v=sigma_v, t_emb=t_emb)
-        assert mod_dev is not None
-        self.last_step_dense_early = False
-        self.last_step_late_refine = should_use_late_refine(
-            self.profile, sigma_v, getattr(self, "late_refine_sigma", 0.0)
-        )
-        for i in range(self.nblocks):
-            z = self._block(x_sp, i, mod_dev)
-            ttnn.deallocate(x_sp)
-            x_sp = z
-        return x_sp
+        succeeded = False
+        delegated = False
+        try:
+            if getattr(self, "_ckpt_dirty", False):
+                raise RuntimeError("H3FastStack checkpoint weights are dirty after a failed hot-swap; restart required")
+            if self._can_use_bh_fast(sigma_v=sigma_v):
+                delegated = True
+                return self._run_blocks_bh_fast(x_sp, mod_dev, sigma_v=sigma_v, t_emb=t_emb)
+            assert mod_dev is not None
+            self.last_step_dense_early = False
+            self.last_step_late_refine = should_use_late_refine(
+                self.profile, sigma_v, getattr(self, "late_refine_sigma", 0.0)
+            )
+            for i in range(self.nblocks):
+                z = self._block(x_sp, i, mod_dev)
+                ttnn.deallocate(x_sp)
+                x_sp = z
+            succeeded = True
+            return x_sp
+        finally:
+            if not succeeded and not delegated and x_sp is not None:
+                try:
+                    if not hasattr(x_sp, "is_allocated") or x_sp.is_allocated():
+                        ttnn.deallocate(x_sp)
+                except Exception:
+                    pass
 
     def _run_final_dev(
         self,
@@ -4176,7 +4312,9 @@ class H3FastStack:
         t_stage = time.perf_counter() - t0
         try:
             t1 = time.perf_counter()
-            x_sp = self._run_all_blocks(x_sp, mod_dev, sigma_v=sigma_v, t_emb=t_emb if use_rm_stage else None)
+            x_in_blks = x_sp
+            x_sp = None
+            x_sp = self._run_all_blocks(x_in_blks, mod_dev, sigma_v=sigma_v, t_emb=t_emb if use_rm_stage else None)
             if self.verbose:
                 ttnn.synchronize_device(self.mesh)
             t_blks = time.perf_counter() - t1
@@ -4195,7 +4333,11 @@ class H3FastStack:
                 )
         finally:
             if x_sp is not None:
-                ttnn.deallocate(x_sp)
+                try:
+                    if not hasattr(x_sp, "is_allocated") or x_sp.is_allocated():
+                        ttnn.deallocate(x_sp)
+                except Exception:
+                    pass
             if mod_dev is not None:
                 self._release_mod_dev(mod_dev)
         if not self.audio_enabled:
@@ -4434,151 +4576,173 @@ class H3FastStack:
         if self._step_traces:
             self.release_traces()
 
-        # 1. Stage static prefix (text + optional ref images)
-        mapper = self._row_shard_mapper()
-        if can_super_trace and (tkey in self._step_trace_warmed):
-            pref_h = torch.zeros(1, 1, S_pad, HID, dtype=torch.bfloat16)
-            pref_h[0, 0, :t_rows] = txt_t
-            static_prefix_sp = ttnn.from_torch(
-                pref_h, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh, mesh_mapper=mapper
-            )
-            own_prefix = True
-        else:
-            txt_sp, txt_cached = self._get_or_upload_txt_sp(txt_t, txt_key)
-            static_prefix_sp = txt_sp
-            own_prefix = not txt_cached
-            if has_cond:
-                assert cond_rows is not None
-                r_cond = torch.zeros(1, 1, S_pad, k_pad, dtype=torch.float32)
-                v_off = 0
-                for a, b, k in self.oc_kinds:
-                    if k in ("ref_img", "cond"):
-                        n = b - a
-                        r_cond[0, 0, a:b, :VIDEO_PATCH_DIM] = cond_rows[v_off : v_off + n].float()
-                        r_cond[0, 0, a:b, VIDEO_PATCH_DIM] = 1.0
-                        v_off += n
-                rc_dev = ttnn.from_torch(r_cond, dtype=f32, layout=ttnn.TILE_LAYOUT, device=self.mesh, mesh_mapper=mapper)
-                ec_f32 = ttnn.linear(rc_dev, self.oc_dev["wcat"], compute_kernel_config=self.ck_hifi4)
-                ttnn.deallocate(rc_dev)
-                ec_bf16 = ttnn.typecast(ec_f32, ttnn.bfloat16)
-                ttnn.deallocate(ec_f32)
-                static_prefix_sp = ttnn.add(ec_bf16, txt_sp)
-                ttnn.deallocate(ec_bf16)
-                if not txt_cached:
-                    ttnn.deallocate(txt_sp)
-                own_prefix = True
+        def _safe_dealloc(t: ttnn.Tensor | None) -> None:
+            if t is not None:
+                try:
+                    if not hasattr(t, "is_allocated") or t.is_allocated():
+                        ttnn.deallocate(t)
+                except Exception:
+                    pass
 
-        # 2. Upload initial target latent state & mask
-        v_init_sp = ttnn.from_torch(r_tgt, dtype=f32, layout=ttnn.TILE_LAYOUT, device=self.mesh, mesh_mapper=mapper)
-        mask_h = torch.zeros(1, 1, S_pad, k_pad, dtype=torch.float32)
-        mask_h[0, 0, va:vb, :VIDEO_PATCH_DIM] = 1.0
-        v_mask_sp = ttnn.from_torch(mask_h, dtype=f32, layout=ttnn.TILE_LAYOUT, device=self.mesh, mesh_mapper=mapper)
-
-        # 3. Stage per-step AdaLN tables, FinalLayer (1+scale, shift), and PDD head weights
+        static_prefix_sp = None
+        own_prefix = False
+        v_init_sp = None
+        v_mask_sp = None
         mod_devs: list[ttnn.Tensor] = []
         mod_owned_flags: list[bool] = []
-        for s_idx in range(n_steps):
-            if use_rm:
-                tf = t_embs[s_idx].detach().cpu().float().contiguous()
-                mh = self._compute_mod_host_buf(tf, stride_rows=eff_r, rm_buf=True).clone().reshape(
-                    1, 1, self.nblocks * MOD_CHUNKS * eff_r, HID
-                )
-                mod_devs.append(
-                    ttnn.from_torch(
-                        mh,
-                        dtype=ttnn.bfloat16,
-                        layout=ttnn.ROW_MAJOR_LAYOUT,
-                        device=self.mesh,
-                        mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-                    )
-                )
-                mod_owned_flags.append(True)
-            else:
-                mod_devs.append(self._stage_step_mods(t_embs[s_idx]))
-                mod_owned_flags.append(False)
-
-        grid = self.pdd_sigmas
         step_heads: list[tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor | None, ttnn.Tensor | None]] = []
-        for s_idx in range(n_steps):
-            sig = float(sigmas[s_idx])
-            if self.pdd_steps > 1:
-                assert grid is not None
-                start, stop = resolve_pdd_head_interval(sig, sigmas, grid)
-                if stop == start + 1:
-                    step_heads.append((self.oc_dev["vw_pdd"][start], self.oc_dev["vb_pdd"][start], None, None))
-                else:
-                    w_eff, b_eff = combine_pdd_head(self.oc_w["vw_rows"], self.oc_w["vb_rows"], grid, start, stop)
-                    vw_t = self._rep(w_eff.t().contiguous().reshape(1, 1, HID, VIDEO_PATCH_DIM), f32)
-                    vb_t = self._rep(b_eff.reshape(1, 1, 1, VIDEO_PATCH_DIM), f32)
-                    step_heads.append((vw_t, vb_t, vw_t, vb_t))
-            else:
-                step_heads.append((self.oc_dev["vw"], self.oc_dev["vb"], None, None))
-
         fin_sc_devs: list[ttnn.Tensor] = []
         fin_sh_devs: list[ttnn.Tensor] = []
-        for s_idx in range(n_steps):
-            sh_f, sc_f = F.linear(t_embs[s_idx].float(), self.oc_w["ad_w"], self.oc_w["ad_b"]).chunk(
-                ONCARD_FINAL_CHUNKS, dim=-1
-            )
-            fin_sc_devs.append(self._rep((1.0 + sc_f[vr]).reshape(1, 1, 1, HID), f32))
-            fin_sh_devs.append(self._rep(sh_f[vr].reshape(1, 1, 1, HID), f32))
-
-        # 4. Either capture unified 6-step super_tid (2nd call after warmup) or execute eagerly
-        capture_now = can_super_trace and (tkey in self._step_trace_warmed)
-        if capture_now:
-            ts0 = time.perf_counter()
-            self._ensure_sp_ccl_bufs(S_pad)
-            ttnn.synchronize_device(self.mesh)
-            tid = None
-            out_v_rm = None
-            try:
-                tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
-                try:
-                    out_v_rm = self._run_image_pdd_body(
-                        static_prefix_sp, v_init_sp, v_mask_sp, mod_devs, fin_sc_devs, fin_sh_devs, step_heads, sigmas
-                    )
-                finally:
-                    ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
-                ttnn.synchronize_device(self.mesh)
-                owned_tensors: list[ttnn.Tensor] = [static_prefix_sp, v_init_sp, v_mask_sp, out_v_rm]
-                owned_tensors.extend(mod_devs)
-                owned_tensors.extend(fin_sc_devs)
-                owned_tensors.extend(fin_sh_devs)
-                for _, _, tw, tb in step_heads:
-                    if tw is not None:
-                        owned_tensors.append(tw)
-                    if tb is not None:
-                        owned_tensors.append(tb)
-                self._step_traces[tkey] = {
-                    "tid": tid,
-                    "in_prefix": static_prefix_sp,
-                    "in_v_init": v_init_sp,
-                    "out_v_rm": out_v_rm,
-                    "last_txt_key": txt_key,
-                    "owned": owned_tensors,
-                }
-                ttnn.execute_trace(self.mesh, tid, cq_id=0, blocking=False)
-                v_final = self._readback_image_latent_rm(out_v_rm, va, vb)
-                if on_step is not None:
-                    on_step(n_steps, n_steps)
-                return v_final, [round(time.perf_counter() - ts0, STEP_TIME_DECIMALS)]
-            except Exception as exc:
-                if tid is not None:
-                    try:
-                        ttnn.release_trace(self.mesh, tid)
-                    except Exception:
-                        pass
-                if out_v_rm is not None:
-                    try:
-                        ttnn.deallocate(out_v_rm)
-                    except Exception:
-                        pass
-                self.use_image_step_trace = False
-                print(f"[h3-fast] image 6-step super_tid unavailable ({exc}); running eager cleanly", flush=True)
-
-        step_times: list[float] = []
         v_rm = None
+        ownership_transferred = False
+
         try:
+            # 1. Stage static prefix (text + optional ref images)
+            mapper = self._row_shard_mapper()
+            if can_super_trace and (tkey in self._step_trace_warmed):
+                pref_h = torch.zeros(1, 1, S_pad, HID, dtype=torch.bfloat16)
+                pref_h[0, 0, :t_rows] = txt_t
+                static_prefix_sp = ttnn.from_torch(
+                    pref_h, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh, mesh_mapper=mapper
+                )
+                own_prefix = True
+            else:
+                txt_sp, txt_cached = self._get_or_upload_txt_sp(txt_t, txt_key)
+                static_prefix_sp = txt_sp
+                own_prefix = not txt_cached
+                if has_cond:
+                    assert cond_rows is not None
+                    r_cond = torch.zeros(1, 1, S_pad, k_pad, dtype=torch.float32)
+                    v_off = 0
+                    for a, b, k in self.oc_kinds:
+                        if k in ("ref_img", "cond"):
+                            n = b - a
+                            r_cond[0, 0, a:b, :VIDEO_PATCH_DIM] = cond_rows[v_off : v_off + n].float()
+                            r_cond[0, 0, a:b, VIDEO_PATCH_DIM] = 1.0
+                            v_off += n
+                    rc_dev = ttnn.from_torch(r_cond, dtype=f32, layout=ttnn.TILE_LAYOUT, device=self.mesh, mesh_mapper=mapper)
+                    try:
+                        ec_f32 = ttnn.linear(rc_dev, self.oc_dev["wcat"], compute_kernel_config=self.ck_hifi4)
+                    finally:
+                        _safe_dealloc(rc_dev)
+                    try:
+                        ec_bf16 = ttnn.typecast(ec_f32, ttnn.bfloat16)
+                    finally:
+                        _safe_dealloc(ec_f32)
+                    try:
+                        static_prefix_sp = ttnn.add(ec_bf16, txt_sp)
+                    finally:
+                        _safe_dealloc(ec_bf16)
+                        if not txt_cached:
+                            _safe_dealloc(txt_sp)
+                    own_prefix = True
+
+            # 2. Upload initial target latent state & mask
+            v_init_sp = ttnn.from_torch(r_tgt, dtype=f32, layout=ttnn.TILE_LAYOUT, device=self.mesh, mesh_mapper=mapper)
+            mask_h = torch.zeros(1, 1, S_pad, k_pad, dtype=torch.float32)
+            mask_h[0, 0, va:vb, :VIDEO_PATCH_DIM] = 1.0
+            v_mask_sp = ttnn.from_torch(mask_h, dtype=f32, layout=ttnn.TILE_LAYOUT, device=self.mesh, mesh_mapper=mapper)
+
+            # 3. Stage per-step AdaLN tables, FinalLayer (1+scale, shift), and PDD head weights
+            for s_idx in range(n_steps):
+                if use_rm:
+                    tf = t_embs[s_idx].detach().cpu().float().contiguous()
+                    mh = self._compute_mod_host_buf(tf, stride_rows=eff_r, rm_buf=True).clone().reshape(
+                        1, 1, self.nblocks * MOD_CHUNKS * eff_r, HID
+                    )
+                    mod_devs.append(
+                        ttnn.from_torch(
+                            mh,
+                            dtype=ttnn.bfloat16,
+                            layout=ttnn.ROW_MAJOR_LAYOUT,
+                            device=self.mesh,
+                            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+                        )
+                    )
+                    mod_owned_flags.append(True)
+                else:
+                    mod_devs.append(self._stage_step_mods(t_embs[s_idx]))
+                    mod_owned_flags.append(False)
+
+            grid = self.pdd_sigmas
+            for s_idx in range(n_steps):
+                sig = float(sigmas[s_idx])
+                if self.pdd_steps > 1:
+                    assert grid is not None
+                    start, stop = resolve_pdd_head_interval(sig, sigmas, grid)
+                    if stop == start + 1:
+                        step_heads.append((self.oc_dev["vw_pdd"][start], self.oc_dev["vb_pdd"][start], None, None))
+                    else:
+                        w_eff, b_eff = combine_pdd_head(self.oc_w["vw_rows"], self.oc_w["vb_rows"], grid, start, stop)
+                        vw_t = self._rep(w_eff.t().contiguous().reshape(1, 1, HID, VIDEO_PATCH_DIM), f32)
+                        try:
+                            vb_t = self._rep(b_eff.reshape(1, 1, 1, VIDEO_PATCH_DIM), f32)
+                        except BaseException:
+                            _safe_dealloc(vw_t)
+                            raise
+                        step_heads.append((vw_t, vb_t, vw_t, vb_t))
+                else:
+                    step_heads.append((self.oc_dev["vw"], self.oc_dev["vb"], None, None))
+
+            for s_idx in range(n_steps):
+                sh_f, sc_f = F.linear(t_embs[s_idx].float(), self.oc_w["ad_w"], self.oc_w["ad_b"]).chunk(
+                    ONCARD_FINAL_CHUNKS, dim=-1
+                )
+                fin_sc_devs.append(self._rep((1.0 + sc_f[vr]).reshape(1, 1, 1, HID), f32))
+                fin_sh_devs.append(self._rep(sh_f[vr].reshape(1, 1, 1, HID), f32))
+
+            # 4. Either capture unified 6-step super_tid (2nd call after warmup) or execute eagerly
+            capture_now = can_super_trace and (tkey in self._step_trace_warmed)
+            if capture_now:
+                ts0 = time.perf_counter()
+                self._ensure_sp_ccl_bufs(S_pad)
+                ttnn.synchronize_device(self.mesh)
+                tid = None
+                out_v_rm = None
+                try:
+                    tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+                    try:
+                        out_v_rm = self._run_image_pdd_body(
+                            static_prefix_sp, v_init_sp, v_mask_sp, mod_devs, fin_sc_devs, fin_sh_devs, step_heads, sigmas
+                        )
+                    finally:
+                        ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
+                    ttnn.synchronize_device(self.mesh)
+                    ttnn.execute_trace(self.mesh, tid, cq_id=0, blocking=False)
+                    v_final = self._readback_image_latent_rm(out_v_rm, va, vb)
+                    owned_tensors: list[ttnn.Tensor] = [static_prefix_sp, v_init_sp, v_mask_sp, out_v_rm]
+                    owned_tensors.extend(mod_devs)
+                    owned_tensors.extend(fin_sc_devs)
+                    owned_tensors.extend(fin_sh_devs)
+                    for _, _, tw, tb in step_heads:
+                        if tw is not None:
+                            owned_tensors.append(tw)
+                        if tb is not None:
+                            owned_tensors.append(tb)
+                    self._step_traces[tkey] = {
+                        "tid": tid,
+                        "in_prefix": static_prefix_sp,
+                        "in_v_init": v_init_sp,
+                        "out_v_rm": out_v_rm,
+                        "last_txt_key": txt_key,
+                        "owned": owned_tensors,
+                    }
+                    ownership_transferred = True
+                    if on_step is not None:
+                        on_step(n_steps, n_steps)
+                    return v_final, [round(time.perf_counter() - ts0, STEP_TIME_DECIMALS)]
+                except Exception as exc:
+                    self._step_traces.pop(tkey, None)
+                    if tid is not None:
+                        try:
+                            ttnn.release_trace(self.mesh, tid)
+                        except Exception:
+                            pass
+                    _safe_dealloc(out_v_rm)
+                    self.use_image_step_trace = False
+                    print(f"[h3-fast] image 6-step super_tid unavailable ({exc}); running eager cleanly", flush=True)
+
+            step_times: list[float] = []
             v_rm = self._run_image_pdd_body(
                 static_prefix_sp, v_init_sp, v_mask_sp, mod_devs, fin_sc_devs, fin_sh_devs, step_heads, sigmas,
                 step_times=step_times,
@@ -4590,26 +4754,24 @@ class H3FastStack:
                 self._step_trace_warmed.add(tkey)
             return v_final, step_times
         finally:
-            if v_rm is not None:
-                ttnn.deallocate(v_rm)
-            ttnn.deallocate(v_init_sp)
-            ttnn.deallocate(v_mask_sp)
-            if own_prefix:
-                ttnn.deallocate(static_prefix_sp)
-            for md, is_own in zip(mod_devs, mod_owned_flags):
-                if is_own:
-                    ttnn.deallocate(md)
-                else:
-                    self._release_mod_dev(md)
-            for t in fin_sc_devs:
-                ttnn.deallocate(t)
-            for t in fin_sh_devs:
-                ttnn.deallocate(t)
-            for _, _, tw, tb in step_heads:
-                if tw is not None:
-                    ttnn.deallocate(tw)
-                if tb is not None:
-                    ttnn.deallocate(tb)
+            if not ownership_transferred:
+                _safe_dealloc(v_rm)
+                _safe_dealloc(v_init_sp)
+                _safe_dealloc(v_mask_sp)
+                if own_prefix:
+                    _safe_dealloc(static_prefix_sp)
+                for md, is_own in zip(mod_devs, mod_owned_flags):
+                    if is_own:
+                        _safe_dealloc(md)
+                    else:
+                        self._release_mod_dev(md)
+                for t in fin_sc_devs:
+                    _safe_dealloc(t)
+                for t in fin_sh_devs:
+                    _safe_dealloc(t)
+                for _, _, tw, tb in step_heads:
+                    _safe_dealloc(tw)
+                    _safe_dealloc(tb)
 
     def run(
         self, x_torch: torch.Tensor, t_emb: torch.Tensor, sigma_v: float | None = None
@@ -4632,7 +4794,9 @@ class H3FastStack:
         t_stage = time.perf_counter() - t0
         try:
             t1 = time.perf_counter()
-            x_sp = self._run_all_blocks(x_sp, mod_dev, sigma_v=sigma_v, t_emb=t_emb if use_rm_stage else None)
+            x_in_blks = x_sp
+            x_sp = None
+            x_sp = self._run_all_blocks(x_in_blks, mod_dev, sigma_v=sigma_v, t_emb=t_emb if use_rm_stage else None)
             if self.verbose:
                 ttnn.synchronize_device(self.mesh)
             t_blks = time.perf_counter() - t1
@@ -4652,7 +4816,12 @@ class H3FastStack:
                     flush=True,
                 )
         finally:
-            ttnn.deallocate(x_sp)
+            if x_sp is not None:
+                try:
+                    if not hasattr(x_sp, "is_allocated") or x_sp.is_allocated():
+                        ttnn.deallocate(x_sp)
+                except Exception:
+                    pass
             if mod_dev is not None:
                 self._release_mod_dev(mod_dev)
         return out
@@ -4669,9 +4838,15 @@ class H3FastStack:
             self.tmat_tt = None
         if getattr(self, "bh_kernels", None) is not None:
             self.bh_kernels.close()
-            ttnn.deallocate(self.bh_kernels.sc_dev)
-            ttnn.deallocate(self.bh_kernels.eps_dev)
-            ttnn.deallocate(self.bh_kernels.sc_pool256_dev)
+            for attr in ("sc_dev", "eps_dev", "sc_pool256_dev"):
+                t = getattr(self.bh_kernels, attr, None)
+                if t is not None:
+                    try:
+                        if not hasattr(t, "is_allocated") or t.is_allocated():
+                            ttnn.deallocate(t)
+                    except Exception:
+                        pass
+                    setattr(self.bh_kernels, attr, None)
             self.bh_kernels = None
         seen_oc: set[int] = set()
         for t in self.oc_dev.values():

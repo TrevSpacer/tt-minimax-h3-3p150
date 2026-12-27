@@ -108,6 +108,7 @@ DEFAULT_IMAGE_HOST = "0.0.0.0"
 DEFAULT_IMAGE_PORT = 8199
 DEFAULT_SEED = 1234
 MAX_HTTP_BODY_BYTES = 256 * 1024 * 1024
+HTTP_MAX_CONCURRENT_DECODES = 4
 REF_LATENT_LRU_MAX = 64
 REF_PREP_LRU_MAX = 64
 QWEN_ENCODE_LRU_MAX = 8
@@ -227,13 +228,13 @@ def size_short_edge(width: int, height: int, low: int, high: int) -> tuple[int, 
 
 
 def size_within_area(width: int, height: int, max_pixels: int = IMAGE_MULTIREF_MAX_AREA) -> tuple[int, int]:
-    """Cap reference area to <= max_pixels (/32 snapped) without upscaling smaller images (matches upstream 1 MP vision budget)."""
+    """Cap reference area to <= max_pixels (/32 snapped, min side >= VAE_TILE_SIZE) without upscaling large images."""
     w_i, h_i = int(width), int(height)
     if w_i <= 0 or h_i <= 0:
         raise ValueError(f"image dimensions must be positive, got {width}x{height}")
     scale = min(1.0, math.sqrt(float(max_pixels) / float(w_i * h_i)))
-    out_w = max(CANVAS_MULTIPLE, round(w_i * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
-    out_h = max(CANVAS_MULTIPLE, round(h_i * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+    out_w = max(VAE_TILE_SIZE, round(w_i * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+    out_h = max(VAE_TILE_SIZE, round(h_i * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
     return int(out_w), int(out_h)
 
 
@@ -824,8 +825,11 @@ def stitch_image_vae_tiles(
     height: int,
     width: int,
     tile_lat_hw: int = VAE_TILE_SIZE // VAE_RATIO,
+    tile_lat_w: int | None = None,
 ) -> torch.Tensor:
     """Unpatchify + exact overlap-blend decoded Image VAE tiles -> [3, height, width] FP32 raw pixels."""
+    tile_lh = int(tile_lat_hw)
+    tile_lw = int(tile_lat_hw if tile_lat_w is None else tile_lat_w)
     n_rows, n_cols = len(y_idx), len(x_idx)
     n_tiles = n_rows * n_cols
     canvas = torch.empty((1, RGB_CHANNELS, 1, height, width), dtype=torch.float32)
@@ -847,8 +851,8 @@ def stitch_image_vae_tiles(
             n_tiles,
             int(outs_c.shape[1]),
             1,
-            tile_lat_hw,
-            tile_lat_hw,
+            tile_lh,
+            tile_lw,
             RGB_CHANNELS,
             1,
             VAE_RATIO,
@@ -867,11 +871,11 @@ def stitch_image_vae_tiles(
     for i in range(n_rows):
         row = []
         for j in range(n_cols):
-            raw_t = outs_packed[i * n_cols + j, : tile_lat_hw * tile_lat_hw].float()
+            raw_t = outs_packed[i * n_cols + j, : tile_lh * tile_lw].float()
             tile = (
-                raw_t.view(1, 1, tile_lat_hw, tile_lat_hw, RGB_CHANNELS, 1, VAE_RATIO, VAE_RATIO)
+                raw_t.view(1, 1, tile_lh, tile_lw, RGB_CHANNELS, 1, VAE_RATIO, VAE_RATIO)
                 .permute(*UNPATCH_PERMUTE_ORDER)
-                .reshape(1, RGB_CHANNELS, 1, tile_lat_hw * VAE_RATIO, tile_lat_hw * VAE_RATIO)
+                .reshape(1, RGB_CHANNELS, 1, tile_lh * VAE_RATIO, tile_lw * VAE_RATIO)
             )
             row.append(tile)
         rows.append(row)
@@ -1205,7 +1209,9 @@ class MiniMaxH3ImageEngine:
                 list(IMAGENET_STD),
             )
             return rgb_u8
-        raw_chw = stitch_image_vae_tiles(outs_packed, y_idx, y_ov, x_idx, x_ov, height, width, tile_lat_hw=tile_lh)
+        raw_chw = stitch_image_vae_tiles(
+            outs_packed, y_idx, y_ov, x_idx, x_ov, height, width, tile_lat_hw=tile_lh, tile_lat_w=tile_lw
+        )
         pix_chw = (raw_chw * self.pixel_std + self.pixel_mean).clamp_(0.0, 1.0)
         return (pix_chw.permute(1, 2, 0).mul_(PIXEL_U8_MAX).round_().to(torch.uint8).contiguous().numpy())
 
@@ -2303,6 +2309,7 @@ def start_image_http_background(
         return device_lock
 
     job_store = _AsyncImageJobStore(engine, _dev_ctx)
+    decode_sem = threading.BoundedSemaphore(HTTP_MAX_CONCURRENT_DECODES)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2311,30 +2318,52 @@ def start_image_http_background(
         def log_message(self, fmt, *args):
             print(f"[h3-image-http] {self.address_string()} - {fmt % args}", flush=True)
 
-        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+        def _send_json(self, code: int, payload: dict[str, Any], *, close: bool = False) -> None:
             raw = json.dumps(payload).encode("utf-8")
+            if close:
+                self.close_connection = True
             try:
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
+                if close:
+                    self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(raw)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+                self.close_connection = True
 
         def _read_request_body(self) -> tuple[bytes | None, str]:
+            if self.headers.get("Transfer-Encoding"):
+                self._send_json(
+                    HTTP_BAD_REQUEST,
+                    {"ok": False, "error": "chunked Transfer-Encoding is not supported; send Content-Length"},
+                    close=True,
+                )
+                return None, ""
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
-                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid Content-Length"})
+                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid Content-Length"}, close=True)
                 return None, ""
             if length <= 0 or length > MAX_HTTP_BODY_BYTES:
-                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid Content-Length {length}"})
+                self._send_json(
+                    HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid Content-Length {length}"}, close=True
+                )
                 return None, ""
             try:
-                return self.rfile.read(length), self.headers.get("Content-Type", "")
-            except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError):
+                body = self.rfile.read(length)
+            except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError, OSError):
+                self.close_connection = True
                 return None, ""
+            if len(body) != length:
+                self._send_json(
+                    HTTP_BAD_REQUEST,
+                    {"ok": False, "error": f"truncated request body ({len(body)}/{length} bytes)"},
+                    close=True,
+                )
+                return None, ""
+            return body, self.headers.get("Content-Type", "")
 
         def do_GET(self):
             req_path = urllib.parse.urlsplit(self.path).path
@@ -2464,6 +2493,12 @@ def start_image_http_background(
                 body, ct = self._read_request_body()
                 if body is None:
                     return
+                if not decode_sem.acquire(blocking=False):
+                    self._send_json(
+                        HTTP_TOO_MANY_REQUESTS,
+                        {"ok": False, "error": "too many concurrent image decode requests; retry shortly"},
+                    )
+                    return
                 try:
                     req = _parse_image_http_request(ct, body, req_path)
                     _jid, st = job_store.submit(req)
@@ -2477,6 +2512,8 @@ def start_image_http_background(
                     job_store.record_error()
                     self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
                     return
+                finally:
+                    decode_sem.release()
                 self._send_json(HTTP_ACCEPTED, st)
                 return
 
@@ -2485,6 +2522,12 @@ def start_image_http_background(
                 return
             body, ct = self._read_request_body()
             if body is None:
+                return
+            if not decode_sem.acquire(blocking=False):
+                self._send_json(
+                    HTTP_TOO_MANY_REQUESTS,
+                    {"ok": False, "error": "too many concurrent image decode requests; retry shortly"},
+                )
                 return
             try:
                 req = _parse_image_http_request(ct, body, req_path)
@@ -2511,6 +2554,8 @@ def start_image_http_background(
             except Exception as exc:
                 job_store.record_error()
                 self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+            finally:
+                decode_sem.release()
 
     srv = _ReusableImageHTTPServer((host, port), Handler)
     srv.job_store = job_store  # type: ignore[attr-defined]

@@ -16,10 +16,12 @@ from dataclasses import dataclass
 import glob
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Sequence
 import urllib.parse
@@ -259,6 +261,30 @@ def compare_against_golden(
     }
 
 
+def _http_read_bytes(req_or_url: str | urllib.request.Request, *, timeout_s: float = HTTP_TIMEOUT_S) -> bytes:
+    with urllib.request.urlopen(req_or_url, timeout=float(timeout_s)) as resp:
+        return resp.read()
+
+
+def _http_read_json(req_or_url: str | urllib.request.Request, *, timeout_s: float = HTTP_TIMEOUT_S) -> Any:
+    return json.loads(_http_read_bytes(req_or_url, timeout_s=timeout_s).decode("utf-8"))
+
+
+def _copy_atomic(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    os.close(fd)
+    try:
+        shutil.copy2(src, tmp_name)
+        os.replace(tmp_name, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def build_3x_comparison_strip(
     golden_frames: np.ndarray,
     cand_frames: np.ndarray,
@@ -273,9 +299,10 @@ def build_3x_comparison_strip(
     """Save stacked 2-row pixel-exact nearest-neighbor micro-zoom comparison (top=Golden, bottom=Candidate)."""
     out_p = Path(dst_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    h, w = int(golden_frames.shape[1]), int(golden_frames.shape[2])
-    cw = min(int(crop_px), w)
-    ch = min(int(crop_px), h)
+    h = min(int(golden_frames.shape[1]), int(cand_frames.shape[1]))
+    w = min(int(golden_frames.shape[2]), int(cand_frames.shape[2]))
+    cw = max(1, min(int(crop_px), w))
+    ch = max(1, min(int(crop_px), h))
     cx = int(round(w * float(focus_xy[0])))
     cy = int(round(h * float(focus_xy[1])))
     x0 = max(0, min(w - cw, cx - cw // 2))
@@ -444,15 +471,13 @@ def run_live_suite(
             data=json.dumps({"prompt": graph}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        pid = json.loads(urllib.request.urlopen(post, timeout=HTTP_TIMEOUT_S).read())["prompt_id"]
+        pid = _http_read_json(post, timeout_s=HTTP_TIMEOUT_S)["prompt_id"]
         deadline = time.perf_counter() + float(job_timeout_s)
         entry = None
         while time.perf_counter() < deadline:
-            hist = json.loads(
-                urllib.request.urlopen(
-                    f"{base}/api/history/{urllib.parse.quote(str(pid))}",
-                    timeout=HTTP_TIMEOUT_S,
-                ).read()
+            hist = _http_read_json(
+                f"{base}/api/history/{urllib.parse.quote(str(pid))}",
+                timeout_s=HTTP_TIMEOUT_S,
             )
             if pid in hist:
                 entry = hist[pid]
@@ -469,7 +494,7 @@ def run_live_suite(
         if not src.is_relative_to(base_out):
             raise ValueError(f"ComfyUI output path escapes base output dir: {src}")
         dst = out_dir / f"{frames}f_{sc_name}.mp4"
-        shutil.copy2(src, dst)
+        _copy_atomic(src, dst)
         try:
             src.unlink()
         except OSError:
@@ -494,16 +519,28 @@ def _edac_ue_total() -> int:
 
 
 def _journal_allocator_142_hits(since: str = "15 minutes ago") -> int:
+    """Count allocator.cpp:142 hits across both card stack units; returns -1 (fail-closed) if journalctl fails."""
     try:
         out = subprocess.check_output(
-            ["journalctl", "--user", "-u", "h6-card-h3family.service", "--since", since, "--no-pager"],
+            [
+                "journalctl",
+                "--user",
+                "-u",
+                "h6-card-h3family.service",
+                "-u",
+                "h6-card-fast.service",
+                "--since",
+                since,
+                "--no-pager",
+            ],
+            stdin=subprocess.DEVNULL,
             text=True,
             timeout=HTTP_TIMEOUT_S,
             stderr=subprocess.DEVNULL,
         )
         return out.count("allocator.cpp:142")
     except Exception:
-        return 0
+        return -1
 
 
 def evaluate_hw_safety(
@@ -515,23 +552,31 @@ def evaluate_hw_safety(
     pcie: dict[str, Any] | None = None,
     max_temp_c: float = DEFAULT_HW_MAX_TEMP_C,
 ) -> dict[str, Any]:
-    """Pure-logic hardware safety gate checking thermals, EDAC UE, allocator.cpp:142, temp leaks & PCIe/AER health."""
+    """Pure-logic hardware safety gate checking thermals, EDAC UE, allocator.cpp:142, temp leaks & passive card faults."""
+    import h3_weight_cache as wc
+
     pcie_info = pcie or {
         "pcie_links": [],
         "degraded_links": 0,
         "aer_cor_total": 0,
         "aer_nonfatal_total": 0,
+        "aer_fatal_total": 0,
+        "therm_trip_total": 0,
         "fan_rpms": {},
     }
     degraded = int(pcie_info.get("degraded_links", 0) or 0)
     aer_cor = int(pcie_info.get("aer_cor_total", 0) or 0)
     aer_nf = int(pcie_info.get("aer_nonfatal_total", 0) or 0)
+    aer_fat = int(pcie_info.get("aer_fatal_total", 0) or 0)
+    therm_trips = int(pcie_info.get("therm_trip_total", 0) or 0)
     failures: list[str] = []
     if float(temp_c) > float(max_temp_c):
         failures.append(f"temp_c={float(temp_c):.1f}>{float(max_temp_c):.1f}")
     if int(ue) > 0:
         failures.append(f"edac_ue={int(ue)}")
-    if int(a142) > 0:
+    if int(a142) < 0:
+        failures.append("allocator_142_journal_unreadable")
+    elif int(a142) > 0:
         failures.append(f"allocator_142_hits={int(a142)}")
     if int(leaked) > 0:
         failures.append(f"leaked_stream_tmp={int(leaked)}")
@@ -539,6 +584,20 @@ def evaluate_hw_safety(
         failures.append(f"degraded_links={degraded}")
     if aer_nf > 0:
         failures.append(f"aer_nonfatal_total={aer_nf}")
+    if aer_fat > 0:
+        failures.append(f"aer_fatal_total={aer_fat}")
+    if therm_trips > 0:
+        failures.append(f"therm_trip_total={therm_trips}")
+    if pcie is not None and pcie_info.get("pcie_links"):
+        card_v = wc.evaluate_passive_card_faults(pcie_info, edac_ue=0, max_temp_c=max_temp_c, expected_cards=0)
+        for cf in card_v.get("faults") or ():
+            if cf not in failures and not (
+                ("therm_trip_count=" in cf and therm_trips > 0)
+                or ("aer_nonfatal=" in cf and aer_nf > 0)
+                or ("aer_fatal=" in cf and aer_fat > 0)
+                or ("degraded_pcie=" in cf and degraded > 0)
+            ):
+                failures.append(cf)
     return {
         "passed": not failures,
         "max_temp_c": round(float(temp_c), 1),
@@ -548,6 +607,8 @@ def evaluate_hw_safety(
         "degraded_links": degraded,
         "aer_cor_total": aer_cor,
         "aer_nonfatal_total": aer_nf,
+        "aer_fatal_total": aer_fat,
+        "therm_trip_total": therm_trips,
         "fan_rpms": pcie_info.get("fan_rpms", {}),
         "pcie_links": pcie_info.get("pcie_links", []),
         "failures": failures,
@@ -594,13 +655,11 @@ def _default_family_gate_hooks(
             data=json.dumps({"prompt": graph}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        pid = json.loads(urllib.request.urlopen(post, timeout=HTTP_TIMEOUT_S).read())["prompt_id"]
+        pid = _http_read_json(post, timeout_s=HTTP_TIMEOUT_S)["prompt_id"]
         deadline = time.perf_counter() + DEFAULT_JOB_TIMEOUT_S
         entry = None
         while time.perf_counter() < deadline:
-            hist = json.loads(
-                urllib.request.urlopen(f"{base}/api/history/{urllib.parse.quote(str(pid))}", timeout=HTTP_TIMEOUT_S).read()
-            )
+            hist = _http_read_json(f"{base}/api/history/{urllib.parse.quote(str(pid))}", timeout_s=HTTP_TIMEOUT_S)
             if pid in hist:
                 entry = hist[pid]
                 break
@@ -616,7 +675,7 @@ def _default_family_gate_hooks(
         if not src.is_relative_to(base_out):
             raise ValueError(f"ComfyUI output path escapes base output dir: {src}")
         dst = out_dir / f"{scene_tag}_{length}f.mp4"
-        shutil.copy2(src, dst)
+        _copy_atomic(src, dst)
         try:
             src.unlink()
         except OSError:
@@ -696,7 +755,7 @@ def _default_family_gate_hooks(
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        resp = json.loads(urllib.request.urlopen(req, timeout=DEFAULT_JOB_TIMEOUT_S).read().decode("utf-8"))
+        resp = _http_read_json(req, timeout_s=DEFAULT_JOB_TIMEOUT_S)
         wall = time.perf_counter() - t0
         raw_png = base64.b64decode(resp["data"][0]["b64_json"])
         dst = out_dir / "image_16ref_4mp.png"
@@ -715,7 +774,7 @@ def _default_family_gate_hooks(
             data=json.dumps(payload2).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        resp2 = json.loads(urllib.request.urlopen(req2, timeout=DEFAULT_JOB_TIMEOUT_S).read().decode("utf-8"))
+        resp2 = _http_read_json(req2, timeout_s=DEFAULT_JOB_TIMEOUT_S)
         wall2 = time.perf_counter() - t1
         raw_png2 = base64.b64decode(resp2["data"][0]["b64_json"])
         dst2 = out_dir / "image_16ref_4mp_edit2.png"
@@ -764,20 +823,23 @@ def _default_family_gate_hooks(
             ).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        jid = str(json.loads(urllib.request.urlopen(sub, timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))["job_id"])
+        jid = str(_http_read_json(sub, timeout_s=HTTP_TIMEOUT_S)["job_id"])
         wait_end = time.perf_counter() + DEFAULT_CANCEL_POLL_TIMEOUT_S
         while time.perf_counter() < wait_end:
-            cur = json.loads(urllib.request.urlopen(f"{base}/v1/images/jobs/{jid}", timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))
-            if cur.get("status") == "running" and int(cur.get("step", 0)) >= 1:
+            cur = _http_read_json(f"{base}/v1/images/jobs/{jid}", timeout_s=HTTP_TIMEOUT_S)
+            cur_st = str(cur.get("status") or "")
+            if cur_st in ("done", "failed", "cancelled"):
+                break
+            if cur_st == "running" and int(cur.get("step", 0)) >= 1:
                 break
             time.sleep(POLL_SLEEP_S)
         t_c0 = time.perf_counter()
         creq = urllib.request.Request(f"{base}/v1/images/jobs/{jid}/cancel", data=b"{}", headers={"Content-Type": "application/json"})
-        urllib.request.urlopen(creq, timeout=HTTP_TIMEOUT_S).read()
+        _http_read_bytes(creq, timeout_s=HTTP_TIMEOUT_S)
         drain_end = time.perf_counter() + DEFAULT_CANCEL_DRAIN_MAX_S
         final_st = "cancelling"
         while time.perf_counter() < drain_end:
-            cur = json.loads(urllib.request.urlopen(f"{base}/v1/images/jobs/{jid}", timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))
+            cur = _http_read_json(f"{base}/v1/images/jobs/{jid}", timeout_s=HTTP_TIMEOUT_S)
             final_st = str(cur.get("status") or "")
             if final_st in ("cancelled", "done", "failed"):
                 break
@@ -821,21 +883,24 @@ def _default_family_gate_hooks(
             ).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        j_sub = json.loads(urllib.request.urlopen(req_c, timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))
+        j_sub = _http_read_json(req_c, timeout_s=HTTP_TIMEOUT_S)
         jid = str(j_sub["job_id"])
         wait_end = time.perf_counter() + DEFAULT_CANCEL_POLL_TIMEOUT_S
         while time.perf_counter() < wait_end:
-            st = json.loads(urllib.request.urlopen(f"{base}/jobs/{jid}", timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))
-            if st.get("status") == "running" and (int(st.get("step", 0)) >= 1 or st.get("stage") in ("Denoising DiT", "Encoding Conditioning")):
+            st = _http_read_json(f"{base}/jobs/{jid}", timeout_s=HTTP_TIMEOUT_S)
+            cur_st = str(st.get("status") or "")
+            if cur_st in ("done", "failed", "cancelled"):
+                break
+            if cur_st == "running" and (int(st.get("step", 0)) >= 1 or st.get("stage") in ("Denoising DiT", "Encoding Conditioning")):
                 break
             time.sleep(POLL_SLEEP_S)
         t_c0 = time.perf_counter()
         creq = urllib.request.Request(f"{base}/jobs/{jid}/cancel", data=b"{}", headers={"Content-Type": "application/json"})
-        urllib.request.urlopen(creq, timeout=HTTP_TIMEOUT_S).read()
+        _http_read_bytes(creq, timeout_s=HTTP_TIMEOUT_S)
         drain_end = time.perf_counter() + DEFAULT_CANCEL_DRAIN_MAX_S
         final_st = "cancelling"
         while time.perf_counter() < drain_end:
-            st = json.loads(urllib.request.urlopen(f"{base}/jobs/{jid}", timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))
+            st = _http_read_json(f"{base}/jobs/{jid}", timeout_s=HTTP_TIMEOUT_S)
             final_st = str(st.get("status") or "")
             if final_st in ("cancelled", "done", "failed"):
                 break
@@ -861,18 +926,18 @@ def _default_family_gate_hooks(
             ).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        rid = str(json.loads(urllib.request.urlopen(req_r, timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))["job_id"])
+        rid = str(_http_read_json(req_r, timeout_s=HTTP_TIMEOUT_S)["job_id"])
         rec_end = time.perf_counter() + DEFAULT_CANCEL_RECOVERY_TIMEOUT_S
         rec_st = ""
         while time.perf_counter() < rec_end:
-            rst = json.loads(urllib.request.urlopen(f"{base}/jobs/{rid}", timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))
+            rst = _http_read_json(f"{base}/jobs/{rid}", timeout_s=HTTP_TIMEOUT_S)
             rec_st = str(rst.get("status") or "")
             if rec_st in ("done", "failed", "cancelled"):
                 break
             time.sleep(POLL_SLEEP_S)
         mp4_bytes = b""
         if rec_st == "done":
-            mp4_bytes = urllib.request.urlopen(f"{base}/jobs/{rid}/result", timeout=HTTP_TIMEOUT_S).read()
+            mp4_bytes = _http_read_bytes(f"{base}/jobs/{rid}/result", timeout_s=HTTP_TIMEOUT_S)
         recovery_s = time.perf_counter() - t_r0
         leaked_api = len(list(comfy_input_dir.glob(f"{DEFAULT_VIDEO_API_TEMP_PREFIX}*"))) if comfy_input_dir.is_dir() else 0
         failures: list[str] = []
@@ -907,18 +972,18 @@ def _default_family_gate_hooks(
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        jid = str(json.loads(urllib.request.urlopen(sub, timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))["job_id"])
+        jid = str(_http_read_json(sub, timeout_s=HTTP_TIMEOUT_S)["job_id"])
         deadline = time.perf_counter() + DEFAULT_JOB_TIMEOUT_S
         st = ""
         while time.perf_counter() < deadline:
-            cur = json.loads(urllib.request.urlopen(f"{base}/v1/images/jobs/{jid}", timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))
+            cur = _http_read_json(f"{base}/v1/images/jobs/{jid}", timeout_s=HTTP_TIMEOUT_S)
             st = str(cur.get("status") or "")
             if st in ("done", "failed", "cancelled"):
                 break
             time.sleep(POLL_SLEEP_S)
         if st != "done":
             return {"passed": False, "wall_s": round(time.perf_counter() - t0, ROUND_DIGITS), "failures": [f"image_batch2_status={st}"]}
-        resp = json.loads(urllib.request.urlopen(f"{base}/v1/images/jobs/{jid}/result", timeout=HTTP_TIMEOUT_S).read().decode("utf-8"))
+        resp = _http_read_json(f"{base}/v1/images/jobs/{jid}/result", timeout_s=HTTP_TIMEOUT_S)
         wall = time.perf_counter() - t0
         items = resp.get("data") or []
         p16s: list[float] = []

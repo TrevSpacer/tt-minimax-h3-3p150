@@ -261,5 +261,43 @@ def test_floor12_audio_gate_directory_batch_scan_and_json(tmp_path: Path, capsys
     assert recs_bad[2]["passed"] is False
 
 
+def test_floor14_audio_gate_zero_dropout_and_format_duration_fallback(tmp_path: Path, monkeypatch) -> None:
+    """Floor 14 #12/#25: detect contiguous digital-zero dropouts, fallback to format.duration, and export empty ComfyUI mappings."""
+    import json
+
+    assert ag.NODE_CLASS_MAPPINGS == {} and ag.NODE_DISPLAY_NAME_MAPPINGS == {}
+
+    # 1. Contiguous 0.4s digital-zero dropout mid-clip fails despite healthy overall RMS
+    wf = _make_clean_stereo(dur_s=2.0)
+    wf[:, 16000 : 16000 + int(0.4 * SR_32K)] = 0.0
+    rep = ag.evaluate_waveform(wf, sample_rate=SR_32K)
+    assert rep.passed is False
+    assert any("digital_zero_dropout" in f for f in rep.failures)
+    assert rep.max_zero_dropout_s >= 0.39
+
+    # 2. probe_media_audio falls back to format.duration when video stream duration is N/A
+    dummy = tmp_path / "dummy.mp4"
+    dummy.write_bytes(b"fake")
+    pcm = np.zeros((2, 128), dtype=np.float32).T.tobytes()
+
+    def _fake_check_output(cmd, **kwargs):
+        assert kwargs.get("stdin") == ag.subprocess.DEVNULL
+        if cmd[0] == "ffprobe":
+            return json.dumps({
+                "streams": [
+                    {"codec_type": "video", "duration": "N/A"},
+                    {"codec_type": "audio", "sample_rate": "32000", "channels": 2},
+                ],
+                "format": {"duration": "5.875"},
+            })
+        assert "-nostdin" in cmd
+        return pcm
+
+    monkeypatch.setattr(ag.subprocess, "check_output", _fake_check_output)
+    _wf, sr, v_dur, _info = ag.probe_media_audio(dummy)
+    assert sr == 32000 and v_dur == pytest.approx(5.875)
+
+
+
 
 

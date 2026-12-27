@@ -26,6 +26,7 @@ import stat
 import struct
 import tempfile
 import threading
+import time
 from typing import Any, Sequence
 
 CACHE_SCHEMA_VERSION = 1
@@ -52,9 +53,18 @@ DISK_CACHE_NAMESPACE_DEFAULT_BYTES: dict[str, int] = {
     "qwen_vit": DISK_CACHE_QWEN_VIT_DEFAULT_MAX_BYTES,
 }
 DEFAULT_SYSFS_TT_DIR = "/sys/class/tenstorrent"
+DEFAULT_SYSFS_EDAC_DIR = "/sys/devices/system/edac/mc"
+DEFAULT_MAX_EDAC_CE_DELTA = 100
+STALE_PARTIAL_MIN_AGE_S = 3600.0
 MIN_HEALTHY_PCIE_GT_S = 16.0
 MIN_HEALTHY_PCIE_WIDTH = 16
+DEAD_U32 = 0xFFFFFFFF
+DEAD_FW_VER = "255.255.255.255"
+MAX_HEALTHY_CARD_TEMP_C = 85.0
+MILLIDEGREES_PER_C = 1000.0
+ACTIVE_FAN_CARD_TYPES = frozenset({"p150a"})
 _TT_NODE_RE = re.compile(r"^tenstorrent!([0-9]+)$")
+_EDAC_MC_RE = re.compile(r"^mc[0-9]+$")
 _PCIE_GT_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*GT/s")
 DISK_CACHE_SUFFIX = ".h3bin"
 DISK_CACHE_SCHEMA_VERSION = 1
@@ -115,14 +125,51 @@ def _parse_aer_total(raw: str | None, key: str) -> int:
     return 0
 
 
+def _parse_int_auto(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        return int(s, 0)
+    except ValueError:
+        return None
+
+
+def collect_edac_counts(sysfs_edac_dir: str = DEFAULT_SYSFS_EDAC_DIR) -> dict[str, Any]:
+    """Read passive EDAC UE and CE counters across all memory controllers."""
+    root = Path(sysfs_edac_dir)
+    ue_total = 0
+    ce_total = 0
+    per_mc: dict[str, dict[str, int]] = {}
+    if not root.is_dir():
+        return {"ue_total": 0, "ce_total": 0, "per_mc": per_mc}
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        entries = []
+    for mc in entries:
+        if not _EDAC_MC_RE.match(mc.name) or not mc.is_dir():
+            continue
+        ue = _parse_int_auto(_read_sysfs_text(mc / "ue_count")) or 0
+        ce = _parse_int_auto(_read_sysfs_text(mc / "ce_count")) or 0
+        ue_total += max(0, ue)
+        ce_total += max(0, ce)
+        per_mc[mc.name] = {"ue": max(0, ue), "ce": max(0, ce)}
+    return {"ue_total": ue_total, "ce_total": ce_total, "per_mc": per_mc}
+
+
 def collect_passive_pcie_telemetry(sysfs_class_dir: str = DEFAULT_SYSFS_TT_DIR) -> dict[str, Any]:
-    """100% passive sysfs PCIe link speed/width, AER counters, and fan RPMs across Tenstorrent cards (zero tt-smi)."""
+    """100% passive sysfs PCIe link speed/width, AER, therm_trip, heartbeat, temp & fan RPMs (zero tt-smi)."""
     cls_path = Path(sysfs_class_dir)
     pcie_links: list[dict[str, Any]] = []
     fan_rpms: dict[str, int | None] = {}
     degraded_links = 0
     aer_cor_total = 0
     aer_nonfatal_total = 0
+    aer_fatal_total = 0
+    therm_trip_total = 0
 
     if not cls_path.is_dir():
         return {
@@ -130,6 +177,8 @@ def collect_passive_pcie_telemetry(sysfs_class_dir: str = DEFAULT_SYSFS_TT_DIR) 
             "degraded_links": degraded_links,
             "aer_cor_total": aer_cor_total,
             "aer_nonfatal_total": aer_nonfatal_total,
+            "aer_fatal_total": aer_fatal_total,
+            "therm_trip_total": therm_trip_total,
             "fan_rpms": fan_rpms,
         }
 
@@ -162,30 +211,54 @@ def collect_passive_pcie_telemetry(sysfs_class_dir: str = DEFAULT_SYSFS_TT_DIR) 
 
         cor = _parse_aer_total(_read_sysfs_text(dev_dir / "aer_dev_correctable"), "TOTAL_ERR_COR")
         nf = _parse_aer_total(_read_sysfs_text(dev_dir / "aer_dev_nonfatal"), "TOTAL_ERR_NONFATAL")
+        fat = _parse_aer_total(_read_sysfs_text(dev_dir / "aer_dev_fatal"), "TOTAL_ERR_FATAL")
         aer_cor_total += cor
         aer_nonfatal_total += nf
+        aer_fatal_total += fat
+
+        card_type = _read_sysfs_text(node_path / "tt_card_type")
+        fw_ver = _read_sysfs_text(node_path / "tt_fw_bundle_ver")
+        hb_raw = _read_sysfs_text(node_path / "tt_heartbeat")
+        hb_val = _parse_int_auto(hb_raw)
+        tt_raw = _read_sysfs_text(node_path / "tt_therm_trip_count")
+        tt_val = _parse_int_auto(tt_raw)
+        if tt_val is not None:
+            therm_trip_total += max(0, tt_val)
 
         rpm_val: int | None = None
+        temp_c: float | None = None
         hwmon_root = dev_dir / "hwmon"
         if hwmon_root.is_dir():
             try:
                 for hm in sorted(hwmon_root.iterdir()):
-                    raw_rpm = _read_sysfs_text(hm / "fan1_input")
-                    if raw_rpm is not None and raw_rpm.isdigit():
-                        rpm_val = int(raw_rpm)
+                    if rpm_val is None:
+                        raw_rpm = _read_sysfs_text(hm / "fan1_input")
+                        if raw_rpm is not None and raw_rpm.isdigit():
+                            rpm_val = int(raw_rpm)
+                    if temp_c is None:
+                        raw_t = _read_sysfs_text(hm / "temp1_input")
+                        if raw_t is not None and raw_t.lstrip("-").isdigit():
+                            temp_c = round(int(raw_t) / MILLIDEGREES_PER_C, 1)
+                    if rpm_val is not None and temp_c is not None:
                         break
             except OSError:
-                rpm_val = None
+                pass
         fan_rpms[str(dev_id)] = rpm_val
         pcie_links.append(
             {
                 "dev_id": dev_id,
+                "card_type": card_type,
+                "fw_bundle_ver": fw_ver,
+                "heartbeat": hb_val,
+                "therm_trip_count": tt_val,
+                "temp_c": temp_c,
                 "current_link_speed": cur_spd,
                 "current_gt_s": cur_gt,
                 "current_link_width": cur_wid,
                 "max_link_speed": max_spd,
                 "aer_cor": cor,
                 "aer_nonfatal": nf,
+                "aer_fatal": fat,
                 "degraded": degraded,
             }
         )
@@ -195,7 +268,120 @@ def collect_passive_pcie_telemetry(sysfs_class_dir: str = DEFAULT_SYSFS_TT_DIR) 
         "degraded_links": degraded_links,
         "aer_cor_total": aer_cor_total,
         "aer_nonfatal_total": aer_nonfatal_total,
+        "aer_fatal_total": aer_fatal_total,
+        "therm_trip_total": therm_trip_total,
         "fan_rpms": fan_rpms,
+    }
+
+
+def evaluate_passive_card_faults(
+    telemetry: dict[str, Any],
+    *,
+    prev_telemetry: dict[str, Any] | None = None,
+    edac_ue: int = 0,
+    edac_ce_delta: int = 0,
+    max_edac_ce_delta: int = DEFAULT_MAX_EDAC_CE_DELTA,
+    aer_baseline: dict[str, Any] | None = None,
+    max_temp_c: float = MAX_HEALTHY_CARD_TEMP_C,
+    expected_cards: int = 0,
+) -> dict[str, Any]:
+    """Evaluate passive sysfs telemetry for red-light / therm-trip / hung-ARC / PCIe / fan-stall faults."""
+    links = list(telemetry.get("pcie_links") or ())
+    fan_rpms = telemetry.get("fan_rpms") or {}
+    base_cards = (aer_baseline.get("cards") or {}) if isinstance(aer_baseline, dict) else {}
+    prev_hb: dict[int, int] = {}
+    if prev_telemetry is not None:
+        for pl in prev_telemetry.get("pcie_links") or ():
+            hb = pl.get("heartbeat")
+            if isinstance(hb, int) and hb != DEAD_U32:
+                prev_hb[int(pl["dev_id"])] = hb
+
+    faults: list[str] = []
+    warnings: list[str] = []
+    needs_reset = False
+    needs_dmc_reset = False
+
+    if len(links) == 0:
+        faults.append(f"no_cards_detected(expected={int(expected_cards)})")
+        needs_reset = True
+        needs_dmc_reset = True
+    elif int(expected_cards) > 0 and len(links) < int(expected_cards):
+        faults.append(f"missing_cards={len(links)}<{int(expected_cards)}")
+        needs_reset = True
+        needs_dmc_reset = True
+
+    for lk in links:
+        cid = int(lk["dev_id"])
+        if "therm_trip_count" in lk:
+            tt_raw = lk.get("therm_trip_count")
+            if tt_raw is None:
+                faults.append(f"card{cid}:therm_trip_unreadable")
+                needs_reset = True
+                needs_dmc_reset = True
+            else:
+                tt = int(tt_raw)
+                if tt > 0:
+                    faults.append(f"card{cid}:therm_trip_count={tt}")
+                    needs_reset = True
+                    needs_dmc_reset = True
+        fw = lk.get("fw_bundle_ver")
+        if fw == DEAD_FW_VER:
+            faults.append(f"card{cid}:dead_fw={fw}")
+            needs_reset = True
+            needs_dmc_reset = True
+        if "heartbeat" in lk:
+            hb = lk.get("heartbeat")
+            if hb is None:
+                faults.append(f"card{cid}:heartbeat_unreadable")
+                needs_reset = True
+                needs_dmc_reset = True
+            elif hb == DEAD_U32:
+                faults.append(f"card{cid}:dead_heartbeat")
+                needs_reset = True
+                needs_dmc_reset = True
+            elif isinstance(hb, int) and cid in prev_hb and hb == prev_hb[cid]:
+                faults.append(f"card{cid}:frozen_heartbeat={hb}")
+                needs_reset = True
+                needs_dmc_reset = True
+        if lk.get("degraded"):
+            faults.append(f"card{cid}:degraded_pcie={lk.get('current_link_speed')}x{lk.get('current_link_width')}")
+            needs_reset = True
+        b_ent = base_cards.get(str(cid)) if isinstance(base_cards, dict) else None
+        base_nf = int(b_ent.get("aer_nonfatal", 0) or 0) if isinstance(b_ent, dict) else 0
+        base_fat = int(b_ent.get("aer_fatal", 0) or 0) if isinstance(b_ent, dict) else 0
+        nf = int(lk.get("aer_nonfatal", 0) or 0)
+        eff_nf = (nf - base_nf) if (aer_baseline is not None and nf >= base_nf) else nf
+        if eff_nf > 0:
+            faults.append(f"card{cid}:aer_nonfatal={eff_nf}")
+            needs_reset = True
+        fat = int(lk.get("aer_fatal", 0) or 0)
+        eff_fat = (fat - base_fat) if (aer_baseline is not None and fat >= base_fat) else fat
+        if eff_fat > 0:
+            faults.append(f"card{cid}:aer_fatal={eff_fat}")
+            needs_reset = True
+            needs_dmc_reset = True
+        temp = lk.get("temp_c")
+        if temp is not None and float(temp) >= float(max_temp_c):
+            faults.append(f"card{cid}:temp_c={float(temp):.1f}>={float(max_temp_c):.1f}")
+        ctype = str(lk.get("card_type") or "").strip().lower()
+        rpm = fan_rpms.get(str(cid))
+        if ctype in ACTIVE_FAN_CARD_TYPES and rpm == 0:
+            faults.append(f"card{cid}:fan_stalled_0rpm")
+            needs_reset = True
+            needs_dmc_reset = True
+
+    if int(edac_ue) > 0:
+        faults.append(f"edac_ue={int(edac_ue)}")
+    if int(max_edac_ce_delta) > 0 and int(edac_ce_delta) >= int(max_edac_ce_delta):
+        warnings.append(f"edac_ce_burst={int(edac_ce_delta)}>={int(max_edac_ce_delta)}")
+
+    return {
+        "ok": not faults,
+        "needs_reset": needs_reset,
+        "needs_dmc_reset": needs_dmc_reset,
+        "faults": faults,
+        "warnings": warnings,
+        "card_count": len(links),
     }
 
 
@@ -402,7 +588,7 @@ class NvmeTensorDiskCache:
         self.max_entries = max(1, int(max_entries))
         eff_max_bytes = get_ref_nvme_max_bytes(namespace) if max_total_bytes is None else int(max_total_bytes)
         self.max_total_bytes = max(1024, eff_max_bytes)
-        self.max_entry_bytes = max(1024, int(max_entry_bytes))
+        self.max_entry_bytes = min(max(1024, int(max_entry_bytes)), self.max_total_bytes)
         self._lock = threading.Lock()
         self._hits = 0
         self._misses = 0
@@ -471,7 +657,7 @@ class NvmeTensorDiskCache:
             raise ValueError(f"NVMe cache path escapes cache dir: {cand}")
         return cand
 
-    def _prune_locked(self, cdir: Path) -> None:
+    def _prune_locked(self, cdir: Path, *, protect_name: str | None = None) -> None:
         prefix = f"{self.namespace}_"
         entries: list[tuple[float, int, Path]] = []
         total_bytes = 0
@@ -492,11 +678,14 @@ class NvmeTensorDiskCache:
         if len(entries) <= self.max_entries and total_bytes <= self.max_total_bytes:
             return
         entries.sort(key=lambda item: item[0])
-        while entries and (len(entries) > self.max_entries or total_bytes > self.max_total_bytes):
-            _mt, sz, victim = entries.pop(0)
+        victims = [item for item in entries if item[2].name != protect_name]
+        cur_count = len(entries)
+        while victims and (cur_count > self.max_entries or total_bytes > self.max_total_bytes):
+            _mt, sz, victim = victims.pop(0)
             try:
                 victim.unlink()
                 total_bytes -= sz
+                cur_count -= 1
             except OSError:
                 pass
 
@@ -670,7 +859,7 @@ class NvmeTensorDiskCache:
                     pass
                 raise
             self._writes += 1
-            self._prune_locked(cdir)
+            self._prune_locked(cdir, protect_name=dst.name)
             return dst
 
 
@@ -773,11 +962,39 @@ def _safe_rmtree_flat_cache_dir(root_real: Path, cand_dir: Path, my_uid: int) ->
                 pass
 
 
+MNT_PATH_MIN_PARTS = 3
+_SAFE_MNT_VOL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _source_mount_available(source_real: str) -> bool:
+    """Return False when a missing source file resides under an unmounted /mnt/<vol> or missing parent mount."""
+    p = Path(source_real).resolve()
+    parts = p.parts
+    if len(parts) >= MNT_PATH_MIN_PARTS and parts[0] == "/" and parts[1] == "mnt":
+        vol = parts[2]
+        if not _SAFE_MNT_VOL_RE.fullmatch(vol):
+            return False
+        mnt_base = Path("/mnt").resolve()
+        mnt_root = (mnt_base / vol).resolve()
+        if not mnt_root.is_relative_to(mnt_base):
+            return False
+        if not mnt_root.is_dir():
+            return False
+        try:
+            if not os.path.ismount(mnt_root) and not any(mnt_root.iterdir()):
+                return False
+        except OSError:
+            return False
+    return p.parent.is_dir()
+
+
 def inspect_and_prune_weight_caches(
     weight_root: str | Path | None = None,
     ref_root: str | Path | None = None,
     *,
     prune_stale: bool = False,
+    ttnn_version: str | None = None,
+    stale_partial_min_age_s: float = STALE_PARTIAL_MIN_AGE_S,
 ) -> dict[str, Any]:
     """Inspect h3_tt_weights/ + h3_ref_nvme/ and optionally remove stale flatbuffer dirs whose source ckpt changed."""
     w_root = Path(os.path.expanduser(str(weight_root))) if weight_root is not None else get_weight_cache_root()
@@ -787,6 +1004,7 @@ def inspect_and_prune_weight_caches(
     pruned_dirs: list[str] = []
     weight_total_bytes = 0
     my_uid = os.getuid()
+    now_s = time.time()
 
     if w_root.is_dir() and not w_root.is_symlink():
         w_real = Path(os.path.realpath(str(w_root)))
@@ -822,6 +1040,8 @@ def inspect_and_prune_weight_caches(
                         source_real = manifest.get("source_real")
                         exp_sz = manifest.get("source_size")
                         exp_mt = manifest.get("source_mtime_ns")
+                        sig = manifest.get("sig") if isinstance(manifest.get("sig"), dict) else {}
+                        man_ttnn = sig.get("ttnn") if isinstance(sig, dict) else None
                         if not isinstance(source_real, str) or not source_real:
                             is_stale = True
                             reason = "missing_source_field"
@@ -832,16 +1052,28 @@ def inspect_and_prune_weight_caches(
                             or not isinstance(exp_mt, int)
                         ):
                             reason = "invalid_manifest"
-                        elif not os.path.isfile(source_real):
+                        elif ttnn_version and isinstance(man_ttnn, str) and man_ttnn and man_ttnn != str(ttnn_version):
                             is_stale = True
-                            reason = "source_missing"
+                            reason = "ttnn_version_mismatch"
+                        elif not os.path.isfile(source_real):
+                            if _source_mount_available(source_real):
+                                is_stale = True
+                                reason = "source_missing"
+                            else:
+                                is_stale = False
+                                reason = "source_mount_unavailable"
                         else:
                             sst = os.stat(source_real)
                             if int(sst.st_size) != exp_sz or int(sst.st_mtime_ns) != exp_mt:
                                 is_stale = True
                                 reason = "source_stat_mismatch"
             except FileNotFoundError:
-                reason = "no_manifest"
+                age_s = max(0.0, now_s - float(cst.st_mtime))
+                if stale_partial_min_age_s >= 0.0 and age_s >= float(stale_partial_min_age_s):
+                    is_stale = True
+                    reason = "abandoned_partial_dump"
+                else:
+                    reason = "no_manifest"
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 reason = "unreadable_manifest"
             finally:

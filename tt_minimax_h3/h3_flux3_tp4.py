@@ -192,7 +192,7 @@ PUP_DEC_TRACE_PAIR_STEPS = 4
 PUP_IN_ALL_PAD_COLS = 3328
 PUP_LM_HALF_COLS = 15616
 PUP_LM_SPLIT_PARTS = 4
-PUP_MTP_DEFAULT_PATH = os.environ.get("FLUX3_PUP_MTP_CKPT", "models/qwen3.5-9b-mtp/mtp.safetensors")
+PUP_MTP_DEFAULT_PATH = "$HOME/models/qwen3.5-9b-mtp/mtp.safetensors"
 PUP_MTP_TREE_WIDTHS = (8, 10, 12)
 PUP_MTP_TREE_NODES = 1 + sum(PUP_MTP_TREE_WIDTHS)
 PUP_MTP_MAX_DEPTH = len(PUP_MTP_TREE_WIDTHS)
@@ -281,10 +281,13 @@ HTTP_OK = 200
 HTTP_BAD_REQUEST = 400
 HTTP_NOT_FOUND = 404
 HTTP_INTERNAL_ERROR = 500
-FLUX3_ALLOWED_IO_ROOTS = tuple(
-    p.strip()
-    for p in os.environ.get("FLUX3_ALLOWED_IO_ROOTS", "/tmp,./input,./output,./models").split(",")
-    if p.strip()
+FLUX3_ALLOWED_IO_ROOTS = (
+    "/tmp",
+    "./comfy",
+    "$HOME/bakeoff_multi",
+    "./tt_minimax_h3",
+    "$HOME/h3_4card_dev",
+    "$HOME/models",
 )
 FLUX3_ALLOWED_OUT_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 ROUND_S_DIGITS = 3
@@ -1314,6 +1317,7 @@ class Flux3TextEncoderTP4:
         in_h, in_cos, in_sin, in_mask, out_buf, mm = (
             tb["in_h"], tb["in_cos"], tb["in_sin"], tb["in_mask"], tb["out_buf"], tb["mm"]
         )
+        tid = None
         try:
             ttnn.copy_host_to_device_tensor(
                 ttnn.from_torch(x_h4, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=mm), in_h
@@ -1343,6 +1347,18 @@ class Flux3TextEncoderTP4:
             }
             return self._trace_slot
         except Exception as exc:
+            if tid is not None:
+                try:
+                    ttnn.release_trace(self.mesh, tid)
+                except Exception:
+                    pass
+            for _t in (in_h, in_cos, in_sin, in_mask, out_buf):
+                if _t is not None:
+                    try:
+                        if not hasattr(_t, "is_allocated") or _t.is_allocated():
+                            ttnn.deallocate(_t)
+                    except Exception:
+                        pass
             self._trace_failed = True
             print(f"[h3-flux3-te] trace capture unavailable ({exc}); running eager cleanly", flush=True)
             return None
@@ -2477,6 +2493,7 @@ class Flux3TransformerTP4:
             self.warmed_shapes.add(wkey)
         if not self.use_trace or sl.get("trace_failed", False):
             return
+        tid = None
         try:
             tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
             try:
@@ -2487,9 +2504,14 @@ class Flux3TransformerTP4:
             sl["tids"][tkey] = tid
             sl["traced"] = True
         except Exception as exc:
-            for tid in sl["tids"].values():
+            if tid is not None and tid not in sl["tids"].values():
                 try:
                     ttnn.release_trace(self.mesh, tid)
+                except Exception:
+                    pass
+            for old_tid in sl["tids"].values():
+                try:
+                    ttnn.release_trace(self.mesh, old_tid)
                 except Exception:
                     pass
             sl["tids"].clear()
@@ -2525,6 +2547,7 @@ class Flux3TransformerTP4:
             self.warmed_shapes.add(wkey)
         if not self.use_trace or sl.get("trace_failed", False):
             return
+        tid = None
         try:
             tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
             try:
@@ -2534,6 +2557,11 @@ class Flux3TransformerTP4:
             ttnn.synchronize_device(self.mesh)
             sl["tids"]["txt_prep"] = tid
         except Exception as exc:
+            if tid is not None:
+                try:
+                    ttnn.release_trace(self.mesh, tid)
+                except Exception:
+                    pass
             print(f"[h3-flux3-tp4] txt_prep trace unavailable ({exc}); running eager", flush=True)
 
     def _build_slot(self, skey, h_tok, w_tok, n_ref, n_ref_pad, seq_l, seq_pad, ref_grids):
@@ -5377,6 +5405,7 @@ class Flux3PupTP4:
                         id_t = self._decode_step_graph()
                         ttnn.synchronize_device(self.mesh)
                         self.decode_warmed = True
+                        tid = None
                         try:
                             tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
                             try:
@@ -5385,9 +5414,15 @@ class Flux3PupTP4:
                                 ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
                             self.decode_tid = tid
                         except Exception as exc:
+                            if tid is not None:
+                                try:
+                                    ttnn.release_trace(self.mesh, tid)
+                                except Exception:
+                                    pass
                             self.use_trace = False
                             print(f"[h3-flux3-pup] trace capture unavailable ({exc}); running eager", flush=True)
                     else:
+                        tid = None
                         try:
                             tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
                             try:
@@ -5398,6 +5433,12 @@ class Flux3PupTP4:
                             ttnn.execute_trace(self.mesh, self.decode_tid, cq_id=0, blocking=False)
                             id_t = self.decode_out_id
                         except Exception as exc:
+                            if tid is not None:
+                                try:
+                                    ttnn.release_trace(self.mesh, tid)
+                                except Exception:
+                                    pass
+                            self.decode_tid = None
                             self.use_trace = False
                             id_t = self._decode_step_graph()
                             print(f"[h3-flux3-pup] trace capture unavailable ({exc}); running eager", flush=True)
@@ -5854,14 +5895,21 @@ class CoResidentFlux3Engine:
                     except RuntimeError as exc:
                         if "Out of Memory" not in str(exc):
                             raise
+                        # Preserve latent on host BEFORE clear_trace_cache() deallocates sl["owned"] (which owns out_dev!).
+                        out_host = out_dev.cpu()
                         self.transformer.clear_trace_cache()
                         if getattr(self, "textenc", None) is not None and hasattr(self.textenc, "release_trace"):
                             self.textenc.release_trace()
                         gc.collect()
-                        u8_np = self._decode_vae_wpar(
-                            self.vae_dec, out_dev, height=height, width=width,
-                            mesh=self.mesh, pool=getattr(self, "_vae_d2h_pool", None),
-                        )
+                        out_retry = out_host.to(self.mesh)
+                        try:
+                            u8_np = self._decode_vae_wpar(
+                                self.vae_dec, out_retry, height=height, width=width,
+                                mesh=self.mesh, pool=getattr(self, "_vae_d2h_pool", None),
+                            )
+                        finally:
+                            if out_retry is not None and (not hasattr(out_retry, "is_allocated") or out_retry.is_allocated()):
+                                ttnn.deallocate(out_retry)
                     vae_s = time.perf_counter() - t_vae0
             finally:
                 if (not pe_borrowed) and pe_dev is not None and pe_dev.is_allocated():
@@ -6015,7 +6063,11 @@ def start_flux3_http_background(
             return device_lock.acquire(prio)
         return device_lock
 
+    HTTP_CLIENT_TIMEOUT_S = 60.0
+
     class Handler(BaseHTTPRequestHandler):
+        timeout = HTTP_CLIENT_TIMEOUT_S
+
         def log_message(self, fmt, *args):
             print(f"[h3-flux3-http] {self.address_string()} - {fmt % args}", flush=True)
 

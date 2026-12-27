@@ -6,7 +6,7 @@ use std::io::Cursor;
 use std::sync::OnceLock;
 
 use png::{BitDepth, ColorType, Compression, Encoder, Filter};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
@@ -19,16 +19,18 @@ const PNG_MAX_TEXT_CHUNKS: usize = 32;
 const PNG_MAX_TEXT_KEYWORD_BYTES: usize = 79;
 const PNG_MAX_TEXT_VALUE_BYTES: usize = 65536;
 
-static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+static POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
 
-fn media_pool() -> &'static rayon::ThreadPool {
+fn media_pool() -> Result<&'static rayon::ThreadPool, String> {
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(MEDIA_POOL_THREADS)
             .thread_name(|i| format!("h3-media-{i}"))
             .build()
-            .expect("h3_fast_media rayon pool init")
+            .map_err(|e| format!("h3_fast_media rayon pool init failed: {e}"))
     })
+    .as_ref()
+    .map_err(Clone::clone)
 }
 
 #[inline(always)]
@@ -331,101 +333,112 @@ fn unpatchify_and_stitch_impl(
         col_specs.push((out_x, eff_w));
         out_x += eff_w;
     }
+    if out_y != height || out_x != width {
+        return Err(format!(
+            "stitched tiles cover {out_y}x{out_x} != canvas {height}x{width}"
+        ));
+    }
 
     // Parallelize across (c, t) planes on bounded 4-thread pool; separable 2D bilinear stitch
     // (horizontal blend across full 0..th into cur_strip, then vertical blend with prev_strip)
-    // eliminates (i>0, j>0) corner discontinuities while using less scratch than 2*n_cols tiles.
+    // eliminates (i>0, j>0) corner discontinuities while reusing one scratch set per rayon worker.
     let planes: Vec<&mut [f32]> = canvas.chunks_exact_mut(plane_len).collect();
-    media_pool().install(|| {
+    media_pool()?.install(|| {
         planes
             .into_par_iter()
             .enumerate()
-            .for_each(|(plane_idx, plane)| {
-                let c = plane_idx / t_frames;
-                let t = plane_idx % t_frames;
-                let t_idx = t / pt;
-                let t_rem = t % pt;
-                let mut cur_tile = vec![0.0f32; tile_px];
-                let mut prev_x_tile = vec![0.0f32; tile_px];
-                let mut prev_strip = vec![0.0f32; strip_px];
-                let mut cur_strip = vec![0.0f32; strip_px];
+            .for_each_init(
+                || {
+                    (
+                        vec![0.0f32; tile_px],
+                        vec![0.0f32; tile_px],
+                        vec![0.0f32; strip_px],
+                        vec![0.0f32; strip_px],
+                    )
+                },
+                |(cur_tile, prev_x_tile, prev_strip, cur_strip), (plane_idx, plane)| {
+                    let c = plane_idx / t_frames;
+                    let t = plane_idx % t_frames;
+                    let t_idx = t / pt;
+                    let t_rem = t % pt;
 
-                for i in 0..n_rows {
-                    let (oy, eff_h) = row_specs[i];
-                    // Pass 1: Horizontal stitch across full tile height (0..th) into cur_strip
-                    for j in 0..n_cols {
-                        let (ox, eff_w) = col_specs[j];
-                        let tile_idx = i * n_cols + j;
-                        unpack_tile_plane(
-                            raw,
-                            is_bf16,
-                            tile_idx,
-                            n_tokens,
-                            patch_dim,
-                            lh,
-                            lw,
-                            pt,
-                            ph,
-                            pw,
-                            c,
-                            t_idx,
-                            t_rem,
-                            &mut cur_tile,
-                        );
-                        for r in 0..th {
-                            let d_off = r * width + ox;
-                            let s_off = r * tw;
-                            cur_strip[d_off..d_off + eff_w]
-                                .copy_from_slice(&cur_tile[s_off..s_off + eff_w]);
-                        }
-                        if j > 0 && x_overlap[j - 1] > 0 {
-                            let ov_raw = x_overlap[j - 1];
-                            let ov_x = ov_raw.min(eff_w).min(tw);
-                            let x0 = tw - ov_raw;
-                            let inv_ov = 1.0f32 / (ov_x as f32);
+                    for i in 0..n_rows {
+                        let (oy, eff_h) = row_specs[i];
+                        // Pass 1: Horizontal stitch across full tile height (0..th) into cur_strip
+                        for j in 0..n_cols {
+                            let (ox, eff_w) = col_specs[j];
+                            let tile_idx = i * n_cols + j;
+                            unpack_tile_plane(
+                                raw,
+                                is_bf16,
+                                tile_idx,
+                                n_tokens,
+                                patch_dim,
+                                lh,
+                                lw,
+                                pt,
+                                ph,
+                                pw,
+                                c,
+                                t_idx,
+                                t_rem,
+                                cur_tile,
+                            );
                             for r in 0..th {
                                 let d_off = r * width + ox;
-                                let p_off = r * tw + x0;
-                                for col in 0..ov_x {
-                                    let wx = (col as f32) * inv_ov;
-                                    let omw = 1.0f32 - wx;
-                                    cur_strip[d_off + col] =
-                                        cur_strip[d_off + col] * wx + prev_x_tile[p_off + col] * omw;
+                                let s_off = r * tw;
+                                cur_strip[d_off..d_off + eff_w]
+                                    .copy_from_slice(&cur_tile[s_off..s_off + eff_w]);
+                            }
+                            if j > 0 && x_overlap[j - 1] > 0 {
+                                let ov_raw = x_overlap[j - 1];
+                                let ov_x = ov_raw.min(eff_w).min(tw);
+                                let x0 = tw - ov_raw;
+                                let inv_ov = 1.0f32 / (ov_x as f32);
+                                for r in 0..th {
+                                    let d_off = r * width + ox;
+                                    let p_off = r * tw + x0;
+                                    for col in 0..ov_x {
+                                        let wx = (col as f32) * inv_ov;
+                                        let omw = 1.0f32 - wx;
+                                        cur_strip[d_off + col] =
+                                            cur_strip[d_off + col] * wx + prev_x_tile[p_off + col] * omw;
+                                    }
                                 }
                             }
+                            std::mem::swap(prev_x_tile, cur_tile);
                         }
-                        std::mem::swap(&mut prev_x_tile, &mut cur_tile);
-                    }
 
-                    // Pass 2: Vertical blend of horizontally-stitched cur_strip with prev_strip into plane
-                    if i > 0 && y_overlap[i - 1] > 0 {
-                        let ov_raw = y_overlap[i - 1];
-                        let ov_y = ov_raw.min(eff_h).min(th);
-                        let y0 = th - ov_raw;
-                        let inv_ov = 1.0f32 / (ov_y as f32);
-                        for r in 0..ov_y {
-                            let wy = (r as f32) * inv_ov;
-                            let omw = 1.0f32 - wy;
-                            let dst_row = &mut plane[(oy + r) * width..(oy + r + 1) * width];
-                            let cur_row = &cur_strip[r * width..(r + 1) * width];
-                            let prev_row = &prev_strip[(y0 + r) * width..(y0 + r + 1) * width];
-                            for col in 0..width {
-                                dst_row[col] = cur_row[col] * wy + prev_row[col] * omw;
+                        // Pass 2: Vertical blend of horizontally-stitched cur_strip with prev_strip into plane
+                        if i > 0 && y_overlap[i - 1] > 0 {
+                            let ov_raw = y_overlap[i - 1];
+                            let ov_y = ov_raw.min(eff_h).min(th);
+                            let y0 = th - ov_raw;
+                            let inv_ov = 1.0f32 / (ov_y as f32);
+                            for r in 0..ov_y {
+                                let wy = (r as f32) * inv_ov;
+                                let omw = 1.0f32 - wy;
+                                let dst_row = &mut plane[(oy + r) * width..(oy + r + 1) * width];
+                                let cur_row = &cur_strip[r * width..(r + 1) * width];
+                                let prev_row = &prev_strip[(y0 + r) * width..(y0 + r + 1) * width];
+                                for col in 0..width {
+                                    dst_row[col] = cur_row[col] * wy + prev_row[col] * omw;
+                                }
                             }
+                            if eff_h > ov_y {
+                                let rem_start = (oy + ov_y) * width;
+                                let rem_end = (oy + eff_h) * width;
+                                plane[rem_start..rem_end]
+                                    .copy_from_slice(&cur_strip[ov_y * width..eff_h * width]);
+                            }
+                        } else if eff_h > 0 {
+                            plane[oy * width..(oy + eff_h) * width]
+                                .copy_from_slice(&cur_strip[0..eff_h * width]);
                         }
-                        if eff_h > ov_y {
-                            let rem_start = (oy + ov_y) * width;
-                            let rem_end = (oy + eff_h) * width;
-                            plane[rem_start..rem_end]
-                                .copy_from_slice(&cur_strip[ov_y * width..eff_h * width]);
-                        }
-                    } else if eff_h > 0 {
-                        plane[oy * width..(oy + eff_h) * width]
-                            .copy_from_slice(&cur_strip[0..eff_h * width]);
+                        std::mem::swap(prev_strip, cur_strip);
                     }
-                    std::mem::swap(&mut prev_strip, &mut cur_strip);
-                }
-            });
+                },
+            );
     });
     Ok(())
 }
@@ -487,7 +500,7 @@ fn unpatchify_stitch_image_rgb_u8_impl(
         .ok_or_else(|| "row byte size overflow".to_string())?;
     let (mr, mg, mb) = (pixel_mean[0], pixel_mean[1], pixel_mean[2]);
     let (sr, sg, sb) = (pixel_std[0], pixel_std[1], pixel_std[2]);
-    media_pool().install(|| {
+    media_pool()?.install(|| {
         rgb_out
             .par_chunks_exact_mut(row_rgb_bytes)
             .enumerate()
@@ -569,7 +582,7 @@ fn frames_f32_to_yuv420p_impl(
     let plane_stride_c = t * hw;
     let frame_stride = RGB_CHANNELS * hw;
 
-    media_pool().install(|| {
+    media_pool()?.install(|| {
         out.par_chunks_exact_mut(frame_bytes)
             .enumerate()
             .for_each(|(ti, fbuf)| {
@@ -787,7 +800,13 @@ fn unpatchify_and_stitch_ptr(
             width,
         )
     });
-    res.map_err(PyValueError::new_err)
+    res.map_err(|e| {
+        if e.contains("rayon pool init failed") {
+            PyRuntimeError::new_err(e)
+        } else {
+            PyValueError::new_err(e)
+        }
+    })
 }
 
 #[pyfunction]
@@ -847,7 +866,13 @@ fn unpatchify_stitch_image_rgb_u8_ptr(
             pixel_std,
         )
     });
-    res.map_err(PyValueError::new_err)
+    res.map_err(|e| {
+        if e.contains("rayon pool init failed") {
+            PyRuntimeError::new_err(e)
+        } else {
+            PyValueError::new_err(e)
+        }
+    })
 }
 
 #[pyfunction]
@@ -1156,5 +1181,29 @@ mod tests {
         // R: 0.0*0.5+0.5=0.5 -> 128, G: 1.0 -> 255, B: 0.0 -> 0
         assert_eq!(&rgb_out[0..3], &[128, 255, 0]);
         assert_eq!(&rgb_out[9..12], &[128, 255, 0]);
+
+        // Floor 14 #7: partial canvas coverage (out_y < height or out_x < width) must return Err, never leave zero strips
+        let mut short_canvas = vec![0.0f32; 4 * 4];
+        let err_short = unpatchify_and_stitch_impl(
+            &[0u8; 4 * 4],
+            &mut short_canvas,
+            false,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            2,
+            2,
+            &[0],
+            &[],
+            &[0],
+            &[],
+            4,
+            4,
+        );
+        assert!(err_short.is_err(), "partial tile coverage (2x2 on 4x4 canvas) must return Err");
     }
 }

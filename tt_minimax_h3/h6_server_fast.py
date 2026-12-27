@@ -12,6 +12,7 @@ Protocol-compatible with h6_server.py / h6_nodes.py / h6_submit.py:
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import heapq
 import io
@@ -23,6 +24,7 @@ import signal
 import socket
 import stat
 import struct
+import tempfile
 import threading
 import time
 from typing import Any
@@ -75,10 +77,13 @@ DEFAULT_FLUX3_TRACE_BYTES = 140_000_000
 FLUX3_PUP_BFP4_MID_RANGE = (1, 32)
 TP4_THRESHOLD = 4
 HTTP_JOIN_TIMEOUT_S = 5.0
+WARMUP_JOIN_TIMEOUT_S = 10.0
 FRAME_READ_TIMEOUT_S = 60.0
+FRAME_SEND_TIMEOUT_S = 60.0
 MAX_HDR_BYTES = 16 * 1024 * 1024
-MAX_BLOB_BYTES = 8 * 1024 * 1024 * 1024
-SOCKET_PERMS = 0o777
+MAX_BLOB_BYTES = 2 * 1024 * 1024 * 1024
+MAX_SEAM_ENTRIES = 4096
+SOCKET_PERMS = 0o600
 DEFAULT_HEARTBEAT_TIMEOUT_S = 60.0
 DEFAULT_HEARTBEAT_GRACE_S = 180.0
 DEFAULT_BLOCKS = 50
@@ -92,7 +97,20 @@ VAE_SHM_DIR = "/dev/shm"
 VAE_SHM_PREFIX = "h3_vae_z_shm_"
 VAE_SHM_SLOTS = 2
 VAE_SHM_PERMS = 0o600
+VAE_SHM_TTL_S = 120.0
 BF16_BYTES = 2
+RAW_VIEW_SPEC_FIELDS = 5
+RAW_VIEW_ALLOWED_DTYPES: dict[str, torch.dtype] = {
+    "float32": torch.float32,
+    "float16": torch.float16,
+    "bfloat16": torch.bfloat16,
+    "int64": torch.int64,
+    "int32": torch.int32,
+    "int16": torch.int16,
+    "int8": torch.int8,
+    "uint8": torch.uint8,
+    "bool": torch.bool,
+}
 SWITCH_CKPT_ALLOWLIST: dict[str, str] = {
     "fl2va": "minimax_h3_fl2va_pruned_bf16.safetensors",
     "ref2va": "minimax_h3_ref2va_pruned_bf16.safetensors",
@@ -123,87 +141,33 @@ def _resolve_switch_ckpt_path(target: str, base_ckpt: str) -> str:
     return cand
 
 
-class _VaeShmPool:
-    """2-slot ping-pong POSIX /dev/shm mmap ring buffer for zero-copy vae_batch_z (mode 0600, O_NOFOLLOW)."""
-
-    def __init__(self) -> None:
-        self._slots: list[dict[str, Any] | None] = [None] * VAE_SHM_SLOTS
-        self._cursor = 0
-        self._uid = os.getuid()
-        self._pid = os.getpid()
-
-    def acquire(self, shape: tuple[int, int, int]) -> tuple[str, torch.Tensor] | None:
-        if not os.path.isdir(VAE_SHM_DIR):
-            return None
-        n_tiles, n_patch, out_dim = int(shape[0]), int(shape[1]), int(shape[2])
-        n_elems = n_tiles * n_patch * out_dim
-        n_bytes = n_elems * BF16_BYTES
-        if n_bytes <= 0:
-            return None
-        idx = self._cursor % VAE_SHM_SLOTS
-        self._cursor += 1
-        entry = self._slots[idx]
-        name = f"{VAE_SHM_PREFIX}{self._uid}_{self._pid}_{idx}.bin"
-        path = os.path.join(VAE_SHM_DIR, name)
-        if entry is None or entry["size"] < n_bytes:
-            if entry is not None:
-                try:
-                    entry["mm"].close()
-                except BufferError:
-                    pass
-                try:
-                    os.close(entry["fd"])
-                except OSError:
-                    pass
-                self._slots[idx] = None
-            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(path, flags, VAE_SHM_PERMS)
-            try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode) or st.st_uid != self._uid:
-                    raise RuntimeError(f"VAE SHM slot {path} failed S_ISREG/uid check")
-                os.fchmod(fd, VAE_SHM_PERMS)
-                os.ftruncate(fd, n_bytes)
-                mm = mmap.mmap(fd, n_bytes, access=mmap.ACCESS_WRITE)
-            except Exception:
-                os.close(fd)
-                raise
-            entry = {"name": name, "path": path, "fd": fd, "mm": mm, "size": n_bytes}
-            self._slots[idx] = entry
-        tensor = torch.frombuffer(entry["mm"], dtype=torch.bfloat16, count=n_elems).reshape(n_tiles, n_patch, out_dim)
-        return entry["name"], tensor
-
-    def close(self) -> None:
-        for i, entry in enumerate(self._slots):
-            if entry is None:
-                continue
-            try:
-                entry["mm"].close()
-            except Exception as exc:
-                print(f"[h6-fast] WARN: vae_shm mmap close failed ({exc})", flush=True)
-            try:
-                os.close(entry["fd"])
-            except OSError:
-                pass
-            try:
-                os.unlink(entry["path"])
-            except OSError:
-                pass
-            self._slots[i] = None
-
-
 def _send(sock: socket.socket, header: dict, blob: bytes = b"") -> None:
     hb = json.dumps(header).encode()
-    sock.sendall(struct.pack(HDR_LEN_STRUCT, len(hb)) + struct.pack(BLOB_LEN_STRUCT, len(blob)) + hb)
-    if blob:
-        sock.sendall(blob)
+    prev_to = sock.gettimeout()
+    sock.settimeout(FRAME_SEND_TIMEOUT_S)
+    try:
+        sock.sendall(struct.pack(HDR_LEN_STRUCT, len(hb)) + struct.pack(BLOB_LEN_STRUCT, len(blob)) + hb)
+        if blob:
+            sock.sendall(blob)
+    finally:
+        sock.settimeout(prev_to)
 
 
-def _recvn(sock: socket.socket, n: int, allow_idle_timeout: bool = False) -> bytes:
+def _recvn(
+    sock: socket.socket,
+    n: int,
+    allow_idle_timeout: bool = False,
+    deadline: float | None = None,
+) -> bytes:
     buf = bytearray(n)
     mv = memoryview(buf)
     got = 0
     while got < n:
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise ConnectionError(f"frame read exceeded total deadline ({got}/{n} bytes)")
+            sock.settimeout(rem)
         try:
             k = sock.recv_into(mv[got:], n - got)
         except socket.timeout:
@@ -216,11 +180,16 @@ def _recvn(sock: socket.socket, n: int, allow_idle_timeout: bool = False) -> byt
     return bytes(buf)
 
 
-def _recvn_into(sock: socket.socket, n: int) -> torch.Tensor:
+def _recvn_into(sock: socket.socket, n: int, deadline: float | None = None) -> torch.Tensor:
     buf = torch.empty(n, dtype=torch.uint8)
     mv = memoryview(buf.numpy())
     got = 0
     while got < n:
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise ConnectionError(f"frame body exceeded total deadline ({got}/{n} bytes)")
+            sock.settimeout(rem)
         try:
             k = sock.recv_into(mv[got:], n - got)
         except socket.timeout:
@@ -237,21 +206,21 @@ def _recv(sock: socket.socket):
     h4 = _recvn(sock, HDR_LEN_BYTES, allow_idle_timeout=True)
     t1 = time.perf_counter()
     prev_to = sock.gettimeout()
-    sock.settimeout(FRAME_READ_TIMEOUT_S)
+    deadline = time.monotonic() + FRAME_READ_TIMEOUT_S
     try:
         hl = struct.unpack(HDR_LEN_STRUCT, h4)[0]
         if hl == 0 or hl > MAX_HDR_BYTES:
             raise ValueError(f"invalid frame header length {hl}")
-        bl = struct.unpack(BLOB_LEN_STRUCT, _recvn(sock, BLOB_LEN_BYTES))[0]
+        bl = struct.unpack(BLOB_LEN_STRUCT, _recvn(sock, BLOB_LEN_BYTES, deadline=deadline))[0]
         if bl > MAX_BLOB_BYTES:
             raise ValueError(f"invalid frame blob length {bl}")
-        h = json.loads(_recvn(sock, hl))
+        h = json.loads(_recvn(sock, hl, deadline=deadline))
         if bl == 0:
             blob = b""
         elif h.get("raw"):
-            blob = _recvn_into(sock, bl)
+            blob = _recvn_into(sock, bl, deadline=deadline)
         else:
-            blob = _recvn(sock, bl)
+            blob = _recvn(sock, bl, deadline=deadline)
     finally:
         sock.settimeout(prev_to)
     t2 = time.perf_counter()
@@ -274,52 +243,223 @@ def _send_raw(sock: socket.socket, header: dict, tensors: dict[str, torch.Tensor
         spec.append([k, str(t.dtype).replace("torch.", ""), list(t.shape), off, nb])
         off += -(-nb // RAW_ALIGN_BYTES) * RAW_ALIGN_BYTES
     hb = json.dumps(dict(header, raw=spec)).encode()
-    sock.sendall(struct.pack(HDR_LEN_STRUCT, len(hb)) + struct.pack(BLOB_LEN_STRUCT, off) + hb)
-    for (_, _, _, _, nb), t in zip(spec, tensors.values()):
-        if nb:
-            sock.sendall(t.reshape(-1).view(torch.uint8).numpy())
-        pad = -nb % RAW_ALIGN_BYTES
-        if pad:
-            sock.sendall(bytes(pad))
+    prev_to = sock.gettimeout()
+    sock.settimeout(FRAME_SEND_TIMEOUT_S)
+    try:
+        sock.sendall(struct.pack(HDR_LEN_STRUCT, len(hb)) + struct.pack(BLOB_LEN_STRUCT, off) + hb)
+        for (_, _, _, _, nb), t in zip(spec, tensors.values()):
+            if nb:
+                sock.sendall(t.reshape(-1).view(torch.uint8).numpy())
+            pad = -nb % RAW_ALIGN_BYTES
+            if pad:
+                sock.sendall(bytes(pad))
+    finally:
+        sock.settimeout(prev_to)
     return off
 
 
 def _raw_views(spec: list, buf: torch.Tensor) -> dict[str, torch.Tensor]:
-    """Reconstruct zero-copy tensor views matching h6_nodes._Card._raw_views."""
+    """Reconstruct zero-copy tensor views matching h6_nodes._Card._raw_views (strict allowlist + bounds check)."""
     out = {}
-    for k, dt_name, shape, off, nb in spec:
-        dt = getattr(torch, dt_name)
+    buf_len = int(buf.numel()) if torch.is_tensor(buf) else len(buf)
+    for item in spec:
+        if not isinstance(item, (list, tuple)) or len(item) != RAW_VIEW_SPEC_FIELDS:
+            raise ValueError(f"invalid raw tensor spec entry: {item!r}")
+        k, dt_name, shape, off, nb = item
+        if not isinstance(k, str) or not isinstance(dt_name, str) or dt_name not in RAW_VIEW_ALLOWED_DTYPES:
+            raise ValueError(f"disallowed raw tensor dtype {dt_name!r} for key {k!r}")
+        if not isinstance(shape, (list, tuple)) or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape):
+            raise ValueError(f"invalid raw tensor shape {shape!r} for key {k!r}")
+        if isinstance(off, bool) or isinstance(nb, bool) or not isinstance(off, int) or not isinstance(nb, int):
+            raise ValueError(f"invalid raw tensor offset/nbytes for key {k!r}")
+        dt = RAW_VIEW_ALLOWED_DTYPES[dt_name]
+        elem_size = torch.empty((), dtype=dt).element_size()
+        numel = 1
+        for d in shape:
+            numel *= d
+        if nb != numel * elem_size:
+            raise ValueError(f"raw tensor nbytes mismatch for key {k!r}: {nb} != {numel * elem_size}")
+        if off < 0 or nb < 0 or off + nb > buf_len:
+            raise ValueError(f"raw tensor slice [{off}:{off + nb}] out of bounds ({buf_len}) for key {k!r}")
         out[k] = buf[off : off + nb].view(dt).reshape(shape) if nb else torch.empty(shape, dtype=dt)
     return out
 
 
 def _atomic_write_json(path: str, payload: dict, *, preserve_mtime: bool = False) -> None:
-    orig_ns: tuple[int, int] | None = None
-    if preserve_mtime:
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    with _ATOMIC_JSON_LOCK:
+        orig_ns: tuple[int, int] | None = None
+        if preserve_mtime:
+            try:
+                st = os.stat(path)
+                orig_ns = (st.st_atime_ns, st.st_mtime_ns)
+            except OSError:
+                orig_ns = None
+        fd, tmp = tempfile.mkstemp(prefix=".h6tmp_", suffix=".json", dir=parent)
         try:
-            st = os.stat(path)
-            orig_ns = (st.st_atime_ns, st.st_mtime_ns)
-        except OSError:
-            orig_ns = None
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(payload, f, indent=2)
-    if orig_ns is not None:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            if orig_ns is not None:
+                try:
+                    os.utime(tmp, ns=orig_ns)
+                except OSError:
+                    pass
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+
+_ATOMIC_JSON_LOCK = threading.Lock()
+
+
+class _VaeShmPool:
+    """Per-request POSIX /dev/shm writer for zero-copy vae_batch_z (mode 0600, O_NOFOLLOW, TTL reaper).
+
+    Each acquire() creates a unique per-request file (`oneshot=True`) so concurrent clients or >2 pipelined
+    waves never overwrite or ftruncate an active consumer's mapping (0 SIGBUS / 0 frame corruption).
+    The server closes its mmap+fd immediately after writing via release_writer(); the client opens+mmaps
+    and unlinks immediately; sweep_stale() reaps any file orphaned by a crashed client past VAE_SHM_TTL_S.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._uid = os.getuid()
+        self._pid = os.getpid()
+        self._pending: dict[str, float] = {}
+        self._name_to_path: dict[str, str] = {}
+        self._active_writers: dict[str, tuple[int, mmap.mmap, str]] = {}
+        self.sweep_stale(force_all_own_pid=False)
+
+    def acquire(self, shape: tuple[int, int, int]) -> tuple[str, torch.Tensor] | None:
+        if not os.path.isdir(VAE_SHM_DIR):
+            return None
+        n_tiles, n_patch, out_dim = int(shape[0]), int(shape[1]), int(shape[2])
+        n_elems = n_tiles * n_patch * out_dim
+        n_bytes = n_elems * BF16_BYTES
+        if n_bytes <= 0:
+            return None
+        self.sweep_stale()
+        with self._lock:
+            self._seq += 1
+            seq = self._seq
+        name = f"{VAE_SHM_PREFIX}{self._uid}_{self._pid}_{seq}.bin"
+        path = os.path.join(VAE_SHM_DIR, name)
+        flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, VAE_SHM_PERMS)
         try:
-            os.utime(tmp, ns=orig_ns)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != self._uid:
+                raise RuntimeError(f"VAE SHM slot {path} failed S_ISREG/uid check")
+            os.fchmod(fd, VAE_SHM_PERMS)
+            os.ftruncate(fd, n_bytes)
+            mm = mmap.mmap(fd, n_bytes, access=mmap.ACCESS_WRITE)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
+        with self._lock:
+            self._pending[path] = time.monotonic()
+            self._name_to_path[name] = path
+            self._active_writers[name] = (fd, mm, path)
+        tensor = torch.frombuffer(mm, dtype=torch.bfloat16, count=n_elems).reshape(n_tiles, n_patch, out_dim)
+        return name, tensor
+
+    def release_writer(self, name: str, *, unlink: bool = False) -> None:
+        with self._lock:
+            entry = self._active_writers.pop(name, None)
+            path = entry[2] if entry is not None else self._name_to_path.get(name)
+            if unlink:
+                self._name_to_path.pop(name, None)
+                if path is not None:
+                    self._pending.pop(path, None)
+        if entry is not None:
+            fd, mm, _p = entry
+            try:
+                mm.close()
+            except BufferError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if unlink and path is not None:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    def sweep_stale(self, *, force_all_own_pid: bool = False) -> int:
+        now = time.monotonic()
+        removed = 0
+        with self._lock:
+            expired = [p for p, ts in self._pending.items() if force_all_own_pid or (now - ts) >= VAE_SHM_TTL_S]
+            exp_set = set(expired)
+            for p in expired:
+                self._pending.pop(p, None)
+            if exp_set:
+                for k in [nm for nm, vp in self._name_to_path.items() if vp in exp_set]:
+                    self._name_to_path.pop(k, None)
+        for p in expired:
+            try:
+                os.unlink(p)
+                removed += 1
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+        own_prefix = f"{VAE_SHM_PREFIX}{self._uid}_"
+        try:
+            for fname in os.listdir(VAE_SHM_DIR):
+                if not (fname.startswith(own_prefix) and fname.endswith(".bin")):
+                    continue
+                fpath = os.path.join(VAE_SHM_DIR, fname)
+                try:
+                    st = os.lstat(fpath)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != self._uid:
+                    continue
+                if (time.time() - st.st_mtime) >= VAE_SHM_TTL_S:
+                    try:
+                        os.unlink(fpath)
+                        removed += 1
+                    except OSError:
+                        pass
         except OSError:
             pass
-    os.replace(tmp, path)
+        return removed
+
+    def close(self) -> None:
+        with self._lock:
+            names = list(self._active_writers.keys())
+        for name in names:
+            self.release_writer(name, unlink=True)
+        self.sweep_stale(force_all_own_pid=True)
 
 
 class PriorityDeviceLock:
     """Priority-ordered exclusive lock for a shared MeshDevice (PRIO_MINIMAX=0 preempts PRIO_FLUX3=1)."""
 
     is_priority_lock = True
+    supports_release_traces_only = True
 
     def __init__(self) -> None:
         self._cond = threading.Condition(threading.Lock())
         self._held = False
+        self._closed = False
         self._seq = 0
         self._waiters: list[tuple[int, int]] = []
         self._on_acquire: dict[int, Any] = {}
@@ -345,6 +485,12 @@ class PriorityDeviceLock:
         with self._cond:
             return self._held
 
+    def mark_closed(self) -> None:
+        """Mark the underlying MeshDevice closed so waking/future callers fail cleanly instead of touching a closed mesh."""
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
     @contextlib.contextmanager
     def acquire(
         self,
@@ -352,20 +498,27 @@ class PriorityDeviceLock:
         run_hooks: bool = True,
         keep_vae_trace: bool = False,
         keep_qwen_trace: bool = False,
+        release_traces_only: bool = False,
+        allow_when_closed: bool = False,
     ):
         prio_i = int(priority)
         with self._cond:
+            if self._closed and not allow_when_closed:
+                raise RuntimeError("MeshDevice is shutting down")
             self._seq += 1
             ticket = (prio_i, self._seq)
             heapq.heappush(self._waiters, ticket)
             try:
-                while self._held or self._waiters[0] != ticket:
+                while (self._held or self._waiters[0] != ticket) and not (self._closed and not allow_when_closed):
                     self._cond.wait()
+                if self._closed and not allow_when_closed:
+                    raise RuntimeError("MeshDevice is shutting down")
                 heapq.heappop(self._waiters)
                 self._held = True
-                hook = self._on_acquire.get(prio_i) if run_hooks else None
-                vae_rel = None if (keep_vae_trace or not run_hooks) else self._vae_trace_release
-                qwen_rel = None if (keep_qwen_trace or not run_hooks) else self._qwen_trace_release
+                do_traces = run_hooks or release_traces_only
+                hook = self._on_acquire.get(prio_i) if (run_hooks and not release_traces_only) else None
+                vae_rel = None if (keep_vae_trace or not do_traces) else self._vae_trace_release
+                qwen_rel = None if (keep_qwen_trace or not do_traces) else self._qwen_trace_release
             except BaseException:
                 if ticket in self._waiters:
                     self._waiters.remove(ticket)
@@ -423,6 +576,7 @@ def _run_h3_background_warmup(
     ready_path: str,
     ready_info: dict[str, Any],
     *,
+    ready_info_lock: threading.Lock | None = None,
     run_shape_warmup: bool = True,
     materialize_alt: bool = True,
     warmup_extended: bool = False,
@@ -432,13 +586,15 @@ def _run_h3_background_warmup(
     warmed: list[str] = []
     t_all = time.perf_counter()
     ready_dirty = False
+    rlock = ready_info_lock if ready_info_lock is not None else contextlib.nullcontext()
 
     if materialize_alt and not stop_flag[0] and callable(getattr(eng, "materialize_alt_ckpt_bundles", None)):
         try:
             mat_res = eng.materialize_alt_ckpt_bundles(dev_lock=dev_lock, prio=PRIO_WARMUP, stop_flag=stop_flag)
             if mat_res.get("materialized_bundles", 0) > 0 and not stop_flag[0]:
-                ready_info["alt_ckpt_materialized"] = True
-                ready_info["alt_ckpt_materialize_s"] = round(float(mat_res.get("elapsed_s", 0.0)), WARMUP_ROUND_DIGITS)
+                with rlock:
+                    ready_info["alt_ckpt_materialized"] = True
+                    ready_info["alt_ckpt_materialize_s"] = round(float(mat_res.get("elapsed_s", 0.0)), WARMUP_ROUND_DIGITS)
                 ready_dirty = True
                 print(
                     f"[h6-fast] background alt-ckpt materialize complete ({mat_res['materialized_tensors']} tensors) "
@@ -465,7 +621,6 @@ def _run_h3_background_warmup(
                         )
                     finally:
                         if saved_stats is not None and isinstance(stats_ref, dict):
-                            stats_ref.clear()
                             stats_ref.update(saved_stats)
                         if hasattr(img_eng.dit, "evict_large_ccl_bufs"):
                             img_eng.dit.evict_large_ccl_bufs()
@@ -490,7 +645,6 @@ def _run_h3_background_warmup(
                         )
                     finally:
                         if saved_stats is not None and isinstance(stats_ref, dict):
-                            stats_ref.clear()
                             stats_ref.update(saved_stats)
                         if hasattr(img_eng.dit, "evict_large_ccl_bufs"):
                             img_eng.dit.evict_large_ccl_bufs()
@@ -541,14 +695,16 @@ def _run_h3_background_warmup(
         try:
             with dev_lock.acquire(PRIO_WARMUP, run_hooks=False):
                 dram_free = round(eng.dram_free_mib(), 1)
-            if warmed:
-                ready_info["warmed_shapes"] = warmed
-            ready_info["warmup_elapsed_s"] = round(time.perf_counter() - t_all, WARMUP_ROUND_DIGITS)
-            ready_info["dram_free_mib_per_card"] = dram_free
-            _atomic_write_json(ready_path, ready_info, preserve_mtime=True)
+            with rlock:
+                if warmed:
+                    ready_info["warmed_shapes"] = warmed
+                ready_info["warmup_elapsed_s"] = round(time.perf_counter() - t_all, WARMUP_ROUND_DIGITS)
+                ready_info["dram_free_mib_per_card"] = dram_free
+                snap_ready = dict(ready_info)
+            _atomic_write_json(ready_path, snap_ready, preserve_mtime=True)
             print(
-                f"[h6-fast] background post-ready complete (warmed={warmed}, alt_mat={ready_info.get('alt_ckpt_materialized', False)}) "
-                f"in {ready_info['warmup_elapsed_s']:.2f}s | DRAM free/card={dram_free:.1f} MiB",
+                f"[h6-fast] background post-ready complete (warmed={warmed}, alt_mat={snap_ready.get('alt_ckpt_materialized', False)}) "
+                f"in {snap_ready['warmup_elapsed_s']:.2f}s | DRAM free/card={dram_free:.1f} MiB",
                 flush=True,
             )
         except Exception as exc:
@@ -690,12 +846,14 @@ def main() -> None:
     sel = None
     clients: set[socket.socket] = set()
     stats_lock = threading.Lock()
+    ready_info_lock = threading.Lock()
+    warmup_th: threading.Thread | None = None
     server_start_mono = time.monotonic()
     steps, tot_dit_s = 0, 0.0
     v_tiles, tot_vae_s = 0, 0.0
     e_tiles, tot_enc_s = 0, 0.0
     ckpt_swaps = 0
-    seam = []
+    seam: collections.deque[dict[str, Any]] = collections.deque(maxlen=MAX_SEAM_ENTRIES)
     load_s = 0.0
     ready_info: dict[str, Any] = {}
     last_stats_write = 0.0
@@ -843,17 +1001,19 @@ def main() -> None:
             dev_lock.set_on_acquire(PRIO_MINIMAX, _minimax_hook)
 
             def _img_metrics_provider() -> dict[str, Any]:
-                ckpt_s = str(ready_info.get("ckpt") or eng.ckpt or "")
+                with ready_info_lock:
+                    ri = dict(ready_info)
+                ckpt_s = str(ri.get("ckpt") or eng.ckpt or "")
                 snap = _runtime_stats_snapshot()
                 return {
                     "active_ckpt": os.path.basename(ckpt_s) if ckpt_s else None,
-                    "active_profile": ready_info.get("profile") or eng.profile,
-                    "warmed_shapes": list(ready_info.get("warmed_shapes") or ()),
-                    "dram_free_mib_per_card": ready_info.get("dram_free_mib_per_card"),
-                    "fabric_pkt_bytes": ready_info.get("fabric_pkt_bytes"),
-                    "alt_ckpt_materialized": bool(ready_info.get("alt_ckpt_materialized", False)),
-                    "alt_ckpt_materialize_s": ready_info.get("alt_ckpt_materialize_s"),
-                    "warmup_elapsed_s": ready_info.get("warmup_elapsed_s"),
+                    "active_profile": ri.get("profile") or eng.profile,
+                    "warmed_shapes": list(ri.get("warmed_shapes") or ()),
+                    "dram_free_mib_per_card": ri.get("dram_free_mib_per_card"),
+                    "fabric_pkt_bytes": ri.get("fabric_pkt_bytes"),
+                    "alt_ckpt_materialized": bool(ri.get("alt_ckpt_materialized", False)),
+                    "alt_ckpt_materialize_s": ri.get("alt_ckpt_materialize_s"),
+                    "warmup_elapsed_s": ri.get("warmup_elapsed_s"),
                     "uptime_s": snap["uptime_s"],
                     "dit_steps": snap["dit_steps"],
                     "mean_step_s": snap["mean_step_s"],
@@ -906,45 +1066,48 @@ def main() -> None:
         srv.listen(SOCKET_BACKLOG)
         srv.settimeout(SOCKET_TIMEOUT_S)
 
-        ready_info.update({
-            "engine": "h6_stack_fast_081",
-            "load_s": round(load_s, 2),
-            "tp": a.tp,
-            "blocks": a.blocks,
-            "profile": eng.profile,
-            "ckpt": eng.ckpt,
-            "hot_swap_ckpt": lora_obj is None,
-            "alt_ckpt_materialized": False,
-            "fabric_pkt_bytes": getattr(eng, "fabric_pkt_bytes", None),
-            "lora": a.lora,
-            "vae": f"dp{a.tp}_bf16" if vae else None,
-            "image_vae": f"dp{a.tp}_24l" if img_vae else None,
-            "vae_enc": f"dp{a.tp}_bf16_1f_17f" if vae_enc else None,
-            "qwen3vl_port": qwen_port,
-            "qwen3vl_vit_device": vit_dev if qwen else None,
-            "flux3_port": flux3_port,
-            "image_port": image_port,
-            "dram_mode": dram_mode if img_eng else None,
-            "dram_free_mib_per_card": round(dram_free_mib, 1),
-            "wire": eng.wire,
-            "frame": "raw",
-            "oncard": eng.oc_level,
-            "token_refiner": bool(eng.tr_w),
-        })
-        _atomic_write_json(a.ready, ready_info)
+        with ready_info_lock:
+            ready_info.update({
+                "engine": "h6_stack_fast_081",
+                "load_s": round(load_s, 2),
+                "tp": a.tp,
+                "blocks": a.blocks,
+                "profile": eng.profile,
+                "ckpt": eng.ckpt,
+                "hot_swap_ckpt": lora_obj is None,
+                "alt_ckpt_materialized": False,
+                "fabric_pkt_bytes": getattr(eng, "fabric_pkt_bytes", None),
+                "lora": a.lora,
+                "vae": f"dp{a.tp}_bf16" if vae else None,
+                "image_vae": f"dp{a.tp}_24l" if img_vae else None,
+                "vae_enc": f"dp{a.tp}_bf16_1f_17f" if vae_enc else None,
+                "qwen3vl_port": qwen_port,
+                "qwen3vl_vit_device": vit_dev if qwen else None,
+                "flux3_port": flux3_port,
+                "image_port": image_port,
+                "dram_mode": dram_mode if img_eng else None,
+                "dram_free_mib_per_card": round(dram_free_mib, 1),
+                "wire": eng.wire,
+                "frame": "raw",
+                "oncard": eng.oc_level,
+                "token_refiner": bool(eng.tr_w),
+            })
+            _atomic_write_json(a.ready, dict(ready_info))
         print(f"[h6-fast] listening on {a.sock}", flush=True)
         if a.warmup_h3_shapes or a.warmup_extended or (a.alt_ckpt and lora_obj is None):
-            threading.Thread(
+            warmup_th = threading.Thread(
                 target=_run_h3_background_warmup,
                 args=(eng, img_eng, dev_lock, stop_flag, a.ready, ready_info),
                 kwargs={
+                    "ready_info_lock": ready_info_lock,
                     "run_shape_warmup": bool(a.warmup_h3_shapes or a.warmup_extended),
                     "materialize_alt": bool(a.alt_ckpt and lora_obj is None),
                     "warmup_extended": bool(a.warmup_extended),
                 },
                 name="h6-bg-warmup",
                 daemon=True,
-            ).start()
+            )
+            warmup_th.start()
 
         stem = os.path.splitext(a.sock)[0]
         stop_file = stem + ".stop"
@@ -987,8 +1150,9 @@ def main() -> None:
                 try:
                     with dev_lock.acquire(PRIO_MINIMAX):
                         eng.set_profile(want)
-                    ready_info["profile"] = eng.profile
-                    _atomic_write_json(a.ready, ready_info)
+                    with ready_info_lock:
+                        ready_info["profile"] = eng.profile
+                        _atomic_write_json(a.ready, ready_info)
                     ack = {"ok": True, "previous": prev, "applied": eng.profile}
                 except ValueError as exc:
                     ack = {"ok": False, "previous": prev, "applied": eng.profile, "error": str(exc)}
@@ -1065,7 +1229,7 @@ def main() -> None:
                             s_in = int(h["S"])
                             rope_hash_in = str(h.get("rope_hash") or "")
                         else:
-                            d = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=False)
+                            d = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
                             rope_t = d["rope"]
                             segs_in = [tuple(s) for s in d["segs"]]
                             n_rows_in = int(d["n_rows"])
@@ -1109,7 +1273,7 @@ def main() -> None:
                         if h.get("info") is not None:
                             d = h["info"]
                         else:
-                            d = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=False)
+                            d = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
                         try:
                             s_exp = int(h["S"]) if "S" in h else eng.S
                             with dev_lock.acquire(PRIO_MINIMAX):
@@ -1134,7 +1298,7 @@ def main() -> None:
                         sigma_raw = h.get("sigma_v")
                         sigma_v = float(sigma_raw) if sigma_raw is not None else None
                         txt_key = h.get("txt_key")
-                        d = _raw_views(h["raw"], blob) if raw else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=False)
+                        d = _raw_views(h["raw"], blob) if raw else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
                         t_deser = time.perf_counter() - t2
                         t1 = time.perf_counter()
                         try:
@@ -1166,14 +1330,15 @@ def main() -> None:
                         else:
                             mode_tag = eng.profile
                         sig_tag = f" σ={sigma_v:.3f}" if sigma_v is not None else ""
-                        seam.append({
-                            "step": steps, "profile": mode_tag, "io": io_mode or "host",
-                            "sigma_v": round(sigma_v, ROUND_SEAM_DIGITS) if sigma_v is not None else None,
-                            "eng_s": round(dt, ROUND_SEAM_DIGITS),
-                            "wait_s": round(t_wait, ROUND_SEAM_DIGITS), "wire_in_s": round(t_wire, ROUND_SEAM_DIGITS),
-                            "deser_s": round(t_deser, ROUND_SEAM_DIGITS), "wire_out_s": round(t_send, ROUND_SEAM_DIGITS),
-                            "S": eng.S,
-                        })
+                        with stats_lock:
+                            seam.append({
+                                "step": steps, "profile": mode_tag, "io": io_mode or "host",
+                                "sigma_v": round(sigma_v, ROUND_SEAM_DIGITS) if sigma_v is not None else None,
+                                "eng_s": round(dt, ROUND_SEAM_DIGITS),
+                                "wait_s": round(t_wait, ROUND_SEAM_DIGITS), "wire_in_s": round(t_wire, ROUND_SEAM_DIGITS),
+                                "deser_s": round(t_deser, ROUND_SEAM_DIGITS), "wire_out_s": round(t_send, ROUND_SEAM_DIGITS),
+                                "S": eng.S,
+                            })
                         print(
                             f"[h6-fast] step {steps} ({mode_tag}{sig_tag}, io={io_mode or 'host'}): 50 blocks in {dt:.2f}s "
                             f"(mean {tot_dit_s / steps:.2f}s) | wire {t_wire:.2f}/{t_send:.2f}s | "
@@ -1185,7 +1350,7 @@ def main() -> None:
                             _send(conn, {"ok": False, "error": "server started with --no-vae"})
                             continue
                         raw_v1 = bool(h.get("raw"))
-                        d = _raw_views(h["raw"], blob) if raw_v1 else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=False)
+                        d = _raw_views(h["raw"], blob) if raw_v1 else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
                         t1 = time.perf_counter()
                         with dev_lock.acquire(PRIO_MINIMAX):
                             out = vae.run(d["x"], d["rope"])
@@ -1212,7 +1377,7 @@ def main() -> None:
                                 for i in range(n_t)
                             ]
                         else:
-                            d = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=False)
+                            d = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
                             tiles = list(zip(d["xs"], d["ropes"]))
                         t1 = time.perf_counter()
                         with dev_lock.acquire(PRIO_MINIMAX):
@@ -1242,10 +1407,17 @@ def main() -> None:
                         shm_req = bool(h.get("shm"))
                         shm_acq = vae_shm.acquire((n_t, n_p, vae.out_dim)) if shm_req else None
                         t1 = time.perf_counter()
-                        with dev_lock.acquire(PRIO_MINIMAX, keep_vae_trace=True):
-                            out_packed = vae.run_batch_z(
-                                z_packed, r_shared, out_packed=shm_acq[1] if shm_acq is not None else None
-                            )
+                        try:
+                            with dev_lock.acquire(PRIO_MINIMAX, keep_vae_trace=True):
+                                out_packed = vae.run_batch_z(
+                                    z_packed, r_shared, out_packed=shm_acq[1] if shm_acq is not None else None
+                                )
+                        except BaseException:
+                            if shm_acq is not None:
+                                shm_name = shm_acq[0]
+                                shm_acq = None
+                                vae_shm.release_writer(shm_name, unlink=True)
+                            raise
                         dt = time.perf_counter() - t1
                         with stats_lock:
                             v_tiles += n_t
@@ -1256,23 +1428,34 @@ def main() -> None:
                             flush=True,
                         )
                         if shm_acq is not None:
-                            _send(
-                                conn,
-                                {
-                                    "ok": True,
-                                    "s": dt,
-                                    "n": n_t,
-                                    "shm": {
-                                        "name": shm_acq[0],
-                                        "shape": list(out_packed.shape),
-                                        "dtype": "bfloat16",
-                                        "nbytes": out_packed.numel() * out_packed.element_size(),
+                            shm_name = shm_acq[0]
+                            out_shape = list(out_packed.shape)
+                            out_nbytes = out_packed.numel() * out_packed.element_size()
+                            # Release tensor view + writer mmap/fd immediately before notifying client.
+                            del out_packed, shm_acq
+                            vae_shm.release_writer(shm_name, unlink=False)
+                            try:
+                                _send(
+                                    conn,
+                                    {
+                                        "ok": True,
+                                        "s": dt,
+                                        "n": n_t,
+                                        "shm": {
+                                            "name": shm_name,
+                                            "shape": out_shape,
+                                            "dtype": "bfloat16",
+                                            "nbytes": out_nbytes,
+                                            "oneshot": True,
+                                        },
                                     },
-                                },
-                            )
+                                )
+                            except BaseException:
+                                vae_shm.release_writer(shm_name, unlink=True)
+                                raise
                         else:
                             _send_raw(conn, {"ok": True, "s": dt, "n": n_t}, {"o_packed": out_packed})
-                        del out_packed, shm_acq
+                            del out_packed, shm_acq
                     elif op == "vae_encode_batch":
                         if vae_enc is None:
                             _send(conn, {"ok": False, "error": "server started without VAE encoder"})
@@ -1291,7 +1474,7 @@ def main() -> None:
                                 tiles = [d_raw[f"t{i}"] for i in range(n_t)]
                                 t_fr = int(tiles[0].shape[2]) if tiles else 0
                         else:
-                            d = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=False)
+                            d = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
                             tiles = d["tiles"]
                             n_t = len(tiles)
                             t_fr = int(tiles[0].shape[2]) if tiles else 0
@@ -1323,7 +1506,7 @@ def main() -> None:
                             _send(conn, {"ok": False, "error": "card token_refiner not loaded"})
                             continue
                         raw_tr = bool(h.get("raw"))
-                        d = _raw_views(h["raw"], blob) if raw_tr else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=False)
+                        d = _raw_views(h["raw"], blob) if raw_tr else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
                         x_in = d["x"]
                         t1 = time.perf_counter()
                         with dev_lock.acquire(PRIO_MINIMAX):
@@ -1342,10 +1525,11 @@ def main() -> None:
                             late_mode = str(h.get("late_mode", "pristine")).strip() or "pristine"
                             with dev_lock.acquire(PRIO_MINIMAX):
                                 eng.set_profile(want, late_sigma=late_sigma, late_mode=late_mode)
-                            ready_info["profile"] = eng.profile
-                            ready_info["late_sigma"] = eng.late_refine_sigma
-                            ready_info["late_mode"] = eng.late_refine_mode
-                            _atomic_write_json(a.ready, ready_info)
+                            with ready_info_lock:
+                                ready_info["profile"] = eng.profile
+                                ready_info["late_sigma"] = eng.late_refine_sigma
+                                ready_info["late_mode"] = eng.late_refine_mode
+                                _atomic_write_json(a.ready, dict(ready_info))
                             ack = {
                                 "ok": True,
                                 "previous": prev,
@@ -1367,9 +1551,10 @@ def main() -> None:
                             if ack.get("ok") and eng.ckpt != prev_ckpt:
                                 with stats_lock:
                                     ckpt_swaps += 1
-                            ready_info["ckpt"] = eng.ckpt
-                            ready_info["dram_free_mib_per_card"] = round(_locked_dram_free(), 1)
-                            _atomic_write_json(a.ready, ready_info)
+                            with ready_info_lock:
+                                ready_info["ckpt"] = eng.ckpt
+                                ready_info["dram_free_mib_per_card"] = round(_locked_dram_free(), 1)
+                                _atomic_write_json(a.ready, dict(ready_info))
                         except (ValueError, RuntimeError, FileNotFoundError) as exc:
                             ack = {"ok": False, "previous": prev_ckpt, "ckpt": eng.ckpt, "error": str(exc)}
                         print(f"[h6-fast] ckpt hot-swap (rpc): {json.dumps(ack)}", flush=True)
@@ -1392,6 +1577,7 @@ def main() -> None:
                     except OSError:
                         _drop_client(conn)
     finally:
+        stop_flag[0] = True
         for c in list(clients):
             clients.discard(c)
             if sel is not None:
@@ -1404,51 +1590,73 @@ def main() -> None:
             except OSError:
                 pass
         if sel is not None:
-            sel.close()
-        summary = _runtime_stats_snapshot(include_seam=True)
-        _atomic_write_json(a.stats, summary)
-        print(f"[h6-fast] shutdown summary: {json.dumps(summary)}", flush=True)
+            try:
+                sel.close()
+            except Exception:
+                pass
+        try:
+            summary = _runtime_stats_snapshot(include_seam=True)
+            _atomic_write_json(a.stats, summary)
+            print(f"[h6-fast] shutdown summary: {json.dumps(summary)}", flush=True)
+        except Exception as exc:
+            print(f"[h6-fast] WARN: shutdown stats write failed ({exc})", flush=True)
         if srv is not None:
             try:
                 srv.close()
             except OSError:
                 pass
-        vae_shm.close()
+        try:
+            vae_shm.close()
+        except Exception as exc:
+            print(f"[h6-fast] WARN: vae_shm close failed ({exc})", flush=True)
         for p in (a.sock, a.ready):
-            if os.path.exists(p):
-                os.unlink(p)
-        if img_srv is not None:
-            img_srv.shutdown()
-            img_js = getattr(img_srv, "job_store", None)
-            if img_js is not None and callable(getattr(img_js, "close", None)):
-                img_js.close()
-            img_srv.server_close()
-        if img_th is not None:
-            img_th.join(timeout=HTTP_JOIN_TIMEOUT_S)
-        if flux3_srv is not None:
-            flux3_srv.shutdown()
-            flux3_srv.server_close()
-        if flux3_th is not None:
-            flux3_th.join(timeout=HTTP_JOIN_TIMEOUT_S)
-        if qwen_srv is not None:
-            qwen_srv.shutdown()
-            qwen_srv.server_close()
-        if qwen_th is not None:
-            qwen_th.join(timeout=HTTP_JOIN_TIMEOUT_S)
-        with dev_lock.acquire(PRIO_MINIMAX, run_hooks=False):
-            if img_vae is not None:
-                img_vae.close()
-            if img_dit is not None:
-                img_dit.close()
-            if flux3 is not None:
-                flux3.close()
-            if qwen is not None:
-                qwen.close()
-            if vae_enc is not None:
-                vae_enc.close()
-            if vae is not None:
-                vae.close()
-            eng.close()
+            try:
+                if os.path.exists(p):
+                    os.unlink(p)
+            except OSError:
+                pass
+        for label, http_srv, http_th in (
+            ("image", img_srv, img_th),
+            ("flux3", flux3_srv, flux3_th),
+            ("qwen", qwen_srv, qwen_th),
+        ):
+            if http_srv is not None:
+                try:
+                    http_srv.shutdown()
+                except Exception as exc:
+                    print(f"[h6-fast] WARN: {label} HTTP shutdown failed ({exc})", flush=True)
+                js = getattr(http_srv, "job_store", None)
+                if js is not None and callable(getattr(js, "close", None)):
+                    try:
+                        js.close()
+                    except Exception as exc:
+                        print(f"[h6-fast] WARN: {label} job_store close failed ({exc})", flush=True)
+                try:
+                    http_srv.server_close()
+                except Exception as exc:
+                    print(f"[h6-fast] WARN: {label} server_close failed ({exc})", flush=True)
+            if http_th is not None:
+                http_th.join(timeout=HTTP_JOIN_TIMEOUT_S)
+        # Signal PriorityDeviceLock closed BEFORE joining warmup / closing hardware so no waking
+        # thread can touch MeshDevice after eng.close()!
+        dev_lock.mark_closed()
+        if warmup_th is not None and warmup_th.is_alive():
+            warmup_th.join(timeout=WARMUP_JOIN_TIMEOUT_S)
+        with dev_lock.acquire(PRIO_MINIMAX, run_hooks=False, allow_when_closed=True):
+            for label, comp in (
+                ("img_vae", img_vae),
+                ("img_dit", img_dit),
+                ("flux3", flux3),
+                ("qwen", qwen),
+                ("vae_enc", vae_enc),
+                ("vae", vae),
+                ("eng", eng),
+            ):
+                if comp is not None:
+                    try:
+                        comp.close()
+                    except Exception as exc:
+                        print(f"[h6-fast] WARN: {label}.close() failed ({exc})", flush=True)
 
 
 if __name__ == "__main__":

@@ -83,6 +83,23 @@ STACK_TO_IMAGE_BACKEND: dict[str, str] = {
 }
 
 POLL_INTERVAL_S = 0.03
+WS_ACTIVE_POLL_INTERVAL_S = 0.25
+HISTORY_POLL_MAX_RETRY_S = 20.0
+HISTORY_POLL_RETRY_SLEEP_S = 0.5
+QUEUE_LIVENESS_CHECK_INTERVAL_S = 5.0
+QUEUE_MISSING_FAIL_PROBES = 2
+COMFY_ERROR_MAX_CHARS = 1024
+METRICS_HEADER_MAX_BYTES = 4096
+JOB_REAPER_INTERVAL_S = 30.0
+JOB_STORE_MAX_RESULT_BYTES = 1024 * 1024 * 1024
+WORKER_SHUTDOWN_JOIN_S = 5.0
+STACK_VERIFY_MIN_GRACE_S = 15.0
+WS_OPCODE_CONT = 0x0
+WS_DRAIN_CHUNK_BYTES = 65536
+WS_MAX_DISCARD_BYTES = 32 * 1024 * 1024
+ACTIVE_JOBS_STATE_MODE = 0o600
+BEST_RANK_SENTINEL_FAILS = 999
+SUBPROCESS_KILL_WAIT_S = 2.0
 DEFAULT_JOB_TIMEOUT_S = 900.0
 HTTP_CLIENT_TIMEOUT_S = 30.0
 HEALTH_TIMEOUT_S = 5.0
@@ -866,6 +883,7 @@ def _default_gate_eval_mp4(mp4_bytes: bytes) -> dict[str, Any]:
             result = _run_gate_script_json("h3_frame_gate.py", mp4_path)
 
         audio_summary: dict[str, Any] | None = None
+        audio_error: str | None = None
         try:
             import h3_audio_gate as ag
 
@@ -876,12 +894,18 @@ def _default_gate_eval_mp4(mp4_bytes: bytes) -> dict[str, Any]:
             if audio_script.is_file():
                 try:
                     audio_summary = _run_gate_script_json("h3_audio_gate.py", mp4_path)
-                except Exception:
-                    audio_summary = None
-        except Exception:
-            audio_summary = None
+                except Exception as exc:
+                    audio_error = f"audio_gate_error:{type(exc).__name__}:{exc}"
+        except Exception as exc:
+            audio_error = f"audio_gate_error:{type(exc).__name__}:{exc}"
 
-        if audio_summary is not None:
+        if audio_error is not None:
+            print(f"[h3-video-api] WARN: {audio_error}", flush=True)
+            result["passed"] = False
+            existing = list(result.get("failures") or [])
+            existing.append(audio_error[:COMFY_ERROR_MAX_CHARS])
+            result["failures"] = existing
+        elif audio_summary is not None:
             result["audio_gate"] = audio_summary
             if not audio_summary.get("passed", True):
                 result["passed"] = False
@@ -965,15 +989,43 @@ def _ws_read_exact(
     return b"".join(chunks)
 
 
-def _ws_read_frame(
+def _ws_drain_exact(
+    sock: socket.socket,
+    n: int,
+    stop_event: threading.Event,
+    rx_buf: bytearray | None = None,
+) -> bool:
+    rem = int(n)
+    if rx_buf and rem > 0:
+        take = min(rem, len(rx_buf))
+        del rx_buf[:take]
+        rem -= take
+    while rem > 0:
+        if stop_event.is_set():
+            return False
+        try:
+            c = sock.recv(min(WS_DRAIN_CHUNK_BYTES, rem))
+        except socket.timeout:
+            continue
+        except OSError:
+            return False
+        if not c:
+            return False
+        rem -= len(c)
+    return True
+
+
+def _ws_read_frame_ex(
     sock: socket.socket,
     stop_event: threading.Event,
     rx_buf: bytearray | None = None,
-) -> tuple[int, bytes] | None:
+) -> tuple[bool, int, bytes | None] | None:
+    """Read one RFC 6455 frame returning (fin, opcode, payload_or_None_if_oversized_skipped)."""
     hdr = _ws_read_exact(sock, 2, stop_event, rx_buf)
     if hdr is None:
         return None
     b0, b1 = hdr[0], hdr[1]
+    fin = bool(b0 & WS_FIN_MASK)
     opcode = b0 & WS_OP_MASK
     masked = bool(b1 & WS_MASK_BIT)
     plen = b1 & WS_LEN_MASK
@@ -987,20 +1039,35 @@ def _ws_read_frame(
         if ext is None:
             return None
         plen = struct.unpack("!Q", ext)[0]
-    if plen > WS_MAX_FRAME_BYTES:
-        return None
     mask_key = b""
     if masked:
         mk = _ws_read_exact(sock, WS_MASK_KEY_BYTES, stop_event, rx_buf)
         if mk is None:
             return None
         mask_key = mk
+    if plen > WS_MAX_FRAME_BYTES:
+        if plen > WS_MAX_DISCARD_BYTES:
+            return None
+        if not _ws_drain_exact(sock, plen, stop_event, rx_buf):
+            return None
+        return fin, opcode, None
     payload = _ws_read_exact(sock, plen, stop_event, rx_buf) if plen > 0 else b""
     if payload is None:
         return None
     if masked:
         payload = bytes(b ^ mask_key[i & WS_MASK_INDEX_MASK] for i, b in enumerate(payload))
-    return opcode, payload
+    return fin, opcode, payload
+
+
+def _ws_read_frame(
+    sock: socket.socket,
+    stop_event: threading.Event,
+    rx_buf: bytearray | None = None,
+) -> tuple[int, bytes] | None:
+    res = _ws_read_frame_ex(sock, stop_event, rx_buf)
+    if res is None or res[2] is None:
+        return None
+    return res[1], res[2]
 
 
 class _ComfyWsProgressMonitor:
@@ -1011,15 +1078,22 @@ class _ComfyWsProgressMonitor:
         comfy_url: str,
         client_id: str,
         on_progress: Callable[[int | None, int | None, str | None, bool], None],
+        wakeup_event: threading.Event | None = None,
     ) -> None:
         self._comfy_url = comfy_url
         self._client_id = client_id
         self._on_progress = on_progress
+        self._wakeup = wakeup_event
         self._prompt_id: str | None = None
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._rx_buf = bytearray()
         self._thread: threading.Thread | None = None
+        self._connected = False
+
+    @property
+    def is_connected(self) -> bool:
+        return bool(self._connected and self._thread is not None and self._thread.is_alive())
 
     def set_prompt_id(self, prompt_id: str) -> None:
         self._prompt_id = str(prompt_id)
@@ -1030,6 +1104,7 @@ class _ComfyWsProgressMonitor:
         port = parsed.port or (WS_DEFAULT_HTTPS_PORT if parsed.scheme == "https" else WS_DEFAULT_HTTP_PORT)
         if parsed.scheme not in ("http", "ws"):
             return
+        sock: socket.socket | None = None
         try:
             sock = socket.create_connection((host, port), timeout=WS_CONNECT_TIMEOUT_S)
             key = base64.b64encode(os.urandom(WS_KEY_NONCE_BYTES)).decode("ascii")
@@ -1062,9 +1137,16 @@ class _ComfyWsProgressMonitor:
             self._rx_buf = bytearray(leftover)
             sock.settimeout(WS_READ_TIMEOUT_S)
             self._sock = sock
+            self._connected = True
             self._thread = threading.Thread(target=self._loop, name=f"h3-ws-{self._client_id[:8]}", daemon=True)
             self._thread.start()
         except Exception:
+            self._connected = False
+            if sock is not None and self._sock is None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
             if self._sock is not None:
                 try:
                     self._sock.close()
@@ -1076,16 +1158,19 @@ class _ComfyWsProgressMonitor:
         sock = self._sock
         if sock is None:
             return
+        frag_buf: bytearray | None = None
+        frag_oversized = False
         try:
             while not self._stop.is_set():
-                frame = _ws_read_frame(sock, self._stop, self._rx_buf)
+                frame = _ws_read_frame_ex(sock, self._stop, self._rx_buf)
                 if frame is None:
                     break
-                opcode, payload = frame
+                fin, opcode, payload = frame
                 if opcode == WS_OPCODE_CLOSE:
                     break
                 if opcode == WS_OPCODE_PING:
-                    # Send masked PONG per RFC 6455 client rule
+                    if payload is None:
+                        continue
                     mk = os.urandom(WS_MASK_KEY_BYTES)
                     pl = payload[:WS_PONG_MAX_PAYLOAD]
                     masked_pl = bytes(b ^ mk[i & WS_MASK_INDEX_MASK] for i, b in enumerate(pl))
@@ -1094,10 +1179,40 @@ class _ComfyWsProgressMonitor:
                     except OSError:
                         break
                     continue
-                if opcode != WS_OPCODE_TEXT:
+                if opcode == WS_OPCODE_PONG:
+                    continue
+                if opcode == WS_OPCODE_TEXT:
+                    if payload is None:
+                        frag_buf = None
+                        frag_oversized = not fin
+                        continue
+                    if not fin:
+                        frag_buf = bytearray(payload)
+                        frag_oversized = False
+                        continue
+                    msg_bytes = payload
+                elif opcode == WS_OPCODE_CONT:
+                    if frag_oversized or frag_buf is None or payload is None:
+                        if fin:
+                            frag_buf = None
+                            frag_oversized = False
+                        continue
+                    if len(frag_buf) + len(payload) > WS_MAX_FRAME_BYTES:
+                        frag_buf = None
+                        frag_oversized = not fin
+                        continue
+                    frag_buf.extend(payload)
+                    if not fin:
+                        continue
+                    msg_bytes = bytes(frag_buf)
+                    frag_buf = None
+                else:
+                    if not fin:
+                        frag_buf = None
+                        frag_oversized = True
                     continue
                 try:
-                    ev = json.loads(payload.decode("utf-8"))
+                    ev = json.loads(msg_bytes.decode("utf-8"))
                 except Exception:
                     continue
                 if not isinstance(ev, dict):
@@ -1107,8 +1222,10 @@ class _ComfyWsProgressMonitor:
                 if not isinstance(data, dict):
                     continue
                 target_pid = self._prompt_id
+                if target_pid is None:
+                    continue
                 ev_pid = data.get("prompt_id")
-                if target_pid is not None and ev_pid is not None and str(ev_pid) != target_pid:
+                if ev_pid is not None and str(ev_pid) != target_pid:
                     continue
                 if etype == "progress":
                     try:
@@ -1122,10 +1239,17 @@ class _ComfyWsProgressMonitor:
                     if node_id is not None:
                         stage = COMFY_NODE_STAGES.get(str(node_id), f"Node {node_id}")
                         self._on_progress(None, None, stage, False)
+                    elif self._wakeup is not None:
+                        self._wakeup.set()
                 elif etype == "execution_interrupted":
+                    if ev_pid is None or str(ev_pid) != target_pid:
+                        continue
                     self._on_progress(None, None, "Cancelled", True)
+                    if self._wakeup is not None:
+                        self._wakeup.set()
                     break
         finally:
+            self._connected = False
             try:
                 sock.close()
             except OSError:
@@ -1173,6 +1297,28 @@ def _cancel_comfy_prompt(base_url: str, prompt_id: str, *, interrupt_if_queue_un
             print(f"[h3-video-api] WARN: comfy interrupt failed for {pid} ({exc})", flush=True)
 
 
+def _format_comfy_execution_error(messages: Any) -> str:
+    """Extract concise, bounded ComfyUI execution error text (never dump raw multi-KB PyTorch tensor reprs)."""
+    if isinstance(messages, list):
+        for item in reversed(messages):
+            if isinstance(item, (list, tuple)) and len(item) >= 2 and item[0] == "execution_error" and isinstance(item[1], dict):
+                info = item[1]
+                node_type = str(info.get("node_type") or info.get("node_id") or "")
+                exc_type = str(info.get("exception_type") or "Error")
+                exc_msg = str(info.get("exception_message") or "").strip()
+                parts = [p for p in (node_type, f"{exc_type}: {exc_msg}" if exc_msg else exc_type) if p]
+                return " | ".join(parts)[:COMFY_ERROR_MAX_CHARS]
+    return str(messages)[:COMFY_ERROR_MAX_CHARS]
+
+
+def _prompt_in_comfy_queue(queue_obj: dict[str, Any], prompt_id: str) -> bool:
+    for bucket in ("queue_running", "queue_pending"):
+        for item in queue_obj.get(bucket) or ():
+            if isinstance(item, (list, tuple)) and len(item) >= 2 and str(item[1]) == prompt_id:
+                return True
+    return False
+
+
 def _run_comfy_attempt(
     cfg: GatewayConfig,
     req: GenerateRequest,
@@ -1189,6 +1335,7 @@ def _run_comfy_attempt(
     out_subfolder = ""
     out_filename = ""
     ws_mon: _ComfyWsProgressMonitor | None = None
+    ws_wakeup = threading.Event()
     prompt_id: str | None = None
     try:
         if cancel_event is not None and cancel_event.is_set():
@@ -1236,7 +1383,7 @@ def _run_comfy_attempt(
                     ws_interrupted[0] = True
                 on_progress(val, mx, stg)
 
-            ws_mon = _ComfyWsProgressMonitor(base, client_id, _ws_cb)
+            ws_mon = _ComfyWsProgressMonitor(base, client_id, _ws_cb, wakeup_event=ws_wakeup)
             ws_mon.start()
         queued = _http_post_json(f"{base}/api/prompt", {"prompt": graph, "client_id": client_id}, HTTP_CLIENT_TIMEOUT_S)
         prompt_id = str(queued.get("prompt_id") or "")
@@ -1249,17 +1396,60 @@ def _run_comfy_attempt(
 
         deadline = time.perf_counter() + cfg.job_timeout_s
         entry: dict[str, Any] | None = None
+        first_poll_err_t: float | None = None
+        last_queue_check_t = time.monotonic()
+        missing_queue_probes = 0
         while time.perf_counter() < deadline:
             if cancel_event is not None and cancel_event.is_set():
                 _cancel_comfy_prompt(base, prompt_id)
                 raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
             if ws_interrupted[0]:
                 raise _JobCancelledError(f"MiniMax H3 render interrupted on ComfyUI (prompt_id={prompt_id})")
-            hist = _http_get_json(f"{base}/api/history/{urllib.parse.quote(prompt_id)}", HTTP_CLIENT_TIMEOUT_S)
+            try:
+                hist = _http_get_json(f"{base}/api/history/{urllib.parse.quote(prompt_id)}", HTTP_CLIENT_TIMEOUT_S)
+                first_poll_err_t = None
+            except Exception as poll_exc:
+                now_err = time.monotonic()
+                if first_poll_err_t is None:
+                    first_poll_err_t = now_err
+                elif (now_err - first_poll_err_t) >= HISTORY_POLL_MAX_RETRY_S:
+                    _cancel_comfy_prompt(base, prompt_id, interrupt_if_queue_unavailable=True)
+                    raise RuntimeError(
+                        f"Lost contact with ComfyUI /api/history for {HISTORY_POLL_MAX_RETRY_S:.0f}s "
+                        f"(prompt_id={prompt_id}): {poll_exc}"
+                    ) from poll_exc
+                time.sleep(HISTORY_POLL_RETRY_SLEEP_S)
+                continue
             if prompt_id in hist:
                 entry = hist[prompt_id]
                 break
-            time.sleep(cfg.poll_interval_s)
+            now_m = time.monotonic()
+            if (now_m - last_queue_check_t) >= QUEUE_LIVENESS_CHECK_INTERVAL_S:
+                last_queue_check_t = now_m
+                try:
+                    q_obj = _http_get_json(f"{base}/api/queue", HEALTH_TIMEOUT_S)
+                    if _prompt_in_comfy_queue(q_obj, prompt_id):
+                        missing_queue_probes = 0
+                    else:
+                        hist2 = _http_get_json(f"{base}/api/history/{urllib.parse.quote(prompt_id)}", HEALTH_TIMEOUT_S)
+                        if prompt_id in hist2:
+                            entry = hist2[prompt_id]
+                            break
+                        missing_queue_probes += 1
+                        if missing_queue_probes >= QUEUE_MISSING_FAIL_PROBES:
+                            raise RuntimeError(
+                                f"ComfyUI lost prompt {prompt_id} (absent from /api/queue and /api/history; "
+                                "comfy.service may have restarted)"
+                            )
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
+            if ws_mon is not None and ws_mon.is_connected:
+                ws_wakeup.wait(timeout=WS_ACTIVE_POLL_INTERVAL_S)
+                ws_wakeup.clear()
+            else:
+                time.sleep(cfg.poll_interval_s)
 
         if entry is None:
             _cancel_comfy_prompt(base, prompt_id, interrupt_if_queue_unavailable=True)
@@ -1269,7 +1459,7 @@ def _run_comfy_attempt(
         if status.get("status_str") != "success":
             if cancel_event is not None and cancel_event.is_set():
                 raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
-            raise RuntimeError(f"ComfyUI H3 execution failed: {status.get('messages')}")
+            raise RuntimeError(f"ComfyUI H3 execution failed: {_format_comfy_execution_error(status.get('messages'))}")
 
         save_out = entry.get("outputs", {}).get("11", {})
         items = save_out.get("images") or save_out.get("videos") or []
@@ -1404,7 +1594,14 @@ def execute_generate(
                 "failures": list(rep.get("failures") or []),
             }
             attempts_hist.append(att_rec)
-            if p16 < best_p16 or not best_mp4:
+            audio_failed = any(str(f).startswith("audio") for f in att_rec["failures"])
+            cand_rank = (1 if audio_failed else 0, len(att_rec["failures"]), p16)
+            best_rank = (
+                (1 if any(str(f).startswith("audio") for f in best_att["failures"]) else 0, len(best_att["failures"]), best_p16)
+                if best_att is not None
+                else (2, BEST_RANK_SENTINEL_FAILS, float("inf"))
+            )
+            if cand_rank < best_rank or not best_mp4:
                 best_p16 = p16
                 best_mp4 = mp4_i
                 best_seed = seed_i
@@ -1529,46 +1726,59 @@ def _read_server_stats_snapshot(ready_file: Path) -> dict[str, Any]:
         return {}
 
 
-def sweep_orphan_api_temps(comfy_input_dir: Path, *, min_age_s: float = ORPHAN_TEMP_MIN_AGE_S) -> list[str]:
-    """Safely sweep stale orphaned _h3api_* regular files in comfy_input_dir (basename-validated, O_NOFOLLOW, UID-matched)."""
+def sweep_orphan_api_temps(
+    comfy_input_dir: Path,
+    *,
+    min_age_s: float = ORPHAN_TEMP_MIN_AGE_S,
+    comfy_output_dir: Path | None = None,
+    skip_prefixes: Sequence[str] = (),
+) -> list[str]:
+    """Safely sweep stale orphaned _h3api_* regular files in comfy_input_dir (and optional comfy_output_dir/video)."""
+    dirs_to_sweep: list[Path] = [comfy_input_dir]
+    if comfy_output_dir is not None:
+        dirs_to_sweep.append(comfy_output_dir / "video")
+    skip_tuple = tuple(str(p) for p in skip_prefixes if p)
     removed: list[str] = []
-    if not comfy_input_dir.is_dir() or comfy_input_dir.is_symlink():
-        return removed
     dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    dir_fd = -1
     now = time.time()
     my_uid = os.getuid()
-    try:
-        dir_fd = os.open(str(comfy_input_dir), dflags)
-        dst = os.fstat(dir_fd)
-        if not stat.S_ISDIR(dst.st_mode):
-            return removed
-        for name in sorted(os.listdir(dir_fd)):
-            if not SAFE_ORPHAN_TEMP_RE.match(name):
+    for target_dir in dirs_to_sweep:
+        if not target_dir.is_dir() or target_dir.is_symlink():
+            continue
+        dir_fd = -1
+        try:
+            dir_fd = os.open(str(target_dir), dflags)
+            dst = os.fstat(dir_fd)
+            if not stat.S_ISDIR(dst.st_mode):
                 continue
-            try:
-                st = os.lstat(name, dir_fd=dir_fd)
-            except OSError:
-                continue
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid:
-                continue
-            if (now - float(st.st_mtime)) <= float(min_age_s):
-                continue
-            try:
-                os.unlink(name, dir_fd=dir_fd)
-                removed.append(name)
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                print(f"[h3-video-api] WARN: orphan temp unlink failed for {name} ({exc})", flush=True)
-    except OSError as exc:
-        print(f"[h3-video-api] WARN: orphan temp sweep skipped ({exc})", flush=True)
-    finally:
-        if dir_fd >= 0:
-            try:
-                os.close(dir_fd)
-            except OSError:
-                pass
+            for name in sorted(os.listdir(dir_fd)):
+                if not SAFE_ORPHAN_TEMP_RE.match(name):
+                    continue
+                if skip_tuple and name.startswith(skip_tuple):
+                    continue
+                try:
+                    st = os.lstat(name, dir_fd=dir_fd)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid:
+                    continue
+                if (now - float(st.st_mtime)) <= float(min_age_s):
+                    continue
+                try:
+                    os.unlink(name, dir_fd=dir_fd)
+                    removed.append(name)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    print(f"[h3-video-api] WARN: orphan temp unlink failed for {name} ({exc})", flush=True)
+        except OSError as exc:
+            print(f"[h3-video-api] WARN: orphan temp sweep skipped for {target_dir} ({exc})", flush=True)
+        finally:
+            if dir_fd >= 0:
+                try:
+                    os.close(dir_fd)
+                except OSError:
+                    pass
     return removed
 
 
@@ -1796,7 +2006,7 @@ def _probe_image_backend_state(image_backend_url: str) -> tuple[str, str, bool, 
 
 
 def _run_stack_script_subprocess(cfg: GatewayConfig, target: str, pass_force: bool) -> tuple[bool, str]:
-    """Invoke ./scripts/h3-stack <target> [--force] with shell=False and bounded timeout."""
+    """Invoke ./scripts/h3-stack <target> [--force] in its own process group with bounded timeout + killpg cleanup."""
     if target not in VALID_STACKS:
         return False, f"invalid stack target {target!r}"
     script = cfg.stack_script
@@ -1805,23 +2015,37 @@ def _run_stack_script_subprocess(cfg: GatewayConfig, target: str, pass_force: bo
     cmd = [str(script), target]
     if pass_force:
         cmd.append("--force")
+    proc: subprocess.Popen[str] | None = None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             shell=False,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=float(cfg.stack_switch_timeout_s),
-            check=False,
+            start_new_session=True,
         )
+        stdout_s, stderr_s = proc.communicate(timeout=float(cfg.stack_switch_timeout_s))
     except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.communicate(timeout=SUBPROCESS_KILL_WAIT_S)
+            except Exception:
+                pass
         return False, f"h3-stack {target} timed out after {cfg.stack_switch_timeout_s:.0f}s"
     except OSError as exc:
         return False, f"failed to invoke {script}: {exc}"
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
+        detail = (stderr_s or stdout_s or "").strip()
         return False, f"h3-stack {target} failed (rc={proc.returncode}): {detail[:STACK_SCRIPT_DETAIL_MAX_CHARS]}"
-    return True, (proc.stdout or "").strip()[:STACK_SCRIPT_DETAIL_MAX_CHARS]
+    return True, (stdout_s or "").strip()[:STACK_SCRIPT_DETAIL_MAX_CHARS]
 
 
 class _StackSwitchManager:
@@ -2005,6 +2229,8 @@ class _StackSwitchManager:
 
             pass_force = bool(self_exempt or (owner_authed and locked))
             sw_fn = self._cfg.stack_switch_fn
+            with self._lock:
+                self._last_switch_mono = time.monotonic()
             if sw_fn is not None:
                 ok, msg = sw_fn(target_clean, pass_force, float(self._cfg.stack_switch_timeout_s))
             else:
@@ -2013,12 +2239,14 @@ class _StackSwitchManager:
                 code = HTTP_GATEWAY_TIMEOUT if "timed out" in msg.lower() else HTTP_BAD_GATEWAY
                 return code, {"ok": False, "error": msg}
 
-            deadline = t0 + float(self._cfg.stack_switch_timeout_s)
+            deadline = max(t0 + float(self._cfg.stack_switch_timeout_s), time.monotonic() + STACK_VERIFY_MIN_GRACE_S)
             verified = False
-            while time.monotonic() <= deadline:
+            while True:
                 cur_stack, cur_backend, _cur_busy, _cur_indet = _probe_image_backend_state(self._cfg.image_backend_url)
                 if self._cfg.ready_file.is_file() and cur_stack == target_clean and cur_backend != "down":
                     verified = True
+                    break
+                if time.monotonic() >= deadline:
                     break
                 time.sleep(STACK_READY_POLL_S)
             if not verified:
@@ -2092,6 +2320,106 @@ def get_metrics_info(
     return out
 
 
+def _compact_metrics_header(meta: dict[str, Any]) -> str:
+    """Serialize X-H3-Metrics header capped <= METRICS_HEADER_MAX_BYTES so HTTP line limits never overflow."""
+    raw = json.dumps(meta, separators=(",", ":"))
+    if len(raw.encode("utf-8")) <= METRICS_HEADER_MAX_BYTES:
+        return raw
+    slim = dict(meta)
+    qg = slim.get("quality_gate")
+    if isinstance(qg, dict) and "history" in qg:
+        qg_slim = dict(qg)
+        qg_slim["history"] = []
+        qg_slim["history_truncated"] = True
+        slim["quality_gate"] = qg_slim
+        raw = json.dumps(slim, separators=(",", ":"))
+        if len(raw.encode("utf-8")) <= METRICS_HEADER_MAX_BYTES:
+            return raw
+    minimal = {
+        "ok": bool(meta.get("ok", True)),
+        "job_id": meta.get("job_id"),
+        "seed": meta.get("seed"),
+        "wall_s": meta.get("wall_s"),
+        "bytes": meta.get("bytes"),
+        "truncated": True,
+    }
+    return json.dumps(minimal, separators=(",", ":"))
+
+
+ACTIVE_JOBS_STATE_MAX_BYTES = 65536
+
+
+def _active_jobs_state_path(cfg: GatewayConfig) -> Path:
+    parent = cfg.ready_file.parent
+    if parent.is_dir() and not parent.is_symlink():
+        try:
+            st = parent.lstat()
+            if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid():
+                return parent / f".h3_video_api_active_{os.getuid()}_{cfg.port}.json"
+        except OSError:
+            pass
+    return Path(f"/tmp/h3_video_api_active_{os.getuid()}_{cfg.port}.json")
+
+
+def _persist_active_prompts(state_path: Path, prompt_ids: list[str]) -> None:
+    try:
+        parent = state_path.parent
+        fd, tmp = tempfile.mkstemp(prefix=".h3jobs_", suffix=".tmp", dir=str(parent))
+        try:
+            os.chmod(tmp, ACTIVE_JOBS_STATE_MODE)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"pid": os.getpid(), "prompt_ids": list(prompt_ids)}, fh)
+                fh.flush()
+            os.replace(tmp, str(state_path))
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        pass
+
+
+def reconcile_orphan_prompts_on_startup(cfg: GatewayConfig) -> list[str]:
+    """Cancel any ComfyUI prompt_ids left active by a prior crashed gateway process (O_NOFOLLOW + UID check)."""
+    state_path = _active_jobs_state_path(cfg)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    my_uid = os.getuid()
+    cancelled: list[str] = []
+    verified_own_reg = False
+    fd = -1
+    try:
+        fd = os.open(str(state_path), flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid or st.st_size > ACTIVE_JOBS_STATE_MAX_BYTES:
+            return []
+        verified_own_reg = True
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            data = json.load(fh)
+        if isinstance(data, dict):
+            for pid in data.get("prompt_ids") or ():
+                pid_s = str(pid or "").strip()
+                if pid_s and SAFE_PROMPT_ID_RE.match(pid_s):
+                    _cancel_comfy_prompt(cfg.comfy_url, pid_s)
+                    cancelled.append(pid_s)
+    except Exception:
+        pass
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if verified_own_reg:
+            try:
+                state_path.unlink()
+            except OSError:
+                pass
+    return cancelled
+
+
 class _AsyncJobStore:
     """Bounded thread-safe async job registry for live ComfyUI progress streaming and safe targeted cancellation."""
 
@@ -2099,10 +2427,82 @@ class _AsyncJobStore:
         self._cfg = cfg
         self._lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
+        self._sync_jobs: dict[str, dict[str, Any]] = {}
+        self._workers: set[threading.Thread] = set()
+        self._state_path = _active_jobs_state_path(cfg)
+        self._reaper_stop = threading.Event()
         self._jobs_submitted = 0
         self._jobs_completed = 0
         self._jobs_cancelled = 0
         self._errors_total = 0
+        self._reaper_th = threading.Thread(target=self._reaper_loop, name="h3-job-reaper", daemon=True)
+        self._reaper_th.start()
+
+    def _reaper_loop(self) -> None:
+        while not self._reaper_stop.wait(JOB_REAPER_INTERVAL_S):
+            try:
+                with self._lock:
+                    self._prune_locked(time.monotonic())
+                    active_prefixes = [
+                        f"{TEMP_PREFIX}{jid}_"
+                        for jid, rec in self._jobs.items()
+                        if rec["status"] in ("queued", "running", "cancelling")
+                    ]
+                    has_sync = bool(self._sync_jobs)
+                if not has_sync:
+                    sweep_orphan_api_temps(
+                        self._cfg.comfy_input_dir,
+                        min_age_s=ORPHAN_TEMP_MIN_AGE_S,
+                        comfy_output_dir=self._cfg.comfy_output_dir,
+                        skip_prefixes=active_prefixes,
+                    )
+            except Exception:
+                pass
+
+    def _sync_state_file_locked(self) -> None:
+        pids: list[str] = []
+        for r in self._jobs.values():
+            if r["status"] in ("queued", "running", "cancelling") and r.get("prompt_id"):
+                pids.append(str(r["prompt_id"]))
+        for r in self._sync_jobs.values():
+            if r.get("prompt_id"):
+                pids.append(str(r["prompt_id"]))
+        _persist_active_prompts(self._state_path, pids)
+
+    def register_sync_job(self) -> tuple[str, threading.Event, Callable[[str], None]]:
+        sid = f"sync_{uuid.uuid4().hex[:JOB_ID_HEX_CHARS]}"
+        ev = threading.Event()
+        with self._lock:
+            self._sync_jobs[sid] = {"cancel_event": ev, "prompt_id": None}
+
+        def _on_pid(pid: str) -> None:
+            with self._lock:
+                rec = self._sync_jobs.get(sid)
+                if rec is not None:
+                    rec["prompt_id"] = pid
+                    self._sync_state_file_locked()
+
+        return sid, ev, _on_pid
+
+    def unregister_sync_job(self, sid: str) -> None:
+        with self._lock:
+            if sid in self._sync_jobs:
+                self._sync_jobs.pop(sid, None)
+                self._sync_state_file_locked()
+
+    def close(self) -> None:
+        self._reaper_stop.set()
+        with self._lock:
+            workers = list(self._workers)
+        deadline = time.monotonic() + WORKER_SHUTDOWN_JOIN_S
+        for th in workers:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            if th.is_alive():
+                th.join(timeout=rem)
+        with self._lock:
+            self._sync_state_file_locked()
 
     def record_error(self) -> None:
         with self._lock:
@@ -2111,16 +2511,27 @@ class _AsyncJobStore:
     def has_active_jobs(self) -> bool:
         with self._lock:
             self._prune_locked(time.monotonic())
-            return any(r["status"] in ("queued", "running", "cancelling") for r in self._jobs.values())
+            return bool(self._sync_jobs) or any(
+                r["status"] in ("queued", "running", "cancelling") for r in self._jobs.values()
+            )
 
     def metrics_snapshot(self) -> dict[str, Any]:
         with self._lock:
             self._prune_locked(time.monotonic())
             active = [r for r in self._jobs.values() if r["status"] in ("queued", "running", "cancelling")]
+            n_sync = len(self._sync_jobs)
             running = next((r for r in active if r["status"] in ("running", "cancelling")), None)
+            if running is not None:
+                stage = str(running["stage"])
+            elif active:
+                stage = "Queued"
+            elif n_sync > 0:
+                stage = "Sync Generate"
+            else:
+                stage = "idle"
             return {
-                "active_jobs": len(active),
-                "active_job_stage": str(running["stage"]) if running is not None else ("Queued" if active else "idle"),
+                "active_jobs": len(active) + n_sync,
+                "active_job_stage": stage,
                 "jobs_submitted": int(self._jobs_submitted),
                 "jobs_completed": int(self._jobs_completed),
                 "jobs_cancelled": int(self._jobs_cancelled),
@@ -2140,6 +2551,22 @@ class _AsyncJobStore:
             if rec.get("mp4_bytes") is not None and rec.get("finished_at") is not None:
                 if (now - float(rec["finished_at"])) > JOB_RESULT_TTL_S:
                     rec["mp4_bytes"] = None
+        # Enforce global stored MP4 RAM cap (evict oldest completed payloads first)
+        held = [
+            (float(rec.get("finished_at") or rec["created_at"]), jid)
+            for jid, rec in self._jobs.items()
+            if rec.get("mp4_bytes") is not None
+        ]
+        total_b = sum(len(self._jobs[jid]["mp4_bytes"]) for _, jid in held)
+        if total_b > JOB_STORE_MAX_RESULT_BYTES:
+            held.sort()
+            for _, jid in held:
+                if total_b <= JOB_STORE_MAX_RESULT_BYTES:
+                    break
+                buf = self._jobs[jid].get("mp4_bytes")
+                if buf is not None:
+                    total_b -= len(buf)
+                    self._jobs[jid]["mp4_bytes"] = None
         if len(self._jobs) > MAX_STORED_JOBS:
             done_ids = sorted(
                 (jid for jid, rec in self._jobs.items() if rec["status"] in ("done", "cancelled", "failed")),
@@ -2185,6 +2612,7 @@ class _AsyncJobStore:
                         r["prompt_id"] = pid
                         if r["status"] == "queued":
                             r["status"] = "running"
+                        self._sync_state_file_locked()
 
             def _on_prog(v: int | None, m: int | None, s: str | None, att: int) -> None:
                 with self._lock:
@@ -2230,6 +2658,7 @@ class _AsyncJobStore:
                             r["mp4_bytes"] = mp4_bytes
                             self._jobs_completed += 1
                         r["finished_at"] = time.monotonic()
+                        self._prune_locked(r["finished_at"])
             except _JobCancelledError:
                 with self._lock:
                     self._jobs_cancelled += 1
@@ -2263,8 +2692,14 @@ class _AsyncJobStore:
                         r["error"] = str(exc)
                         r["error_code"] = HTTP_GATEWAY_TIMEOUT if isinstance(exc, TimeoutError) else HTTP_INTERNAL_ERROR
                         r["finished_at"] = time.monotonic()
+            finally:
+                with self._lock:
+                    self._workers.discard(threading.current_thread())
+                    self._sync_state_file_locked()
 
         th = threading.Thread(target=_worker, name=f"h3-job-{job_id}", daemon=True)
+        with self._lock:
+            self._workers.add(th)
         th.start()
         return job_id, self.status(job_id) or {"ok": True, "job_id": job_id, "status": "queued"}
 
@@ -2325,14 +2760,22 @@ class _AsyncJobStore:
                         r["stage"] = "Cancelling"
                     r["mp4_bytes"] = None
                     cancelled += 1
+            for srec in self._sync_jobs.values():
+                srec["cancel_event"].set()
+                if srec.get("prompt_id"):
+                    pids.append(str(srec["prompt_id"]))
+                cancelled += 1
+            self._sync_state_file_locked()
         for pid in pids:
             _cancel_comfy_prompt(self._cfg.comfy_url, pid)
         return cancelled
 
-    def pop_result(self, job_id: str) -> tuple[int, bytes | None, dict[str, Any]]:
+    def peek_result(self, job_id: str) -> tuple[int, bytes | None, dict[str, Any]]:
+        """Read completed MP4 result without clearing it until the HTTP response flush succeeds."""
         if not SAFE_JOB_ID_RE.match(job_id):
             return HTTP_BAD_REQUEST, None, {"ok": False, "error": "invalid job_id"}
         with self._lock:
+            self._prune_locked(time.monotonic())
             r = self._jobs.get(job_id)
             if r is None:
                 return HTTP_NOT_FOUND, None, {"ok": False, "error": "job not found"}
@@ -2348,8 +2791,20 @@ class _AsyncJobStore:
             metrics = r.get("metrics") or {"ok": True, "job_id": job_id}
             if mp4 is None:
                 return HTTP_GONE, None, {"ok": False, "error": "result already consumed or expired"}
-            r["mp4_bytes"] = None
             return HTTP_OK, mp4, metrics
+
+    def mark_result_consumed(self, job_id: str) -> None:
+        with self._lock:
+            r = self._jobs.get(job_id)
+            if r is not None:
+                r["mp4_bytes"] = None
+            self._prune_locked(time.monotonic())
+
+    def pop_result(self, job_id: str) -> tuple[int, bytes | None, dict[str, Any]]:
+        code, mp4, metrics = self.peek_result(job_id)
+        if code == HTTP_OK and mp4 is not None:
+            self.mark_result_consumed(job_id)
+        return code, mp4, metrics
 
 
 class _ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
@@ -2368,42 +2823,72 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
         def log_message(self, fmt: str, *args: Any) -> None:
             print(f"[h3-video-api] {self.address_string()} - {fmt % args}", flush=True)
 
-        def _send_json(self, code: int, obj: dict[str, Any]) -> None:
+        def _send_json(self, code: int, obj: dict[str, Any], *, close: bool = False) -> None:
             raw = json.dumps(obj).encode("utf-8")
+            if close:
+                self.close_connection = True
             try:
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
+                if close:
+                    self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(raw)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+                self.close_connection = True
 
-        def _send_mp4(self, mp4_bytes: bytes, meta: dict[str, Any]) -> None:
+        def _send_mp4(self, mp4_bytes: bytes, meta: dict[str, Any]) -> bool:
             try:
                 self.send_response(HTTP_OK)
                 self.send_header("Content-Type", "video/mp4")
                 self.send_header("Content-Length", str(len(mp4_bytes)))
-                self.send_header("X-H3-Metrics", json.dumps(meta, separators=(",", ":")))
+                self.send_header("X-H3-Metrics", _compact_metrics_header(meta))
                 self.end_headers()
                 self.wfile.write(mp4_bytes)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+                self.wfile.flush()
+                return True
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+                self.close_connection = True
+                return False
 
         def _parse_generate_request(self) -> GenerateRequest | None:
+            if self.headers.get("Transfer-Encoding"):
+                self._send_json(
+                    HTTP_BAD_REQUEST,
+                    {"ok": False, "error": "chunked Transfer-Encoding is not supported"},
+                    close=True,
+                )
+                return None
             try:
                 content_len = int(self.headers.get("Content-Length", "0"))
             except ValueError:
-                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid Content-Length"})
+                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid Content-Length"}, close=True)
                 return None
-            if content_len <= 0 or content_len > MAX_REQUEST_BYTES:
+            if content_len <= 0:
+                self._send_json(
+                    HTTP_BAD_REQUEST,
+                    {"ok": False, "error": f"payload size {content_len} must be > 0"},
+                    close=True,
+                )
+                return None
+            if content_len > MAX_REQUEST_BYTES:
                 self._send_json(
                     HTTP_PAYLOAD_TOO_LARGE,
                     {"ok": False, "error": f"payload size {content_len} out of bounds (max {MAX_REQUEST_BYTES})"},
+                    close=True,
                 )
                 return None
             try:
                 raw_body = self.rfile.read(content_len)
+                if len(raw_body) != content_len:
+                    self._send_json(
+                        HTTP_BAD_REQUEST,
+                        {"ok": False, "error": f"truncated request body ({len(raw_body)}/{content_len} bytes)"},
+                        close=True,
+                    )
+                    return None
                 payload = json.loads(raw_body.decode("utf-8"))
                 return validate_generate_payload(payload)
             except BadRequestError as exc:
@@ -2412,28 +2897,45 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid JSON: {exc}"})
                 return None
-            except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError):
+            except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError, OSError):
+                self.close_connection = True
                 return None
 
         def _parse_json_object(self, max_bytes: int) -> dict[str, Any] | None:
+            if self.headers.get("Transfer-Encoding"):
+                self._send_json(
+                    HTTP_BAD_REQUEST,
+                    {"ok": False, "error": "chunked Transfer-Encoding is not supported"},
+                    close=True,
+                )
+                return None
             try:
                 content_len = int(self.headers.get("Content-Length", "0"))
             except ValueError:
-                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid Content-Length"})
+                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid Content-Length"}, close=True)
                 return None
             if content_len <= 0 or content_len > max_bytes:
                 self._send_json(
                     HTTP_PAYLOAD_TOO_LARGE if content_len > max_bytes else HTTP_BAD_REQUEST,
                     {"ok": False, "error": f"payload size {content_len} out of bounds (max {max_bytes})"},
+                    close=True,
                 )
                 return None
             try:
                 raw_body = self.rfile.read(content_len)
+                if len(raw_body) != content_len:
+                    self._send_json(
+                        HTTP_BAD_REQUEST,
+                        {"ok": False, "error": f"truncated request body ({len(raw_body)}/{content_len} bytes)"},
+                        close=True,
+                    )
+                    return None
                 payload = json.loads(raw_body.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid JSON: {exc}"})
                 return None
-            except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError):
+            except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError, OSError):
+                self.close_connection = True
                 return None
             if not isinstance(payload, dict):
                 self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "JSON body must be an object"})
@@ -2463,11 +2965,12 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                     if not SAFE_JOB_ID_RE.match(jid):
                         self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"})
                         return
-                    code, mp4_bytes, meta = job_store.pop_result(jid)
+                    code, mp4_bytes, meta = job_store.peek_result(jid)
                     if code != HTTP_OK or mp4_bytes is None:
                         self._send_json(code, meta)
                         return
-                    self._send_mp4(mp4_bytes, meta)
+                    if self._send_mp4(mp4_bytes, meta):
+                        job_store.mark_result_consumed(jid)
                     return
                 if not SAFE_JOB_ID_RE.match(rest):
                     self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"})
@@ -2541,8 +3044,17 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 self._send_json(HTTP_CONFLICT, {"ok": False, "error": str(exc)})
                 return
 
+            sync_id, sync_cancel, sync_on_pid = job_store.register_sync_job()
             try:
-                mp4_bytes, metrics = execute_generate(cfg, req)
+                mp4_bytes, metrics = execute_generate(
+                    cfg,
+                    req,
+                    cancel_event=sync_cancel,
+                    on_prompt_id=sync_on_pid,
+                )
+            except _JobCancelledError as exc:
+                self._send_json(HTTP_GONE, {"ok": False, "error": str(exc)})
+                return
             except QualityGateFailedError as exc:
                 job_store.record_error()
                 self._send_json(HTTP_UNPROCESSABLE, {"ok": False, "error": str(exc), "metrics": exc.metrics})
@@ -2557,6 +3069,7 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": str(exc)})
                 return
             finally:
+                job_store.unregister_sync_job(sync_id)
                 stack_manager.leave_sync_generate()
 
             self._send_mp4(mp4_bytes, metrics)
@@ -2613,7 +3126,10 @@ def main() -> None:
         stack_switch_cooldown_s=max(0.0, float(args.stack_cooldown_s)),
         stack_switch_timeout_s=max(MIN_STACK_SWITCH_TIMEOUT_S, float(args.stack_timeout_s)),
     )
-    swept = sweep_orphan_api_temps(cfg.comfy_input_dir)
+    reconciled = reconcile_orphan_prompts_on_startup(cfg)
+    if reconciled:
+        print(f"[h3-video-api] startup cancelled {len(reconciled)} orphaned ComfyUI prompt(s): {reconciled}", flush=True)
+    swept = sweep_orphan_api_temps(cfg.comfy_input_dir, comfy_output_dir=cfg.comfy_output_dir)
     if swept:
         print(
             f"[h3-video-api] startup swept {len(swept)} orphan temp file(s): {swept[:ORPHAN_LOG_PREVIEW_MAX]}",
@@ -2646,6 +3162,7 @@ def main() -> None:
             n_can = js.cancel_all_active()
             if n_can:
                 print(f"[h3-video-api] shutdown cancelled {n_can} active job(s)", flush=True)
+            js.close()
         srv.server_close()
 
 

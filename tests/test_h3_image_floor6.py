@@ -2074,6 +2074,38 @@ def test_floor13_image_output_format_webp_jpeg_and_strict_validation() -> None:
     assert dec0[:4] == b"RIFF" and dec0[8:12] == b"WEBP"
 
 
+def test_floor14_image_non_square_tiles_and_min_dim_clamp() -> None:
+    """Floor 14 #11: size_within_area clamps short side >= 256px, and stitch_image_vae_tiles supports non-square tile_lat_h != tile_lat_w."""
+    import torch
+    import h3_image_engine as ieng
+
+    # Extreme 16:1 aspect ratio at tiny area must still clamp min dim to >= VAE_TILE_SIZE (256)
+    w_clamped, h_clamped = ieng.size_within_area(2048, 128, 256 * 256)
+    assert w_clamped >= ieng.VAE_TILE_SIZE and h_clamped >= ieng.VAE_TILE_SIZE
+
+    # Non-square tile decode: tile_lat_h=16 (256px) != tile_lat_w=8 (128px) on 256x256 canvas
+    lh, lw = 16, 8
+    y_idx, y_ov = [0], []
+    x_idx, x_ov = [0, 128], [0]
+    t0 = torch.full((lh * lw, 768), 0.25, dtype=torch.float32)
+    t1 = torch.full((lh * lw, 768), 0.75, dtype=torch.float32)
+    stitched = ieng.stitch_image_vae_tiles(
+        torch.stack([t0, t1], dim=0),
+        y_idx,
+        y_ov,
+        x_idx,
+        x_ov,
+        height=256,
+        width=256,
+        tile_lat_hw=lh,
+        tile_lat_w=lw,
+    )
+    assert stitched.shape == (3, 256, 256)
+    assert float((stitched[:, :, :128] - 0.25).abs().max().item()) < 1e-6
+    assert float((stitched[:, :, 128:] - 0.75).abs().max().item()) < 1e-6
+
+
+
 
 
 

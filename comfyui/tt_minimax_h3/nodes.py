@@ -21,6 +21,7 @@ Provides three composable high-level nodes (zero duplication with h3_3card_nodes
 from __future__ import annotations
 
 from dataclasses import dataclass
+import contextlib
 import ipaddress
 import json
 import math
@@ -32,6 +33,7 @@ import subprocess
 import base64
 import io
 import sys
+import threading
 import time
 from typing import Any, Callable
 import urllib.error
@@ -527,6 +529,10 @@ def _default_stack_hooks() -> _StackHooks:
             )
 
     def _reset_sock_pool(sock: str) -> None:
+        reset_all = getattr(h3_3card_nodes, "reset_all_card_client_state", None)
+        if callable(reset_all):
+            reset_all(sock)
+            return
         if hasattr(h3_3card_nodes, "_H6SockPool"):
             h3_3card_nodes._H6SockPool.drop(sock)
         if hasattr(h6_nodes, "_Card"):
@@ -621,6 +627,7 @@ def _default_sampler_hooks() -> _SamplerHooks:
 
 _RUNTIME_HOOKS: _StackHooks | None = None
 _SAMPLER_HOOKS: _SamplerHooks | None = None
+_ENV_SCOPE_LOCK = threading.Lock()
 _STACK_SHELL_CACHE: dict[str, Any] = {
     "key": None,
     "base_model": None,
@@ -642,6 +649,12 @@ REMOTE_MAX_AUDIOS = 3
 REMOTE_ASYNC_POLL_S = 0.4
 REMOTE_HTTP_OP_TIMEOUT_S = 30
 REMOTE_HTTP_CANCEL_TIMEOUT_S = 10
+REMOTE_TRANSIENT_RETRY_MAX = 5
+REMOTE_TRANSIENT_RETRY_DEADLINE_S = 15.0
+REMOTE_TRANSIENT_RETRY_BASE_S = 0.5
+REMOTE_TRANSIENT_RETRY_MAX_S = 2.0
+REMOTE_TRANSIENT_HTTP_CODES = frozenset({502, 503, 504})
+AUDIO_NORM_STD_SCALE = 5.0
 HTTP_STATUS_OK = 200
 HTTP_STATUS_ACCEPTED = 202
 HTTP_STATUS_NOT_FOUND = 404
@@ -649,6 +662,36 @@ IMAGE_MIN_BATCH_COUNT = 1
 IMAGE_MAX_BATCH_COUNT = 4
 IMAGE_DEFAULT_BATCH_COUNT = 1
 PNG_B64_WORKERS = 8
+
+
+def _reset_local_card_client_state(sock_path: str | None = None) -> None:
+    """Clear pooled Unix sockets, VAE SHM mappings, and Qwen delta state across loaded h3_3card_nodes modules."""
+    for mod_name in ("h3_3card_nodes", "custom_nodes.h3_3card_nodes"):
+        mod = sys.modules.get(mod_name)
+        fn = getattr(mod, "reset_all_card_client_state", None) if mod is not None else None
+        if callable(fn):
+            try:
+                fn(sock_path)
+            except Exception as exc:
+                print(f"[tt-h3] WARN: card client state reset failed ({exc})", flush=True)
+            return
+
+
+@contextlib.contextmanager
+def _vae_weight_mode_scope(mode: str | None):
+    """Apply thread-local h3_3card_nodes.vae_weight_mode_override when loaded (no-op in isolated tests)."""
+    ctx = None
+    for mod_name in ("h3_3card_nodes", "custom_nodes.h3_3card_nodes"):
+        mod = sys.modules.get(mod_name)
+        fn = getattr(mod, "vae_weight_mode_override", None) if mod is not None else None
+        if callable(fn):
+            ctx = fn(mode)
+            break
+    if ctx is None:
+        yield
+        return
+    with ctx:
+        yield
 
 
 def clear_stack_cache() -> None:
@@ -785,41 +828,49 @@ class TTMiniMaxH3StackLoader:
             stat_info = hooks.server_stat(sock_clean)
 
         prev_vw = os.environ.get("H3_VAE_WEIGHTS")
-        want_skip_vae = prev_vw is None and _dp_card_vae_ready(sock_clean)
+        if prev_vw is not None and prev_vw.strip():
+            effective_skip_vae = prev_vw.strip().lower() == "skip"
+            want_temp_env_skip = False
+        else:
+            effective_skip_vae = _dp_card_vae_ready(sock_clean)
+            want_temp_env_skip = effective_skip_vae
         ckpt_file = MODE_CKPT_FILES[mode_key]
-        cache_key = (ckpt_file, DEFAULT_VIDEO_VAE, DEFAULT_AUDIO_VAE, want_skip_vae)
+        cache_key = (ckpt_file, DEFAULT_VIDEO_VAE, DEFAULT_AUDIO_VAE, effective_skip_vae)
         if _STACK_SHELL_CACHE["key"] != cache_key:
             base_model = _STACK_SHELL_CACHE_BY_KEY.get((ckpt_file, DEFAULT_VIDEO_VAE, DEFAULT_AUDIO_VAE))
             if base_model is None:
-                prev_bw = os.environ.get("H3_BLOCK_WEIGHTS")
-                os.environ["H3_BLOCK_WEIGHTS"] = "skip"
-                try:
-                    base_model = hooks.load_unet(ckpt_file)
-                finally:
-                    if prev_bw is None:
-                        os.environ.pop("H3_BLOCK_WEIGHTS", None)
-                    else:
-                        os.environ["H3_BLOCK_WEIGHTS"] = prev_bw
+                with _ENV_SCOPE_LOCK:
+                    prev_bw = os.environ.get("H3_BLOCK_WEIGHTS")
+                    os.environ["H3_BLOCK_WEIGHTS"] = "skip"
+                    try:
+                        base_model = hooks.load_unet(ckpt_file)
+                    finally:
+                        if prev_bw is None:
+                            os.environ.pop("H3_BLOCK_WEIGHTS", None)
+                        else:
+                            os.environ["H3_BLOCK_WEIGHTS"] = prev_bw
                 if len(_STACK_SHELL_CACHE_BY_KEY) >= STACK_SHELL_CACHE_MAX:
                     _STACK_SHELL_CACHE_BY_KEY.pop(next(iter(_STACK_SHELL_CACHE_BY_KEY)))
                 _STACK_SHELL_CACHE_BY_KEY[(ckpt_file, DEFAULT_VIDEO_VAE, DEFAULT_AUDIO_VAE)] = base_model
-            vae_mode_changed = _STACK_SHELL_CACHE.get("video_vae_skipped") != want_skip_vae
+            vae_mode_changed = _STACK_SHELL_CACHE.get("video_vae_skipped") != effective_skip_vae
             video_vae = None if vae_mode_changed else _STACK_SHELL_CACHE["video_vae"]
             if video_vae is None:
-                if want_skip_vae:
-                    os.environ["H3_VAE_WEIGHTS"] = "skip"
-                try:
-                    video_vae = hooks.load_vae(DEFAULT_VIDEO_VAE)
-                finally:
-                    if want_skip_vae:
-                        os.environ.pop("H3_VAE_WEIGHTS", None)
+                mode_override = "skip" if effective_skip_vae else "load"
+                with _ENV_SCOPE_LOCK, _vae_weight_mode_scope(mode_override):
+                    if want_temp_env_skip:
+                        os.environ["H3_VAE_WEIGHTS"] = "skip"
+                    try:
+                        video_vae = hooks.load_vae(DEFAULT_VIDEO_VAE)
+                    finally:
+                        if want_temp_env_skip:
+                            os.environ.pop("H3_VAE_WEIGHTS", None)
             audio_vae = _STACK_SHELL_CACHE["audio_vae"]
             if audio_vae is None:
                 audio_vae = hooks.load_vae(DEFAULT_AUDIO_VAE)
             _STACK_SHELL_CACHE["key"] = cache_key
             _STACK_SHELL_CACHE["base_model"] = base_model
             _STACK_SHELL_CACHE["video_vae"] = video_vae
-            _STACK_SHELL_CACHE["video_vae_skipped"] = want_skip_vae
+            _STACK_SHELL_CACHE["video_vae_skipped"] = effective_skip_vae
             _STACK_SHELL_CACHE["audio_vae"] = audio_vae
 
         model = hooks.wrap_dit(_STACK_SHELL_CACHE["base_model"], sock_clean)
@@ -1030,6 +1081,8 @@ class _QualityGateRetryingGuider:
             pair = getattr(obj, "_h3_gate_vaes", None)
             if isinstance(pair, tuple) and len(pair) == 2 and pair[0] is not None:
                 return pair
+        if _STACK_SHELL_CACHE.get("video_vae_skipped"):
+            return None
         v_vae = _STACK_SHELL_CACHE.get("video_vae")
         a_vae = _STACK_SHELL_CACHE.get("audio_vae")
         if v_vae is not None:
@@ -1069,6 +1122,12 @@ class _QualityGateRetryingGuider:
                 if hasattr(wf, "movedim") and getattr(wf, "ndim", 0) == AUDIO_NDIM_BATCHED and int(wf.shape[-1]) in (1, 2) and int(wf.shape[1]) > 2:
                     wf = wf.movedim(-1, 1)
                 wf_np = wf.detach().cpu().numpy() if hasattr(wf, "detach") else np.asarray(wf)
+                if wf_np.ndim == AUDIO_NDIM_BATCHED and int(wf_np.shape[-1]) in (1, 2) and int(wf_np.shape[1]) > 2:
+                    wf_np = np.swapaxes(wf_np, 1, 2)
+                if wf_np.ndim == AUDIO_NDIM_BATCHED and wf_np.size > 1:
+                    std_val = np.std(wf_np.astype(np.float64), axis=(1, 2), keepdims=True, ddof=1) * AUDIO_NORM_STD_SCALE
+                    std_val = np.maximum(std_val, 1.0)
+                    wf_np = (wf_np / std_val).astype(np.float32, copy=False)
                 sr = int(
                     getattr(
                         audio_vae,
@@ -1081,14 +1140,15 @@ class _QualityGateRetryingGuider:
                 if not a_rep.passed:
                     passed = False
                     failures.extend(f"audio:{f}" for f in a_rep.failures)
-        try:
-            import h3_3card_nodes as c3
+        if not passed:
+            try:
+                import h3_3card_nodes as c3
 
-            discard_fn = getattr(c3, "discard_preencoded_streams", None)
-            if callable(discard_fn):
-                discard_fn()
-        except Exception:
-            pass
+                discard_fn = getattr(c3, "discard_preencoded_streams", None)
+                if callable(discard_fn):
+                    discard_fn()
+            except Exception:
+                pass
         return passed, float(v_rep.max_p16), failures
 
     def sample(
@@ -1406,11 +1466,20 @@ def _tensor_frames_to_png_b64_list(img_tensor: Any, max_items: int = 1) -> list[
 
 def _video_input_to_b64(video_obj: Any) -> str:
     src = video_obj.get_stream_source() if hasattr(video_obj, "get_stream_source") else video_obj
-    if isinstance(src, io.BytesIO):
+    if src is None and callable(getattr(video_obj, "save_to", None)):
+        buf = io.BytesIO()
+        video_obj.save_to(buf)
+        raw = buf.getvalue()
+    elif isinstance(src, io.BytesIO):
         src.seek(0)
         raw = src.read()
+        src.seek(0)
     elif isinstance(src, (bytes, bytearray)):
         raw = bytes(src)
+    elif callable(getattr(src, "save_to", None)):
+        buf = io.BytesIO()
+        src.save_to(buf)
+        raw = buf.getvalue()
     else:
         raw = Path(str(src)).read_bytes()
     return base64.b64encode(raw).decode("ascii")
@@ -1456,6 +1525,41 @@ def _std_http_call(method: str, url: str, body: bytes | None = None, timeout_s: 
         return int(exc.code), exc.read(), {k.lower(): v for k, v in (exc.headers.items() if exc.headers else ())}
 
 
+def _poll_get_with_transient_retry(
+    call: Callable[[str, str, bytes | None, int], tuple[int, bytes, dict[str, str]]],
+    url: str,
+    timeout_s: int,
+    *,
+    interrupt_check_fn: Callable[[], None] | None = None,
+    overall_deadline: float,
+) -> tuple[int, bytes, dict[str, str]]:
+    """Retry transient network/502/503/504 errors on async job status polls up to 5x / 15s."""
+    retry_deadline = min(overall_deadline, time.monotonic() + REMOTE_TRANSIENT_RETRY_DEADLINE_S)
+    backoff = REMOTE_TRANSIENT_RETRY_BASE_S
+    last_exc: Exception | None = None
+    for attempt in range(REMOTE_TRANSIENT_RETRY_MAX):
+        if interrupt_check_fn is not None:
+            interrupt_check_fn()
+        try:
+            sc, sraw, sh = call("GET", url, None, timeout_s)
+            if sc not in REMOTE_TRANSIENT_HTTP_CODES or attempt + 1 >= REMOTE_TRANSIENT_RETRY_MAX:
+                return sc, sraw, sh
+            last_exc = RuntimeError(f"Transient HTTP {sc} polling {url}")
+        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+            last_exc = exc
+            if attempt + 1 >= REMOTE_TRANSIENT_RETRY_MAX:
+                raise
+        rem = retry_deadline - time.monotonic()
+        if rem <= 0.0:
+            if last_exc is not None:
+                raise last_exc
+            break
+        time.sleep(min(backoff, rem))
+        backoff = min(REMOTE_TRANSIENT_RETRY_MAX_S, backoff * 2.0)
+    assert last_exc is not None
+    raise last_exc
+
+
 def _remote_post_via_async_jobs(
     url: str,
     payload: dict[str, Any],
@@ -1481,11 +1585,18 @@ def _remote_post_via_async_jobs(
     deadline = time.monotonic() + float(timeout_s)
     last_step = -1
     last_max = 0
+    terminal = False
     try:
         while time.monotonic() < deadline:
             if interrupt_check_fn is not None:
                 interrupt_check_fn()
-            sc, sraw, _sh = call("GET", f"{base}/jobs/{job_id}", None, REMOTE_HTTP_OP_TIMEOUT_S)
+            sc, sraw, _sh = _poll_get_with_transient_retry(
+                call,
+                f"{base}/jobs/{job_id}",
+                REMOTE_HTTP_OP_TIMEOUT_S,
+                interrupt_check_fn=interrupt_check_fn,
+                overall_deadline=deadline,
+            )
             if sc != HTTP_STATUS_OK:
                 raise RuntimeError(f"MiniMax H3 Video API HTTP {sc} polling /jobs/{job_id}: {sraw.decode('utf-8', errors='replace')}")
             st_obj = json.loads(sraw.decode("utf-8"))
@@ -1496,6 +1607,7 @@ def _remote_post_via_async_jobs(
                 progress_fn(step, max_steps)
                 last_step, last_max = step, max_steps
             if status == "done":
+                terminal = True
                 rc, mp4_bytes, rhdrs = call("GET", f"{base}/jobs/{job_id}/result", None, max(REMOTE_HTTP_OP_TIMEOUT_S, int(timeout_s)))
                 if rc != HTTP_STATUS_OK:
                     raise RuntimeError(
@@ -1503,17 +1615,20 @@ def _remote_post_via_async_jobs(
                     )
                 return mp4_bytes, rhdrs.get("x-h3-metrics") or "{}"
             if status == "cancelled":
+                terminal = True
                 raise RuntimeError(f"MiniMax H3 Video job {job_id} was cancelled.")
             if status == "failed":
+                terminal = True
                 raise RuntimeError(f"MiniMax H3 Video job {job_id} failed: {st_obj.get('error')}")
             if poll_interval_s > 0.0:
                 time.sleep(poll_interval_s)
         raise RuntimeError(f"MiniMax H3 Video job {job_id} timed out after {timeout_s}s")
     except BaseException:
-        try:
-            call("POST", f"{base}/jobs/{job_id}/cancel", b"{}", REMOTE_HTTP_CANCEL_TIMEOUT_S)
-        except Exception as exc:
-            print(f"[h3-remote] WARN: cancel request for job {job_id} failed ({exc})", flush=True)
+        if not terminal:
+            try:
+                call("POST", f"{base}/jobs/{job_id}/cancel", b"{}", REMOTE_HTTP_CANCEL_TIMEOUT_S)
+            except Exception as exc:
+                print(f"[h3-remote] WARN: cancel request for job {job_id} failed ({exc})", flush=True)
         raise
 
 
@@ -1961,11 +2076,18 @@ def _image_post_via_async_jobs(
     last_log_sig: tuple[str, int, int] | None = None
     cur_poll_s = float(poll_interval_s)
     ramp_poll = abs(cur_poll_s - IMAGE_ASYNC_POLL_INIT_S) < POLL_FLOAT_EPS
+    terminal = False
     try:
         while time.monotonic() < deadline:
             if interrupt_check_fn is not None:
                 interrupt_check_fn()
-            sc, sraw, _sh = call("GET", f"{base}/v1/images/jobs/{job_id}", None, REMOTE_HTTP_OP_TIMEOUT_S)
+            sc, sraw, _sh = _poll_get_with_transient_retry(
+                call,
+                f"{base}/v1/images/jobs/{job_id}",
+                REMOTE_HTTP_OP_TIMEOUT_S,
+                interrupt_check_fn=interrupt_check_fn,
+                overall_deadline=deadline,
+            )
             if sc != HTTP_STATUS_OK:
                 raise RuntimeError(
                     f"MiniMax-H3-Image HTTP {sc} polling /v1/images/jobs/{job_id}: {sraw.decode('utf-8', errors='replace')}"
@@ -1990,6 +2112,7 @@ def _image_post_via_async_jobs(
                 progress_fn(step, max_steps)
                 last_step, last_max = step, max_steps
             if status == "done":
+                terminal = True
                 rc, rraw, _rh = call(
                     "GET", f"{base}/v1/images/jobs/{job_id}/result", None, max(REMOTE_HTTP_OP_TIMEOUT_S, int(timeout_s))
                 )
@@ -1999,8 +2122,10 @@ def _image_post_via_async_jobs(
                     )
                 return json.loads(rraw.decode("utf-8"))
             if status == "cancelled":
+                terminal = True
                 raise RuntimeError(f"MiniMax-H3-Image job {job_id} was cancelled.")
             if status == "failed":
+                terminal = True
                 raise RuntimeError(f"MiniMax-H3-Image job {job_id} failed: {st_obj.get('error')}")
             if cur_poll_s > 0.0:
                 time.sleep(cur_poll_s)
@@ -2008,10 +2133,11 @@ def _image_post_via_async_jobs(
                     cur_poll_s = min(IMAGE_ASYNC_POLL_MAX_S, cur_poll_s + IMAGE_ASYNC_POLL_STEP_S)
         raise RuntimeError(f"MiniMax-H3-Image job {job_id} timed out after {timeout_s}s")
     except BaseException:
-        try:
-            call("POST", f"{base}/v1/images/jobs/{job_id}/cancel", b"{}", REMOTE_HTTP_CANCEL_TIMEOUT_S)
-        except Exception as exc:
-            print(f"[h3-image] WARN: cancel request for job {job_id} failed ({exc})", flush=True)
+        if not terminal:
+            try:
+                call("POST", f"{base}/v1/images/jobs/{job_id}/cancel", b"{}", REMOTE_HTTP_CANCEL_TIMEOUT_S)
+            except Exception as exc:
+                print(f"[h3-image] WARN: cancel request for job {job_id} failed ({exc})", flush=True)
         raise
 
 
@@ -2172,6 +2298,14 @@ def _build_stack_switch_request(target_stack: str, api_base: str) -> tuple[dict[
     return payload, headers
 
 
+def _is_probe_timeout_exc(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, (TimeoutError, socket.timeout)):
+        return True
+    return False
+
+
 def _ensure_local_image_stack(
     server_url: str,
     *,
@@ -2191,8 +2325,11 @@ def _ensure_local_image_stack(
             obj = json.loads(raw.decode("utf-8"))
             if isinstance(obj, dict) and obj.get("ok") is True and obj.get("service") == H3_IMAGE_HEALTH_SERVICE:
                 return
-    except Exception:
-        pass
+    except Exception as exc:
+        if _is_probe_timeout_exc(exc):
+            raise RuntimeError(
+                f"Timed out probing {base_8199}/health (backend may be busy); refusing automatic stack switch."
+            ) from exc
 
     api_base = (stack_api_url or os.environ.get("H3_VIDEO_SERVER_URL") or DEFAULT_REMOTE_API_URL).strip().rstrip("/")
     print("[tt-h3-stack] Switching host stack -> h3image (~25-60s)...", flush=True)
@@ -2215,6 +2352,8 @@ def _ensure_local_image_stack(
         raise RuntimeError(f"Invalid JSON from {api_base}/stack: {exc}") from exc
     if not isinstance(resp, dict) or not resp.get("ok"):
         raise RuntimeError(_format_stack_http_error(sc, sraw, "h3image"))
+    if resp.get("switched"):
+        _reset_local_card_client_state()
     print(f"[tt-h3-stack] Stack ready: h3image ({resp.get('elapsed_s', 0.0)}s)", flush=True)
 
 
@@ -2667,6 +2806,8 @@ class TTMiniMaxH3StackSwitch:
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict) or not data.get("ok"):
             raise RuntimeError(_format_stack_http_error(code, raw, target))
+        if data.get("switched"):
+            _reset_local_card_client_state()
         active = str(data.get("active_stack") or target)
         pretty = json.dumps(data, indent=2)
         print(f"[tt-h3-stack] Stack ready: {active} ({data.get('elapsed_s', 0.0)}s)", flush=True)

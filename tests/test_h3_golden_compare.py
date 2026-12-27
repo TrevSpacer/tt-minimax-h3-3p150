@@ -365,5 +365,39 @@ def test_floor13_golden_compare_uses_api_prefix_routes(tmp_path: Path) -> None:
     assert 'f"{base}/history/' not in src
 
 
+def test_floor14_hw_safety_fail_closed_journal_and_strip_min_dims(tmp_path: Path, monkeypatch) -> None:
+    """Floor 14 #27/#30: journalctl failure returns -1 (fails hw_safety), dead_fw/fan_stall caught, and 3x strip clamps mismatched shapes."""
+    import h3_golden_compare as gc
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("journalctl unavailable")
+
+    monkeypatch.setattr(gc.subprocess, "check_output", _boom)
+    assert gc._journal_allocator_142_hits() == -1
+    hw_bad_j = gc.evaluate_hw_safety(temp_c=45.0, ue=0, a142=-1, leaked=0)
+    assert hw_bad_j["passed"] is False and "allocator_142_journal_unreadable" in hw_bad_j["failures"]
+
+    # Dead firmware and stalled p150a fan caught via delegated passive card evaluation
+    bad_pcie = {
+        "pcie_links": [{"dev_id": 0, "card_type": "p150a", "fw_bundle_ver": "255.255.255.255", "heartbeat": 10, "therm_trip_count": 0, "degraded": False, "aer_nonfatal": 0, "aer_fatal": 0}],
+        "degraded_links": 0,
+        "aer_cor_total": 0,
+        "aer_nonfatal_total": 0,
+        "aer_fatal_total": 0,
+        "therm_trip_total": 0,
+        "fan_rpms": {"0": 0},
+    }
+    hw_bad_c = gc.evaluate_hw_safety(temp_c=45.0, ue=0, a142=0, leaked=0, pcie=bad_pcie)
+    assert hw_bad_c["passed"] is False
+    assert any("dead_fw" in f for f in hw_bad_c["failures"]) and any("fan_stalled_0rpm" in f for f in hw_bad_c["failures"])
+
+    # Mismatched golden (128x128) vs smaller candidate (64x64) never crashes build_3x_comparison_strip
+    g_arr = np.zeros((2, 128, 128, 3), dtype=np.uint8)
+    c_arr = np.full((2, 64, 64, 3), 120, dtype=np.uint8)
+    out_strip = gc.build_3x_comparison_strip(g_arr, c_arr, [0, 1], tmp_path / "strip.png", crop_px=96, zoom=2)
+    assert out_strip.is_file()
+
+
+
 
 

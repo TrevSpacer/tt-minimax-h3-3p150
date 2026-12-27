@@ -1246,6 +1246,334 @@ def test_floor12_video_api_capabilities_query_string_and_pcie_metrics(tmp_path: 
         comfy_srv.server_close()
 
 
+def test_stack_switch_api_guards_auth_cooldown_and_cli_lock(tmp_path: Path) -> None:
+    """Red-first: GET/POST /stack guards (400/403/409/423/429), owner self-exemption, concurrency, and h3-stack lock CLI."""
+    import os
+    import subprocess
+    import time
+
+    state: dict[str, object] = {
+        "comfy_running": [],
+        "comfy_pending": [],
+        "img_service": "minimax-h3-image-4p150",
+        "img_busy": False,
+        "img_queue_depth": 0,
+        "img_down": False,
+    }
+
+    class _FakeComfy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_GET(self):
+            if self.path == "/queue":
+                body = json.dumps(
+                    {"queue_running": state["comfy_running"], "queue_pending": state["comfy_pending"]}
+                ).encode("utf-8")
+            else:
+                body = b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class _FakePort8199(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_GET(self):
+            if state["img_down"]:
+                self.send_response(503)
+                self.end_headers()
+                return
+            if self.path == "/health":
+                obj = {
+                    "ok": True,
+                    "service": state["img_service"],
+                    "busy": state["img_busy"],
+                }
+                if state["img_queue_depth"]:
+                    obj["queue_depth"] = state["img_queue_depth"]
+            elif self.path == "/metrics" and state["img_service"] == "minimax-h3-image-4p150":
+                obj = {
+                    "ok": True,
+                    "service": state["img_service"],
+                    "busy": state["img_busy"],
+                    "queue_depth": state["img_queue_depth"],
+                }
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    comfy_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeComfy)
+    img_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakePort8199)
+    threading.Thread(target=comfy_srv.serve_forever, daemon=True).start()
+    threading.Thread(target=img_srv.serve_forever, daemon=True).start()
+
+    ready_p = tmp_path / "h6.ready"
+    ready_p.write_text(
+        json.dumps({"ckpt": "/m/minimax_h3_fl2va_pruned_bf16.safetensors", "profile": "bfp8_sparse", "image_port": 8199}),
+        encoding="utf-8",
+    )
+    lock_p = tmp_path / "h3_stack.lock"
+    tok_p = tmp_path / "owner.token"
+    owner_secret = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    tok_p.write_text(owner_secret + "\n", encoding="utf-8")
+    os.chmod(tok_p, 0o600)
+
+    switch_calls: list[tuple[str, bool]] = []
+    switch_gate = threading.Event()
+    switch_gate.set()
+    switch_entered = threading.Event()
+
+    def _fake_switch(target: str, force: bool, _timeout: float) -> tuple[bool, str]:
+        switch_calls.append((target, force))
+        switch_entered.set()
+        switch_gate.wait(timeout=5.0)
+        state["img_service"] = "h3-flux3-tp4-coresident" if target == "flux3" else "minimax-h3-image-4p150"
+        ready_p.write_text(
+            json.dumps(
+                {
+                    "ckpt": "/m/minimax_h3_fl2va_pruned_bf16.safetensors",
+                    "profile": "bfp8_sparse",
+                    "flux3_port": 8199 if target == "flux3" else None,
+                    "image_port": 8199 if target == "h3image" else None,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return True, f"switched to {target}"
+
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url=f"http://127.0.0.1:{comfy_srv.server_address[1]}",
+        comfy_input_dir=tmp_path / "in",
+        comfy_output_dir=tmp_path / "out",
+        ready_file=ready_p,
+        image_backend_url=f"http://127.0.0.1:{img_srv.server_address[1]}",
+        stack_lock_file=lock_p,
+        owner_token_file=tok_p,
+        allow_stack_switch=True,
+        stack_switch_cooldown_s=60.0,
+        stack_switch_fn=_fake_switch,
+    )
+    (tmp_path / "in").mkdir()
+    (tmp_path / "out").mkdir()
+    gw = api.create_gateway_server(cfg)
+    base = f"http://127.0.0.1:{gw.server_address[1]}"
+    threading.Thread(target=gw.serve_forever, daemon=True).start()
+
+    def _post(path: str, payload: dict, headers: dict | None = None) -> tuple[int, dict]:
+        hdrs = {"Content-Type": "application/json"}
+        if headers:
+            hdrs.update(headers)
+        req = urllib.request.Request(f"{base}{path}", data=json.dumps(payload).encode("utf-8"), headers=hdrs, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    try:
+        # 1. GET /stack & GET /metrics reflect active stack and busy flags
+        with urllib.request.urlopen(f"{base}/stack", timeout=5) as r:
+            assert r.status == 200
+            st = json.loads(r.read().decode("utf-8"))
+        assert st["ok"] is True
+        assert st["active_stack"] == "h3image"
+        assert st["image_backend"] == "minimax-h3-image"
+        assert st["locked"] is False and st["lock_reason"] is None
+        assert st["switching"] is False
+        assert st["busy"] == {"comfy_main": False, "video_api": False, "port_8199": False}
+        with urllib.request.urlopen(f"{base}/metrics", timeout=5) as r:
+            met = json.loads(r.read().decode("utf-8"))
+        assert met["active_stack"] == "h3image"
+        assert met["image_backend"] == "minimax-h3-image"
+        assert met["stack"]["locked"] is False
+
+        # 2. Invalid stack target rejected with 400
+        code, body = _post("/stack", {"stack": "rm -rf /"})
+        assert code == 400 and body["ok"] is False
+
+        # 3. No-op when already on target stack & healthy -> 200, switched=False
+        code, body = _post("/stack", {"stack": "h3image"})
+        assert code == 200 and body["ok"] is True and body["switched"] is False and body["elapsed_s"] == 0.0
+        assert switch_calls == []
+
+        # 4. Busy Main :8188 -> 409; spoofed caller_prompt_id without owner token -> 409!
+        state["comfy_running"] = [[0, "prompt-abc", {}, {}, []]]
+        code, body = _post("/stack", {"stack": "flux3"})
+        assert code == 409
+        code, body = _post("/stack", {"stack": "flux3", "caller_prompt_id": "prompt-abc"})
+        assert code == 409
+        code, body = _post("/stack", {"stack": "flux3", "caller_prompt_id": "prompt-abc"}, {"X-H3-Owner-Token": "wrong-token"})
+        assert code == 409
+
+        # 5. Valid owner token + sole running prompt BUT pending queue non-empty -> 409
+        state["comfy_pending"] = [[1, "prompt-next", {}, {}, []]]
+        code, body = _post("/stack", {"stack": "flux3", "caller_prompt_id": "prompt-abc"}, {"X-H3-Owner-Token": owner_secret})
+        assert code == 409
+        state["comfy_pending"] = []
+
+        # 6. Busy :8199 -> 409 even for owner
+        state["img_busy"] = True
+        code, body = _post("/stack", {"stack": "flux3", "caller_prompt_id": "prompt-abc"}, {"X-H3-Owner-Token": owner_secret})
+        assert code == 409
+        state["img_busy"] = False
+        state["img_queue_depth"] = 2
+        code, body = _post("/stack", {"stack": "flux3", "caller_prompt_id": "prompt-abc"}, {"X-H3-Owner-Token": owner_secret})
+        assert code == 409
+        state["img_queue_depth"] = 0
+
+        # 7. Valid owner token + sole self-prompt on :8188 -> ALLOWED with force=True!
+        code, body = _post("/stack", {"stack": "flux3", "caller_prompt_id": "prompt-abc"}, {"X-H3-Owner-Token": owner_secret})
+        assert code == 200 and body["ok"] is True and body["switched"] is True and body["active_stack"] == "flux3"
+        assert switch_calls[-1] == ("flux3", True)
+        state["comfy_running"] = []
+
+        # 8. Unauthenticated caller within 60s cooldown -> 429 Too Many Requests with retry_after_s
+        code, body = _post("/stack", {"stack": "h3image"})
+        assert code == 429 and float(body.get("retry_after_s", 0.0)) > 0.0
+
+        # 9. Operator lock file -> 423 Locked for unauthenticated caller (even after cooldown cleared)
+        gw.stack_manager._last_switch_mono = None  # type: ignore[attr-defined]
+        lock_p.write_text(json.dumps({"locked": True, "reason": "overnight render", "locked_at": "2026-12-26T23:30:00Z"}), encoding="utf-8")
+        code, body = _post("/stack", {"stack": "h3image"})
+        assert code == 423 and "overnight render" in body["error"]
+        # Symlinked lock file fails closed with 423
+        lock_p.unlink()
+        target_other = tmp_path / "other.json"
+        target_other.write_text('{"locked": false}', encoding="utf-8")
+        lock_p.symlink_to(target_other)
+        code, body = _post("/stack", {"stack": "h3image"})
+        assert code == 423
+        lock_p.unlink()
+
+        # 10. Busy :8197 (active video job) -> 409
+        gw.job_store._jobs["aabbccddeeff"] = {  # type: ignore[attr-defined]
+            "job_id": "aabbccddeeff", "status": "running", "step": 1, "max_steps": 10, "stage": "Denoising DiT",
+            "attempt": 1, "max_attempts": 1, "prompt_id": None, "created_at": time.monotonic(), "finished_at": None,
+            "error": None, "error_code": None, "metrics": None, "mp4_bytes": None, "cancel_event": threading.Event(),
+        }
+        code, body = _post("/stack", {"stack": "h3image"})
+        assert code == 409
+        gw.job_store._jobs.clear()  # type: ignore[attr-defined]
+
+        # 11. Concurrent switch -> second POST /stack AND POST /jobs return 409!
+        switch_gate.clear()
+        switch_entered.clear()
+        res_box: list[tuple[int, dict]] = []
+        t_sw = threading.Thread(target=lambda: res_box.append(_post("/stack", {"stack": "h3image"})))
+        t_sw.start()
+        assert switch_entered.wait(timeout=3.0)
+        code_dup, _ = _post("/stack", {"stack": "h3image"})
+        assert code_dup == 409
+        code_job, _ = _post("/jobs", {"mode": "t2va", "positive_prompt": "waves", "length": 5})
+        assert code_job == 409
+        switch_gate.set()
+        t_sw.join(timeout=5.0)
+        assert res_box and res_box[0][0] == 200 and res_box[0][1]["switched"] is True
+        assert switch_calls[-1] == ("h3image", False)  # remote-client NEVER gets --force!
+
+        # 12. h3-stack lock/unlock CLI atomic 0o644 + symlink refusal
+        h3_stack_bin = TOOLS_DIR / "h3-stack"
+        if not h3_stack_bin.is_file():
+            h3_stack_bin = TOOLS_DIR.parent / "scripts" / "h3-stack.sh"
+        cli_lock = tmp_path / "cli_stack.lock"
+        env = dict(os.environ, H3_DIR=str(tmp_path), H3_STACK_LOCK_FILE=str(cli_lock), H3_READY_FILE=str(ready_p))
+        p_lock = subprocess.run([str(h3_stack_bin), "lock", "benchmark", "pin"], env=env, capture_output=True, text=True, timeout=10)
+        assert p_lock.returncode == 0, p_lock.stderr
+        assert cli_lock.is_file() and (os.stat(cli_lock).st_mode & 0o777) == 0o644
+        lj = json.loads(cli_lock.read_text(encoding="utf-8"))
+        assert lj["locked"] is True and lj["reason"] == "benchmark pin" and lj["locked_at"]
+        p_unlock = subprocess.run([str(h3_stack_bin), "unlock"], env=env, capture_output=True, text=True, timeout=10)
+        assert p_unlock.returncode == 0 and not cli_lock.exists()
+    finally:
+        gw.shutdown()
+        gw.server_close()
+        comfy_srv.shutdown()
+        comfy_srv.server_close()
+        img_srv.shutdown()
+        img_srv.server_close()
+
+
+def test_saudit_stack_switch_8199_timeout_fails_closed_and_0644_token_rejected(tmp_path: Path, monkeypatch) -> None:
+    """/saudit VULN-1 red-first: :8199/health timeout must fail closed (409), and world-readable 0o644 owner.token must be rejected."""
+    import os
+
+    class _FakeComfy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_GET(self):
+            body = b'{"queue_running": [[0, "p-owner", {}, {}, []]], "queue_pending": []}' if self.path == "/queue" else b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    comfy_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeComfy)
+    threading.Thread(target=comfy_srv.serve_forever, daemon=True).start()
+
+    ready_p = tmp_path / "h6.ready"
+    ready_p.write_text(json.dumps({"ckpt": "fl2va", "image_port": 8199}), encoding="utf-8")
+    tok_p = tmp_path / "owner.token"
+    secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    tok_p.write_text(secret + "\n", encoding="utf-8")
+    os.chmod(tok_p, 0o644)  # insecure world-readable!
+
+    # 1. World-readable 0o644 owner token MUST be rejected
+    assert api.verify_owner_token(tok_p, secret) is False
+
+    # 2. Simulate :8199/health hanging (TimeoutError) — MUST NOT treat as down/idle!
+    os.chmod(tok_p, 0o600)
+    assert api.verify_owner_token(tok_p, secret) is True
+
+    orig_get = api._http_get_json
+
+    def _timeout_8199(url: str, timeout_s: float):
+        if ":8199/" in url:
+            raise TimeoutError("timed out reading :8199/health")
+        return orig_get(url, timeout_s)
+
+    monkeypatch.setattr(api, "_http_get_json", _timeout_8199)
+    switch_called: list[str] = []
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url=f"http://127.0.0.1:{comfy_srv.server_address[1]}",
+        comfy_input_dir=tmp_path / "in",
+        comfy_output_dir=tmp_path / "out",
+        ready_file=ready_p,
+        image_backend_url="http://127.0.0.1:8199",
+        stack_lock_file=tmp_path / "h3_stack.lock",
+        owner_token_file=tok_p,
+        stack_switch_timeout_s=1.0,
+        stack_switch_fn=lambda t, f, to: (switch_called.append(t), (True, "ok"))[1],
+    )
+    gw = api.create_gateway_server(cfg)
+    try:
+        code, body = gw.stack_manager.request_switch("flux3", owner_token=secret, caller_prompt_id="p-owner")  # type: ignore[attr-defined]
+        assert code == 409, f"VULN-1: :8199/health timeout failed open with HTTP {code}: {body}"
+        assert switch_called == []
+    finally:
+        gw.server_close()
+        comfy_srv.shutdown()
+        comfy_srv.server_close()
+
+
+
+
 
 
 

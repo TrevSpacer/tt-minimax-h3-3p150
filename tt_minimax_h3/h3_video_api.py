@@ -19,11 +19,13 @@ import base64
 from dataclasses import dataclass
 import glob
 import hashlib
+import hmac
 import http.server
 import json
 import math
 import os
 import re
+import secrets
 import signal
 import socket
 import stat
@@ -46,6 +48,39 @@ DEFAULT_COMFY_URL = "http://127.0.0.1:8188"
 DEFAULT_COMFY_INPUT_DIR = "./input"
 DEFAULT_COMFY_OUTPUT_DIR = "./output"
 DEFAULT_READY_FILE = "/tmp/tt_minimax_h3_h6.ready"
+DEFAULT_IMAGE_BACKEND_URL = "http://127.0.0.1:8199"
+DEFAULT_STACK_SCRIPT = "./scripts/h3-stack"
+DEFAULT_STACK_LOCK_FILE = "./tt_minimax_h3/h3_stack.lock"
+DEFAULT_OWNER_TOKEN_FILE = str(Path.home() / ".config" / "h3-video-api" / "owner.token")
+DEFAULT_STACK_SWITCH_COOLDOWN_S = 60.0
+DEFAULT_STACK_SWITCH_TIMEOUT_S = 180.0
+STACK_HEALTH_PROBE_TIMEOUT_S = 2.0
+STACK_READY_POLL_S = 0.5
+MAX_STACK_REQUEST_BYTES = 16384
+MAX_LOCK_FILE_BYTES = 8192
+MAX_OWNER_TOKEN_BYTES = 256
+MIN_OWNER_TOKEN_CHARS = 16
+OWNER_TOKEN_BYTES = 32
+OWNER_DIR_MODE = 0o700
+OWNER_FILE_MODE = 0o600
+OWNER_FORBIDDEN_MODE_MASK = 0o077
+STACK_SCRIPT_DETAIL_MAX_CHARS = 400
+MIN_STACK_SWITCH_TIMEOUT_S = 10.0
+OWNER_TOKEN_HEADER = "X-H3-Owner-Token"
+SAFE_PROMPT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+VALID_STACKS = frozenset({"flux3", "h3image"})
+STACK_SERVICE_TO_STACK: dict[str, str] = {
+    "minimax-h3-image-4p150": "h3image",
+    "h3-flux3-tp4-coresident": "flux3",
+}
+STACK_TO_SERVICE: dict[str, str] = {
+    "h3image": "minimax-h3-image-4p150",
+    "flux3": "h3-flux3-tp4-coresident",
+}
+STACK_TO_IMAGE_BACKEND: dict[str, str] = {
+    "h3image": "minimax-h3-image",
+    "flux3": "flux3",
+}
 
 POLL_INTERVAL_S = 0.03
 DEFAULT_JOB_TIMEOUT_S = 900.0
@@ -229,8 +264,10 @@ TEMP_PREFIX = "_h3api_"
 
 HTTP_OK = 200
 HTTP_BAD_REQUEST = 400
+HTTP_FORBIDDEN = 403
 HTTP_PAYLOAD_TOO_LARGE = 413
 HTTP_UNPROCESSABLE = 422
+HTTP_LOCKED = 423
 HTTP_NOT_FOUND = 404
 HTTP_INTERNAL_ERROR = 500
 HTTP_BAD_GATEWAY = 502
@@ -264,6 +301,14 @@ class GatewayConfig:
     job_timeout_s: float = DEFAULT_JOB_TIMEOUT_S
     allow_ckpt_switch: bool = True
     gate_eval_fn: Callable[[bytes], dict[str, Any]] | None = None
+    image_backend_url: str = DEFAULT_IMAGE_BACKEND_URL
+    stack_script: Path = Path(DEFAULT_STACK_SCRIPT)
+    stack_lock_file: Path = Path(DEFAULT_STACK_LOCK_FILE)
+    owner_token_file: Path = Path(DEFAULT_OWNER_TOKEN_FILE)
+    allow_stack_switch: bool = True
+    stack_switch_cooldown_s: float = DEFAULT_STACK_SWITCH_COOLDOWN_S
+    stack_switch_timeout_s: float = DEFAULT_STACK_SWITCH_TIMEOUT_S
+    stack_switch_fn: Callable[[str, bool, float], tuple[bool, str]] | None = None
 
 
 @dataclass(frozen=True)
@@ -1600,12 +1645,415 @@ def get_health_info(cfg: GatewayConfig) -> dict[str, Any]:
     }
 
 
-def get_metrics_info(cfg: GatewayConfig, job_store: _AsyncJobStore) -> dict[str, Any]:
+def ensure_owner_token_file(token_path: Path) -> Path:
+    """Create a 0o600 owner-only secret token file (0o700 dir, O_NOFOLLOW) if missing."""
+    parent = token_path.parent
+    if parent.is_symlink():
+        raise ValueError(f"Unsafe symlink owner token dir: {parent}")
+    parent.mkdir(mode=OWNER_DIR_MODE, parents=True, exist_ok=True)
+    try:
+        os.chmod(parent, OWNER_DIR_MODE)
+    except OSError:
+        pass
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(token_path), flags)
+    except FileNotFoundError:
+        fd = -1
+    if fd >= 0:
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                raise ValueError(f"Unsafe owner token file: {token_path}")
+            raw = os.read(fd, MAX_OWNER_TOKEN_BYTES + 1).decode("utf-8", errors="ignore").strip()
+            if len(raw) >= MIN_OWNER_TOKEN_CHARS:
+                if (st.st_mode & OWNER_FORBIDDEN_MODE_MASK) != 0:
+                    os.fchmod(fd, OWNER_FILE_MODE)
+                return token_path
+        finally:
+            os.close(fd)
+    token_val = (secrets.token_hex(OWNER_TOKEN_BYTES) + "\n").encode("utf-8")
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".owner_token_", dir=str(parent))
+    try:
+        os.fchmod(tmp_fd, OWNER_FILE_MODE)
+        with os.fdopen(tmp_fd, "wb") as fh:
+            fh.write(token_val)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, str(token_path))
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return token_path
+
+
+def read_stack_lock_state(lock_file: Path) -> tuple[bool, str | None]:
+    """Read h3_stack.lock safely via O_NOFOLLOW; fail closed on symlinks or corrupt JSON."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(lock_file), flags)
+    except FileNotFoundError:
+        return False, None
+    except OSError:
+        return True, "lock file unreadable or unsafe"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_LOCK_FILE_BYTES:
+            os.close(fd)
+            return True, "lock file non-regular or oversized"
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            obj = json.loads(fh.read(MAX_LOCK_FILE_BYTES + 1))
+        if not isinstance(obj, dict):
+            return True, "lock file corrupt"
+        if bool(obj.get("locked", True)):
+            reason = str(obj.get("reason") or "operator lock").strip() or "operator lock"
+            return True, reason
+        return False, None
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return True, "lock file corrupt"
+
+
+def verify_owner_token(token_file: Path, presented: str | None) -> bool:
+    """Verify X-H3-Owner-Token against a strict 0o600 regular file owned by current UID (constant-time)."""
+    if not isinstance(presented, str):
+        return False
+    cand = presented.strip()
+    if len(cand) < MIN_OWNER_TOKEN_CHARS or len(cand) > MAX_OWNER_TOKEN_BYTES:
+        return False
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(token_file), flags)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & OWNER_FORBIDDEN_MODE_MASK) != 0:
+            os.close(fd)
+            return False
+        if st.st_size > MAX_OWNER_TOKEN_BYTES:
+            os.close(fd)
+            return False
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            expected = fh.read(MAX_OWNER_TOKEN_BYTES + 1).strip()
+        if len(expected) < MIN_OWNER_TOKEN_CHARS:
+            return False
+        return hmac.compare_digest(cand.encode("utf-8"), expected.encode("utf-8"))
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return False
+
+
+def _is_connection_refused(exc: BaseException) -> bool:
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ConnectionRefusedError):
+            return True
+        if isinstance(cur, urllib.error.URLError) and isinstance(cur.reason, ConnectionRefusedError):
+            return True
+        cur = getattr(cur, "reason", None) or cur.__cause__ or cur.__context__
+    return False
+
+
+def _probe_image_backend_state(image_backend_url: str) -> tuple[str, str, bool, bool]:
+    """Return (active_stack, image_backend, port_8199_busy, probe_indeterminate) from :8199/health (+ /metrics)."""
+    base = image_backend_url.rstrip("/")
+    try:
+        h = _http_get_json(f"{base}/health", STACK_HEALTH_PROBE_TIMEOUT_S)
+    except Exception as exc:
+        if _is_connection_refused(exc):
+            return "unknown", "down", False, False
+        return "unknown", "down", True, True
+    if not isinstance(h, dict) or not h.get("ok"):
+        return "unknown", "down", True, True
+    svc = str(h.get("service") or "")
+    stack = STACK_SERVICE_TO_STACK.get(svc, "unknown")
+    backend = STACK_TO_IMAGE_BACKEND.get(stack, "down")
+    busy = bool(h.get("busy")) or int(h.get("queue_depth") or 0) > 0
+    if not busy and svc == "minimax-h3-image-4p150" and "queue_depth" not in h:
+        try:
+            m = _http_get_json(f"{base}/metrics", STACK_HEALTH_PROBE_TIMEOUT_S)
+            if isinstance(m, dict) and (bool(m.get("busy")) or int(m.get("queue_depth") or 0) > 0):
+                busy = True
+        except Exception as exc:
+            if not _is_connection_refused(exc):
+                return stack, backend, True, True
+    return stack, backend, busy, False
+
+
+def _run_stack_script_subprocess(cfg: GatewayConfig, target: str, pass_force: bool) -> tuple[bool, str]:
+    """Invoke ./scripts/h3-stack <target> [--force] with shell=False and bounded timeout."""
+    if target not in VALID_STACKS:
+        return False, f"invalid stack target {target!r}"
+    script = cfg.stack_script
+    if not script.is_file():
+        return False, f"stack script missing: {script}"
+    cmd = [str(script), target]
+    if pass_force:
+        cmd.append("--force")
+    try:
+        proc = subprocess.run(
+            cmd,
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=float(cfg.stack_switch_timeout_s),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"h3-stack {target} timed out after {cfg.stack_switch_timeout_s:.0f}s"
+    except OSError as exc:
+        return False, f"failed to invoke {script}: {exc}"
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        return False, f"h3-stack {target} failed (rc={proc.returncode}): {detail[:STACK_SCRIPT_DETAIL_MAX_CHARS]}"
+    return True, (proc.stdout or "").strip()[:STACK_SCRIPT_DETAIL_MAX_CHARS]
+
+
+class _StackSwitchManager:
+    """Thread-safe coordinator guarding h3image <-> flux3 switches against active renders, locks, and races."""
+
+    def __init__(self, cfg: GatewayConfig, job_store: _AsyncJobStore) -> None:
+        self._cfg = cfg
+        self._job_store = job_store
+        self._lock = threading.Lock()
+        self._switching = False
+        self._sync_generate_active = 0
+        self._last_switch_mono: float | None = None
+
+    def _cooldown_remaining_locked(self, now: float) -> float:
+        if self._last_switch_mono is None or self._cfg.stack_switch_cooldown_s <= 0.0:
+            return 0.0
+        rem = float(self._cfg.stack_switch_cooldown_s) - (now - self._last_switch_mono)
+        return round(max(0.0, rem), METRICS_ROUND_DIGITS)
+
+    def try_enter_job_submission(self, submit_fn: Callable[[], tuple[str, dict[str, Any]]]) -> tuple[str, dict[str, Any]]:
+        with self._lock:
+            if self._switching:
+                raise _StackSwitchingConflictError("Stack switch in progress; retry shortly")
+            return submit_fn()
+
+    def try_enter_sync_generate(self) -> None:
+        with self._lock:
+            if self._switching:
+                raise _StackSwitchingConflictError("Stack switch in progress; retry shortly")
+            self._sync_generate_active += 1
+
+    def leave_sync_generate(self) -> None:
+        with self._lock:
+            self._sync_generate_active = max(0, self._sync_generate_active - 1)
+
+    def get_stack_status(self) -> dict[str, Any]:
+        active_stack, image_backend, port_8199_busy, _indet = _probe_image_backend_state(self._cfg.image_backend_url)
+        locked, lock_reason = read_stack_lock_state(self._cfg.stack_lock_file)
+        comfy_busy = False
+        try:
+            q = _http_get_json(f"{self._cfg.comfy_url.rstrip('/')}/queue", STACK_HEALTH_PROBE_TIMEOUT_S)
+            comfy_busy = bool((q.get("queue_running") or []) or (q.get("queue_pending") or []))
+        except Exception:
+            comfy_busy = False
+        now = time.monotonic()
+        with self._lock:
+            switching = bool(self._switching)
+            cooldown_rem = self._cooldown_remaining_locked(now)
+            video_busy = self._sync_generate_active > 0 or self._job_store.has_active_jobs()
+        return {
+            "ok": True,
+            "active_stack": active_stack,
+            "image_backend": image_backend,
+            "locked": locked,
+            "lock_reason": lock_reason,
+            "switching": switching,
+            "cooldown_remaining_s": cooldown_rem,
+            "busy": {
+                "comfy_main": comfy_busy,
+                "video_api": video_busy,
+                "port_8199": port_8199_busy,
+            },
+        }
+
+    def request_switch(
+        self,
+        target: Any,
+        *,
+        owner_token: str | None = None,
+        caller_prompt_id: Any = None,
+    ) -> tuple[int, dict[str, Any]]:
+        if not self._cfg.allow_stack_switch:
+            return HTTP_FORBIDDEN, {"ok": False, "error": "Stack switching is disabled (--disable-stack-switch)"}
+        if not isinstance(target, str) or target.strip() not in VALID_STACKS:
+            return HTTP_BAD_REQUEST, {
+                "ok": False,
+                "error": f"Invalid stack {target!r}; expected one of {sorted(VALID_STACKS)}",
+            }
+        target_clean = target.strip()
+
+        clean_pid: str | None = None
+        if caller_prompt_id is not None:
+            if not isinstance(caller_prompt_id, str) or not SAFE_PROMPT_ID_RE.match(caller_prompt_id.strip()):
+                return HTTP_BAD_REQUEST, {"ok": False, "error": "Invalid caller_prompt_id format"}
+            clean_pid = caller_prompt_id.strip()
+
+        owner_authed = verify_owner_token(self._cfg.owner_token_file, owner_token)
+        self_exempt = False
+        locked = False
+        t0 = time.monotonic()
+
+        with self._lock:
+            if self._switching:
+                return HTTP_CONFLICT, {"ok": False, "error": "Stack switch already in progress"}
+
+        # Fast non-blocking no-op check outside the lock when already healthy on target stack
+        pre_stack, pre_backend, _pre_busy, _pre_indet = _probe_image_backend_state(self._cfg.image_backend_url)
+        if self._cfg.ready_file.is_file() and pre_stack == target_clean and pre_backend != "down":
+            with self._lock:
+                if not self._switching:
+                    return HTTP_OK, {
+                        "ok": True,
+                        "switched": False,
+                        "active_stack": target_clean,
+                        "image_backend": pre_backend,
+                        "elapsed_s": 0.0,
+                    }
+
+        # Atomic reservation: check in-memory + file guards and claim _switching=True under lock (zero network I/O under lock)
+        with self._lock:
+            if self._switching:
+                return HTTP_CONFLICT, {"ok": False, "error": "Stack switch already in progress"}
+
+            locked, lock_reason = read_stack_lock_state(self._cfg.stack_lock_file)
+            if locked and not owner_authed:
+                return HTTP_LOCKED, {
+                    "ok": False,
+                    "error": f"Stack locked by operator: {lock_reason}",
+                    "locked": True,
+                    "lock_reason": lock_reason,
+                }
+
+            if not owner_authed:
+                rem = self._cooldown_remaining_locked(time.monotonic())
+                if rem > 0.0:
+                    return HTTP_TOO_MANY_REQUESTS, {
+                        "ok": False,
+                        "error": f"Stack switch cooldown active; retry after {rem:.1f}s",
+                        "retry_after_s": rem,
+                    }
+
+            if self._sync_generate_active > 0 or self._job_store.has_active_jobs():
+                return HTTP_CONFLICT, {"ok": False, "error": "Video API (:8197) has active or queued jobs"}
+
+            self._switching = True
+
+        try:
+            active_stack, image_backend, port_8199_busy, probe_indet = _probe_image_backend_state(
+                self._cfg.image_backend_url
+            )
+            if self._cfg.ready_file.is_file() and active_stack == target_clean and image_backend != "down":
+                return HTTP_OK, {
+                    "ok": True,
+                    "switched": False,
+                    "active_stack": target_clean,
+                    "image_backend": image_backend,
+                    "elapsed_s": 0.0,
+                }
+            if probe_indet:
+                return HTTP_CONFLICT, {
+                    "ok": False,
+                    "error": "Image backend (:8199) health probe timed out or unresponsive; refusing to interrupt",
+                }
+            if port_8199_busy:
+                return HTTP_CONFLICT, {"ok": False, "error": "Image backend (:8199) is currently busy"}
+
+            try:
+                q = _http_get_json(f"{self._cfg.comfy_url.rstrip('/')}/queue", STACK_HEALTH_PROBE_TIMEOUT_S)
+            except Exception as exc:
+                return HTTP_CONFLICT, {
+                    "ok": False,
+                    "error": f"Cannot verify Main ComfyUI (:8188) queue is idle: {exc}",
+                }
+
+            running = q.get("queue_running") or []
+            pending = q.get("queue_pending") or []
+            if running or pending:
+                if owner_authed and clean_pid and len(pending) == 0 and len(running) == 1:
+                    item0 = running[0]
+                    run_pid = item0[1] if isinstance(item0, (list, tuple)) and len(item0) >= 2 and isinstance(item0[1], str) else ""
+                    if run_pid and hmac.compare_digest(run_pid, clean_pid):
+                        self_exempt = True
+                if not self_exempt:
+                    return HTTP_CONFLICT, {
+                        "ok": False,
+                        "error": (
+                            f"Main ComfyUI (:8188) has active/pending renders "
+                            f"(running={len(running)}, pending={len(pending)})"
+                        ),
+                    }
+
+            pass_force = bool(self_exempt or (owner_authed and locked))
+            sw_fn = self._cfg.stack_switch_fn
+            if sw_fn is not None:
+                ok, msg = sw_fn(target_clean, pass_force, float(self._cfg.stack_switch_timeout_s))
+            else:
+                ok, msg = _run_stack_script_subprocess(self._cfg, target_clean, pass_force)
+            if not ok:
+                code = HTTP_GATEWAY_TIMEOUT if "timed out" in msg.lower() else HTTP_BAD_GATEWAY
+                return code, {"ok": False, "error": msg}
+
+            deadline = t0 + float(self._cfg.stack_switch_timeout_s)
+            verified = False
+            while time.monotonic() <= deadline:
+                cur_stack, cur_backend, _cur_busy, _cur_indet = _probe_image_backend_state(self._cfg.image_backend_url)
+                if self._cfg.ready_file.is_file() and cur_stack == target_clean and cur_backend != "down":
+                    verified = True
+                    break
+                time.sleep(STACK_READY_POLL_S)
+            if not verified:
+                return HTTP_GATEWAY_TIMEOUT, {
+                    "ok": False,
+                    "error": f"Timed out waiting for h6.ready and :8199/health to confirm {target_clean}",
+                }
+
+            elapsed = round(time.monotonic() - t0, METRICS_ROUND_DIGITS)
+            with self._lock:
+                self._last_switch_mono = time.monotonic()
+            return HTTP_OK, {
+                "ok": True,
+                "switched": True,
+                "active_stack": target_clean,
+                "image_backend": STACK_TO_IMAGE_BACKEND[target_clean],
+                "elapsed_s": elapsed,
+            }
+        finally:
+            with self._lock:
+                self._switching = False
+
+
+class _StackSwitchingConflictError(RuntimeError):
+    """Raised when /jobs or /generate arrives while a stack switch is in progress (HTTP 409)."""
+
+
+def get_metrics_info(
+    cfg: GatewayConfig,
+    job_store: _AsyncJobStore,
+    stack_manager: _StackSwitchManager | None = None,
+) -> dict[str, Any]:
     h = get_health_info(cfg)
     jm = job_store.metrics_snapshot()
     pcie, nvme = _passive_pcie_and_nvme_telemetry()
     stats = _read_server_stats_snapshot(cfg.ready_file)
-    return {
+    st_info = stack_manager.get_stack_status() if stack_manager is not None else None
+    out: dict[str, Any] = {
         "ok": h["ok"],
         "service": "h3-video-api",
         "comfy_ok": h["comfy_ok"],
@@ -1630,6 +2078,15 @@ def get_metrics_info(cfg: GatewayConfig, job_store: _AsyncJobStore) -> dict[str,
         "queue_pending": h["queue_pending"],
         **jm,
     }
+    if st_info is not None:
+        out["active_stack"] = st_info["active_stack"]
+        out["image_backend"] = st_info["image_backend"]
+        out["stack_locked"] = st_info["locked"]
+        out["stack_lock_reason"] = st_info["lock_reason"]
+        out["stack_switching"] = st_info["switching"]
+        out["stack_cooldown_remaining_s"] = st_info["cooldown_remaining_s"]
+        out["stack"] = st_info
+    return out
 
 
 class _AsyncJobStore:
@@ -1647,6 +2104,11 @@ class _AsyncJobStore:
     def record_error(self) -> None:
         with self._lock:
             self._errors_total += 1
+
+    def has_active_jobs(self) -> bool:
+        with self._lock:
+            self._prune_locked(time.monotonic())
+            return any(r["status"] in ("queued", "running", "cancelling") for r in self._jobs.values())
 
     def metrics_snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -1894,6 +2356,7 @@ class _ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
 
 def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer:
     job_store = _AsyncJobStore(cfg)
+    stack_manager = _StackSwitchManager(cfg, job_store)
 
     class _Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1949,14 +2412,42 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
             except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError):
                 return None
 
+        def _parse_json_object(self, max_bytes: int) -> dict[str, Any] | None:
+            try:
+                content_len = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid Content-Length"})
+                return None
+            if content_len <= 0 or content_len > max_bytes:
+                self._send_json(
+                    HTTP_PAYLOAD_TOO_LARGE if content_len > max_bytes else HTTP_BAD_REQUEST,
+                    {"ok": False, "error": f"payload size {content_len} out of bounds (max {max_bytes})"},
+                )
+                return None
+            try:
+                raw_body = self.rfile.read(content_len)
+                payload = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid JSON: {exc}"})
+                return None
+            except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError):
+                return None
+            if not isinstance(payload, dict):
+                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "JSON body must be an object"})
+                return None
+            return payload
+
         def do_GET(self) -> None:
             req_path = urllib.parse.urlsplit(self.path).path
             if req_path == "/health":
                 info = get_health_info(cfg)
                 self._send_json(HTTP_OK if info["ok"] else HTTP_BAD_GATEWAY, info)
                 return
+            if req_path == "/stack":
+                self._send_json(HTTP_OK, stack_manager.get_stack_status())
+                return
             if req_path == "/metrics":
-                info = get_metrics_info(cfg, job_store)
+                info = get_metrics_info(cfg, job_store, stack_manager)
                 self._send_json(HTTP_OK, info)
                 return
             if req_path == "/capabilities":
@@ -1988,12 +2479,27 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
 
         def do_POST(self) -> None:
             req_path = urllib.parse.urlsplit(self.path).path
+            if req_path == "/stack":
+                payload = self._parse_json_object(MAX_STACK_REQUEST_BYTES)
+                if payload is None:
+                    return
+                owner_tok = self.headers.get(OWNER_TOKEN_HEADER)
+                code, resp_obj = stack_manager.request_switch(
+                    payload.get("stack"),
+                    owner_token=owner_tok,
+                    caller_prompt_id=payload.get("caller_prompt_id"),
+                )
+                self._send_json(code, resp_obj)
+                return
             if req_path == "/jobs":
                 req = self._parse_generate_request()
                 if req is None:
                     return
                 try:
-                    _jid, st = job_store.submit(req)
+                    _jid, st = stack_manager.try_enter_job_submission(lambda: job_store.submit(req))
+                except _StackSwitchingConflictError as exc:
+                    self._send_json(HTTP_CONFLICT, {"ok": False, "error": str(exc)})
+                    return
                 except RuntimeError as exc:
                     self._send_json(HTTP_TOO_MANY_REQUESTS, {"ok": False, "error": str(exc)})
                     return
@@ -2027,6 +2533,12 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 return
 
             try:
+                stack_manager.try_enter_sync_generate()
+            except _StackSwitchingConflictError as exc:
+                self._send_json(HTTP_CONFLICT, {"ok": False, "error": str(exc)})
+                return
+
+            try:
                 mp4_bytes, metrics = execute_generate(cfg, req)
             except QualityGateFailedError as exc:
                 job_store.record_error()
@@ -2041,11 +2553,14 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 print(f"[h3-video-api] ERROR: {exc}", flush=True)
                 self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": str(exc)})
                 return
+            finally:
+                stack_manager.leave_sync_generate()
 
             self._send_mp4(mp4_bytes, metrics)
 
     server = _ReusableThreadingHTTPServer((cfg.host, cfg.port), _Handler)
     server.job_store = job_store  # type: ignore[attr-defined]
+    server.stack_manager = stack_manager  # type: ignore[attr-defined]
     return server
 
 
@@ -2057,9 +2572,26 @@ def main() -> None:
     parser.add_argument("--comfy-input-dir", default=os.environ.get("H3_COMFY_INPUT_DIR", DEFAULT_COMFY_INPUT_DIR))
     parser.add_argument("--comfy-output-dir", default=os.environ.get("H3_COMFY_OUTPUT_DIR", DEFAULT_COMFY_OUTPUT_DIR))
     parser.add_argument("--ready-file", default=os.environ.get("H3_READY_FILE", DEFAULT_READY_FILE))
+    parser.add_argument("--image-backend-url", default=os.environ.get("H3_IMAGE_BACKEND_URL", DEFAULT_IMAGE_BACKEND_URL))
+    parser.add_argument("--stack-script", default=os.environ.get("H3_STACK_SCRIPT", DEFAULT_STACK_SCRIPT))
+    parser.add_argument("--stack-lock-file", default=os.environ.get("H3_STACK_LOCK_FILE", DEFAULT_STACK_LOCK_FILE))
+    parser.add_argument("--owner-token-file", default=os.environ.get("H3_OWNER_TOKEN_FILE", DEFAULT_OWNER_TOKEN_FILE))
+    parser.add_argument(
+        "--stack-cooldown-s",
+        type=float,
+        default=float(os.environ.get("H3_STACK_SWITCH_COOLDOWN_S", str(DEFAULT_STACK_SWITCH_COOLDOWN_S))),
+    )
+    parser.add_argument("--stack-timeout-s", type=float, default=DEFAULT_STACK_SWITCH_TIMEOUT_S)
     parser.add_argument("--timeout-s", type=float, default=DEFAULT_JOB_TIMEOUT_S)
     parser.add_argument("--no-ckpt-switch", action="store_true")
+    parser.add_argument("--disable-stack-switch", action="store_true")
     args = parser.parse_args()
+
+    owner_tok_path = Path(args.owner_token_file)
+    try:
+        ensure_owner_token_file(owner_tok_path)
+    except Exception as exc:
+        print(f"[h3-video-api] WARN: could not initialize owner token file {owner_tok_path} ({exc})", flush=True)
 
     cfg = GatewayConfig(
         host=args.host,
@@ -2070,6 +2602,13 @@ def main() -> None:
         ready_file=Path(args.ready_file),
         job_timeout_s=args.timeout_s,
         allow_ckpt_switch=not args.no_ckpt_switch,
+        image_backend_url=args.image_backend_url,
+        stack_script=Path(args.stack_script),
+        stack_lock_file=Path(args.stack_lock_file),
+        owner_token_file=owner_tok_path,
+        allow_stack_switch=not args.disable_stack_switch,
+        stack_switch_cooldown_s=max(0.0, float(args.stack_cooldown_s)),
+        stack_switch_timeout_s=max(MIN_STACK_SWITCH_TIMEOUT_S, float(args.stack_timeout_s)),
     )
     swept = sweep_orphan_api_temps(cfg.comfy_input_dir)
     if swept:

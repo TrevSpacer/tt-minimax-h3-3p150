@@ -13,6 +13,13 @@ Ergonomic ComfyUI custom nodes and native Workflow Templates (`/workflow_templat
 4. **`TTMiniMaxH3ImageGenerate`** — Native `MiniMax-H3-Image` node targeting the co-resident `:8199` HTTP engine (`POST /v1/images/generations` and `POST /v1/images/edits`) with **up to 16 reference images** (`ref_image_1..16`), presets from `2048×1120` (2.3 MP) up to `4096×4096` (16 MP) / `5472×3072`, PDD step validation (`[1..12]`), and strict `http://`/`https://` URL validation.
 5. **`TTMiniMaxH3GenerateRemote`** — Guarded HTTP client node (`H3_VIDEO_SERVER_URL`, default `http://127.0.0.1:8197`) for sandboxed or remote ComfyUI clients without direct card or checkpoint access. Submits validated jobs to `h3_video_api.py` and returns `(VIDEO, metrics_json)` directly into stock `SaveVideo`. `__init__.py` exports local stack nodes only when `h3_3card_nodes.py` is installed alongside it.
 
+6. **`TTMiniMaxH3StackSwitch`** — Explicit status & idle-guarded stack switch node (`status`, `h3image`, `flux3`) calling `GET`/`POST http://127.0.0.1:8197/stack`.
+
+## Idle-Guarded Stack Switching (`h3image <-> flux3`) & Operator Lock
+
+- **Zero-edit auto-switch:** Before submitting to a local `:8199` endpoint, `TTMiniMaxH3ImageGenerate` probes `:8199/health` and automatically calls `POST http://127.0.0.1:8197/stack` (`{"stack": "h3image"}`) if FLUX 3 is active or `:8199` is down; `TTFlux3Generate` and `TTFlux3UpsamplePrompt` mirror the check (`{"stack": "flux3"}`). Remote URLs are never touched.
+- **Safety & refusal codes:** `HTTP 409 Conflict` when `:8188`/`:8197`/`:8199` has an active render or switch in progress (local owner workflows present their `0600` loopback-only `X-H3-Owner-Token` + sole running `caller_prompt_id` to avoid self-deadlock), `HTTP 423 Locked` when pinned via `scripts/h3-stack.sh lock [reason]` (clear with `unlock`), and `HTTP 429 Too Many Requests` during the anti-thrash cooldown (`H3_STACK_SWITCH_COOLDOWN_S=60`).
+
 ## Built-In ComfyUI Templates
 
 - **Direct-card templates (`example_workflows/`):**

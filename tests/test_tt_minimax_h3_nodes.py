@@ -1343,6 +1343,149 @@ def test_floor12_all_16_workflow_templates_schema_and_links_valid() -> None:
                     assert lid in link_by_id, f"{wf_path.name} node {node['id']} dangling output link {lid}"
 
 
+def test_stack_auto_switch_image_node_and_stack_switch_node(monkeypatch, tmp_path: Path) -> None:
+    """Red-first: TTMiniMaxH3ImageGenerate auto-switches flux3->h3image, surfaces 409/423/429, and TTMiniMaxH3StackSwitch works."""
+    import os
+
+    # 1. TTMiniMaxH3StackSwitch exported in both NODE_CLASS_MAPPINGS and REMOTE_NODE_KEYS
+    assert "TTMiniMaxH3StackSwitch" in h3_pack.NODE_CLASS_MAPPINGS
+    assert "TTMiniMaxH3StackSwitch" in h3_pack.NODE_DISPLAY_NAME_MAPPINGS
+    assert "TTMiniMaxH3StackSwitch" in h3_pack.REMOTE_NODE_KEYS
+
+    sw_cls = h3_pack.TTMiniMaxH3StackSwitch
+    it = sw_cls.INPUT_TYPES()
+    assert it["required"]["target_stack"][0] == ["status", "h3image", "flux3"]
+    assert it["optional"]["video_api_url"][1]["default"] == h3_pack.DEFAULT_REMOTE_API_URL
+    assert it["optional"]["timeout_s"][1]["default"] == 180
+    assert sw_cls.RETURN_TYPES == ("STRING", "STRING")
+    assert sw_cls.RETURN_NAMES == ("active_stack", "status_json")
+
+    # 2. TTMiniMaxH3ImageGenerate widget order UNCHANGED (no breaking changes to existing workflow JSONs!)
+    img_it = h3_pack.TTMiniMaxH3ImageGenerate.INPUT_TYPES()
+    assert list(img_it["required"].keys()) == ["prompt", "size_preset", "seed", "steps"]
+    assert list(img_it["optional"].keys())[-2:] == ["batch_count", "ref_max_short_edge"]
+
+    # 3. Auto-switch triggers POST /stack {"stack": "h3image"} when local :8199 serves FLUX 3
+    calls: list[tuple[str, str, dict, dict]] = []
+
+    def _fake_http(method: str, url: str, body: bytes | None = None, timeout_s: int = 30, headers: dict | None = None):
+        payload = json.loads(body.decode("utf-8")) if body else {}
+        calls.append((method, url, payload, dict(headers or {})))
+        if method == "GET" and url == "http://127.0.0.1:8199/health":
+            return 200, json.dumps({"ok": True, "service": "h3-flux3-tp4-coresident"}).encode("utf-8"), {}
+        if method == "POST" and url == "http://127.0.0.1:8197/stack":
+            return 200, json.dumps({"ok": True, "switched": True, "active_stack": "h3image", "elapsed_s": 24.5}).encode("utf-8"), {}
+        raise AssertionError(f"Unexpected call: {method} {url}")
+
+    tok_file = tmp_path / "owner.token"
+    tok_file.write_text("secret-owner-token-1234567890abcdef\n", encoding="utf-8")
+    os.chmod(tok_file, 0o600)
+    monkeypatch.setenv("H3_OWNER_TOKEN_FILE", str(tok_file))
+    monkeypatch.setattr(h3_pack, "_get_current_comfy_prompt_id", lambda: "pid-owner-1")
+
+    h3_pack._ensure_local_image_stack("http://127.0.0.1:8199", http_fn=_fake_http)
+    assert len(calls) == 2
+    assert calls[1][0] == "POST" and calls[1][1] == "http://127.0.0.1:8197/stack"
+    assert calls[1][2] == {"stack": "h3image", "caller_prompt_id": "pid-owner-1"}
+    assert calls[1][3].get("X-H3-Owner-Token") == "secret-owner-token-1234567890abcdef"
+
+    # 4. Non-local server_url MUST NOT probe or call /stack
+    calls.clear()
+    h3_pack._ensure_local_image_stack("http://198.51.100.11:8199", http_fn=_fake_http)
+    assert calls == []
+
+    # 4b. Local LAN host listed in H3_STACK_LOCAL_HOSTS triggers auto-switch cleanly
+    monkeypatch.setenv("H3_STACK_LOCAL_HOSTS", "198.51.100.12")
+    calls.clear()
+    def _fake_http_lan(method: str, url: str, body: bytes | None = None, timeout_s: int = 30, headers: dict | None = None):
+        payload = json.loads(body.decode("utf-8")) if body else {}
+        calls.append((method, url, payload, dict(headers or {})))
+        if method == "GET" and url == "http://198.51.100.12:8199/health":
+            return 200, json.dumps({"ok": True, "service": "h3-flux3-tp4-coresident"}).encode("utf-8"), {}
+        if method == "POST" and url == "http://127.0.0.1:8197/stack":
+            return 200, json.dumps({"ok": True, "switched": True, "active_stack": "h3image", "elapsed_s": 21.0}).encode("utf-8"), {}
+        raise AssertionError(f"Unexpected call: {method} {url}")
+    h3_pack._ensure_local_image_stack("http://198.51.100.12:8199", http_fn=_fake_http_lan)
+    assert len(calls) == 2 and calls[1][2]["stack"] == "h3image"
+    monkeypatch.delenv("H3_STACK_LOCAL_HOSTS", raising=False)
+
+    # 5. Already serving minimax-h3-image-4p150 -> no /stack call
+    calls.clear()
+
+    def _http_already(method: str, url: str, body: bytes | None = None, timeout_s: int = 30, headers: dict | None = None):
+        calls.append((method, url, {}, {}))
+        return 200, json.dumps({"ok": True, "service": "minimax-h3-image-4p150"}).encode("utf-8"), {}
+
+    h3_pack._ensure_local_image_stack("http://127.0.0.1:8199", http_fn=_http_already)
+    assert len(calls) == 1 and calls[0][1].endswith("/health")
+
+    # 6. Refusal codes (409, 423, 429) surface cleanly as RuntimeError
+    for err_code, err_msg in (
+        (409, "Main ComfyUI (:8188) has active or pending renders"),
+        (423, "Stack locked by operator: overnight render"),
+        (429, "Stack switch cooldown active"),
+    ):
+        def _http_refuse(method: str, url: str, body=None, timeout_s=30, headers=None, _c=err_code, _m=err_msg):
+            if url.endswith("/health"):
+                return 200, json.dumps({"ok": True, "service": "h3-flux3-tp4-coresident"}).encode("utf-8"), {}
+            return _c, json.dumps({"ok": False, "error": _m}).encode("utf-8"), {}
+
+        with pytest.raises(RuntimeError, match=str(err_code)):
+            h3_pack._ensure_local_image_stack("http://127.0.0.1:8199", http_fn=_http_refuse)
+
+    # 7. TTMiniMaxH3StackSwitch status + switch execution (unauthenticated remote-client path omits token)
+    monkeypatch.setenv("H3_OWNER_TOKEN_FILE", str(tmp_path / "missing.token"))
+    sw_calls: list[tuple[str, str, dict, dict]] = []
+
+    def _http_sw(method: str, url: str, body=None, timeout_s=30, headers=None):
+        pl = json.loads(body.decode("utf-8")) if body else {}
+        sw_calls.append((method, url, pl, dict(headers or {})))
+        if method == "GET":
+            return 200, json.dumps({"ok": True, "active_stack": "h3image", "locked": False}).encode("utf-8"), {}
+        return 200, json.dumps({"ok": True, "switched": True, "active_stack": pl["stack"], "elapsed_s": 22.0}).encode("utf-8"), {}
+
+    monkeypatch.setattr(h3_pack, "_STACK_HTTP_FN", _http_sw)
+    sw_node = sw_cls()
+    assert getattr(sw_cls, "OUTPUT_NODE", False) is True
+    out1 = sw_node.switch("status", "http://127.0.0.1:8197", 180)
+    active, st_json = out1["result"]
+    assert active == "h3image" and json.loads(st_json)["active_stack"] == "h3image"
+    assert out1["ui"]["active_stack"] == ["h3image"]
+    out2 = sw_node.switch("flux3", "http://127.0.0.1:8197", 180)
+    active2, st_json2 = out2["result"]
+    assert active2 == "flux3" and json.loads(st_json2)["switched"] is True
+    assert out2["ui"]["active_stack"] == ["flux3"]
+    assert sw_calls[-1][2] == {"stack": "flux3"}
+    assert "X-H3-Owner-Token" not in sw_calls[-1][3]
+
+
+def test_saudit_owner_token_never_sent_to_non_loopback_video_api_url(monkeypatch, tmp_path: Path) -> None:
+    """/saudit VULN-2 red-first: X-H3-Owner-Token must NEVER be sent to a non-loopback video_api_url (SSRF token leak)."""
+    import os
+
+    tok_file = tmp_path / "owner.token"
+    tok_file.write_text("top-secret-gui-owner-token-abcdef123456\n", encoding="utf-8")
+    os.chmod(tok_file, 0o600)
+    monkeypatch.setenv("H3_OWNER_TOKEN_FILE", str(tok_file))
+    monkeypatch.setattr(h3_pack, "_get_current_comfy_prompt_id", lambda: "pid-victim-1")
+
+    seen: list[tuple[dict, dict]] = []
+
+    def _capture_http(method: str, url: str, body=None, timeout_s=30, headers=None):
+        pl = json.loads(body.decode("utf-8")) if body else {}
+        seen.append((pl, dict(headers or {})))
+        return 200, json.dumps({"ok": True, "switched": True, "active_stack": "flux3", "elapsed_s": 0.1}).encode("utf-8"), {}
+
+    monkeypatch.setattr(h3_pack, "_STACK_HTTP_FN", _capture_http)
+    sw = h3_pack.TTMiniMaxH3StackSwitch()
+    sw.switch("flux3", "http://198.51.100.99:8197", 60)
+    assert len(seen) == 1
+    assert "X-H3-Owner-Token" not in seen[0][1], f"VULN-2: owner token leaked to non-loopback host! headers={seen[0][1]}"
+    assert "caller_prompt_id" not in seen[0][0]
+
+
+
+
 
 
 

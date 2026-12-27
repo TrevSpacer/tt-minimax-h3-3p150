@@ -21,10 +21,13 @@ Provides three composable high-level nodes (zero duplication with h3_3card_nodes
 from __future__ import annotations
 
 from dataclasses import dataclass
+import ipaddress
 import json
 import math
 import os
 from pathlib import Path
+import socket
+import stat
 import subprocess
 import base64
 import io
@@ -1774,7 +1777,210 @@ def _image_post_via_async_jobs(
         raise
 
 
+DEFAULT_OWNER_TOKEN_FILE = str(Path.home() / ".config" / "h3-video-api" / "owner.token")
+OWNER_TOKEN_HEADER = "X-H3-Owner-Token"
+MAX_OWNER_TOKEN_BYTES = 256
+STACK_HEALTH_PROBE_TIMEOUT_S = 2.0
+STACK_SWITCH_DEFAULT_TIMEOUT_S = 180
+STACK_SWITCH_MIN_TIMEOUT_S = 15
+STACK_SWITCH_MAX_TIMEOUT_S = 600
+STACK_SWITCH_TIMEOUT_STEP_S = 15
+LOCAL_IMAGE_BACKEND_PORT = 8199
+LOCAL_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+H3_IMAGE_HEALTH_SERVICE = "minimax-h3-image-4p150"
+STACK_SWITCH_TARGETS = ["status", "h3image", "flux3"]
+VALID_STACK_SWITCH_TARGETS = frozenset(STACK_SWITCH_TARGETS)
+STACK_ERROR_PREVIEW_CHARS = 300
+_STACK_HTTP_FN: Callable[..., tuple[int, bytes, dict[str, str]]] | None = None
+
+
+def _std_stack_http_call(
+    method: str,
+    url: str,
+    body: bytes | None = None,
+    timeout_s: float = REMOTE_HTTP_OP_TIMEOUT_S,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, bytes, dict[str, str]]:
+    hdrs: dict[str, str] = {}
+    if body is not None:
+        hdrs["Content-Type"] = "application/json"
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+            return int(resp.status), resp.read(), {k.lower(): v for k, v in resp.headers.items()}
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), exc.read(), {k.lower(): v for k, v in (exc.headers.items() if exc.headers else ())}
+
+
+def _is_local_8199_url(server_url: str) -> bool:
+    parsed = urllib.parse.urlparse(server_url.strip())
+    if parsed.scheme != "http" or parsed.port != LOCAL_IMAGE_BACKEND_PORT:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in ("0.0.0.0", "::"):
+        return False
+    if host in LOCAL_LOOPBACK_HOSTS:
+        return True
+    env_hosts: set[str] = set()
+    comfy_listen = (os.environ.get("COMFY_LISTEN") or "").strip().lower()
+    if comfy_listen and comfy_listen not in ("0.0.0.0", "::"):
+        env_hosts.add(comfy_listen)
+    for item in (os.environ.get("H3_STACK_LOCAL_HOSTS") or "").split(","):
+        cleaned = item.strip().lower()
+        if cleaned and cleaned not in ("0.0.0.0", "::"):
+            env_hosts.add(cleaned)
+    if host in env_hosts:
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if ip_obj.is_unspecified or ip_obj.is_multicast:
+        return False
+    fam = socket.AF_INET6 if isinstance(ip_obj, ipaddress.IPv6Address) else socket.AF_INET
+    s = socket.socket(fam, socket.SOCK_DGRAM)
+    try:
+        s.bind((str(ip_obj), 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _get_current_comfy_prompt_id() -> str | None:
+    try:
+        from comfy_execution.utils import current_prompt_id, get_executing_context  # type: ignore
+
+        pid = current_prompt_id.get()
+        if pid:
+            return str(pid)
+        ctx = get_executing_context()
+        if ctx is not None and getattr(ctx, "prompt_id", None):
+            return str(ctx.prompt_id)
+    except Exception:
+        pass
+    try:
+        import server  # type: ignore
+
+        inst = getattr(server, "PromptServer", None)
+        inst = getattr(inst, "instance", None) if inst is not None else None
+        pid = getattr(inst, "last_prompt_id", None) if inst is not None else None
+        if pid:
+            return str(pid)
+    except Exception:
+        pass
+    return None
+
+
+def _read_owner_token() -> str | None:
+    tok_path = (os.environ.get("H3_OWNER_TOKEN_FILE") or DEFAULT_OWNER_TOKEN_FILE).strip()
+    if not tok_path:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tok_path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_OWNER_TOKEN_BYTES:
+            os.close(fd)
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            tok = fh.read(MAX_OWNER_TOKEN_BYTES + 1).strip()
+        return tok or None
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+
+
+def _format_stack_http_error(code: int, raw: bytes, target: str) -> str:
+    txt = raw.decode("utf-8", errors="replace").strip()
+    detail = txt[:STACK_ERROR_PREVIEW_CHARS]
+    try:
+        obj = json.loads(txt)
+        if isinstance(obj, dict):
+            detail = str(obj.get("error") or detail)
+            if obj.get("retry_after_s") is not None and "retry" not in detail.lower():
+                detail = f"{detail} (retry_after_s={obj['retry_after_s']})"
+    except Exception:
+        pass
+    return f"Cannot switch host stack to {target!r} (HTTP {code}): {detail}"
+
+
+def _is_loopback_http_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url.strip())
+    host = (parsed.hostname or "").strip().lower()
+    return parsed.scheme == "http" and host in LOCAL_LOOPBACK_HOSTS
+
+
+def _build_stack_switch_request(target_stack: str, api_base: str) -> tuple[dict[str, Any], dict[str, str]]:
+    payload: dict[str, Any] = {"stack": target_stack}
+    headers: dict[str, str] = {}
+    if _is_loopback_http_url(api_base):
+        tok = _read_owner_token()
+        if tok:
+            headers[OWNER_TOKEN_HEADER] = tok
+            pid = _get_current_comfy_prompt_id()
+            if pid:
+                payload["caller_prompt_id"] = pid
+    return payload, headers
+
+
+def _ensure_local_image_stack(
+    server_url: str,
+    *,
+    stack_api_url: str | None = None,
+    switch_timeout_s: int = STACK_SWITCH_DEFAULT_TIMEOUT_S,
+    http_fn: Callable[..., tuple[int, bytes, dict[str, str]]] | None = None,
+) -> None:
+    """Auto-switch local :8199 to h3image via :8197/stack when serving FLUX 3 or down (no-op for remote URLs)."""
+    if not _is_local_8199_url(server_url):
+        return
+    parsed = urllib.parse.urlparse(server_url.strip())
+    base_8199 = f"{parsed.scheme}://{parsed.netloc}"
+    call = http_fn if http_fn is not None else (_STACK_HTTP_FN if _STACK_HTTP_FN is not None else _std_stack_http_call)
+    try:
+        code, raw, _hdrs = call("GET", f"{base_8199}/health", None, STACK_HEALTH_PROBE_TIMEOUT_S, None)
+        if code == HTTP_STATUS_OK:
+            obj = json.loads(raw.decode("utf-8"))
+            if isinstance(obj, dict) and obj.get("ok") is True and obj.get("service") == H3_IMAGE_HEALTH_SERVICE:
+                return
+    except Exception:
+        pass
+
+    api_base = (stack_api_url or os.environ.get("H3_VIDEO_SERVER_URL") or DEFAULT_REMOTE_API_URL).strip().rstrip("/")
+    print("[tt-h3-stack] Switching host stack -> h3image (~25-60s)...", flush=True)
+    payload, headers = _build_stack_switch_request("h3image", api_base)
+    try:
+        sc, sraw, _sh = call(
+            "POST",
+            f"{api_base}/stack",
+            json.dumps(payload).encode("utf-8"),
+            int(switch_timeout_s),
+            headers,
+        )
+    except Exception as exc:
+        raise RuntimeError(f"Failed to contact stack switch gateway at {api_base}/stack: {exc}") from exc
+    if sc != HTTP_STATUS_OK:
+        raise RuntimeError(_format_stack_http_error(sc, sraw, "h3image"))
+    try:
+        resp = json.loads(sraw.decode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"Invalid JSON from {api_base}/stack: {exc}") from exc
+    if not isinstance(resp, dict) or not resp.get("ok"):
+        raise RuntimeError(_format_stack_http_error(sc, sraw, "h3image"))
+    print(f"[tt-h3-stack] Stack ready: h3image ({resp.get('elapsed_s', 0.0)}s)", flush=True)
+
+
 def _default_image_post(endpoint: str, payload: dict[str, Any], timeout_s: int) -> dict[str, Any]:
+    _ensure_local_image_stack(endpoint, switch_timeout_s=max(STACK_SWITCH_DEFAULT_TIMEOUT_S, int(timeout_s)))
     pbar_box: list[Any] = [None]
     pbar_max: list[int] = [0]
 
@@ -2140,11 +2346,100 @@ class TTMiniMaxH3QualityGate:
         return (images, all_passed, rep_json, worst_t)
 
 
+class TTMiniMaxH3StackSwitch:
+    """Inspect or safely switch host between h3image and flux3 via the idle-guarded :8197/stack API."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "target_stack": (
+                    STACK_SWITCH_TARGETS,
+                    {
+                        "default": "status",
+                        "tooltip": "status = inspect active stack/lock/busy state; h3image or flux3 = idle-guarded switch (~25-60s).",
+                    },
+                ),
+            },
+            "optional": {
+                "video_api_url": (
+                    "STRING",
+                    {
+                        "default": DEFAULT_REMOTE_API_URL,
+                        "tooltip": "Guarded h3-video-api URL (default http://127.0.0.1:8197).",
+                    },
+                ),
+                "timeout_s": (
+                    "INT",
+                    {
+                        "default": STACK_SWITCH_DEFAULT_TIMEOUT_S,
+                        "min": STACK_SWITCH_MIN_TIMEOUT_S,
+                        "max": STACK_SWITCH_MAX_TIMEOUT_S,
+                        "step": STACK_SWITCH_TIMEOUT_STEP_S,
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("STRING", "STRING")
+    RETURN_NAMES = ("active_stack", "status_json")
+    FUNCTION = "switch"
+    OUTPUT_NODE = True
+    CATEGORY = "Tenstorrent/MiniMaxH3"
+
+    @classmethod
+    def IS_CHANGED(cls, **_kwargs: Any) -> float:
+        return float("nan")
+
+    def switch(
+        self,
+        target_stack: str = "status",
+        video_api_url: str = DEFAULT_REMOTE_API_URL,
+        timeout_s: int = STACK_SWITCH_DEFAULT_TIMEOUT_S,
+    ) -> dict[str, Any]:
+        target = str(target_stack or "status").strip().lower()
+        if target not in VALID_STACK_SWITCH_TARGETS:
+            raise ValueError(f"Unsupported target_stack {target_stack!r}; expected one of {STACK_SWITCH_TARGETS}")
+        base = str(video_api_url or DEFAULT_REMOTE_API_URL).strip().rstrip("/")
+        parsed = urllib.parse.urlparse(base)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"video_api_url must use http:// or https://, got {video_api_url!r}")
+        call = _STACK_HTTP_FN if _STACK_HTTP_FN is not None else _std_stack_http_call
+        if target == "status":
+            code, raw, _hdrs = call("GET", f"{base}/stack", None, min(int(timeout_s), REMOTE_HTTP_OP_TIMEOUT_S), None)
+            if code != HTTP_STATUS_OK:
+                raise RuntimeError(_format_stack_http_error(code, raw, "status"))
+            data = json.loads(raw.decode("utf-8"))
+            active = str(data.get("active_stack") or "unknown")
+            pretty = json.dumps(data, indent=2)
+            return {"ui": {"active_stack": [active], "status_json": [pretty]}, "result": (active, pretty)}
+
+        print(f"[tt-h3-stack] Switching host stack -> {target} (~25-60s)...", flush=True)
+        payload, headers = _build_stack_switch_request(target, base)
+        code, raw, _hdrs = call(
+            "POST",
+            f"{base}/stack",
+            json.dumps(payload).encode("utf-8"),
+            int(timeout_s),
+            headers,
+        )
+        if code != HTTP_STATUS_OK:
+            raise RuntimeError(_format_stack_http_error(code, raw, target))
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict) or not data.get("ok"):
+            raise RuntimeError(_format_stack_http_error(code, raw, target))
+        active = str(data.get("active_stack") or target)
+        pretty = json.dumps(data, indent=2)
+        print(f"[tt-h3-stack] Stack ready: {active} ({data.get('elapsed_s', 0.0)}s)", flush=True)
+        return {"ui": {"active_stack": [active], "status_json": [pretty]}, "result": (active, pretty)}
+
+
 REMOTE_NODE_KEYS = (
     "TTMiniMaxH3PromptBuilder",
     "TTMiniMaxH3GenerateRemote",
     "TTMiniMaxH3ImageGenerate",
     "TTMiniMaxH3QualityGate",
+    "TTMiniMaxH3StackSwitch",
 )
 
 NODE_CLASS_MAPPINGS = {
@@ -2154,6 +2449,7 @@ NODE_CLASS_MAPPINGS = {
     "TTMiniMaxH3GenerateRemote": TTMiniMaxH3GenerateRemote,
     "TTMiniMaxH3ImageGenerate": TTMiniMaxH3ImageGenerate,
     "TTMiniMaxH3QualityGate": TTMiniMaxH3QualityGate,
+    "TTMiniMaxH3StackSwitch": TTMiniMaxH3StackSwitch,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -2163,4 +2459,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "TTMiniMaxH3GenerateRemote": "TT MiniMax H3 · 3-Card Video Generator (Remote API)",
     "TTMiniMaxH3ImageGenerate": "TT MiniMax H3 · 4-Card Image Generator & 16-Ref Editor (16 MP)",
     "TTMiniMaxH3QualityGate": "TT MiniMax H3 · Per-Frame Quality Gate (Zero-Dot Guard)",
+    "TTMiniMaxH3StackSwitch": "TT MiniMax H3 · Stack Switch (h3image <-> flux3)",
 }

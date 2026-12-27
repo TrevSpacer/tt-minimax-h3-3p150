@@ -288,7 +288,7 @@ def _is_refused(exc):
     return False
 
 try:
-    with urllib.request.urlopen(f"{comfy_url}/queue", timeout=3.0) as r:
+    with urllib.request.urlopen(f"{comfy_url}/api/queue", timeout=3.0) as r:
         q = json.loads(r.read().decode("utf-8"))
     run_q = q.get("queue_running") or []
     pend_q = q.get("queue_pending") or []
@@ -454,16 +454,50 @@ cmd_verify_deploy() {
     _cmp_pair "${COMFY_DIR}/custom_nodes/tt_flux3_ultra/nodes.py" "${FRIEND_DIR}/custom_nodes/tt_flux3_ultra/nodes.py" "tt_flux3_ultra/nodes.py"
   fi
 
-  for sub in example_workflows remote_workflows; do
-    if [ -d "${COMFY_DIR}/custom_nodes/tt_minimax_h3/${sub}" ]; then
-      for f in "${COMFY_DIR}/custom_nodes/tt_minimax_h3/${sub}"/*.json; do
-        [ -f "$f" ] || continue
-        local bn
-        bn="$(basename "$f")"
-        _cmp_pair "$f" "${FRIEND_DIR}/custom_nodes/tt_minimax_h3/${sub}/${bn}" "tt_minimax_h3/${sub}/${bn}"
-      done
+  if [ -d "${COMFY_DIR}/custom_nodes/tt_minimax_h3/remote_workflows" ]; then
+    for f in "${COMFY_DIR}/custom_nodes/tt_minimax_h3/remote_workflows"/*.json; do
+      [ -f "$f" ] || continue
+      local bn
+      bn="$(basename "$f")"
+      _cmp_pair "$f" "${FRIEND_DIR}/custom_nodes/tt_minimax_h3/example_workflows/${bn}" "remote-client/example_workflows/${bn}"
+      if [ -d "${FRIEND_DIR}/user/default/workflows" ] || sudo -n test -d "${FRIEND_DIR}/user/default/workflows" 2>/dev/null; then
+        _cmp_pair "$f" "${FRIEND_DIR}/user/default/workflows/${bn}" "remote-client/user_workflows/${bn}"
+      fi
+    done
+  fi
+
+  local _friend_ex="${FRIEND_DIR}/custom_nodes/tt_minimax_h3/example_workflows"
+  local _py_cmd=(python3)
+  if [ ! -r "$_friend_ex" ] && sudo -n test -d "$_friend_ex" 2>/dev/null; then
+    _py_cmd=(sudo -n python3)
+  fi
+  if [ -d "$_friend_ex" ] || sudo -n test -d "$_friend_ex" 2>/dev/null; then
+    if ! "${_py_cmd[@]}" - "$_friend_ex" <<'PY'
+import glob, json, os, sys
+ex_dir = sys.argv[1]
+forbidden = {"TTMiniMaxH3StackLoader", "TTMiniMaxH3CinemaSampler", "TTMiniMaxH3DecodeAV"}
+bad = []
+checked = 0
+for p in sorted(glob.glob(os.path.join(ex_dir, "*.json"))):
+    checked += 1
+    try:
+        d = json.loads(open(p, encoding="utf-8").read())
+    except Exception as exc:
+        bad.append((os.path.basename(p), f"invalid-json:{exc}"))
+        continue
+    found = sorted({n.get("type", "") for n in d.get("nodes", []) if n.get("type", "") in forbidden})
+    if found:
+        bad.append((os.path.basename(p), ",".join(found)))
+if bad:
+    for name, reason in bad:
+        print(f"[FAIL] remote-client/example_workflows/{name}: direct-card node(s) forbidden on remote client ({reason})")
+    sys.exit(1)
+print(f"[OK]   remote-client/example_workflows ({checked} remote template(s), 0 direct-card nodes)")
+PY
+    then
+      fail=1
     fi
-  done
+  fi
 
   if [ -f "${H3_DIR}/h3_fast_media.abi3.so" ]; then
     echo "[OK]   h3_fast_media.abi3.so present"

@@ -36,3 +36,9 @@ Ergonomic ComfyUI custom nodes and native Workflow Templates (`/workflow_templat
   2. `05-H3-3Card-T2VA-Sub90s-Video.json`
   3. `06-H3-3Card-Ref2VA-MultiRef-and-Blender.json`
   4. `07-MASTER-FLUX3-to-H3-Sub90s-Video.json`
+
+## Floor 13 ComfyUI Ergonomics & Lean Video VAE (`H3_VAE_WEIGHTS=skip`)
+
+- **`TTMiniMaxH3ExtractFrame`** (exported on both local & remote ComfyUI): extracts the `last`, `first`, or `index` frame as `[1, H, W, C]` for one-wire shot-to-shot continuity into Shot 2's `first_frame` or `ref_image_1`.
+- **`TTMiniMaxH3CinemaSampler` `quality_gate_retries`** (`0..3`, default `0`, appended at the end of `optional`): optional automatic seed-bump retry on `h3_frame_gate` / `h3_audio_gate` failure with 100% backward compatibility for existing workflow JSONs.
+- **Lean Video VAE (`H3_VAE_WEIGHTS=skip`):** `TTMiniMaxH3StackLoader` automatically skips loading unused `~9.68 GiB` FP32 CPU Video VAE weights when `h6.ready` confirms `DP=4` on-card Video VAE (`13.61 -> 4.56 GiB` RSS), with lazy encoder hydration fallback for unsupported shapes.

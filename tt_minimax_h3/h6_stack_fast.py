@@ -2927,6 +2927,23 @@ class H3FastStack:
         rope[..., 1, 1] = 1.0
         t_dim = int(self.adaln[0][0].shape[1])
         warmup_sig = None
+        prev_sig = getattr(self, "_sig", None)
+        ctx_cache_pre = getattr(self, "_ctx_cache", None)
+        prev_ctx_entry = (
+            ctx_cache_pre.get(prev_sig)
+            if (prev_sig is not None and isinstance(ctx_cache_pre, dict))
+            else None
+        )
+        prev_oc = (
+            getattr(self, "oc_kinds", None),
+            getattr(self, "oc_vseg", None),
+            getattr(self, "oc_aseg", None),
+            getattr(self, "oc_ref_meta", None),
+        )
+        prev_cache_keys: dict[str, set] = {}
+        for cache_attr in ("_txt_sp_cache", "_mod_dev_cache", "_mod_rm_dev_cache"):
+            cache_d = getattr(self, cache_attr, None)
+            prev_cache_keys[cache_attr] = set(cache_d.keys()) if isinstance(cache_d, dict) else set()
         try:
             if image_mode:
                 ref_tot = WARMUP_IMG_16REF_NUM_REFS * WARMUP_IMG_16REF_TOKENS_PER_REF
@@ -2996,10 +3013,13 @@ class H3FastStack:
             for cache_attr in ("_txt_sp_cache", "_mod_dev_cache", "_mod_rm_dev_cache"):
                 cache_d = getattr(self, cache_attr, None)
                 if isinstance(cache_d, dict):
-                    for t in cache_d.values():
+                    keep_keys = prev_cache_keys.get(cache_attr, set()) if prev_sig is not None else set()
+                    for k in list(cache_d.keys()):
+                        if k in keep_keys:
+                            continue
+                        t = cache_d.pop(k, None)
                         if t is not None and hasattr(t, "is_allocated"):
                             ttnn.deallocate(t)
-                    cache_d.clear()
             ctx_cache = getattr(self, "_ctx_cache", None)
             if isinstance(ctx_cache, dict):
                 dead_keys = [
@@ -3011,8 +3031,26 @@ class H3FastStack:
                     entry = ctx_cache.pop(k, None)
                     if entry is not None and callable(getattr(self, "_free_ctx_entry", None)):
                         self._free_ctx_entry(entry)
-            if warmup_sig is not None and getattr(self, "_sig", None) == warmup_sig:
+            if (
+                prev_sig is not None
+                and prev_ctx_entry is not None
+                and isinstance(ctx_cache, dict)
+                and prev_sig in ctx_cache
+            ):
+                self._sig = prev_sig
+                if callable(getattr(self, "_apply_ctx_entry", None)):
+                    self._apply_ctx_entry(prev_ctx_entry)
+                self.oc_kinds, self.oc_vseg, self.oc_aseg, self.oc_ref_meta = prev_oc
+                if callable(getattr(self, "_rebuild_sparse_plan", None)):
+                    self._rebuild_sparse_plan()
+            elif warmup_sig is not None and getattr(self, "_sig", None) == warmup_sig:
                 self._sig = None
+                self.S = 0
+                self.oc_kinds = None
+                self.oc_vseg = None
+                self.oc_aseg = None
+                self.oc_ref_meta = None
+                self.sparse_plan = None
                 for attr in (
                     "exp_onehot_sp",
                     "tmap_tt",

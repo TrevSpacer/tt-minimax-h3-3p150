@@ -147,6 +147,15 @@ PNG_META_MAX_SIZE_CHARS = 64
 PNG_META_MAX_MODEL_CHARS = 128
 PNG_META_MODEL_NAME = "MiniMax-H3-Image"
 MODEL_CREATED_EPOCH = 1735171200
+VALID_OUTPUT_FORMATS = frozenset({"png", "webp", "jpeg"})
+DEFAULT_OUTPUT_FORMAT = "png"
+MIN_OUTPUT_QUALITY = 50
+MAX_OUTPUT_QUALITY = 100
+DEFAULT_OUTPUT_QUALITY = 95
+WEBP_ENCODE_METHOD = 4
+JPEG_HIGH_QUALITY_SUBSAMPLING_THRESH = 95
+JPEG_SUBSAMPLING_444 = 0
+JPEG_SUBSAMPLING_420 = 2
 _PNG_KW_BAD_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\xa0]+")
 _PNG_KW_MULTI_SPACE_RE = re.compile(r" {2,}")
 
@@ -430,6 +439,41 @@ def validate_quality_gate_retries(max_retries: int) -> int:
     return val
 
 
+def validate_output_format(raw: Any) -> str:
+    """Validate optional output_format strictly against {'png', 'webp', 'jpeg'} (default 'png')."""
+    if raw is None:
+        return DEFAULT_OUTPUT_FORMAT
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        raise ValueError(f"output_format must be one of {sorted(VALID_OUTPUT_FORMATS)}, got {raw!r}")
+    clean = raw.strip().lower()
+    if not clean:
+        return DEFAULT_OUTPUT_FORMAT
+    if clean not in VALID_OUTPUT_FORMATS:
+        raise ValueError(f"output_format must be one of {sorted(VALID_OUTPUT_FORMATS)}, got {raw!r}")
+    return clean
+
+
+def validate_output_quality(raw: Any) -> int:
+    """Validate optional output_quality strictly as a non-bool int in [50..100] (default 95)."""
+    if raw is None or (isinstance(raw, str) and raw.strip() == ""):
+        return DEFAULT_OUTPUT_QUALITY
+    if isinstance(raw, (bool, float)):
+        raise ValueError(
+            f"output_quality must be an integer in [{MIN_OUTPUT_QUALITY}..{MAX_OUTPUT_QUALITY}], got {raw!r}"
+        )
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"output_quality must be an integer in [{MIN_OUTPUT_QUALITY}..{MAX_OUTPUT_QUALITY}], got {raw!r}"
+        ) from exc
+    if val < MIN_OUTPUT_QUALITY or val > MAX_OUTPUT_QUALITY:
+        raise ValueError(
+            f"output_quality must be in [{MIN_OUTPUT_QUALITY}..{MAX_OUTPUT_QUALITY}], got {val}"
+        )
+    return val
+
+
 def run_image_with_quality_gate(
     render_fn: Any,
     *,
@@ -686,6 +730,29 @@ def encode_png_fast(
         for ks, vs in sanitized:
             pnginfo.add_text(ks, vs)
     Image.fromarray(arr, mode="RGB").save(buf, format="PNG", compress_level=1 if fast else 6, pnginfo=pnginfo)
+    return buf.getvalue()
+
+
+def encode_image_output(
+    rgb_u8: np.ndarray,
+    *,
+    output_format: str = DEFAULT_OUTPUT_FORMAT,
+    output_quality: int = DEFAULT_OUTPUT_QUALITY,
+    fast_png: bool = True,
+    text_chunks: list[tuple[str, str]] | None = None,
+) -> bytes:
+    """Encode HxWx3 uint8 RGB in lossless png (default, Rust fdeflate + tEXt), webp, or jpeg."""
+    fmt = validate_output_format(output_format)
+    qual = validate_output_quality(output_quality)
+    if fmt == "png":
+        return encode_png_fast(rgb_u8, fast=fast_png, text_chunks=text_chunks)
+    arr = np.ascontiguousarray(rgb_u8, dtype=np.uint8)
+    buf = io.BytesIO()
+    if fmt == "webp":
+        Image.fromarray(arr, mode="RGB").save(buf, format="WEBP", quality=qual, method=WEBP_ENCODE_METHOD)
+    else:
+        subsampling = JPEG_SUBSAMPLING_444 if qual >= JPEG_HIGH_QUALITY_SUBSAMPLING_THRESH else JPEG_SUBSAMPLING_420
+        Image.fromarray(arr, mode="RGB").save(buf, format="JPEG", quality=qual, optimize=True, subsampling=subsampling)
     return buf.getvalue()
 
 
@@ -1063,19 +1130,32 @@ class MiniMaxH3ImageEngine:
 
         return [r for r in results if r is not None]
 
-    def release_all_traces(self, *, include_dit: bool = True) -> None:
-        """Atomically release active VAE/Qwen/DiT traces before cross-engine allocations (0 allocator.cpp:142)."""
+    def release_all_traces(self, *, include_dit: bool = True, drop_large_kv: bool = True) -> None:
+        """Atomically release active VAE/Qwen/DiT traces before cross-engine allocations (0 allocator.cpp:142).
+
+        Uses drop_large_kv=True so Qwen retains <=H3_QWEN_PREFIX_KV_RETAIN_MAX (default 16384, covering
+        16 full-res 1280x704 refs) under healthy DRAM while honoring the 5,500 MiB/card DRAM floor.
+        """
         comps = (self.dit, self.vae_dec, self.qwen) if include_dit else (self.vae_dec, self.qwen)
         for comp in comps:
             rel = getattr(comp, "release_traces", None)
             if callable(rel):
-                rel()
+                if comp is self.qwen:
+                    try:
+                        rel(drop_large_kv=drop_large_kv)
+                    except TypeError:
+                        rel()
+                else:
+                    rel()
 
     def decode_image_latent(self, z_norm: torch.Tensor) -> np.ndarray:
         """Decode [1, 24, 1, lat_h, lat_w] normalized latent via DP=4 24L 2D Image VAE -> HxWx3 uint8 RGB."""
         rel_q = getattr(self.qwen, "release_traces", None)
         if callable(rel_q):
-            rel_q()
+            try:
+                rel_q(drop_large_kv=True)
+            except TypeError:
+                rel_q()
         z_unnorm = (z_norm.float() * self.latents_std + self.latents_mean).contiguous()
         lat_h, lat_w = int(z_unnorm.shape[-2]), int(z_unnorm.shape[-1])
         height, width = lat_h * VAE_RATIO, lat_w * VAE_RATIO
@@ -1245,10 +1325,14 @@ class MiniMaxH3ImageEngine:
         quality_gate: bool = False,
         max_retries: int = MAX_QUALITY_GATE_RETRIES,
         embed_metadata: bool = True,
+        output_format: str = DEFAULT_OUTPUT_FORMAT,
+        output_quality: int = DEFAULT_OUTPUT_QUALITY,
         on_progress: Callable[[int, int, str], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
-        """Run full 4x P150 MiniMax-H3-Image generation (T2I or 1..16-ref edit) -> (png_bytes, timing_dict)."""
+        """Run full 4x P150 MiniMax-H3-Image generation (T2I or 1..16-ref edit) -> (image_bytes, timing_dict)."""
+        out_fmt = validate_output_format(output_format)
+        out_qual = validate_output_quality(output_quality)
         if quality_gate:
             rgb_u8, timing = self.generate_rgb(
                 prompt,
@@ -1275,17 +1359,24 @@ class MiniMaxH3ImageEngine:
                     steps=eff_steps,
                     n_refs=int(timing.get("n_refs", len(ref_images or ()))),
                 )
-                if embed_metadata
+                if (embed_metadata and out_fmt == "png")
                 else None
             )
             t_png0 = time.perf_counter()
-            png_bytes = encode_png_fast(rgb_u8, fast=fast_png, text_chunks=chunks)
+            out_bytes = encode_image_output(
+                rgb_u8,
+                output_format=out_fmt,
+                output_quality=out_qual,
+                fast_png=fast_png,
+                text_chunks=chunks,
+            )
             t_png = time.perf_counter() - t_png0
             timing["png_s"] = round(t_png, ROUND_TIMING_DIGITS)
-            timing["png_bytes"] = len(png_bytes)
+            timing["png_bytes"] = len(out_bytes)
+            timing["output_format"] = out_fmt
             timing["total_s"] = round(float(timing.get("total_s", 0.0)) + t_png, ROUND_TIMING_DIGITS)
-            return png_bytes, timing
-        png_bytes, _rgb, timing = self._generate_once(
+            return out_bytes, timing
+        out_bytes, _rgb, timing = self._generate_once(
             prompt,
             size=size,
             ref_images=ref_images,
@@ -1296,10 +1387,12 @@ class MiniMaxH3ImageEngine:
             fast_png=fast_png,
             ref_max_short_edge=ref_max_short_edge,
             embed_metadata=embed_metadata,
+            output_format=out_fmt,
+            output_quality=out_qual,
             on_progress=on_progress,
             cancel_event=cancel_event,
         )
-        return png_bytes, timing
+        return out_bytes, timing
 
     def _generate_once(
         self,
@@ -1315,6 +1408,8 @@ class MiniMaxH3ImageEngine:
         encode_png: bool = True,
         ref_max_short_edge: int = 0,
         embed_metadata: bool = True,
+        output_format: str = DEFAULT_OUTPUT_FORMAT,
+        output_quality: int = DEFAULT_OUTPUT_QUALITY,
         on_progress: Callable[[int, int, str], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> tuple[bytes, np.ndarray, dict[str, Any]]:
@@ -1371,7 +1466,12 @@ class MiniMaxH3ImageEngine:
             if prepped_refs and hasattr(self.qwen, "_vit_media_cache"):
                 try:
                     key_only_imgs = [{"media_key": entry["vis_key"], "data": None} for entry in prepped_refs]
-                    q_res = self.qwen.encode(prompt, images=key_only_imgs, picture_label=IMAGE_PICTURE_LABEL)
+                    try:
+                        q_res = self.qwen.encode(
+                            prompt, images=key_only_imgs, picture_label=IMAGE_PICTURE_LABEL, allow_neg_trace=False
+                        )
+                    except TypeError:
+                        q_res = self.qwen.encode(prompt, images=key_only_imgs, picture_label=IMAGE_PICTURE_LABEL)
                 except KeyError as kexc:
                     if not (kexc.args and kexc.args[0] == "vit_cache_miss"):
                         raise
@@ -1386,7 +1486,12 @@ class MiniMaxH3ImageEngine:
                     vision_items = [torch.from_numpy(entry["vis_arr"].copy()).unsqueeze(0) for entry in prepped_refs]
                 else:
                     vision_items = None
-                q_res = self.qwen.encode(prompt, images=vision_items, picture_label=IMAGE_PICTURE_LABEL)
+                try:
+                    q_res = self.qwen.encode(
+                        prompt, images=vision_items, picture_label=IMAGE_PICTURE_LABEL, allow_neg_trace=False
+                    )
+                except TypeError:
+                    q_res = self.qwen.encode(prompt, images=vision_items, picture_label=IMAGE_PICTURE_LABEL)
             cond_raw = q_res["cond"].detach().cpu().contiguous()  # [1, L_txt, 5120] bf16
             text_tags = q_res["minimax_token_tags"].detach().cpu().contiguous()  # [L_txt] long
         t_qwen = time.perf_counter() - t_q0
@@ -1544,6 +1649,8 @@ class MiniMaxH3ImageEngine:
         t_vae = time.perf_counter() - t_vae0
 
         t_png0 = time.perf_counter()
+        out_fmt = validate_output_format(output_format)
+        out_qual = validate_output_quality(output_quality)
         if (gen_w, gen_h) != (target_w, target_h):
             rgb_u8 = np.asarray(Image.fromarray(rgb_u8, mode="RGB").resize((target_w, target_h), Image.LANCZOS), dtype=np.uint8)
         if encode_png:
@@ -1555,10 +1662,16 @@ class MiniMaxH3ImageEngine:
                     steps=int(n_steps),
                     n_refs=len(refs_in),
                 )
-                if embed_metadata
+                if (embed_metadata and out_fmt == "png")
                 else None
             )
-            png_bytes = encode_png_fast(rgb_u8, fast=fast_png, text_chunks=meta_chunks)
+            png_bytes = encode_image_output(
+                rgb_u8,
+                output_format=out_fmt,
+                output_quality=out_qual,
+                fast_png=fast_png,
+                text_chunks=meta_chunks,
+            )
         else:
             png_bytes = b""
         t_png = time.perf_counter() - t_png0
@@ -1585,6 +1698,7 @@ class MiniMaxH3ImageEngine:
             "n_refs": len(refs_in),
             "ref_max_short_edge": eff_ref_max,
             "png_bytes": len(png_bytes),
+            "output_format": out_fmt,
         }
         return png_bytes, rgb_u8, timing
 
@@ -1658,6 +1772,8 @@ def _parse_image_http_request(ct: str, body: bytes, path: str) -> dict[str, Any]
         q_retries = _parse_strict_int(fields.get("max_retries"), MAX_QUALITY_GATE_RETRIES, "max_retries")
         batch_n = validate_batch_count(fields.get("n", str(DEFAULT_BATCH_COUNT)) or str(DEFAULT_BATCH_COUNT))
         embed_meta = str(fields.get("embed_metadata", "true")).strip().lower() not in ("0", "false", "no", "off")
+        out_fmt = validate_output_format(fields.get("output_format"))
+        out_qual = validate_output_quality(fields.get("output_quality"))
     else:
         req = json.loads(body.decode("utf-8"))
         if not isinstance(req, dict):
@@ -1683,6 +1799,8 @@ def _parse_image_http_request(ct: str, body: bytes, path: str) -> dict[str, Any]
             embed_meta = bool(raw_em)
         q_retries = _parse_strict_int(req.get("max_retries"), MAX_QUALITY_GATE_RETRIES, "max_retries")
         batch_n = validate_batch_count(req.get("n", DEFAULT_BATCH_COUNT))
+        out_fmt = validate_output_format(req.get("output_format"))
+        out_qual = validate_output_quality(req.get("output_quality"))
         raw_imgs = req.get("images") or req.get("images_b64") or req.get("image") or []
         if isinstance(raw_imgs, str):
             raw_imgs = [raw_imgs]
@@ -1727,6 +1845,8 @@ def _parse_image_http_request(ct: str, body: bytes, path: str) -> dict[str, Any]
         "q_retries": q_retries,
         "batch_n": batch_n,
         "embed_metadata": embed_meta,
+        "output_format": out_fmt,
+        "output_quality": out_qual,
     }
 
 
@@ -1737,7 +1857,7 @@ def _run_image_batch_with_overlapped_png(
     on_progress: Callable[[int, int, str, int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Run n=1..4 image batch, overlapping CPU Rust PNG encoding of image k with card DiT step k+1 when n >= 2."""
+    """Run n=1..4 image batch, overlapping CPU image encoding of image k with card DiT step k+1 when n >= 2."""
     batch_n = int(req["batch_n"])
     seed = int(req["seed"])
     t_batch0 = time.perf_counter()
@@ -1746,6 +1866,8 @@ def _run_image_batch_with_overlapped_png(
 
     use_overlap = batch_n >= 2 and callable(getattr(engine, "generate_rgb", None))
     embed_meta = bool(req.get("embed_metadata", True))
+    out_fmt = validate_output_format(req.get("output_format"))
+    out_qual = validate_output_quality(req.get("output_quality"))
     default_steps = max(1, len(getattr(engine, "pdd_sigmas", PDD_DEFAULT_SIGMAS)) - 1)
     eff_steps = int(req["steps"] if req.get("steps") is not None else default_steps)
     n_refs = len(req.get("ref_imgs") or ())
@@ -1760,13 +1882,16 @@ def _run_image_batch_with_overlapped_png(
                 steps=eff_steps,
                 n_refs=n_refs,
             )
-            if embed_meta
+            if (embed_meta and out_fmt == "png")
             else None
         )
-        try:
-            pb = encode_png_fast(rgb_arr, fast=True, text_chunks=chunks)
-        except TypeError:
-            pb = encode_png_fast(rgb_arr, fast=True)
+        if out_fmt == "png":
+            try:
+                pb = encode_png_fast(rgb_arr, fast=True, text_chunks=chunks)
+            except TypeError:
+                pb = encode_png_fast(rgb_arr, fast=True)
+        else:
+            pb = encode_image_output(rgb_arr, output_format=out_fmt, output_quality=out_qual)
         b64 = base64.b64encode(pb).decode("ascii")
         return {"b64_json": b64, "seed": seed_val}, round(time.perf_counter() - tp0, ROUND_TIMING_DIGITS), len(pb)
 
@@ -1805,6 +1930,7 @@ def _run_image_batch_with_overlapped_png(
                 data_items.append(item_d)
                 per_image_timings[b_idx]["png_s"] = png_dt
                 per_image_timings[b_idx]["png_bytes"] = png_nb
+                per_image_timings[b_idx]["output_format"] = out_fmt
         except BaseException:
             for _bi, fut in pending_futs:
                 fut.cancel()
@@ -1829,6 +1955,8 @@ def _run_image_batch_with_overlapped_png(
             if isinstance(engine, MiniMaxH3ImageEngine):
                 gen_kw["raw_ref_bytes"] = req["raw_ref_bytes"]
                 gen_kw["embed_metadata"] = embed_meta
+                gen_kw["output_format"] = out_fmt
+                gen_kw["output_quality"] = out_qual
             try:
                 import inspect
 
@@ -1845,6 +1973,7 @@ def _run_image_batch_with_overlapped_png(
             per_image_timings.append(timing_i)
 
     timing = dict(per_image_timings[-1])
+    timing.setdefault("output_format", out_fmt)
     if batch_n > 1:
         timing["n"] = batch_n
         timing["total_s"] = round(time.perf_counter() - t_batch0, ROUND_TIMING_DIGITS)

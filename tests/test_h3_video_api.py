@@ -189,14 +189,14 @@ def test_http_gateway_end_to_end_and_cleanup(tmp_path) -> None:
             pass
 
         def do_GET(self):
-            if self.path == "/system_stats":
-                self._send_json({"system": {"comfyui_version": "0.33.1"}})
-            elif self.path == "/queue":
+            if self.path == "/api/system_stats":
+                self._send_json({"system": {"comfyui_version": "0.50.0"}})
+            elif self.path == "/api/queue":
                 self._send_json({"queue_running": [], "queue_pending": []})
-            elif self.path.startswith("/history/"):
-                pid = self.path.split("/history/", 1)[1]
+            elif self.path.startswith("/api/history/"):
+                pid = self.path.split("/api/history/", 1)[1]
                 self._send_json({pid: history_map[pid]} if pid in history_map else {})
-            elif self.path.startswith("/view?"):
+            elif self.path.startswith("/api/view?"):
                 self.send_response(HTTP_OK)
                 self.send_header("Content-Type", "video/mp4")
                 self.send_header("Content-Length", str(len(FAKE_MP4)))
@@ -207,7 +207,7 @@ def test_http_gateway_end_to_end_and_cleanup(tmp_path) -> None:
                 self.end_headers()
 
         def do_POST(self):
-            assert self.path == "/prompt"
+            assert self.path == "/api/prompt"
             n = int(self.headers["Content-Length"])
             body = json.loads(self.rfile.read(n).decode("utf-8"))
             seen_prompts.append(body["prompt"])
@@ -320,8 +320,8 @@ def test_execute_generate_reports_comfy_error_and_cancels_on_timeout(tmp_path) -
             pass
 
         def do_GET(self):
-            if self.path.startswith("/history/"):
-                pid = self.path.split("/history/", 1)[1]
+            if self.path.startswith("/api/history/"):
+                pid = self.path.split("/api/history/", 1)[1]
                 if mode_flag[0] == "error":
                     self._send_json(
                         {pid: {"status": {"status_str": "error", "messages": [["execution_error", {"exception_message": "Simulated OOM"}]]}}}
@@ -335,11 +335,13 @@ def test_execute_generate_reports_comfy_error_and_cancels_on_timeout(tmp_path) -
         def do_POST(self):
             n = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else None
-            if self.path == "/prompt":
+            if self.path == "/api/prompt":
                 self._send_json({"prompt_id": "pid-err-1"})
-            elif self.path in ("/queue", "/interrupt"):
+            elif self.path in ("/api/queue", "/api/interrupt"):
                 cancel_calls.append((self.path, body))
-                self._send_json({"ok": True})
+                self.send_response(HTTP_OK)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -388,7 +390,7 @@ def test_execute_generate_reports_comfy_error_and_cancels_on_timeout(tmp_path) -
         with pytest.raises(TimeoutError, match="timed out"):
             api.execute_generate(cfg, req)
         paths_called = [p for p, _ in cancel_calls]
-        assert "/queue" in paths_called and "/interrupt" in paths_called, f"Timeout did not cancel ComfyUI job: {cancel_calls}"
+        assert "/api/queue" in paths_called and "/api/interrupt" in paths_called, f"Timeout did not cancel ComfyUI job: {cancel_calls}"
         assert list(in_dir.glob("_h3api_*")) == []
     finally:
         srv.shutdown()
@@ -488,8 +490,8 @@ def test_video_api_live_quality_gate_auto_retry_and_honest_failure(tmp_path) -> 
             pass
 
         def do_GET(self):
-            if self.path.startswith("/history/"):
-                pid = self.path.split("/history/", 1)[1]
+            if self.path.startswith("/api/history/"):
+                pid = self.path.split("/api/history/", 1)[1]
                 raw = json.dumps({pid: history_map[pid]} if pid in history_map else {}).encode()
                 self.send_response(HTTP_OK)
                 self.send_header("Content-Type", "application/json")
@@ -864,13 +866,13 @@ def test_floor10_async_jobs_progress_result_and_safe_cancel(tmp_path) -> None:
             self.wfile.write(raw)
 
         def do_GET(self):
-            if self.path == "/system_stats":
+            if self.path == "/api/system_stats":
                 self._json(200, {"ok": True})
-            elif self.path == "/queue":
+            elif self.path == "/api/queue":
                 run_q = [[0, fake_state["running_pid"]]] if fake_state["running_pid"] else []
                 self._json(200, {"queue_running": run_q, "queue_pending": []})
-            elif self.path.startswith("/history/"):
-                pid = self.path.split("/history/", 1)[1]
+            elif self.path.startswith("/api/history/"):
+                pid = self.path.split("/api/history/", 1)[1]
                 if fake_state["hold_event"].is_set():
                     out_dir = tmp_path / "out" / "video"
                     out_dir.mkdir(parents=True, exist_ok=True)
@@ -893,17 +895,21 @@ def test_floor10_async_jobs_progress_result_and_safe_cancel(tmp_path) -> None:
         def do_POST(self):
             n = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
-            if self.path == "/prompt":
+            if self.path == "/api/prompt":
                 fake_state["prompt_counter"] += 1
                 pid = f"pid-{fake_state['prompt_counter']}"
                 fake_state["running_pid"] = pid
                 self._json(200, {"prompt_id": pid})
-            elif self.path == "/interrupt":
+            elif self.path == "/api/interrupt":
                 fake_state["interrupted"].append(fake_state["running_pid"])
-                self._json(200, {"ok": True})
-            elif self.path == "/queue":
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif self.path == "/api/queue":
                 fake_state["deleted"].extend(body.get("delete") or [])
-                self._json(200, {"ok": True})
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
             else:
                 self._json(404, {})
 
@@ -1057,7 +1063,7 @@ def test_floor11_video_api_metrics_endpoint(tmp_path: Path) -> None:
             pass
 
         def do_GET(self):
-            body = b'{"queue_running": [], "queue_pending": []}' if self.path == "/queue" else b'{"ok": true}'
+            body = b'{"queue_running": [], "queue_pending": []}' if self.path == "/api/queue" else b'{"ok": true}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -1196,7 +1202,7 @@ def test_floor12_video_api_capabilities_query_string_and_pcie_metrics(tmp_path: 
             pass
 
         def do_GET(self):
-            body = b'{"queue_running": [], "queue_pending": []}' if self.path == "/queue" else b'{"ok": true}'
+            body = b'{"queue_running": [], "queue_pending": []}' if self.path == "/api/queue" else b'{"ok": true}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -1266,7 +1272,7 @@ def test_stack_switch_api_guards_auth_cooldown_and_cli_lock(tmp_path: Path) -> N
             pass
 
         def do_GET(self):
-            if self.path == "/queue":
+            if self.path == "/api/queue":
                 body = json.dumps(
                     {"queue_running": state["comfy_running"], "queue_pending": state["comfy_pending"]}
                 ).encode("utf-8")
@@ -1515,7 +1521,7 @@ def test_saudit_stack_switch_8199_timeout_fails_closed_and_0644_token_rejected(t
             pass
 
         def do_GET(self):
-            body = b'{"queue_running": [[0, "p-owner", {}, {}, []]], "queue_pending": []}' if self.path == "/queue" else b'{"ok": true}'
+            body = b'{"queue_running": [[0, "p-owner", {}, {}, []]], "queue_pending": []}' if self.path == "/api/queue" else b'{"ok": true}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -1570,6 +1576,84 @@ def test_saudit_stack_switch_8199_timeout_fails_closed_and_0644_token_rejected(t
         gw.server_close()
         comfy_srv.shutdown()
         comfy_srv.server_close()
+
+
+def test_floor13_empty_200_cancel_and_api_prefix_routes(tmp_path: Path, capsys) -> None:
+    """Floor 13 Track 1 Items 2 & 3 red-first: empty 200 OK on /api/queue & /api/interrupt emits 0 WARN; all routes use /api/*."""
+    seen: list[tuple[str, str]] = []
+
+    class _StrictApiComfy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_GET(self):
+            seen.append(("GET", self.path))
+            if self.path == "/api/system_stats":
+                body = b'{"system": {"os": "posix"}}'
+            elif self.path == "/api/queue":
+                body = b'{"queue_running": [[0, "pid-123", {}, {}, []]], "queue_pending": []}'
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            if n > 0:
+                self.rfile.read(n)
+            seen.append(("POST", self.path))
+            if self.path in ("/api/queue", "/api/interrupt"):
+                # Real ComfyUI 0.50 behavior: HTTP 200 with empty body!
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StrictApiComfy)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        api._cancel_comfy_prompt(base, "pid-123")
+        captured = capsys.readouterr()
+        assert "WARN:" not in captured.out, f"False cancel WARN emitted: {captured.out}"
+        assert ("POST", "/api/queue") in seen
+        assert ("GET", "/api/queue") in seen
+        assert ("POST", "/api/interrupt") in seen
+
+        ready_p = tmp_path / "h6.ready"
+        ready_p.write_text(json.dumps({"ckpt": "fl2va"}), encoding="utf-8")
+        cfg = api.GatewayConfig(
+            host="127.0.0.1",
+            port=0,
+            comfy_url=base,
+            comfy_input_dir=tmp_path / "in",
+            comfy_output_dir=tmp_path / "out",
+            ready_file=ready_p,
+        )
+        h = api.get_health_info(cfg)
+        assert h["comfy_ok"] is True and h["queue_running"] == 1
+        assert ("GET", "/api/system_stats") in seen
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # h3-stack must also use /api/queue
+    h3_stack_bin = TOOLS_DIR / "h3-stack"
+    if not h3_stack_bin.is_file():
+        h3_stack_bin = TOOLS_DIR.parent / "scripts" / "h3-stack.sh"
+    h3_stack_src = h3_stack_bin.read_text(encoding="utf-8")
+    assert "{comfy_url}/api/queue" in h3_stack_src
+    assert "{comfy_url}/queue" not in h3_stack_src
+
 
 
 

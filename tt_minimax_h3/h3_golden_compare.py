@@ -440,7 +440,7 @@ def run_live_suite(
         graph = api.build_comfy_graph(req, {"first_frame": spec.anchor}, prefix, False)
         t0 = time.perf_counter()
         post = urllib.request.Request(
-            f"{base}/prompt",
+            f"{base}/api/prompt",
             data=json.dumps({"prompt": graph}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
@@ -450,7 +450,7 @@ def run_live_suite(
         while time.perf_counter() < deadline:
             hist = json.loads(
                 urllib.request.urlopen(
-                    f"{base}/history/{urllib.parse.quote(str(pid))}",
+                    f"{base}/api/history/{urllib.parse.quote(str(pid))}",
                     timeout=HTTP_TIMEOUT_S,
                 ).read()
             )
@@ -590,7 +590,7 @@ def _default_family_gate_hooks(
         base = comfy_url.rstrip("/")
         t0 = time.perf_counter()
         post = urllib.request.Request(
-            f"{base}/prompt",
+            f"{base}/api/prompt",
             data=json.dumps({"prompt": graph}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
@@ -599,7 +599,7 @@ def _default_family_gate_hooks(
         entry = None
         while time.perf_counter() < deadline:
             hist = json.loads(
-                urllib.request.urlopen(f"{base}/history/{urllib.parse.quote(str(pid))}", timeout=HTTP_TIMEOUT_S).read()
+                urllib.request.urlopen(f"{base}/api/history/{urllib.parse.quote(str(pid))}", timeout=HTTP_TIMEOUT_S).read()
             )
             if pid in hist:
                 entry = hist[pid]

@@ -165,7 +165,9 @@ SDPA_LM_SMALL_K_CHUNK = 128
 SDPA_LM_SMALL_SEQ_THRESH = 2048
 PREFIX_KV_MIN_MATCH = 128
 PREFIX_KV_MAX_LEN = 16384
-PREFIX_KV_RETAIN_MAX_LEN = 2048
+PREFIX_KV_RETAIN_MAX_LEN = 16384
+PREFIX_KV_HEAVY_VIDEO_RETAIN_LEN = 2048
+PREFIX_KV_RETAIN_MIN_FREE_DRAM_MIB = 5500.0
 PREFIX_KV_HASH_BYTES = 16
 PREFIX_SUF_BUCKETS = (32, 64, 128, 256, 512)
 PREFIX_KV_RESERVE_SUF = 128
@@ -225,6 +227,18 @@ _SAFETENSOR_DTYPES = {
 
 def align_up(n: int, mult: int = TILE_SIZE) -> int:
     return ((n + mult - 1) // mult) * mult
+
+
+def get_prefix_kv_retain_max() -> int:
+    """Resolve max Qwen3-VL prefix KV length retained across calls (default 16384; env H3_QWEN_PREFIX_KV_RETAIN_MAX)."""
+    raw = os.environ.get("H3_QWEN_PREFIX_KV_RETAIN_MAX", "").strip()
+    if not raw:
+        return PREFIX_KV_RETAIN_MAX_LEN
+    try:
+        val = int(raw)
+    except ValueError:
+        return PREFIX_KV_RETAIN_MAX_LEN
+    return max(PREFIX_KV_MIN_MATCH, min(PREFIX_KV_MAX_LEN, val))
 
 
 def write_qwen_shm_response(
@@ -2492,8 +2506,13 @@ class OnCardMiniMaxQwen3VL:
                 except Exception:
                     pass
 
-    def release_traces(self, *, drop_large_kv: bool = True) -> None:
-        """Release any captured Neg LM and ViT Metal Traces (safe from PriorityDeviceLock before H3/FLUX3)."""
+    def release_traces(self, *, drop_large_kv: bool = True, max_retain_len: int | None = None) -> None:
+        """Release any captured Neg LM and ViT Metal Traces (safe from PriorityDeviceLock before H3/FLUX3).
+
+        Retains prefix KV caches up to H3_QWEN_PREFIX_KV_RETAIN_MAX (default 16384, ~812 MiB/card max on TP=4
+        for 16 full-res 1280x704 refs) across same-engine Image edits while guarding free DRAM
+        (>= PREFIX_KV_RETAIN_MIN_FREE_DRAM_MIB) and allowing heavy Video (243f / B2) passes to pass max_retain_len=2048.
+        """
         self._release_vit_trace()
         tc = getattr(self, "_neg_trace_cache", None)
         self._neg_trace_cache = None
@@ -2517,13 +2536,23 @@ class OnCardMiniMaxQwen3VL:
                         ttnn.deallocate(t)
                     except Exception:
                         pass
-        # Release oversized (>2048) prefix KV caches (e.g. 9p+3v ~800 MiB/card) and SP scratch before H3/FLUX3 runs
-        if drop_large_kv:
-            self._clear_sp_bufs()
-        pc = getattr(self, "_prefix_kv_cache", None) if drop_large_kv else None
+        if not drop_large_kv:
+            return
+        self._clear_sp_bufs()
+        pc = getattr(self, "_prefix_kv_cache", None)
         if pc is not None and pc.get("k_list"):
             kv_len = int(pc["k_list"][0].shape[2])
-            if kv_len > PREFIX_KV_RETAIN_MAX_LEN:
+            eff_len = int(pc["seq_len"]) if pc.get("seq_len") is not None else kv_len
+            retain_lim = (
+                get_prefix_kv_retain_max()
+                if max_retain_len is None
+                else max(PREFIX_KV_MIN_MATCH, min(PREFIX_KV_MAX_LEN, int(max_retain_len)))
+            )
+            dm = dram_mib(self.device)
+            free_mib = dm.get("free_mib")
+            low_dram = free_mib is not None and float(free_mib) < PREFIX_KV_RETAIN_MIN_FREE_DRAM_MIB
+            should_drop = (eff_len > retain_lim) or (low_dram and eff_len > PREFIX_KV_HEAVY_VIDEO_RETAIN_LEN)
+            if should_drop:
                 self._prefix_kv_cache = None
                 for t in pc.get("k_list", ()):
                     if t is not None:
@@ -3380,6 +3409,7 @@ class OnCardMiniMaxQwen3VL:
         _precomputed_seq: tuple[torch.Tensor, list[dict[str, Any]], torch.Tensor, list[torch.Tensor] | None, float] | None = None,
         _host_plan: list[tuple[str, Any]] | None = None,
         _have_cond_hash: str = "",
+        allow_neg_trace: bool = True,
     ) -> dict[str, Any]:
         """Full Qwen3-VL-32B forward (TP=1 or TP=4) with 1-slot causal prefix KV cache -> dict(cond, tags, timing)."""
         if _precomputed_seq is not None:
@@ -3542,7 +3572,8 @@ class OnCardMiniMaxQwen3VL:
                 )
 
             can_trace_neg = bool(
-                use_prefix
+                allow_neg_trace
+                and use_prefix
                 and use_fill_cache
                 and run_pad <= QWEN_LM_NEG_MATMUL_THRESH
                 and getattr(self, "enable_neg_trace", True)

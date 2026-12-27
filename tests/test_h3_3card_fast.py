@@ -6535,6 +6535,271 @@ def test_saudit_floor12_weight_cache_corrupt_manifest_types_do_not_crash(tmp_pat
     assert len(rep["active_weight_dirs"]) + len(rep["stale_weight_dirs"]) == 1
 
 
+def test_floor13_vae_shm_mmap_copy_zero_warning_and_wave_overwrite_parity() -> None:
+    """Floor 13 Track 1 Item 4 red-first: _open_vae_shm_view uses ACCESS_COPY (0 PyTorch UserWarning) with max_abs==0.0 across SHM wave overwrites."""
+    import warnings
+    from pathlib import Path
+    import h3_3card_nodes as n3
+
+    shm_name = f"{n3.VAE_SHM_PREFIX}test_f13_mmap_{os.getpid()}.bin"
+    shm_path = Path(n3.VAE_SHM_DIR) / shm_name
+    t1 = torch.arange(32, dtype=torch.bfloat16).reshape(4, 8)
+    t2 = (torch.arange(32, dtype=torch.bfloat16) * 2.0 + 3.0).reshape(4, 8)
+    b1 = t1.view(torch.uint8).numpy().tobytes()
+    b2 = t2.view(torch.uint8).numpy().tobytes()
+    try:
+        shm_path.write_bytes(b1)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            v1 = n3._open_vae_shm_view({"name": shm_name, "shape": [4, 8], "dtype": "bfloat16", "nbytes": len(b1)})
+        non_writable_warns = [w for w in caught if "not writable" in str(w.message)]
+        assert not non_writable_warns, f"Unexpected non-writable UserWarning: {non_writable_warns}"
+        assert float((v1 - t1).abs().max().item()) == 0.0
+
+        # Simulate h6_server_fast reusing the exact same SHM slot (same inode) for Wave 2 via in-place write
+        with open(shm_path, "r+b") as fh:
+            fh.seek(0)
+            fh.write(b2)
+            fh.flush()
+        with warnings.catch_warnings(record=True) as caught2:
+            warnings.simplefilter("always")
+            v2 = n3._open_vae_shm_view({"name": shm_name, "shape": [4, 8], "dtype": "bfloat16", "nbytes": len(b2)})
+        assert not [w for w in caught2 if "not writable" in str(w.message)]
+        assert float((v2 - t2).abs().max().item()) == 0.0
+    finally:
+        with n3._VAE_SHM_LOCK:
+            entry = n3._VAE_SHM_MAP.pop(str(shm_path), None)
+            if entry is not None:
+                try:
+                    entry[1].close()
+                except Exception:
+                    pass
+                try:
+                    os.close(entry[0])
+                except OSError:
+                    pass
+        try:
+            shm_path.unlink()
+        except OSError:
+            pass
+
+
+def test_floor13_vae_weights_skip_lean_loader_guard_and_lazy_encoder_fallback(tmp_path: Path, monkeypatch) -> None:
+    """Floor 13 Track 3 Item 9 red-first: H3_VAE_WEIGHTS=skip skips decoder.transformer_blocks + encoder, guards blocks, and lazy-hydrates encoder."""
+    import safetensors.torch as st
+    import torch.nn as nn
+    import h3_3card_nodes as n3
+
+    # 1. Mode parser: default 'load', accepts 'skip', refuses typos loudly
+    monkeypatch.delenv("H3_VAE_WEIGHTS", raising=False)
+    assert n3._vae_weight_mode() == "load"
+    monkeypatch.setenv("H3_VAE_WEIGHTS", "skip")
+    assert n3._vae_weight_mode() == "skip"
+    monkeypatch.setenv("H3_VAE_WEIGHTS", "lite")
+    with pytest.raises(ValueError, match="H3_VAE_WEIGHTS"):
+        n3._vae_weight_mode()
+    monkeypatch.delenv("H3_VAE_WEIGHTS", raising=False)
+
+    # 2. Header classification: Video VAE True, Image VAE (proj_out=768) False, other False
+    vae_path = tmp_path / "minimax_h3_video_vae_fp16.safetensors"
+    tensors = {
+        "decoder.transformer_blocks.0.scale1": torch.ones(4, dtype=torch.float16),
+        "decoder.transformer_blocks.0.attn.to_qkv.weight": torch.zeros((12, 4), dtype=torch.float16),
+        "encoder.conv_in.weight": torch.full((4, 3, 1, 1, 1), 0.5, dtype=torch.float16),
+        "encoder.conv_in.bias": torch.full((4,), 0.25, dtype=torch.float16),
+        "decoder.proj_out.weight": torch.ones((12288, 4), dtype=torch.float16),
+        "decoder.x_embedder.weight": torch.ones((4, 24), dtype=torch.float16),
+        "post_quant_conv.weight": torch.ones((24, 24, 1, 1, 1), dtype=torch.float16),
+        "quant_conv.weight": torch.ones((48, 48, 1, 1, 1), dtype=torch.float16),
+        "latents_mean": torch.zeros(24, dtype=torch.float16),
+        "latents_std": torch.ones(24, dtype=torch.float16),
+    }
+    st.save_file(tensors, str(vae_path))
+    hdr = n3._read_safetensors_header(str(vae_path))
+    assert n3._is_h3_video_vae_header(hdr) is True
+
+    img_vae_hdr = dict(hdr, **{"decoder.proj_out.weight": {"dtype": "F16", "shape": [768, 1024], "data_offsets": [0, 10]}})
+    assert n3._is_h3_video_vae_header(img_vae_hdr) is False
+    assert n3._is_h3_video_vae_header({"audio.weight": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}) is False
+
+    # 3. Lean state dict loads small host tensors on CPU and puts skipped blocks/encoder on meta
+    sd, _meta, skipped, nbytes = n3._lean_h3_video_vae_sd(str(vae_path))
+    assert sd["post_quant_conv.weight"].device.type == "cpu"
+    assert sd["latents_mean"].device.type == "cpu"
+    assert sd["decoder.transformer_blocks.0.attn.to_qkv.weight"].device.type == "meta"
+    assert sd["encoder.conv_in.weight"].device.type == "meta"
+    assert "decoder.transformer_blocks.0.attn.to_qkv.weight" in skipped
+    assert "encoder.conv_in.weight" in skipped
+    assert nbytes > 0
+
+    # 4. Forward guards refuse skipped decoder blocks AND lazy hydration restores encoder.* cleanly!
+    class _ToyBlk(nn.Module):
+        def forward(self, x):
+            return x
+
+    class _ToyEnc(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv_in = nn.Conv3d(3, 4, kernel_size=1)
+            with torch.no_grad():
+                self.conv_in.weight.zero_()
+                self.conv_in.bias.zero_()
+
+        def forward(self, x):
+            return self.conv_in(x)
+
+    class _ToyVae(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.decoder = nn.Module()
+            self.decoder.transformer_blocks = nn.ModuleList([_ToyBlk()])
+            self.encoder = _ToyEnc()
+
+    toy = _ToyVae()
+    toy._h3_vae_skipped_path = str(vae_path)
+    toy._h3_vae_encoder_loaded = False
+    n3._arm_vae_skip_guards(toy, "H3_VAE_WEIGHTS=skip")
+    with pytest.raises(RuntimeError, match="H3_VAE_WEIGHTS=load"):
+        toy.decoder.transformer_blocks[0](torch.zeros(1))
+    with pytest.raises(RuntimeError, match="H3_VAE_WEIGHTS=load"):
+        toy.encoder(torch.zeros((1, 3, 1, 1, 1)))
+
+    # Hydrate encoder on demand for unsupported CPU encode shape fallback -> guard removed, exact weights loaded!
+    n3._hydrate_skipped_vae_encoder(toy)
+    assert toy._h3_vae_encoder_loaded is True
+    assert float((toy.encoder.conv_in.weight - 0.5).abs().max().item()) == 0.0
+    assert float((toy.encoder.conv_in.bias - 0.25).abs().max().item()) == 0.0
+    out_enc = toy.encoder(torch.ones((1, 3, 1, 1, 1)))
+    assert out_enc.shape == (1, 4, 1, 1, 1)
+
+
+def test_warmup_preserves_live_video_oncard_layout_and_ready_mtime(tmp_path, monkeypatch) -> None:
+    """Red-first: bg warmup must never clobber a live video client's oncard layout/context or bump h6.ready mtime."""
+    import contextlib
+    import importlib
+    import json
+    import os
+    from pathlib import Path
+    import types
+    import torch
+    import test_h3_image_floor6 as f6
+
+    smod = f6._load_mod_with_stubs("_h6_st_warmup_race", Path(ENGINE_DIR) / "h6_stack_fast.py")
+    eng = object.__new__(smod.H3FastStack)
+    eng.audio_enabled = True
+    eng.adaln = [(torch.zeros(6, 512), torch.zeros(6))]
+    eng.oc_w = {"pa_w": torch.zeros(3072, 128)}
+    eng.oc_level = "both"
+    eng._ctx_cache = {}
+    eng._txt_sp_cache = {}
+    eng._sig = None
+    eng.S = 0
+    eng.oc_kinds = None
+    eng.oc_vseg = None
+    eng.oc_aseg = None
+    eng.oc_ref_meta = None
+    eng.sparse_plan = None
+    freed_entries: list = []
+
+    def _fake_set_ctx(rope, mod_segs, n_rows, s_tot, rope_hash=""):
+        sig = (s_tot, n_rows, tuple(mod_segs), rope_hash)
+        eng._sig = sig
+        eng.S = s_tot
+        eng._ctx_cache[sig] = {"S": s_tot, "cos_tt": f"COS_{s_tot}"}
+
+    eng.set_context = _fake_set_ctx
+    eng._apply_ctx_entry = lambda e: [setattr(eng, k, v) for k, v in e.items()]
+    eng._rebuild_sparse_plan = lambda: setattr(eng, "sparse_plan", {"S": eng.S})
+    eng.set_oncard = lambda d, s: smod.H3FastStack.set_oncard(eng, d, s)
+    eng.run_io = lambda *a, **kw: {}
+    eng.evict_large_ccl_bufs = lambda: None
+    eng._free_ctx_entry = lambda e: freed_entries.append(e)
+
+    # 1. Idle engine warmup must NOT leave lingering synthetic 38016/189 oc_kinds/oc_vseg/oc_aseg
+    eng.warmup_synthetic_step(39488, image_mode=False)
+    assert eng._sig is None
+    assert eng.oc_kinds is None and eng.oc_vseg is None and eng.oc_aseg is None and eng.sparse_plan is None
+
+    # 2. Armed live 5f client (2640 video / 16 audio rows) must survive warmup_synthetic_step intact
+    live_s = 1024 + 16 + 2640
+    live_sig = (live_s, 1, ((0, live_s, 0),), "live_5f_hash")
+    eng._sig = live_sig
+    eng.S = live_s
+    eng._ctx_cache[live_sig] = {"S": live_s, "cos_tt": "LIVE_5F_COS"}
+    eng._txt_sp_cache["live_txt"] = "LIVE_TXT_TENSOR"
+    eng.set_oncard(
+        {"kinds": [(0, 1024, "text"), (1024, 1040, "audio"), (1040, live_s, "video")], "final": [[1040, live_s, 0], [1024, 1040, 0]]},
+        live_s,
+    )
+    eng.warmup_synthetic_step(39488, image_mode=False)
+    assert eng._sig == live_sig
+    assert eng.S == live_s
+    assert eng.cos_tt == "LIVE_5F_COS"
+    assert eng.oc_vseg == (1040, live_s, 0)
+    assert eng.oc_aseg == (1024, 1040, 0)
+    assert eng._txt_sp_cache.get("live_txt") == "LIVE_TXT_TENSOR"
+
+    # 3. _run_h3_background_warmup must skip video warmup when live client is armed AND preserve ready_path mtime_ns
+    fake_stack = types.ModuleType("h6_stack_fast")
+    fake_stack.PROFILES = ("bfp8_sparse", "pristine", "pristine_bf16")
+    fake_stack.ONCARD_MODES = ("off", "io", "both")
+    fake_stack.CTX_CACHE_MAX = 2
+    fake_stack.DEFAULT_RS_NUM_LINKS = 2
+    fake_stack.H3FastStack = object
+    fake_vae = types.ModuleType("h7_vae_fast")
+    fake_vae.H3FastVAEDecoder = object
+    fake_enc = types.ModuleType("h7_vae_enc_fast")
+    fake_enc.H3FastVAEEncoder = object
+    monkeypatch.setitem(sys.modules, "h6_stack_fast", fake_stack)
+    monkeypatch.setitem(sys.modules, "h7_vae_fast", fake_vae)
+    monkeypatch.setitem(sys.modules, "h7_vae_enc_fast", fake_enc)
+    monkeypatch.delitem(sys.modules, "h6_server_fast", raising=False)
+    srv = importlib.import_module("h6_server_fast")
+    monkeypatch.setattr(srv, "WARMUP_START_DELAY_S", 0.0)
+
+    ready_p = tmp_path / "h6.ready"
+    ready_p.write_text(json.dumps({"ckpt": "fl2va"}), encoding="utf-8")
+    pinned_ns = 1_700_000_000_123_456_000
+    os.utime(ready_p, ns=(pinned_ns, pinned_ns))
+    orig_mtime = os.stat(ready_p).st_mtime_ns
+
+    vid_warmup_calls = [0]
+
+    class _DummyLock:
+        @contextlib.contextmanager
+        def acquire(self, _prio, run_hooks=True):
+            yield
+
+    vid_eng = types.SimpleNamespace(
+        _blocks_on_device=True,
+        _sig=live_sig,
+        oc_kinds=[(0, 1024, "text"), (1024, 1040, "audio"), (1040, live_s, "video")],
+        warmup_synthetic_step=lambda *a, **kw: (vid_warmup_calls.__setitem__(0, vid_warmup_calls[0] + 1), 0.01)[1],
+        dram_free_mib=lambda: 10050.0,
+    )
+    img_eng = types.SimpleNamespace(
+        _stats={"requests": 0},
+        dit=types.SimpleNamespace(_blocks_on_device=True, warmup_synthetic_step=lambda *a, **kw: 0.01),
+        generate=lambda *a, **kw: (b"", {}),
+    )
+    srv._run_h3_background_warmup(
+        vid_eng,
+        img_eng,
+        _DummyLock(),
+        [False],
+        str(ready_p),
+        {"ckpt": "fl2va"},
+        run_shape_warmup=True,
+        warmup_extended=True,
+    )
+    assert vid_warmup_calls[0] == 0, f"Background warmup ran {vid_warmup_calls[0]} video step(s) while live video client was armed!"
+    assert os.stat(ready_p).st_mtime_ns == orig_mtime, "Background warmup bumped h6.ready mtime_ns (breaks h6_nodes socket ident)!"
+    updated = json.loads(ready_p.read_text(encoding="utf-8"))
+    assert "img_2048_4mp" in updated.get("warmed_shapes", [])
+
+
+
+
 
 
 

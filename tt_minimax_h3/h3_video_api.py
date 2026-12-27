@@ -811,7 +811,10 @@ def _http_post_json(url: str, payload: dict[str, Any], timeout_s: float) -> dict
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            raw = resp.read()
+            if not raw or not raw.strip():
+                return {}
+            return json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"ComfyUI HTTP {exc.code} at {url}: {body}") from exc
@@ -1150,12 +1153,12 @@ def _cancel_comfy_prompt(base_url: str, prompt_id: str, *, interrupt_if_queue_un
         return
     base = base_url.rstrip("/")
     try:
-        _http_post_json(f"{base}/queue", {"delete": [pid]}, HTTP_CLIENT_TIMEOUT_S)
+        _http_post_json(f"{base}/api/queue", {"delete": [pid]}, HTTP_CLIENT_TIMEOUT_S)
     except Exception as exc:
         print(f"[h3-video-api] WARN: comfy queue delete failed for {pid} ({exc})", flush=True)
     should_interrupt = False
     try:
-        q = _http_get_json(f"{base}/queue", HEALTH_TIMEOUT_S)
+        q = _http_get_json(f"{base}/api/queue", HEALTH_TIMEOUT_S)
         running = q.get("queue_running") or []
         should_interrupt = any(
             isinstance(item, (list, tuple)) and len(item) >= 2 and str(item[1]) == pid
@@ -1165,7 +1168,7 @@ def _cancel_comfy_prompt(base_url: str, prompt_id: str, *, interrupt_if_queue_un
         should_interrupt = bool(interrupt_if_queue_unavailable)
     if should_interrupt:
         try:
-            _http_post_json(f"{base}/interrupt", {}, HTTP_CLIENT_TIMEOUT_S)
+            _http_post_json(f"{base}/api/interrupt", {}, HTTP_CLIENT_TIMEOUT_S)
         except Exception as exc:
             print(f"[h3-video-api] WARN: comfy interrupt failed for {pid} ({exc})", flush=True)
 
@@ -1235,7 +1238,7 @@ def _run_comfy_attempt(
 
             ws_mon = _ComfyWsProgressMonitor(base, client_id, _ws_cb)
             ws_mon.start()
-        queued = _http_post_json(f"{base}/prompt", {"prompt": graph, "client_id": client_id}, HTTP_CLIENT_TIMEOUT_S)
+        queued = _http_post_json(f"{base}/api/prompt", {"prompt": graph, "client_id": client_id}, HTTP_CLIENT_TIMEOUT_S)
         prompt_id = str(queued.get("prompt_id") or "")
         if not prompt_id:
             raise RuntimeError(f"ComfyUI rejected prompt: {queued}")
@@ -1252,7 +1255,7 @@ def _run_comfy_attempt(
                 raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
             if ws_interrupted[0]:
                 raise _JobCancelledError(f"MiniMax H3 render interrupted on ComfyUI (prompt_id={prompt_id})")
-            hist = _http_get_json(f"{base}/history/{urllib.parse.quote(prompt_id)}", HTTP_CLIENT_TIMEOUT_S)
+            hist = _http_get_json(f"{base}/api/history/{urllib.parse.quote(prompt_id)}", HTTP_CLIENT_TIMEOUT_S)
             if prompt_id in hist:
                 entry = hist[prompt_id]
                 break
@@ -1280,7 +1283,7 @@ def _run_comfy_attempt(
         mp4_bytes = _safe_read_under(cfg.comfy_output_dir, out_subfolder, out_filename) if out_type == "output" else None
         if mp4_bytes is None:
             qs = urllib.parse.urlencode({"filename": out_filename, "subfolder": out_subfolder, "type": out_type})
-            with urllib.request.urlopen(f"{base}/view?{qs}", timeout=HTTP_CLIENT_TIMEOUT_S) as r:
+            with urllib.request.urlopen(f"{base}/api/view?{qs}", timeout=HTTP_CLIENT_TIMEOUT_S) as r:
                 mp4_bytes = r.read()
         return mp4_bytes
     finally:
@@ -1611,8 +1614,8 @@ def get_health_info(cfg: GatewayConfig) -> dict[str, Any]:
     q_run = 0
     q_pend = 0
     try:
-        _http_get_json(f"{base}/system_stats", HEALTH_TIMEOUT_S)
-        q = _http_get_json(f"{base}/queue", HEALTH_TIMEOUT_S)
+        _http_get_json(f"{base}/api/system_stats", HEALTH_TIMEOUT_S)
+        q = _http_get_json(f"{base}/api/queue", HEALTH_TIMEOUT_S)
         q_run = len(q.get("queue_running") or [])
         q_pend = len(q.get("queue_pending") or [])
         comfy_ok = True
@@ -1859,7 +1862,7 @@ class _StackSwitchManager:
         locked, lock_reason = read_stack_lock_state(self._cfg.stack_lock_file)
         comfy_busy = False
         try:
-            q = _http_get_json(f"{self._cfg.comfy_url.rstrip('/')}/queue", STACK_HEALTH_PROBE_TIMEOUT_S)
+            q = _http_get_json(f"{self._cfg.comfy_url.rstrip('/')}/api/queue", STACK_HEALTH_PROBE_TIMEOUT_S)
             comfy_busy = bool((q.get("queue_running") or []) or (q.get("queue_pending") or []))
         except Exception:
             comfy_busy = False
@@ -1976,7 +1979,7 @@ class _StackSwitchManager:
                 return HTTP_CONFLICT, {"ok": False, "error": "Image backend (:8199) is currently busy"}
 
             try:
-                q = _http_get_json(f"{self._cfg.comfy_url.rstrip('/')}/queue", STACK_HEALTH_PROBE_TIMEOUT_S)
+                q = _http_get_json(f"{self._cfg.comfy_url.rstrip('/')}/api/queue", STACK_HEALTH_PROBE_TIMEOUT_S)
             except Exception as exc:
                 return HTTP_CONFLICT, {
                     "ok": False,

@@ -402,6 +402,22 @@ def _validate_local_path(raw: str, label: str) -> str:
     return str(Path(clean).resolve())
 
 
+def _dp_card_vae_ready(sock_path: str) -> bool:
+    """Return True only when h6.ready confirms DP Video VAE decode + encode are active on the Blackhole cards."""
+    ready_file = Path(sock_path).with_suffix(".ready")
+    if not ready_file.is_file():
+        return False
+    try:
+        info = json.loads(ready_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(info, dict):
+        return False
+    vae_tag = str(info.get("vae") or "").strip().lower()
+    enc_tag = str(info.get("vae_enc") or "").strip().lower()
+    return vae_tag.startswith("dp") and enc_tag.startswith("dp")
+
+
 def _detect_server_mode(stat_info: dict[str, Any], sock_path: str) -> str | None:
     ckpt = str(stat_info.get("ckpt") or "")
     if not ckpt:
@@ -605,7 +621,13 @@ def _default_sampler_hooks() -> _SamplerHooks:
 
 _RUNTIME_HOOKS: _StackHooks | None = None
 _SAMPLER_HOOKS: _SamplerHooks | None = None
-_STACK_SHELL_CACHE: dict[str, Any] = {"key": None, "base_model": None, "video_vae": None, "audio_vae": None}
+_STACK_SHELL_CACHE: dict[str, Any] = {
+    "key": None,
+    "base_model": None,
+    "video_vae": None,
+    "video_vae_skipped": None,
+    "audio_vae": None,
+}
 _STACK_SHELL_CACHE_BY_KEY: dict[tuple[str, str, str], Any] = {}
 STACK_SHELL_CACHE_MAX = 2
 CFG_AUDIO_OVERRIDE_DISABLE = -1.0
@@ -633,6 +655,7 @@ def clear_stack_cache() -> None:
     _STACK_SHELL_CACHE["key"] = None
     _STACK_SHELL_CACHE["base_model"] = None
     _STACK_SHELL_CACHE["video_vae"] = None
+    _STACK_SHELL_CACHE["video_vae_skipped"] = None
     _STACK_SHELL_CACHE["audio_vae"] = None
     _STACK_SHELL_CACHE_BY_KEY.clear()
 
@@ -761,10 +784,12 @@ class TTMiniMaxH3StackLoader:
             hooks.reset_sock_pool(sock_clean)
             stat_info = hooks.server_stat(sock_clean)
 
+        prev_vw = os.environ.get("H3_VAE_WEIGHTS")
+        want_skip_vae = prev_vw is None and _dp_card_vae_ready(sock_clean)
         ckpt_file = MODE_CKPT_FILES[mode_key]
-        cache_key = (ckpt_file, DEFAULT_VIDEO_VAE, DEFAULT_AUDIO_VAE)
+        cache_key = (ckpt_file, DEFAULT_VIDEO_VAE, DEFAULT_AUDIO_VAE, want_skip_vae)
         if _STACK_SHELL_CACHE["key"] != cache_key:
-            base_model = _STACK_SHELL_CACHE_BY_KEY.get(cache_key)
+            base_model = _STACK_SHELL_CACHE_BY_KEY.get((ckpt_file, DEFAULT_VIDEO_VAE, DEFAULT_AUDIO_VAE))
             if base_model is None:
                 prev_bw = os.environ.get("H3_BLOCK_WEIGHTS")
                 os.environ["H3_BLOCK_WEIGHTS"] = "skip"
@@ -777,16 +802,24 @@ class TTMiniMaxH3StackLoader:
                         os.environ["H3_BLOCK_WEIGHTS"] = prev_bw
                 if len(_STACK_SHELL_CACHE_BY_KEY) >= STACK_SHELL_CACHE_MAX:
                     _STACK_SHELL_CACHE_BY_KEY.pop(next(iter(_STACK_SHELL_CACHE_BY_KEY)))
-                _STACK_SHELL_CACHE_BY_KEY[cache_key] = base_model
-            video_vae = _STACK_SHELL_CACHE["video_vae"]
+                _STACK_SHELL_CACHE_BY_KEY[(ckpt_file, DEFAULT_VIDEO_VAE, DEFAULT_AUDIO_VAE)] = base_model
+            vae_mode_changed = _STACK_SHELL_CACHE.get("video_vae_skipped") != want_skip_vae
+            video_vae = None if vae_mode_changed else _STACK_SHELL_CACHE["video_vae"]
             if video_vae is None:
-                video_vae = hooks.load_vae(DEFAULT_VIDEO_VAE)
+                if want_skip_vae:
+                    os.environ["H3_VAE_WEIGHTS"] = "skip"
+                try:
+                    video_vae = hooks.load_vae(DEFAULT_VIDEO_VAE)
+                finally:
+                    if want_skip_vae:
+                        os.environ.pop("H3_VAE_WEIGHTS", None)
             audio_vae = _STACK_SHELL_CACHE["audio_vae"]
             if audio_vae is None:
                 audio_vae = hooks.load_vae(DEFAULT_AUDIO_VAE)
             _STACK_SHELL_CACHE["key"] = cache_key
             _STACK_SHELL_CACHE["base_model"] = base_model
             _STACK_SHELL_CACHE["video_vae"] = video_vae
+            _STACK_SHELL_CACHE["video_vae_skipped"] = want_skip_vae
             _STACK_SHELL_CACHE["audio_vae"] = audio_vae
 
         model = hooks.wrap_dit(_STACK_SHELL_CACHE["base_model"], sock_clean)
@@ -794,6 +827,12 @@ class TTMiniMaxH3StackLoader:
         model = hooks.sigma_shift(model, float(shift_video), float(shift_audio))
         fast_video_vae = hooks.wrap_vae(_STACK_SHELL_CACHE["video_vae"], sock_clean, int(vae_tile_size))
         audio_vae = _STACK_SHELL_CACHE["audio_vae"]
+        inner_model = getattr(model, "model", None)
+        if inner_model is not None:
+            try:
+                setattr(inner_model, "_h3_gate_vaes", (fast_video_vae, audio_vae))
+            except Exception:
+                pass
         clip = hooks.load_clip(card2_url, int(timeout_s))
 
         dram_free = stat_info.get("dram_free_mib_per_card", "?")
@@ -952,6 +991,179 @@ def _resolve_model_shift_audio(model, default_shift: float = DEFAULT_SHIFT_AUDIO
     return float(default_shift)
 
 
+def _ensure_h3_tools_on_sys_path() -> None:
+    pack_dir = str(Path(__file__).resolve().parent)
+    tools_root = str(Path(__file__).resolve().parent.parent)
+    for cand in (pack_dir, tools_root):
+        if cand not in sys.path:
+            sys.path.insert(0, cand)
+    h3_card_dir = "./tt_minimax_h3"
+    if os.path.isdir(h3_card_dir) and h3_card_dir not in sys.path:
+        sys.path.append(h3_card_dir)
+
+
+class _QualityGateRetryingGuider:
+    """Wraps a ComfyUI guider to auto-retry sampling with derived seeds when frame or audio quality gates fail."""
+
+    def __init__(
+        self,
+        inner_guider: Any,
+        *,
+        model: Any,
+        hooks: _SamplerHooks,
+        eta: float,
+        base_seed: int,
+        retries: int,
+    ) -> None:
+        self._inner = inner_guider
+        self._model = model
+        self._hooks = hooks
+        self._eta = float(eta)
+        self._base_seed = int(base_seed)
+        self._retries = int(retries)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def _get_gate_vaes(self) -> tuple[Any, Any] | None:
+        for obj in (getattr(self._model, "model", None), self._model):
+            pair = getattr(obj, "_h3_gate_vaes", None)
+            if isinstance(pair, tuple) and len(pair) == 2 and pair[0] is not None:
+                return pair
+        v_vae = _STACK_SHELL_CACHE.get("video_vae")
+        a_vae = _STACK_SHELL_CACHE.get("audio_vae")
+        if v_vae is not None:
+            return (v_vae, a_vae)
+        return None
+
+    def _evaluate_latent(self, out_lat: Any, video_vae: Any, audio_vae: Any) -> tuple[bool, float, list[str]]:
+        import numpy as np
+
+        _ensure_h3_tools_on_sys_path()
+        import h3_frame_gate as fg
+
+        v_lat = out_lat.unbind()[0] if getattr(out_lat, "is_nested", False) else out_lat
+        imgs = video_vae.decode(v_lat)
+        arr = imgs.detach().cpu().numpy() if hasattr(imgs, "detach") else np.asarray(imgs)
+        if arr.ndim == VIDEO_NDIM_BATCHED:
+            arr = arr[0] if arr.shape[0] == 1 else arr.reshape(-1, arr.shape[VIDEO_H_AXIS_FROM_END], arr.shape[-2], arr.shape[-1])
+        if arr.ndim == IMAGE_NDIM_SINGLE:
+            arr = arr[None, ...]
+        frames_u8 = np.clip(arr[..., :RGB_CHANNELS] * UINT8_MAX_F, 0.0, UINT8_MAX_F).round().astype(np.uint8)
+        v_rep = fg.evaluate_frames(frames_u8)
+        passed = bool(v_rep.passed)
+        failures = list(v_rep.failures)
+
+        if audio_vae is not None:
+            a_lat = None
+            if getattr(out_lat, "is_nested", False):
+                parts = out_lat.unbind()
+                if len(parts) >= 2:
+                    a_lat = parts[-1]
+            elif isinstance(out_lat, dict):
+                a_lat = out_lat
+            if a_lat is not None:
+                import h3_audio_gate as ag
+
+                wf = audio_vae.decode(a_lat)
+                if hasattr(wf, "movedim") and getattr(wf, "ndim", 0) == AUDIO_NDIM_BATCHED and int(wf.shape[-1]) in (1, 2) and int(wf.shape[1]) > 2:
+                    wf = wf.movedim(-1, 1)
+                wf_np = wf.detach().cpu().numpy() if hasattr(wf, "detach") else np.asarray(wf)
+                sr = int(
+                    getattr(
+                        audio_vae,
+                        "audio_sample_rate_output",
+                        getattr(audio_vae, "audio_sample_rate", GATE_DEFAULT_SAMPLE_RATE),
+                    )
+                )
+                vid_dur_s = float(frames_u8.shape[0]) / GATE_DEFAULT_FPS
+                a_rep = ag.evaluate_waveform(wf_np, sample_rate=sr, video_duration_s=vid_dur_s)
+                if not a_rep.passed:
+                    passed = False
+                    failures.extend(f"audio:{f}" for f in a_rep.failures)
+        try:
+            import h3_3card_nodes as c3
+
+            discard_fn = getattr(c3, "discard_preencoded_streams", None)
+            if callable(discard_fn):
+                discard_fn()
+        except Exception:
+            pass
+        return passed, float(v_rep.max_p16), failures
+
+    def sample(
+        self,
+        noise,
+        latent_image,
+        sampler,
+        sigmas,
+        denoise_mask=None,
+        callback=None,
+        disable_pbar: bool = False,
+        seed=None,
+    ):
+        _ensure_h3_tools_on_sys_path()
+        import h3_frame_gate as fg
+
+        vaes = self._get_gate_vaes()
+        if vaes is None:
+            print("[tt-h3] WARN: quality_gate_retries requested but Video VAE not attached; skipping gate retry.", flush=True)
+            return self._inner.sample(
+                noise,
+                latent_image,
+                sampler,
+                sigmas,
+                denoise_mask=denoise_mask,
+                callback=callback,
+                disable_pbar=disable_pbar,
+                seed=seed,
+            )
+        video_vae, audio_vae = vaes
+        base_seed = int(self._base_seed if seed is None else seed)
+        best_lat = None
+        best_rank: tuple[int, float] = (2, float("inf"))
+        for idx in range(self._retries + 1):
+            seed_i = base_seed if idx == 0 else fg.derive_retry_seed(base_seed, idx)
+            if idx == 0:
+                cur_noise, cur_sampler = noise, sampler
+            else:
+                cur_noise = self._hooks.build_noise(seed_i).generate_noise({"samples": latent_image})
+                cur_sampler = self._hooks.build_sampler(self._eta, DEFAULT_SAMPLER_NAME, seed_i)
+            out_lat = self._inner.sample(
+                cur_noise,
+                latent_image,
+                cur_sampler,
+                sigmas,
+                denoise_mask=denoise_mask,
+                callback=callback,
+                disable_pbar=disable_pbar,
+                seed=seed_i,
+            )
+            passed, max_p16, failures = self._evaluate_latent(out_lat, video_vae, audio_vae)
+            audio_fail = 1 if any(f.startswith("audio:") for f in failures) else 0
+            rank = (audio_fail, max_p16)
+            if best_lat is None or rank < best_rank:
+                best_lat = out_lat
+                best_rank = rank
+            if passed:
+                print(
+                    f"[tt-h3] CinemaSampler quality gate PASS on attempt {idx + 1}/{self._retries + 1} "
+                    f"(seed={seed_i}, max_p16={max_p16:.3f})",
+                    flush=True,
+                )
+                return out_lat
+            print(
+                f"[tt-h3] CinemaSampler quality gate FAIL on attempt {idx + 1}/{self._retries + 1} "
+                f"(seed={seed_i}, max_p16={max_p16:.3f}, failures={failures})",
+                flush=True,
+            )
+        print(
+            f"[tt-h3] WARN: CinemaSampler quality gate failed all {self._retries + 1} attempts; returning best candidate.",
+            flush=True,
+        )
+        return best_lat
+
+
 class TTMiniMaxH3CinemaSampler:
     """Locked 24fps v3 sampler + beta57 sigmas + APG/Basic guider preset for SamplerCustomAdvanced."""
 
@@ -1020,6 +1232,15 @@ class TTMiniMaxH3CinemaSampler:
                         "tooltip": "Audio guidance mode: inherit (follows video guider), apg, or cfg.",
                     },
                 ),
+                "quality_gate_retries": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": QUALITY_GATE_MAX_RETRIES,
+                        "tooltip": "0 = off. 1..3 = auto-decode & gate video+audio after sampling; bumps seed on failure.",
+                    },
+                ),
             },
         }
 
@@ -1041,6 +1262,7 @@ class TTMiniMaxH3CinemaSampler:
         eta_override: float = ETA_OVERRIDE_DISABLE,
         shift_video_override: float = MIN_OVERRIDE_DISABLE,
         audio_mode: str = "inherit",
+        quality_gate_retries: int = 0,
     ):
         spec = resolve_tier(tier)
         hooks = _get_sampler_hooks()
@@ -1087,6 +1309,20 @@ class TTMiniMaxH3CinemaSampler:
                 guider = hooks.build_av_guider(*av_args, audio_mode=am)
             else:
                 guider = hooks.build_av_guider(*av_args)
+        if isinstance(quality_gate_retries, bool):
+            raise ValueError(f"quality_gate_retries must be an int in [0..{QUALITY_GATE_MAX_RETRIES}], got {quality_gate_retries!r}")
+        qgr = int(quality_gate_retries)
+        if qgr < 0 or qgr > QUALITY_GATE_MAX_RETRIES:
+            raise ValueError(f"quality_gate_retries must be in [0..{QUALITY_GATE_MAX_RETRIES}], got {quality_gate_retries!r}")
+        if qgr > 0:
+            guider = _QualityGateRetryingGuider(
+                guider,
+                model=model_s,
+                hooks=hooks,
+                eta=eta,
+                base_seed=int(seed),
+                retries=qgr,
+            )
         return (noise, guider, sampler, sigmas)
 
 
@@ -1099,6 +1335,8 @@ MAX_REMOTE_REFS = 9
 UINT8_MAX_F = 255.0
 PCM16_MAX = 32767.0
 PCM16_SAMPLE_WIDTH = 2
+VIDEO_NDIM_BATCHED = 5
+VIDEO_H_AXIS_FROM_END = -3
 AUDIO_NDIM_BATCHED = 3
 AUDIO_NDIM_STEREO = 2
 IMAGE_NDIM_BATCHED = 4
@@ -1782,6 +2020,7 @@ OWNER_TOKEN_HEADER = "X-H3-Owner-Token"
 MAX_OWNER_TOKEN_BYTES = 256
 STACK_HEALTH_PROBE_TIMEOUT_S = 2.0
 STACK_SWITCH_DEFAULT_TIMEOUT_S = 180
+STACK_SWITCH_CLIENT_MARGIN_S = 15
 STACK_SWITCH_MIN_TIMEOUT_S = 15
 STACK_SWITCH_MAX_TIMEOUT_S = 600
 STACK_SWITCH_TIMEOUT_STEP_S = 15
@@ -1963,7 +2202,7 @@ def _ensure_local_image_stack(
             "POST",
             f"{api_base}/stack",
             json.dumps(payload).encode("utf-8"),
-            int(switch_timeout_s),
+            int(switch_timeout_s) + STACK_SWITCH_CLIENT_MARGIN_S,
             headers,
         )
     except Exception as exc:
@@ -2420,7 +2659,7 @@ class TTMiniMaxH3StackSwitch:
             "POST",
             f"{base}/stack",
             json.dumps(payload).encode("utf-8"),
-            int(timeout_s),
+            int(timeout_s) + STACK_SWITCH_CLIENT_MARGIN_S,
             headers,
         )
         if code != HTTP_STATUS_OK:
@@ -2434,12 +2673,92 @@ class TTMiniMaxH3StackSwitch:
         return {"ui": {"active_stack": [active], "status_json": [pretty]}, "result": (active, pretty)}
 
 
+EXTRACT_FRAME_MODES = ["last", "first", "index"]
+VALID_EXTRACT_FRAME_MODES = frozenset(EXTRACT_FRAME_MODES)
+EXTRACT_FRAME_INDEX_MIN = -10000
+EXTRACT_FRAME_INDEX_MAX = 10000
+
+
+class TTMiniMaxH3ExtractFrame:
+    """Zero-dependency one-wire continuity node extracting [1, H, W, C] frame from a video IMAGE batch."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "mode": (
+                    EXTRACT_FRAME_MODES,
+                    {
+                        "default": "last",
+                        "tooltip": "Extract the last frame (shot-to-shot continuity), first frame, or an explicit frame_index.",
+                    },
+                ),
+            },
+            "optional": {
+                "frame_index": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": EXTRACT_FRAME_INDEX_MIN,
+                        "max": EXTRACT_FRAME_INDEX_MAX,
+                        "step": 1,
+                        "tooltip": "0-based frame index used when mode='index' (negative indices count from the end; clamped).",
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("frame",)
+    FUNCTION = "extract"
+    CATEGORY = "Tenstorrent/MiniMaxH3"
+
+    def extract(self, images, mode: str = "last", frame_index: int = 0):
+        mode_clean = str(mode or "").strip().lower()
+        if mode_clean not in VALID_EXTRACT_FRAME_MODES:
+            raise ValueError(f"Unsupported extract mode {mode!r}; expected one of {EXTRACT_FRAME_MODES}")
+        if isinstance(frame_index, bool):
+            raise ValueError(f"frame_index must be an int, got {frame_index!r}")
+        idx_req = int(frame_index)
+
+        ndim = getattr(images, "ndim", None)
+        if ndim == IMAGE_NDIM_SINGLE:
+            batch = images[None, ...]
+        elif ndim == IMAGE_NDIM_BATCHED:
+            batch = images
+        else:
+            raise ValueError(f"Expected IMAGE tensor with 3 or 4 dims, got shape {getattr(images, 'shape', None)!r}")
+
+        n_frames = int(batch.shape[0])
+        if n_frames < 1:
+            raise ValueError("Cannot extract frame from an empty IMAGE batch")
+
+        if mode_clean == "first":
+            idx = 0
+        elif mode_clean == "last":
+            idx = n_frames - 1
+        else:
+            idx = (n_frames + idx_req) if idx_req < 0 else idx_req
+            idx = max(0, min(n_frames - 1, idx))
+
+        sliced = batch[idx : idx + 1]
+        if hasattr(sliced, "clone"):
+            out = sliced.clone().contiguous()
+        elif hasattr(sliced, "copy"):
+            out = sliced.copy()
+        else:
+            out = sliced
+        return (out,)
+
+
 REMOTE_NODE_KEYS = (
     "TTMiniMaxH3PromptBuilder",
     "TTMiniMaxH3GenerateRemote",
     "TTMiniMaxH3ImageGenerate",
     "TTMiniMaxH3QualityGate",
     "TTMiniMaxH3StackSwitch",
+    "TTMiniMaxH3ExtractFrame",
 )
 
 NODE_CLASS_MAPPINGS = {
@@ -2450,6 +2769,7 @@ NODE_CLASS_MAPPINGS = {
     "TTMiniMaxH3ImageGenerate": TTMiniMaxH3ImageGenerate,
     "TTMiniMaxH3QualityGate": TTMiniMaxH3QualityGate,
     "TTMiniMaxH3StackSwitch": TTMiniMaxH3StackSwitch,
+    "TTMiniMaxH3ExtractFrame": TTMiniMaxH3ExtractFrame,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -2460,4 +2780,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "TTMiniMaxH3ImageGenerate": "TT MiniMax H3 · 4-Card Image Generator & 16-Ref Editor (16 MP)",
     "TTMiniMaxH3QualityGate": "TT MiniMax H3 · Per-Frame Quality Gate (Zero-Dot Guard)",
     "TTMiniMaxH3StackSwitch": "TT MiniMax H3 · Stack Switch (h3image <-> flux3)",
+    "TTMiniMaxH3ExtractFrame": "TT MiniMax H3 · Extract Continuity Frame (Shot -> Shot)",
 }

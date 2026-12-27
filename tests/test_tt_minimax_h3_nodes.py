@@ -1484,6 +1484,280 @@ def test_saudit_owner_token_never_sent_to_non_loopback_video_api_url(monkeypatch
     assert "caller_prompt_id" not in seen[0][0]
 
 
+def test_floor13_extract_frame_continuity_node_and_registration() -> None:
+    """Floor 13 Track 2 Item 6 red-first: TTMiniMaxH3ExtractFrame extracts [1,H,W,C] for shot-to-shot continuity."""
+    import numpy as np
+
+    assert "TTMiniMaxH3ExtractFrame" in h3_pack.NODE_CLASS_MAPPINGS
+    assert "TTMiniMaxH3ExtractFrame" in h3_pack.NODE_DISPLAY_NAME_MAPPINGS
+    assert "TTMiniMaxH3ExtractFrame" in h3_pack.REMOTE_NODE_KEYS
+
+    cls = h3_pack.TTMiniMaxH3ExtractFrame
+    inp = cls.INPUT_TYPES()
+    assert inp["required"]["images"] == ("IMAGE",)
+    assert inp["required"]["mode"][0] == ["last", "first", "index"]
+    assert cls.RETURN_TYPES == ("IMAGE",)
+
+    node = cls()
+    batch = np.stack([np.full((8, 12, 3), i / 10.0, dtype=np.float32) for i in range(5)], axis=0)
+
+    (last_f,) = node.extract(batch, "last")
+    assert last_f.shape == (1, 8, 12, 3) and np.allclose(last_f, 0.4)
+
+    (first_f,) = node.extract(batch, "first")
+    assert first_f.shape == (1, 8, 12, 3) and np.allclose(first_f, 0.0)
+
+    (idx2_f,) = node.extract(batch, "index", frame_index=2)
+    assert idx2_f.shape == (1, 8, 12, 3) and np.allclose(idx2_f, 0.2)
+
+    (neg_f,) = node.extract(batch, "index", frame_index=-2)
+    assert neg_f.shape == (1, 8, 12, 3) and np.allclose(neg_f, 0.3)
+
+    (clamp_hi,) = node.extract(batch, "index", frame_index=999)
+    assert np.allclose(clamp_hi, 0.4)
+    (clamp_lo,) = node.extract(batch, "index", frame_index=-999)
+    assert np.allclose(clamp_lo, 0.0)
+
+    # Single 3D frame [H,W,C] promotes to [1,H,W,C]
+    (single_f,) = node.extract(batch[3], "last")
+    assert single_f.shape == (1, 8, 12, 3) and np.allclose(single_f, 0.3)
+
+    with pytest.raises(ValueError, match="mode"):
+        node.extract(batch, "middle")
+    with pytest.raises(ValueError, match="frame_index"):
+        node.extract(batch, "index", frame_index=True)
+
+
+def test_floor13_cinema_sampler_optional_quality_gate_retries(monkeypatch) -> None:
+    """Floor 13 Track 2 Item 5 red-first: trailing optional quality_gate_retries auto-bumps seed on frame/audio gate fail."""
+    import numpy as np
+    import h3_frame_gate as fg
+
+    opt_keys = list(h3_pack.TTMiniMaxH3CinemaSampler.INPUT_TYPES()["optional"].keys())
+    assert opt_keys[-1] == "quality_gate_retries", f"quality_gate_retries must be LAST optional key, got {opt_keys}"
+    qgr_spec = h3_pack.TTMiniMaxH3CinemaSampler.INPUT_TYPES()["optional"]["quality_gate_retries"]
+    assert qgr_spec[0] == "INT" and qgr_spec[1]["default"] == 0 and qgr_spec[1]["min"] == 0 and qgr_spec[1]["max"] == 3
+
+    seen_seeds: list[int] = []
+    yy, xx = np.mgrid[0:128, 0:128].astype(np.float32)
+    clean_frame = np.stack([120.0 + 30.0 * np.sin(xx / 19.0) * np.cos(yy / 23.0)] * 3, axis=-1).clip(0, 255) / 255.0
+    grid = (((yy % 16 == 0).astype(np.float32) + (xx % 16 == 0).astype(np.float32)) * 45.0) / 255.0
+    bad_frame = np.clip(clean_frame - grid[..., None], 0.0, 1.0)
+    # Match 24 video frames (1.0s @ 24fps) to 1.0s audio (32000 samples) for exact AV duration sync
+    t_ax = np.arange(32000, dtype=np.float32) / 32000.0
+    clean_wav = np.stack([0.15 * np.sin(2.0 * np.pi * 220.0 * t_ax), 0.15 * np.sin(2.0 * np.pi * 330.0 * t_ax)], axis=0)[None, ...]
+
+    class _FakeGuider:
+        def sample(self, noise, latent_image, sampler, sigmas, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+            seen_seeds.append(int(seed))
+            return {"attempt_seed": int(seed), "idx": len(seen_seeds)}
+
+    class _FakeNoise:
+        def __init__(self, s: int):
+            self.seed = s
+
+        def generate_noise(self, latent):
+            return f"noise_{self.seed}"
+
+    class _FakeVae:
+        def decode(self, lat):
+            # Attempt 1 fails frame gate (dot grid), Attempt 2 passes
+            arr = bad_frame if lat["idx"] == 1 else clean_frame
+            return np.repeat(arr[None, ...], 24, axis=0)
+
+    class _FakeAudioVae:
+        audio_sample_rate = 32000
+
+        def decode(self, lat):
+            return clean_wav
+
+    class _ModelInner:
+        pass
+
+    class _FakeModel:
+        def __init__(self):
+            self.model = _ModelInner()
+            self.model._h3_gate_vaes = (_FakeVae(), _FakeAudioVae())
+
+    raw_guider = _FakeGuider()
+    hooks = h3_pack._SamplerHooks(
+        build_noise=lambda s: _FakeNoise(s),
+        build_sigmas=lambda m, sch, st: [1.0, 0.0],
+        build_sampler=lambda e, n, s: f"sampler_{s}",
+        build_av_guider=lambda *a, **kw: raw_guider,
+        build_basic_guider=lambda m, p: raw_guider,
+        zero_out_cond=lambda p: p,
+        sigma_shift=lambda m, sv, sa: m,
+    )
+    monkeypatch.setattr(h3_pack, "_SAMPLER_HOOKS", hooks)
+
+    node = h3_pack.TTMiniMaxH3CinemaSampler()
+    model = _FakeModel()
+
+    # 1. Default quality_gate_retries=0 returns exact raw_guider untouched
+    _n0, g0, _s0, _sg0 = node.setup(model, "pos", h3_pack.DEFAULT_TIER_LABEL, seed=7919)
+    assert g0 is raw_guider
+
+    # 2. quality_gate_retries=2 retries failed dot-grid attempt 1 and wins on attempt 2 with derive_retry_seed
+    seen_seeds.clear()
+    n1, g1, s1, sg1 = node.setup(model, "pos", h3_pack.DEFAULT_TIER_LABEL, seed=7919, quality_gate_retries=2)
+    assert g1 is not raw_guider
+    out = g1.sample(n1.generate_noise(None), {"samples": "init"}, s1, sg1, seed=7919)
+    assert seen_seeds == [7919, fg.derive_retry_seed(7919, 1)]
+    assert out["attempt_seed"] == fg.derive_retry_seed(7919, 1)
+
+
+def test_floor13_stack_loader_scopes_h3_vae_weights_skip_only_when_dp_vae_ready(tmp_path: Path, monkeypatch) -> None:
+    """Floor 13 Track 3 Item 9 red-first: StackLoader scopes H3_VAE_WEIGHTS=skip ONLY for Video VAE when h6.ready confirms DP VAE+Enc."""
+    import os
+
+    sock_p = tmp_path / "h6.sock"
+    ready_p = tmp_path / "h6.ready"
+    vae_env_seen: list[tuple[str, str | None]] = []
+
+    def _rec_load_vae(name: str):
+        vae_env_seen.append((name, os.environ.get("H3_VAE_WEIGHTS")))
+        return f"vae:{name}"
+
+    hooks = h3_pack._StackHooks(
+        load_unet=lambda c: f"unet:{c}",
+        load_vae=_rec_load_vae,
+        wrap_dit=lambda m, s: m,
+        switch_profile=lambda m, s, p: m,
+        sigma_shift=lambda m, sv, sa: m,
+        wrap_vae=lambda v, s, ts: v,
+        load_clip=lambda u, t: "clip",
+        server_stat=lambda s: {"ckpt": "minimax_h3_fl2va_pruned_bf16.safetensors", "profile": "bfp8_sparse", "dram_free_mib_per_card": 10000.0},
+        switch_ckpt=lambda m, p: None,
+        reset_sock_pool=lambda s: None,
+        arm_fast_paths=lambda: None,
+    )
+    monkeypatch.setattr(h3_pack, "_RUNTIME_HOOKS", hooks)
+    monkeypatch.delenv("H3_VAE_WEIGHTS", raising=False)
+
+    # 1. h6.ready confirms DP=4 Video VAE + Encoder -> H3_VAE_WEIGHTS=skip scoped ONLY around Video VAE, restored after
+    ready_p.write_text(json.dumps({"ckpt": "fl2va", "vae": "dp4_bf16", "vae_enc": "dp4_bf16_1f_17f"}), encoding="utf-8")
+    h3_pack.clear_stack_cache()
+    vae_env_seen.clear()
+    loader = h3_pack.TTMiniMaxH3StackLoader()
+    loader.load(
+        h3_pack.DEFAULT_MODE_LABEL,
+        h3_pack.DEFAULT_PROFILE_LABEL,
+        h3_pack.DEFAULT_CANVAS_LABEL,
+        h3_pack.DEFAULT_DURATION_LABEL,
+        h6_sock=str(sock_p),
+    )
+    assert vae_env_seen == [
+        (h3_pack.DEFAULT_VIDEO_VAE, "skip"),
+        (h3_pack.DEFAULT_AUDIO_VAE, None),
+    ]
+    assert "H3_VAE_WEIGHTS" not in os.environ
+
+    # 2. h6.ready lacks card VAE -> fallback to full CPU load (H3_VAE_WEIGHTS NOT set to skip)
+    ready_p.write_text(json.dumps({"ckpt": "fl2va", "vae": None, "vae_enc": None}), encoding="utf-8")
+    h3_pack.clear_stack_cache()
+    vae_env_seen.clear()
+    loader.load(
+        h3_pack.DEFAULT_MODE_LABEL,
+        h3_pack.DEFAULT_PROFILE_LABEL,
+        h3_pack.DEFAULT_CANVAS_LABEL,
+        h3_pack.DEFAULT_DURATION_LABEL,
+        h6_sock=str(sock_p),
+    )
+    assert vae_env_seen == [
+        (h3_pack.DEFAULT_VIDEO_VAE, None),
+        (h3_pack.DEFAULT_AUDIO_VAE, None),
+    ]
+
+    # 3. Explicit operator override H3_VAE_WEIGHTS=load is respected even when card VAE is ready
+    ready_p.write_text(json.dumps({"ckpt": "fl2va", "vae": "dp4_bf16", "vae_enc": "dp4_bf16_1f_17f"}), encoding="utf-8")
+    monkeypatch.setenv("H3_VAE_WEIGHTS", "load")
+    h3_pack.clear_stack_cache()
+    vae_env_seen.clear()
+    loader.load(
+        h3_pack.DEFAULT_MODE_LABEL,
+        h3_pack.DEFAULT_PROFILE_LABEL,
+        h3_pack.DEFAULT_CANVAS_LABEL,
+        h3_pack.DEFAULT_DURATION_LABEL,
+        h6_sock=str(sock_p),
+    )
+    assert vae_env_seen == [
+        (h3_pack.DEFAULT_VIDEO_VAE, "load"),
+        (h3_pack.DEFAULT_AUDIO_VAE, "load"),
+    ]
+
+
+def test_stack_switch_client_timeout_margin_and_remote_client_template_verify_deploy(tmp_path: Path, monkeypatch) -> None:
+    """Red-first: POST /stack client adds +15s margin over server 180s timeout, and h3-stack verify-deploy validates remote_workflows on remote-client."""
+    import os
+    import subprocess
+
+    seen_timeouts: list[tuple[str, float]] = []
+
+    def _fake_http(method: str, url: str, body: bytes | None = None, timeout_s: float = 30.0, headers: dict | None = None):
+        seen_timeouts.append((f"{method} {url}", float(timeout_s)))
+        if method == "GET" and url.endswith("/health"):
+            return 200, json.dumps({"ok": True, "service": "h3-flux3-tp4-coresident"}).encode("utf-8"), {}
+        if method == "POST" and url.endswith("/stack"):
+            return 200, json.dumps({"ok": True, "switched": True, "active_stack": "h3image", "elapsed_s": 25.0}).encode("utf-8"), {}
+        raise AssertionError(f"Unexpected call: {method} {url}")
+
+    assert h3_pack.STACK_SWITCH_CLIENT_MARGIN_S >= 15
+    h3_pack._ensure_local_image_stack("http://127.0.0.1:8199", switch_timeout_s=180, http_fn=_fake_http)
+    assert seen_timeouts[-1] == ("POST http://127.0.0.1:8197/stack", 180.0 + float(h3_pack.STACK_SWITCH_CLIENT_MARGIN_S))
+
+    seen_timeouts.clear()
+    monkeypatch.setattr(h3_pack, "_STACK_HTTP_FN", _fake_http)
+    sw = h3_pack.TTMiniMaxH3StackSwitch()
+    sw.switch("h3image", video_api_url="http://127.0.0.1:8197", timeout_s=180)
+    assert seen_timeouts[-1] == ("POST http://127.0.0.1:8197/stack", 180.0 + float(h3_pack.STACK_SWITCH_CLIENT_MARGIN_S))
+
+    # verify-deploy must check remote_workflows -> remote-client example_workflows + user/default/workflows
+    # and reject direct-card TTMiniMaxH3StackLoader templates inside remote-client's example_workflows/
+    h3_stack_bin = TOOLS_DIR / "h3-stack"
+    if not h3_stack_bin.is_file():
+        h3_stack_bin = TOOLS_DIR.parent / "scripts" / "h3-stack.sh"
+
+    h3_dir = tmp_path / "h3_3card"
+    comfy_dir = tmp_path / "gui_comfy"
+    friend_dir = tmp_path / "friend_comfy"
+    for d in (
+        h3_dir,
+        comfy_dir / "custom_nodes" / "tt_minimax_h3" / "example_workflows",
+        comfy_dir / "custom_nodes" / "tt_minimax_h3" / "remote_workflows",
+        comfy_dir / "input",
+        friend_dir / "custom_nodes" / "tt_minimax_h3" / "example_workflows",
+        friend_dir / "user" / "default" / "workflows",
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+
+    for fn in ("h3_3card_nodes.py", "h6_nodes.py"):
+        (h3_dir / fn).write_text("# ok\n", encoding="utf-8")
+        (comfy_dir / "custom_nodes" / fn).write_text("# ok\n", encoding="utf-8")
+    (h3_dir / "h3_fast_media.abi3.so").write_bytes(b"ELF")
+    for fn in ("nodes.py", "__init__.py"):
+        (comfy_dir / "custom_nodes" / "tt_minimax_h3" / fn).write_text("# ok\n", encoding="utf-8")
+        (friend_dir / "custom_nodes" / "tt_minimax_h3" / fn).write_text("# ok\n", encoding="utf-8")
+
+    direct_wf = json.dumps({"nodes": [{"id": 1, "type": "TTMiniMaxH3StackLoader"}]})
+    remote_wf = json.dumps({"nodes": [{"id": 1, "type": "TTMiniMaxH3GenerateRemote"}]})
+    (comfy_dir / "custom_nodes" / "tt_minimax_h3" / "example_workflows" / "01-Direct.json").write_text(direct_wf, encoding="utf-8")
+    (comfy_dir / "custom_nodes" / "tt_minimax_h3" / "remote_workflows" / "04-Remote.json").write_text(remote_wf, encoding="utf-8")
+    (friend_dir / "custom_nodes" / "tt_minimax_h3" / "example_workflows" / "04-Remote.json").write_text(remote_wf, encoding="utf-8")
+    (friend_dir / "user" / "default" / "workflows" / "04-Remote.json").write_text(remote_wf, encoding="utf-8")
+
+    env = dict(os.environ, H3_DIR=str(h3_dir), H3_COMFY_DIR=str(comfy_dir), H3_COMFYFRIEND_DIR=str(friend_dir))
+    ok_res = subprocess.run([str(h3_stack_bin), "verify-deploy"], env=env, capture_output=True, text=True, timeout=15)
+    assert ok_res.returncode == 0, f"Expected verify-deploy PASS:\n{ok_res.stdout}\n{ok_res.stderr}"
+
+    # Inject a direct-card template into remote-client's example_workflows -> verify-deploy MUST FAIL!
+    (friend_dir / "custom_nodes" / "tt_minimax_h3" / "example_workflows" / "01-Direct.json").write_text(direct_wf, encoding="utf-8")
+    bad_res = subprocess.run([str(h3_stack_bin), "verify-deploy"], env=env, capture_output=True, text=True, timeout=15)
+    assert bad_res.returncode != 0, f"verify-deploy failed to catch direct-card workflow in remote-client:\n{bad_res.stdout}"
+
+
+
+
 
 
 

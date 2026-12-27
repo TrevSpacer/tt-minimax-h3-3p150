@@ -330,7 +330,7 @@ def _open_vae_shm_view(shm_info: dict) -> torch.Tensor:
                 raise RuntimeError(f"VAE SHM slot {path} failed S_ISREG/uid verification")
             if st_fd.st_size < nbytes:
                 raise RuntimeError(f"VAE SHM slot {path} too small ({st_fd.st_size} < {nbytes})")
-            mm = mmap.mmap(fd, st_fd.st_size, access=mmap.ACCESS_READ)
+            mm = mmap.mmap(fd, st_fd.st_size, access=mmap.ACCESS_COPY)
         except Exception:
             os.close(fd)
             raise
@@ -550,11 +550,14 @@ def _get_shared_runtime():
         mod.preencoded_video_cache = OrderedDict()
         mod.preencoded_audio_lock = threading.Lock()
         mod.preencoded_audio_cache = OrderedDict()
+        mod.vae_hydrate_lock = threading.Lock()
         sys.modules[_SHARED_STATE_MOD_NAME] = mod
     if not hasattr(mod, "preencoded_audio_lock"):
         mod.preencoded_audio_lock = threading.Lock()
     if not hasattr(mod, "preencoded_audio_cache"):
         mod.preencoded_audio_cache = OrderedDict()
+    if not hasattr(mod, "vae_hydrate_lock"):
+        mod.vae_hydrate_lock = threading.Lock()
     return mod
 
 
@@ -2132,6 +2135,7 @@ class TTMiniMaxH3FastVAE:
                 or any(yl != VAE_ENC_TILE_HW for yl in y_len)
                 or any(xl != VAE_ENC_TILE_HW for xl in x_len)
             ):
+                _hydrate_skipped_vae_encoder(model)
                 return orig_tiled_encode(x)
 
             enc_key = (
@@ -3600,6 +3604,257 @@ def _install_async_gaussian_noise_prefetch() -> bool:
     return True
 
 
+VAE_WEIGHT_MODES = frozenset({"load", "skip"})
+DEFAULT_VAE_WEIGHT_MODE = "load"
+VAE_SKIP_PREFIXES = ("decoder.transformer_blocks.", "encoder.")
+VAE_IMAGE_PROJ_OUT_ROWS = 768
+SAFETENSORS_HDR_LEN_BYTES = 8
+SAFETENSORS_HDR_MAX_BYTES = 64 * 1024 * 1024
+VAE_SKIP_GIB_DIV = float(1 << 30)
+VAE_SKIP_FP32_FACTOR = 2.0
+VAE_SKIP_ERR_PREVIEW = 5
+_VAE_ST_DTYPE_MAP: dict[str, torch.dtype] = {
+    "BF16": torch.bfloat16,
+    "F16": torch.float16,
+    "F32": torch.float32,
+    "F64": torch.float64,
+    "I64": torch.int64,
+    "I32": torch.int32,
+    "U8": torch.uint8,
+}
+_VAE_SKIP_TL = threading.local()
+_VAE_HYDRATE_LOCK = _SHARED_RT.vae_hydrate_lock
+
+
+def _vae_weight_mode() -> str:
+    val = os.environ.get("H3_VAE_WEIGHTS", DEFAULT_VAE_WEIGHT_MODE).strip().lower() or DEFAULT_VAE_WEIGHT_MODE
+    if val not in VAE_WEIGHT_MODES:
+        raise ValueError(f"H3_VAE_WEIGHTS={val!r} is not one of {sorted(VAE_WEIGHT_MODES)}")
+    return val
+
+
+def _read_safetensors_header(path: str) -> dict[str, Any]:
+    with open(path, "rb") as fh:
+        raw_len = fh.read(SAFETENSORS_HDR_LEN_BYTES)
+        if len(raw_len) != SAFETENSORS_HDR_LEN_BYTES:
+            raise ValueError(f"Truncated safetensors header in {path}")
+        hdr_len = struct.unpack("<Q", raw_len)[0]
+        if hdr_len <= 0 or hdr_len > SAFETENSORS_HDR_MAX_BYTES:
+            raise ValueError(f"Invalid safetensors header length {hdr_len} in {path}")
+        hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
+    if not isinstance(hdr, dict):
+        raise ValueError(f"Invalid safetensors header JSON in {path}")
+    return hdr
+
+
+def _is_h3_video_vae_header(hdr: dict[str, Any]) -> bool:
+    """Return True only for unquantized stock MiniMaxH3VideoVAE checkpoints (excludes H3-Image & Audio VAEs)."""
+    if "decoder.transformer_blocks.0.scale1" not in hdr:
+        return False
+    proj_info = hdr.get("decoder.proj_out.weight")
+    if isinstance(proj_info, dict):
+        shape = proj_info.get("shape")
+        if isinstance(shape, (list, tuple)) and shape and int(shape[0]) == VAE_IMAGE_PROJ_OUT_ROWS:
+            return False
+    for k in hdr:
+        if k.endswith(".comfy_quant") or k.endswith(".scale_weight"):
+            return False
+    return True
+
+
+def _lean_h3_video_vae_sd(
+    path: str,
+) -> tuple[dict[str, torch.Tensor], dict[str, str] | None, dict[str, tuple[tuple[int, ...], torch.dtype]], int]:
+    """Load only tiny host Video VAE tensors (~12 MiB) and supply meta placeholders for card-executed weights."""
+    import safetensors
+
+    hdr = _read_safetensors_header(path)
+    sd: dict[str, torch.Tensor] = {}
+    skipped: dict[str, tuple[tuple[int, ...], torch.dtype]] = {}
+    nbytes = 0
+    with safetensors.safe_open(path, framework="pt", device="cpu") as sf:
+        meta = sf.metadata()
+        for k in sf.keys():
+            if k.startswith(VAE_SKIP_PREFIXES):
+                info = hdr[k]
+                dt = _VAE_ST_DTYPE_MAP.get(str(info.get("dtype", "")))
+                if dt is None:
+                    raise RuntimeError(f"H3_VAE_WEIGHTS=skip: unknown safetensors dtype {info.get('dtype')!r} for {k}")
+                shape = tuple(int(d) for d in info["shape"])
+                sd[k] = torch.empty(shape, dtype=dt, device="meta")
+                skipped[k] = (shape, dt)
+                a_off, b_off = info["data_offsets"]
+                nbytes += int(b_off) - int(a_off)
+            else:
+                sd[k] = sf.get_tensor(k)
+    return sd, meta, skipped, nbytes
+
+
+def _arm_vae_skip_guards(model, reason: str) -> None:
+    """Attach loud forward pre-hooks on skipped Video VAE decoder blocks and encoder."""
+    dec = getattr(model, "decoder", None)
+    blocks = getattr(dec, "transformer_blocks", None)
+    if blocks is not None:
+        def _dec_guard(_mod, _args):
+            raise RuntimeError(
+                f"MiniMaxH3VideoVAE decoder.transformer_blocks called on CPU while weights were skipped ({reason}). "
+                "Route decode through TTMiniMaxH3FastVAE or re-run with H3_VAE_WEIGHTS=load."
+            )
+
+        for blk in blocks:
+            if not getattr(blk, "_h3_vae_skip_guarded", False):
+                blk.register_forward_pre_hook(_dec_guard)
+                blk._h3_vae_skip_guarded = True
+
+    enc = getattr(model, "encoder", None)
+    if enc is not None and not getattr(enc, "_h3_vae_skip_guarded", False):
+        def _enc_guard(_mod, _args):
+            raise RuntimeError(
+                f"MiniMaxH3VideoVAE encoder called on CPU while weights were skipped ({reason}). "
+                "Route encode through TTMiniMaxH3FastVAE (auto-hydrates unsupported shapes) or re-run with H3_VAE_WEIGHTS=load."
+            )
+
+        handle = enc.register_forward_pre_hook(_enc_guard)
+        model._h3_vae_enc_guard_handle = handle
+        enc._h3_vae_skip_guarded = True
+
+
+def _hydrate_skipped_vae_encoder(model) -> None:
+    """Lazily hydrate skipped encoder.* weights from disk once if an unsupported encode shape falls back to CPU."""
+    if getattr(model, "_h3_vae_encoder_loaded", True):
+        return
+    vae_path = getattr(model, "_h3_vae_skipped_path", None)
+    enc = getattr(model, "encoder", None)
+    if not vae_path or enc is None:
+        return
+    with _VAE_HYDRATE_LOCK:
+        if getattr(model, "_h3_vae_encoder_loaded", True):
+            return
+        import safetensors
+
+        t0 = time.perf_counter()
+        target_param = next(enc.parameters(), None)
+        target_dtype = target_param.dtype if target_param is not None else torch.float32
+        target_device = target_param.device if target_param is not None else torch.device("cpu")
+        enc_sd: dict[str, torch.Tensor] = {}
+        with safetensors.safe_open(str(vae_path), framework="pt", device="cpu") as sf:
+            for k in sf.keys():
+                if k.startswith("encoder."):
+                    enc_sd[k[len("encoder.") :]] = sf.get_tensor(k).to(device=target_device, dtype=target_dtype)
+        enc.load_state_dict(enc_sd, strict=False)
+        handle = getattr(model, "_h3_vae_enc_guard_handle", None)
+        if handle is not None:
+            try:
+                handle.remove()
+            except Exception:
+                pass
+            model._h3_vae_enc_guard_handle = None
+        enc._h3_vae_skip_guarded = False
+        model._h3_vae_encoder_loaded = True
+        print(
+            f"[h3-3card] Lazy-hydrated MiniMaxH3VideoVAE encoder.* ({len(enc_sd)} tensors) "
+            f"for CPU fallback in {time.perf_counter() - t0:.3f}s",
+            flush=True,
+        )
+
+
+def _install_lean_vae_loader() -> bool:
+    """Idempotently hook ComfyUI VAELoader for opt-in H3_VAE_WEIGHTS=skip (~9.7 GiB CPU RAM cut)."""
+    try:
+        import comfy.ldm.minimax.vae as _mm_vae  # type: ignore[import-not-found]
+        import comfy.sd as _sd  # type: ignore[import-not-found]
+        import folder_paths  # type: ignore[import-not-found]
+        import nodes as _comfy_nodes  # type: ignore[import-not-found]
+    except Exception:
+        return False
+    vl_cls = getattr(_comfy_nodes, "VAELoader", None)
+    if vl_cls is None or getattr(vl_cls.load_vae, "_h3_vae_skip_wrapped", False):
+        return False
+
+    orig_load_vae = vl_cls.load_vae
+    orig_mm_load_sd = _mm_vae.MiniMaxH3VideoVAE.load_state_dict
+    causal_cls = getattr(_mm_vae, "CausalConv3d", None)
+    orig_causal_reset = getattr(causal_cls, "reset_parameters", None) if causal_cls is not None else None
+
+    if causal_cls is not None and callable(orig_causal_reset) and not getattr(orig_causal_reset, "_h3_vae_skip_wrapped", False):
+        def _lean_causal_reset(self):
+            if getattr(_VAE_SKIP_TL, "active", False):
+                return None
+            return orig_causal_reset(self)
+
+        _lean_causal_reset._h3_vae_skip_wrapped = True
+        causal_cls.reset_parameters = _lean_causal_reset
+
+    if not getattr(orig_mm_load_sd, "_h3_vae_skip_wrapped", False):
+        def _lean_mm_load_sd(self, state_dict, strict=True, assign=False):
+            metas = {k for k, v in state_dict.items() if torch.is_tensor(v) and v.device.type == "meta"}
+            if not metas:
+                return orig_mm_load_sd(self, state_dict, strict=strict, assign=assign)
+            clean_sd = {k: v for k, v in state_dict.items() if k not in metas}
+            res = orig_mm_load_sd(self, clean_sd, strict=False, assign=assign)
+            missing = [k for k in res.missing_keys if k not in metas]
+            return torch.nn.modules.module._IncompatibleKeys(missing, list(res.unexpected_keys))
+
+        _lean_mm_load_sd._h3_vae_skip_wrapped = True
+        _mm_vae.MiniMaxH3VideoVAE.load_state_dict = _lean_mm_load_sd
+
+    def _lean_load_vae(self, vae_name):
+        mode = _vae_weight_mode()
+        if mode != "skip":
+            return orig_load_vae(self, vae_name)
+        if vae_name == "pixel_space" or vae_name in getattr(self, "image_taes", ()) or os.path.splitext(str(vae_name))[0] in getattr(self, "video_taes", ()):
+            return orig_load_vae(self, vae_name)
+        vae_path = folder_paths.get_full_path_or_raise("vae", vae_name)
+        if not str(vae_path).lower().endswith((".safetensors", ".sft")):
+            return orig_load_vae(self, vae_name)
+        try:
+            hdr = _read_safetensors_header(vae_path)
+        except Exception:
+            return orig_load_vae(self, vae_name)
+        if not _is_h3_video_vae_header(hdr):
+            return orig_load_vae(self, vae_name)
+
+        t0 = time.perf_counter()
+        sd, metadata, skipped, nbytes = _lean_h3_video_vae_sd(vae_path)
+        n_total, n_skip = len(sd), len(skipped)
+        _VAE_SKIP_TL.active = True
+        try:
+            vae = _sd.VAE(sd=sd, metadata=metadata)
+        finally:
+            _VAE_SKIP_TL.active = False
+        vae.throw_exception_if_invalid()
+        fsm = vae.first_stage_model
+        named = dict(fsm.named_parameters(recurse=True))
+        named.update(dict(fsm.named_buffers(recurse=True)))
+        bad = []
+        for k, (shape, _dt) in skipped.items():
+            p = named.get(k)
+            if p is None:
+                bad.append(f"{k}: skipped, missing from constructed MiniMaxH3VideoVAE")
+            elif tuple(p.shape) != shape:
+                bad.append(f"{k}: constructed {tuple(p.shape)} != checkpoint {shape}")
+        if bad:
+            raise RuntimeError(
+                f"H3_VAE_WEIGHTS=skip refused ({len(bad)} mismatches): " + "; ".join(bad[:VAE_SKIP_ERR_PREVIEW])
+            )
+        fsm._h3_vae_skipped_path = str(vae_path)
+        fsm._h3_vae_encoder_loaded = False
+        _arm_vae_skip_guards(fsm, "H3_VAE_WEIGHTS=skip")
+        vae.patcher.cached_patcher_init = (_sd.load_vae_patcher, (vae_path, metadata, None))
+        print(
+            f"[h3-3card] H3_VAE_WEIGHTS=skip: SKIPPED {n_skip} Video VAE tensors = "
+            f"{nbytes / VAE_SKIP_GIB_DIV:.3f} GiB FP16 (~{nbytes * VAE_SKIP_FP32_FACTOR / VAE_SKIP_GIB_DIV:.2f} GiB FP32) "
+            f"never read; loaded {n_total - n_skip} host tensors in {time.perf_counter() - t0:.3f}s",
+            flush=True,
+        )
+        return (vae,)
+
+    _lean_load_vae._h3_vae_skip_wrapped = True
+    vl_cls.load_vae = _lean_load_vae
+    print(f"[h3-3card] Lean Video VAE loader hook ARMED (H3_VAE_WEIGHTS={_vae_weight_mode()})", flush=True)
+    return True
+
+
 def arm_all_runtime_fast_paths() -> None:
     """Idempotently arm all host-side MiniMax H3 runtime optimizations before Run 1 conditioning."""
     _install_fast_bong_iter()
@@ -3607,6 +3862,7 @@ def arm_all_runtime_fast_paths() -> None:
     _install_parallel_ref_conditioning()
     _install_fast_video_save()
     _install_async_gaussian_noise_prefetch()
+    _install_lean_vae_loader()
 
 
 def _decode_audio_latent_exact(audio_vae, samples: dict) -> dict:

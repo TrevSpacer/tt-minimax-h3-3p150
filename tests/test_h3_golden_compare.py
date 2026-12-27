@@ -295,4 +295,75 @@ def test_floor12_family_gate_image_api_cancel_pillar(tmp_path: Path) -> None:
     assert "`image_api_cancel`" in md
 
 
+def test_floor13_golden_compare_uses_api_prefix_routes(tmp_path: Path) -> None:
+    """Floor 13 Track 1 Item 3 red-first: h3_golden_compare calls ComfyUI /api/prompt & /api/history/* (zero unprefixed)."""
+    import http.server
+    import threading
+    import pytest
+    import h3_golden_compare as gc
+
+    seen: list[tuple[str, str]] = []
+
+    class _ApiOnlyComfy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            if n:
+                self.rfile.read(n)
+            seen.append(("POST", self.path))
+            if self.path != "/api/prompt":
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            raw = json.dumps({"prompt_id": "api-1"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            seen.append(("GET", self.path))
+            if not self.path.startswith("/api/history/"):
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            raw = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ApiOnlyComfy)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(TimeoutError, match="timed out"):
+            gc.run_live_suite(
+                ["S1_face"],
+                tier="fast48_pristine",
+                frames=141,
+                seed=7919,
+                comfy_url=f"http://127.0.0.1:{srv.server_address[1]}",
+                comfy_output_dir=tmp_path,
+                out_dir=tmp_path / "out",
+                job_timeout_s=0.15,
+            )
+        assert ("POST", "/api/prompt") in seen
+        assert ("GET", "/api/history/api-1") in seen
+        assert all(p.startswith("/api/") for _, p in seen), f"Unprefixed ComfyUI routes used: {seen}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    src = (Path(gc.__file__)).read_text(encoding="utf-8")
+    assert 'f"{base}/prompt"' not in src
+    assert 'f"{base}/history/' not in src
+
+
+
 

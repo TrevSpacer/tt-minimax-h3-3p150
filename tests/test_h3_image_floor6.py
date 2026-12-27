@@ -1801,6 +1801,281 @@ def test_saudit_floor12_png_text_keyword_sanitization_and_cancelled_queued_req_r
         store.close(timeout_s=2.0)
 
 
+def test_floor13_qwen_prefix_kv_retention_across_image_and_dram_floor(monkeypatch) -> None:
+    """Floor 13 Track 1 Item 1 red-first: retain 16-Ref prefix KV up to 6144..8192 across Image passes with DRAM floor."""
+    import types
+    import torch
+
+    qmod = _load_mod_with_stubs("_h3_qwen_f13_kv", TOOLS_DIR / "h3_qwen3vl_card2.py")
+    ieng = _load_mod_with_stubs("_h3_img_f13_kv", TOOLS_DIR / "h3_image_engine.py")
+    fake_h6 = {
+        "h6_stack_fast": types.SimpleNamespace(
+            CTX_CACHE_MAX=4, DEFAULT_RS_NUM_LINKS=6, ONCARD_MODES=("both",), PROFILES=("bfp8_sparse",), H3FastStack=object
+        ),
+        "h7_vae_enc_fast": types.SimpleNamespace(H3FastVAEEncoder=object),
+        "h7_vae_fast": types.SimpleNamespace(H3FastVAEDecoder=object),
+    }
+    saved_h6 = {k: sys.modules.get(k) for k in fake_h6}
+    try:
+        sys.modules.update(fake_h6)
+        srv = _load_mod_with_stubs("_h6_srv_f13_kv", TOOLS_DIR / "h6_server_fast.py")
+    finally:
+        for k, v in saved_h6.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+    assert qmod.PREFIX_KV_RETAIN_MAX_LEN >= 6144
+    assert hasattr(qmod, "get_prefix_kv_retain_max")
+    assert hasattr(qmod, "PREFIX_KV_RETAIN_MIN_FREE_DRAM_MIB")
+
+    monkeypatch.delenv("H3_QWEN_PREFIX_KV_RETAIN_MAX", raising=False)
+    assert qmod.get_prefix_kv_retain_max() == qmod.PREFIX_KV_RETAIN_MAX_LEN
+    monkeypatch.setenv("H3_QWEN_PREFIX_KV_RETAIN_MAX", "6144")
+    assert qmod.get_prefix_kv_retain_max() == 6144
+    monkeypatch.setenv("H3_QWEN_PREFIX_KV_RETAIN_MAX", "999999")
+    assert qmod.get_prefix_kv_retain_max() == qmod.PREFIX_KV_MAX_LEN
+    monkeypatch.delenv("H3_QWEN_PREFIX_KV_RETAIN_MAX", raising=False)
+
+    deallocs: list[object] = []
+    monkeypatch.setattr(qmod.ttnn, "deallocate", lambda t: deallocs.append(t), raising=False)
+    monkeypatch.setattr(qmod.ttnn, "release_trace", lambda dev, tid: None, raising=False)
+
+    free_mib_box = [9500.0]
+    monkeypatch.setattr(qmod, "dram_mib", lambda _dev: {"allocated_mib": 22000.0, "free_mib": free_mib_box[0]})
+
+    def _make_qwen(kv_len: int, seq_len: int | None = None):
+        q = object.__new__(qmod.OnCardMiniMaxQwen3VL)
+        q.device = object()
+        q._vit_trace_cache = None
+        q._neg_trace_cache = {"tid": 7, "h_in": object()}
+        q._sp_ag_bufs = {}
+        q._sp_rs_bufs = {}
+        q._clear_sp_bufs = lambda: None
+        k0 = types.SimpleNamespace(shape=(1, 2, kv_len, 128))
+        v0 = types.SimpleNamespace(shape=(1, 2, kv_len, 128))
+        pc = {"k_list": [k0], "v_list": [v0]}
+        if seq_len is not None:
+            pc["seq_len"] = seq_len
+        q._prefix_kv_cache = pc
+        return q
+
+    # 1. Cross-engine pass (drop_large_kv=True) retains 16-Ref full-res KV (seq_len=14382, kv_cap=16640) while releasing traces
+    q1 = _make_qwen(16640, seq_len=14382)
+    q1.release_traces(drop_large_kv=True)
+    assert q1._neg_trace_cache is None
+    assert q1._prefix_kv_cache is not None
+
+    # 2. Oversized KV (> retain max via env H3_QWEN_PREFIX_KV_RETAIN_MAX=8192 or seq_len > 16384) is dropped when drop_large_kv=True
+    q2 = _make_qwen(18432, seq_len=18000)
+    q2.release_traces(drop_large_kv=True)
+    assert q2._prefix_kv_cache is None
+
+    # 3. Heavy Video B2/243f explicit cap (max_retain_len=2048) drops 14382-tok KV
+    q3 = _make_qwen(16640, seq_len=14382)
+    q3.release_traces(drop_large_kv=True, max_retain_len=2048)
+    assert q3._prefix_kv_cache is None
+
+    # 4. Low DRAM floor (< 5500 MiB/card) drops 14382-tok KV during cross-engine handoff (drop_large_kv=True)
+    free_mib_box[0] = 5000.0
+    q4 = _make_qwen(16640, seq_len=14382)
+    q4.release_traces(drop_large_kv=True)
+    assert q4._prefix_kv_cache is None
+
+    # 5. MiniMaxH3ImageEngine.release_all_traces() and decode_image_latent() pass drop_large_kv=True (enforcing <=8192 + DRAM floor)
+    rel_calls: list[dict] = []
+
+    class _SpyQwen:
+        def release_traces(self, **kw):
+            rel_calls.append(dict(kw))
+
+    class _SpyVaeDec:
+        def release_traces(self):
+            pass
+
+        def run_batch_z(self, z_packed, r_shared):
+            return torch.zeros((z_packed.shape[0], z_packed.shape[1], 768), dtype=torch.float32)
+
+    class _SpyDit:
+        def release_traces(self):
+            pass
+
+    eng = object.__new__(ieng.MiniMaxH3ImageEngine)
+    eng.qwen = _SpyQwen()
+    eng.vae_dec = _SpyVaeDec()
+    eng.dit = _SpyDit()
+    eng.latents_mean = torch.zeros(1, 24, 1, 1, 1)
+    eng.latents_std = torch.ones(1, 24, 1, 1, 1)
+    eng.pixel_mean = torch.zeros(3, 1, 1)
+    eng.pixel_std = torch.ones(3, 1, 1)
+    eng._vae_rope_cache = {}
+    eng.release_all_traces()
+    assert rel_calls[-1] == {"drop_large_kv": True}
+    eng.decode_image_latent(torch.zeros((1, 24, 1, 16, 16), dtype=torch.float32))
+    assert rel_calls[-1] == {"drop_large_kv": True}
+
+    # 6. PriorityDeviceLock calls qwen_trace_release with drop_large_kv=True across engine handoffs (retains <=8192, evicts >8192 / low DRAM)
+    lock = srv.PriorityDeviceLock()
+    lock_calls: list[dict] = []
+    lock.set_qwen_trace_release(lambda *, drop_large_kv=True: lock_calls.append({"drop_large_kv": drop_large_kv}))
+    with lock.acquire(srv.PRIO_IMAGE):
+        pass
+    with lock.acquire(srv.PRIO_MINIMAX):
+        pass
+    assert lock_calls == [{"drop_large_kv": True}, {"drop_large_kv": True}]
+
+
+def test_saudit_floor13_qwen_internal_release_no_uaf_and_evicts_oversized_on_image(monkeypatch) -> None:
+    """/saudit VULN-1 red-first: internal release_traces(drop_large_kv=False) must NEVER UAF-dealloc live _prefix_kv_cache
+    even under low DRAM, while cross-engine Image release_traces(drop_large_kv=True) retains <=8192 AND evicts >8192 stale B2 KV."""
+    import types
+    import torch
+
+    qmod = _load_mod_with_stubs("_h3_qwen_f13_saudit", TOOLS_DIR / "h3_qwen3vl_card2.py")
+    ieng = _load_mod_with_stubs("_h3_img_f13_saudit", TOOLS_DIR / "h3_image_engine.py")
+    monkeypatch.setattr(qmod.ttnn, "deallocate", lambda _t: None, raising=False)
+    monkeypatch.setattr(qmod.ttnn, "release_trace", lambda _d, _tid: None, raising=False)
+
+    # 1. Under low DRAM (5000 MiB < 5500 MiB), internal encode() trace release (drop_large_kv=False) MUST NOT dealloc active pcache!
+    monkeypatch.setattr(qmod, "dram_mib", lambda _d: {"allocated_mib": 26500.0, "free_mib": 5000.0})
+    q_int = object.__new__(qmod.OnCardMiniMaxQwen3VL)
+    q_int.device = object()
+    q_int._vit_trace_cache = None
+    q_int._neg_trace_cache = {"tid": 1}
+    q_int._clear_sp_bufs = lambda: None
+    q_int._prefix_kv_cache = {
+        "k_list": [types.SimpleNamespace(shape=(1, 2, 14336, 128))],
+        "v_list": [types.SimpleNamespace(shape=(1, 2, 14336, 128))],
+    }
+    q_int.release_traces(drop_large_kv=False)
+    assert q_int._prefix_kv_cache is not None, "VULN-1 UAF: drop_large_kv=False evicted live _prefix_kv_cache under low DRAM!"
+
+    # 2. Cross-engine Image pass MUST evict oversized KV (>H3_QWEN_PREFIX_KV_RETAIN_MAX) even at 9500 MiB free DRAM,
+    #    while keeping 14382-tok (kv_cap=16640) 16-Ref full-res KV under default 16384 cap!
+    monkeypatch.setattr(qmod, "dram_mib", lambda _d: {"allocated_mib": 22000.0, "free_mib": 9500.0})
+    monkeypatch.delenv("H3_QWEN_PREFIX_KV_RETAIN_MAX", raising=False)
+    q_b2 = object.__new__(qmod.OnCardMiniMaxQwen3VL)
+    q_b2.device = object()
+    q_b2._vit_trace_cache = None
+    q_b2._neg_trace_cache = None
+    q_b2._clear_sp_bufs = lambda: None
+    q_b2._prefix_kv_cache = {
+        "seq_len": 18000,
+        "k_list": [types.SimpleNamespace(shape=(1, 2, 18432, 128))],
+        "v_list": [types.SimpleNamespace(shape=(1, 2, 18432, 128))],
+    }
+    eng = object.__new__(ieng.MiniMaxH3ImageEngine)
+    eng.qwen = q_b2
+    eng.vae_dec = types.SimpleNamespace(release_traces=lambda: None)
+    eng.dit = types.SimpleNamespace(release_traces=lambda: None)
+    eng.release_all_traces()
+    assert q_b2._prefix_kv_cache is None, "VULN-1 DRAM bound: Image release_all_traces failed to evict >retain_max KV!"
+
+    # And 14382-tok (kv_cap=16640) 16-Ref KV stays retained across Image release_all_traces() at 9500 MiB free DRAM
+    q_b2._prefix_kv_cache = {
+        "seq_len": 14382,
+        "k_list": [types.SimpleNamespace(shape=(1, 2, 16640, 128))],
+        "v_list": [types.SimpleNamespace(shape=(1, 2, 16640, 128))],
+    }
+    eng.release_all_traces()
+    assert q_b2._prefix_kv_cache is not None
+    # And under low DRAM (5000 MiB < 5500 MiB), Image release_all_traces() evicts it safely
+    monkeypatch.setattr(qmod, "dram_mib", lambda _d: {"allocated_mib": 26500.0, "free_mib": 5000.0})
+    eng.release_all_traces()
+    assert q_b2._prefix_kv_cache is None
+
+
+def test_floor13_image_output_format_webp_jpeg_and_strict_validation() -> None:
+    """Floor 13 Track 3 Item 10 red-first: optional output_format (png|webp|jpeg) + output_quality (50..100) on :8199."""
+    import base64
+    import io
+    import json
+    import numpy as np
+    from PIL import Image
+
+    ieng = _load_mod_with_stubs("_h3_img_f13_fmt", TOOLS_DIR / "h3_image_engine.py")
+
+    assert ieng.DEFAULT_OUTPUT_FORMAT == "png"
+    assert ieng.VALID_OUTPUT_FORMATS == frozenset({"png", "webp", "jpeg"})
+    assert ieng.validate_output_format(None) == "png"
+    assert ieng.validate_output_format("") == "png"
+    assert ieng.validate_output_format("WEBP") == "webp"
+    assert ieng.validate_output_format("jpeg") == "jpeg"
+    for bad_fmt in ("jpg", "gif", "bmp", True, 123):
+        with pytest.raises(ValueError):
+            ieng.validate_output_format(bad_fmt)
+
+    assert ieng.validate_output_quality(None) == 95
+    assert ieng.validate_output_quality(50) == 50
+    assert ieng.validate_output_quality(100) == 100
+    for bad_q in (True, False, 49, 101, "high", 95.5):
+        with pytest.raises(ValueError):
+            ieng.validate_output_quality(bad_q)
+
+    # Textured RGB gradient so lossy webp/jpeg compress much smaller than lossless PNG
+    yy, xx = np.mgrid[0:128, 0:128].astype(np.float32)
+    rgb = np.stack(
+        [
+            (127.0 + 90.0 * np.sin(xx / 7.0) * np.cos(yy / 9.0)),
+            (127.0 + 80.0 * np.cos(xx / 11.0 + yy / 13.0)),
+            (127.0 + 70.0 * np.sin((xx + yy) / 10.0)),
+        ],
+        axis=-1,
+    ).clip(0, 255).astype(np.uint8)
+
+    png_b = ieng.encode_image_output(rgb, output_format="png")
+    webp_b = ieng.encode_image_output(rgb, output_format="webp", output_quality=90)
+    jpeg_b = ieng.encode_image_output(rgb, output_format="jpeg", output_quality=90)
+    assert png_b.startswith(b"\x89PNG\r\n\x1a\n")
+    assert webp_b[:4] == b"RIFF" and webp_b[8:12] == b"WEBP"
+    assert jpeg_b[:3] == b"\xff\xd8\xff"
+    assert len(webp_b) < len(png_b) and len(jpeg_b) < len(png_b)
+    with Image.open(io.BytesIO(webp_b)) as iw, Image.open(io.BytesIO(jpeg_b)) as ij:
+        assert iw.size == (128, 128) and ij.size == (128, 128)
+
+    # HTTP request parser (JSON) accepts valid output_format/output_quality and rejects invalid/bool
+    req_w = ieng._parse_image_http_request(
+        "application/json",
+        json.dumps({"prompt": "hi", "output_format": "webp", "output_quality": 85}).encode("utf-8"),
+        "/v1/images/generations",
+    )
+    assert req_w["output_format"] == "webp" and req_w["output_quality"] == 85
+    req_def = ieng._parse_image_http_request(
+        "application/json",
+        json.dumps({"prompt": "hi"}).encode("utf-8"),
+        "/v1/images/generations",
+    )
+    assert req_def["output_format"] == "png" and req_def["output_quality"] == 95
+    with pytest.raises(ValueError):
+        ieng._parse_image_http_request(
+            "application/json",
+            json.dumps({"prompt": "hi", "output_format": "jpg"}).encode("utf-8"),
+            "/v1/images/generations",
+        )
+    with pytest.raises(ValueError):
+        ieng._parse_image_http_request(
+            "application/json",
+            json.dumps({"prompt": "hi", "output_quality": True}).encode("utf-8"),
+            "/v1/images/generations",
+        )
+
+    # Batch helper (n=2) encodes WebP and reports output_format in timing
+    class _FakeImgEng:
+        pdd_sigmas = [1.0, 0.0]
+
+        def generate_rgb(self, prompt, *, seed=0, **kw):
+            return rgb, {"total_s": 0.1, "out_size": "128x128", "n_refs": 0}
+
+    items, timing = ieng._run_image_batch_with_overlapped_png(_FakeImgEng(), dict(req_w, batch_n=2))
+    assert len(items) == 2
+    assert timing["output_format"] == "webp"
+    dec0 = base64.b64decode(items[0]["b64_json"])
+    assert dec0[:4] == b"RIFF" and dec0[8:12] == b"WEBP"
+
+
+
+
 
 
 

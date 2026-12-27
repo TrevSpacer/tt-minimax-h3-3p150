@@ -293,10 +293,22 @@ def _raw_views(spec: list, buf: torch.Tensor) -> dict[str, torch.Tensor]:
     return out
 
 
-def _atomic_write_json(path: str, payload: dict) -> None:
+def _atomic_write_json(path: str, payload: dict, *, preserve_mtime: bool = False) -> None:
+    orig_ns: tuple[int, int] | None = None
+    if preserve_mtime:
+        try:
+            st = os.stat(path)
+            orig_ns = (st.st_atime_ns, st.st_mtime_ns)
+        except OSError:
+            orig_ns = None
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
         json.dump(payload, f, indent=2)
+    if orig_ns is not None:
+        try:
+            os.utime(tmp, ns=orig_ns)
+        except OSError:
+            pass
     os.replace(tmp, path)
 
 
@@ -364,7 +376,10 @@ class PriorityDeviceLock:
             if vae_rel is not None:
                 vae_rel()
             if qwen_rel is not None:
-                qwen_rel()
+                try:
+                    qwen_rel(drop_large_kv=True)
+                except TypeError:
+                    qwen_rel()
             if hook is not None:
                 hook()
             yield
@@ -375,6 +390,8 @@ class PriorityDeviceLock:
 
 
 PRISTINE_BF16_PROFILE = "pristine_bf16"
+HEAVY_VIDEO_QWEN_KV_EVICT_S = 50_000
+HEAVY_VIDEO_QWEN_KV_RETAIN_MAX = 2048
 CORESIDENT_IMAGE_FALLBACK_PROFILE = "bfp8_sparse"
 
 
@@ -495,22 +512,28 @@ def _run_h3_background_warmup(
     if run_shape_warmup and bool(getattr(eng, "_blocks_on_device", True)) and not stop_flag[0] and callable(getattr(eng, "warmup_synthetic_step", None)):
         try:
             with dev_lock.acquire(PRIO_WARMUP):
-                if not stop_flag[0] and bool(getattr(eng, "_blocks_on_device", True)):
+                live_vid_armed = (getattr(eng, "_sig", None) is not None) or (getattr(eng, "oc_kinds", None) is not None)
+                if not stop_flag[0] and bool(getattr(eng, "_blocks_on_device", True)) and not live_vid_armed:
                     dt = eng.warmup_synthetic_step(WARMUP_VID_141F_S, image_mode=False)
                     warmed.append("vid_fl2va_141f")
                     print(f"[h6-fast] warmup vid_fl2va_141f (S={WARMUP_VID_141F_S}) done in {dt:.2f}s", flush=True)
+                elif live_vid_armed:
+                    print("[h6-fast] warmup vid_fl2va_141f skipped (live video client armed)", flush=True)
         except Exception as exc:
             print(f"[h6-fast] warmup vid_fl2va_141f skipped ({exc})", flush=True)
 
     if run_shape_warmup and warmup_extended and bool(getattr(eng, "_blocks_on_device", True)) and not stop_flag[0] and callable(getattr(eng, "warmup_synthetic_step", None)):
         try:
             with dev_lock.acquire(PRIO_WARMUP):
-                if not stop_flag[0] and bool(getattr(eng, "_blocks_on_device", True)):
+                live_vid_armed = (getattr(eng, "_sig", None) is not None) or (getattr(eng, "oc_kinds", None) is not None)
+                if not stop_flag[0] and bool(getattr(eng, "_blocks_on_device", True)) and not live_vid_armed:
                     dt = eng.warmup_synthetic_step(WARMUP_VID_REF2VA_141F_S, image_mode=False)
                     if hasattr(eng, "evict_large_ccl_bufs"):
                         eng.evict_large_ccl_bufs()
                     warmed.append("vid_ref2va_141f")
                     print(f"[h6-fast] warmup vid_ref2va_141f (S={WARMUP_VID_REF2VA_141F_S}) done in {dt:.2f}s", flush=True)
+                elif live_vid_armed:
+                    print("[h6-fast] warmup vid_ref2va_141f skipped (live video client armed)", flush=True)
         except Exception as exc:
             print(f"[h6-fast] warmup vid_ref2va_141f skipped ({exc})", flush=True)
 
@@ -522,7 +545,7 @@ def _run_h3_background_warmup(
                 ready_info["warmed_shapes"] = warmed
             ready_info["warmup_elapsed_s"] = round(time.perf_counter() - t_all, WARMUP_ROUND_DIGITS)
             ready_info["dram_free_mib_per_card"] = dram_free
-            _atomic_write_json(ready_path, ready_info)
+            _atomic_write_json(ready_path, ready_info, preserve_mtime=True)
             print(
                 f"[h6-fast] background post-ready complete (warmed={warmed}, alt_mat={ready_info.get('alt_ckpt_materialized', False)}) "
                 f"in {ready_info['warmup_elapsed_s']:.2f}s | DRAM free/card={dram_free:.1f} MiB",
@@ -1050,6 +1073,8 @@ def main() -> None:
                             rope_hash_in = str(h.get("rope_hash") or d.get("rope_hash") or "")
                         try:
                             with dev_lock.acquire(PRIO_MINIMAX):
+                                if qwen is not None and s_in >= HEAVY_VIDEO_QWEN_KV_EVICT_S and hasattr(qwen, "release_traces"):
+                                    qwen.release_traces(drop_large_kv=True, max_retain_len=HEAVY_VIDEO_QWEN_KV_RETAIN_MAX)
                                 eng.set_context(rope_t, segs_in, n_rows_in, s_in, rope_hash=rope_hash_in)
                         except ValueError as exc:
                             _send(conn, {"ok": False, "error": str(exc)})

@@ -25,9 +25,9 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## 07 MASTER PIPELINE \u2014 FLUX 3 Ultra-v2 (`127.0.0.1:8199`, `h3-stack flux3`) -> MiniMax H3 Video (`127.0.0.1:8197`)\n\n1. **Stage 1 (Co-Resident FLUX 3 on `127.0.0.1:8199`, `2.1\u20135.7 s`):** Active when host runs `h3-stack flux3`. Select any of **Ref 1..4** and press **`Ctrl+B`** for 1\u20134 ref Face + Trait + Dual-Style composition (`Auto \u2014 Smart Safe`).\n2. **Stage 2 (MiniMax H3 Video on `127.0.0.1:8197`, `~48\u201352 s`):** Automatically animates your FLUX 3 hero keyframe at 24fps + 32 kHz stereo audio (`cfg_audio=2.5` APG, optional `-16 LUFS`) and saves directly to your ComfyUI output folder.\n- *(When host runs `h3-stack h3image`, use **Template 11 \u00b7 MASTER H3-Image -> H3-Video** instead!)*"
+        "## 07 MASTER PIPELINE — FLUX 3 Ultra-v2 (`127.0.0.1:8199`) -> MiniMax H3 Video (`127.0.0.1:8197`)\n\n1. **Stage 1 (Co-Resident FLUX 3 on `127.0.0.1:8199`, `2.1–5.7 s`):** Auto-switches `h3image -> flux3` via `:8197/stack` when idle (~90 s one-time switch; `0 s` once on `flux3`). Select any of **Ref 1..4** and press **`Ctrl+B`** for 1–4 ref Face + Trait + Dual-Style composition (`Auto — Smart Safe`).\n2. **Stage 2 (MiniMax H3 Video on `127.0.0.1:8197`, `~48–52 s`):** Automatically animates your FLUX 3 hero keyframe at 24fps + 32 kHz stereo audio (`cfg_audio=2.5` APG, optional `-16 LUFS`) and saves directly to your ComfyUI output folder.\n- *Guardrails: returns `409` if another render is active, `423` if operator-locked, or `429` during the `60 s` stack-switch cooldown.*"
       ],
-      "title": "07 \u00b7 FLUX 3 -> MiniMax H3 v3 Master Pipeline"
+      "title": "07 · FLUX 3 -> MiniMax H3 v3 Master Pipeline"
     },
     {
       "id": 2,
@@ -70,7 +70,7 @@
         "example.png",
         "image"
       ],
-      "title": "Optional FLUX 3 Ref 1 \u00b7 Face (Ctrl+B)"
+      "title": "Optional FLUX 3 Ref 1 · Face (Ctrl+B)"
     },
     {
       "id": 3,
@@ -136,7 +136,7 @@
       },
       "widgets_values": [
         "ONE single continuous live-action cinema still photograph. A traveler in a dark wool coat stands on a wet basalt cliff overlooking an overcast Atlantic cove at blue hour, sea mist drifting in the wind. Cool steel-blue sky meets a warm distant harbor lantern glow. Full-frame 35mm anamorphic lens at f/2.8, natural skin grain, authentic wet stone and wool fabric texture.",
-        "ultra \u2014 Best Quality (16 steps, ~9.2s 2K) [Default]",
+        "ultra — Best Quality (16 steps, ~9.2s 2K) [Default]",
         "2K Widescreen 16:9 (2048x1120) [Default]",
         9130,
         "fixed",
@@ -144,11 +144,11 @@
         2048,
         1120,
         512,
-        "Auto \u2014 Smart Safe (768\u00b2 for 1-4 square, 512\u00b2 for 5+ or wide) [Default]",
+        "Auto — Smart Safe (768² for 1-4 square, 512² for 5+ or wide) [Default]",
         "http://127.0.0.1:8199",
         180
       ],
-      "title": "Stage 1 \u00b7 FLUX 3 Ultra-v2 Keyframe (127.0.0.1:8199)"
+      "title": "Stage 1 · FLUX 3 Ultra-v2 Keyframe (127.0.0.1:8199)"
     },
     {
       "id": 4,
@@ -228,7 +228,7 @@
         "Cinema Default (Anti-Artifact + Anti-Freeze)",
         ""
       ],
-      "title": "Stage 2 \u00b7 H3 Cinema Prompt Builder"
+      "title": "Stage 2 · H3 Cinema Prompt Builder"
     },
     {
       "id": 6,
@@ -287,8 +287,8 @@
         "Node name for S&R": "TTMiniMaxH3GenerateRemote"
       },
       "widgets_values": [
-        "fl2va \u2014 First / Last Frame to Video (Sub-90s) [Default]",
-        "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
+        "fl2va — First / Last Frame to Video (Sub-90s) [Default]",
+        "bfp8_sparse — Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
         "Fast-48s Pristine (10st res_2m, sh=8.0, APG [0.75,0.96] stride=1) [Default]",
         "HD Widescreen 16:9 (1280x704) [Default]",
         "5.9s Standard Cinema (141 frames, ~90s) [Default]",
@@ -311,7 +311,7 @@
         "inherit",
         0.0
       ],
-      "title": "Stage 2 \u00b7 MiniMax H3 v3 Generator (Sub-90s)"
+      "title": "Stage 2 · MiniMax H3 v3 Generator (Sub-90s)"
     },
     {
       "id": 7,
@@ -394,7 +394,7 @@
         "example.png",
         "image"
       ],
-      "title": "Optional FLUX 3 Ref 2 \u00b7 Traits (Ctrl+B)"
+      "title": "Optional FLUX 3 Ref 2 · Traits (Ctrl+B)"
     },
     {
       "id": 9,
@@ -437,7 +437,7 @@
         "example.png",
         "image"
       ],
-      "title": "Optional FLUX 3 Ref 3 \u00b7 Style 1 (Ctrl+B)"
+      "title": "Optional FLUX 3 Ref 3 · Style 1 (Ctrl+B)"
     },
     {
       "id": 10,
@@ -480,7 +480,7 @@
         "example.png",
         "image"
       ],
-      "title": "Optional FLUX 3 Ref 4 \u00b7 Style 2 (Ctrl+B)"
+      "title": "Optional FLUX 3 Ref 4 · Style 2 (Ctrl+B)"
     }
   ],
   "links": [

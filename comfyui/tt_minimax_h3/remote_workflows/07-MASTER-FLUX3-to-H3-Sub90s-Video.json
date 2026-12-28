@@ -25,7 +25,7 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## 07 MASTER PIPELINE — FLUX 3 Ultra-v2 (`127.0.0.1:8199`) -> MiniMax H3 Video (`127.0.0.1:8197`)\n\n1. **Stage 1 (Co-Resident FLUX 3 on `127.0.0.1:8199`, `2.1–5.7 s`):** Auto-switches `h3image -> flux3` via `:8197/stack` when idle (~90 s one-time switch; `0 s` once on `flux3`). Select any of **Ref 1..4** and press **`Ctrl+B`** for 1–4 ref Face + Trait + Dual-Style composition (`Auto — Smart Safe`).\n2. **Stage 2 (MiniMax H3 Video on `127.0.0.1:8197`, `~48–52 s`):** Automatically animates your FLUX 3 hero keyframe at 24fps + 32 kHz stereo audio (`cfg_audio=2.5` APG, optional `-16 LUFS`) and saves directly to your ComfyUI output folder.\n- *Guardrails: returns `409` if another render is active, `423` if operator-locked, or `429` during the `60 s` stack-switch cooldown.*"
+        "## 07 MASTER PIPELINE — FLUX 3 Ultra-v2 (`127.0.0.1:8199`) -> MiniMax H3 Video (`127.0.0.1:8197`)\n\n1. **Stage 1 (Co-Resident FLUX 3 on `127.0.0.1:8199`, `2.1–5.7 s`):** Auto-switches `h3image -> flux3` via `:8197/stack` when idle (~90 s one-time switch; `0 s` once on `flux3`). Select any of **Ref 1..4** and press **`Ctrl+B`** for 1–4 ref Face + Trait + Dual-Style composition (`Auto — Smart Safe`).\n2. **Stage 2 (MiniMax H3 Video on `127.0.0.1:8197`, `~48–52 s`):** Automatically animates your FLUX 3 hero keyframe at 24fps + 32 kHz stereo audio (`cfg_audio=2.5` APG, optional `-16 LUFS`) and saves directly to your ComfyUI output folder.\n- *Guardrails: returns `409` if another render is active, `423` if operator-locked, or `429` during the `60 s` stack-switch cooldown.*\n- **Hero depth & precision:** Switch `profile` to **`pristine_hifi4`** (`0 B` instant switch, `HiFi4` FP32-acc dense SDPA) and stay at **`<=16` steps** (`10–16st`) for maximum foreground/background depth."
       ],
       "title": "07 · FLUX 3 -> MiniMax H3 v3 Master Pipeline"
     },
@@ -311,7 +311,8 @@
         -1.0,
         "inherit",
         0.0,
-        0.0
+        0.0,
+        ""
       ],
       "title": "Stage 2 · MiniMax H3 v3 Generator (Sub-90s)"
     },

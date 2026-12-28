@@ -15,6 +15,7 @@ import argparse
 import collections
 import contextlib
 import heapq
+import inspect
 import io
 import json
 import mmap
@@ -54,10 +55,14 @@ PRIO_FLUX3 = 1
 PRIO_IMAGE = 1
 PRIO_WARMUP = 10
 WARMUP_START_DELAY_S = 1.0
+WARMUP_IMG_2MP_SIZE = "2048x1120"
 WARMUP_IMG_4MP_SIZE = "2048x2048"
 WARMUP_IMG_16MP_SIZE = "4096x4096"
 WARMUP_IMG_SEED = 7919
 WARMUP_IMG_STEPS = 1
+WARMUP_IMG_1REF_704P_S = 2048
+WARMUP_IMG_1REF_NUM_REFS = 1
+WARMUP_IMG_1REF_TOKENS = 880
 WARMUP_IMG_16REF_S = 33217
 WARMUP_VID_141F_S = 39488
 WARMUP_VID_REF2VA_141F_S = 54016
@@ -590,9 +595,11 @@ class PriorityDeviceLock:
 
 
 PRISTINE_BF16_PROFILE = "pristine_bf16"
+BF16_WEIGHT_PROFILES = ("pristine_bf16", "pristine_bf16_hifi4")
 HEAVY_VIDEO_QWEN_KV_EVICT_S = 50_000
 HEAVY_VIDEO_QWEN_KV_RETAIN_MAX = 2048
 CORESIDENT_IMAGE_FALLBACK_PROFILE = "bfp8_sparse"
+ENV_IMAGE_PROFILE = "H6_IMAGE_PROFILE"
 
 
 def _resolve_image_coresidency(
@@ -602,17 +609,67 @@ def _resolve_image_coresidency(
 ) -> tuple[bool, str, str]:
     """Resolve (use_ram_swap, dram_mode, image_profile) for co-resident H3-Image.
 
-    Under pristine_bf16, loading both 50-block Video and Image DiTs in BF16 leaves only
-    ~1.95 GiB/card free DRAM and OOMs on the first 141f ReduceScatter. Automatically switch
-    to ram_swap with compact bfp8_sparse Image DiT so Video Gold Master keeps ~10.5 GiB/card
-    free DRAM while :8199 Image stays callable on demand.
+    Under BF16-weight Video Gold Master profiles (`pristine_bf16`, `pristine_bf16_hifi4`),
+    loading both 50-block Video and Image DiTs in BF16 leaves only ~1.95 GiB/card free DRAM
+    and OOMs on the first 141f ReduceScatter. Automatically switch to ram_swap with compact
+    bfp8_sparse Image DiT so Video Gold Master keeps ~10.5 GiB/card free DRAM while :8199 Image
+    stays callable on demand. Optional H6_IMAGE_PROFILE lets :8199 run an independent BFP8
+    profile (e.g. pristine HiFi2 or pristine_hifi4) without changing Video DiT.
     """
     if not image_ckpt:
         return False, "all_resident", profile
-    if profile == PRISTINE_BF16_PROFILE:
-        return True, "ram_swap", CORESIDENT_IMAGE_FALLBACK_PROFILE
+    ov = os.environ.get(ENV_IMAGE_PROFILE, "").strip()
+    if ov:
+        valid_img_profs = tuple(p for p in PROFILES if p not in BF16_WEIGHT_PROFILES)
+        if ov not in valid_img_profs:
+            raise ValueError(
+                f"{ENV_IMAGE_PROFILE}={ov!r} is unsupported for co-resident H3-Image; expected one of {valid_img_profs}"
+            )
+    if profile in BF16_WEIGHT_PROFILES:
+        return True, "ram_swap", ov or CORESIDENT_IMAGE_FALLBACK_PROFILE
     use_swap = bool(dit_ram_swap)
-    return use_swap, ("ram_swap" if use_swap else "all_resident"), profile
+    return use_swap, ("ram_swap" if use_swap else "all_resident"), ov or profile
+
+
+def _call_warmup_synthetic(dit: Any, seq_len: int, **kw: Any) -> float:
+    """Invoke dit.warmup_synthetic_step forwarding only kwargs accepted by its signature (test-mock safe)."""
+    fn = dit.warmup_synthetic_step
+    try:
+        sig = inspect.signature(fn)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if not has_varkw:
+            kw = {k: v for k, v in kw.items() if k in sig.parameters}
+    except (TypeError, ValueError):
+        pass
+    return float(fn(seq_len, **kw))
+
+
+def _precision_telemetry(eng: Any, vae: Any, img_dit: Any, img_vae: Any) -> dict[str, Any]:
+    """Build unified precision observability fields shared across h6.ready, stats RPC, and :8199 /metrics."""
+    if callable(getattr(eng, "_use_hifi4_mm", None)):
+        use_hifi4 = bool(eng._use_hifi4_mm())
+    else:
+        use_hifi4 = (getattr(eng, "profile", "") in ("pristine_hifi4", "pristine_bf16_hifi4")) or bool(
+            getattr(eng, "pristine_hifi4", False)
+        )
+    if img_vae is None:
+        iv_prec = None
+    elif callable(getattr(img_vae, "precision_summary", None)):
+        iv_prec = img_vae.precision_summary()
+    else:
+        iv_prec = {
+            "hi_prec": bool(getattr(img_vae, "hi_prec", False)),
+            "bf16_act": bool(getattr(img_vae, "bf16_act", False)),
+            "hifi4": bool(getattr(img_vae, "hifi4_prec", False)),
+        }
+    return {
+        "pristine_hifi4": use_hifi4,
+        "image_profile": getattr(img_dit, "profile", None) if img_dit is not None else None,
+        "video_vae_hi_prec": bool(getattr(vae, "hi_prec", False)) if vae is not None else None,
+        "image_vae_hi_prec": iv_prec["hi_prec"] if iv_prec is not None else None,
+        "image_vae_bf16_act": iv_prec["bf16_act"] if iv_prec is not None else None,
+        "image_vae_hifi4": iv_prec["hifi4"] if iv_prec is not None else None,
+    }
 
 
 def _run_h3_background_warmup(
@@ -652,7 +709,8 @@ def _run_h3_background_warmup(
             print(f"[h6-fast] background alt-ckpt materialize skipped ({exc})", flush=True)
 
     img_on_dev = run_shape_warmup and img_eng is not None and bool(getattr(getattr(img_eng, "dit", None), "_blocks_on_device", True))
-    if img_on_dev and not stop_flag[0]:
+
+    def _run_img_warmup_shape(label: str, size_str: str, prompt_text: str) -> None:
         try:
             with dev_lock.acquire(PRIO_WARMUP):
                 if not stop_flag[0] and bool(getattr(getattr(img_eng, "dit", None), "_blocks_on_device", True)):
@@ -661,50 +719,53 @@ def _run_h3_background_warmup(
                     saved_stats = dict(stats_ref) if isinstance(stats_ref, dict) else None
                     try:
                         img_eng.generate(
-                            "Warmup benchmark still frame.",
-                            size=WARMUP_IMG_4MP_SIZE,
+                            prompt_text,
+                            size=size_str,
                             seed=WARMUP_IMG_SEED,
                             steps=WARMUP_IMG_STEPS,
+                            is_warmup=True,
                         )
                     finally:
                         if saved_stats is not None and isinstance(stats_ref, dict):
                             stats_ref.update(saved_stats)
                         if hasattr(img_eng.dit, "evict_large_ccl_bufs"):
                             img_eng.dit.evict_large_ccl_bufs()
-                    warmed.append("img_2048_4mp")
-                    print(f"[h6-fast] warmup img_2048_4mp done in {time.perf_counter() - t0:.2f}s", flush=True)
+                    warmed.append(label)
+                    print(f"[h6-fast] warmup {label} done in {time.perf_counter() - t0:.2f}s", flush=True)
         except Exception as exc:
-            print(f"[h6-fast] warmup img_2048_4mp skipped ({exc})", flush=True)
+            print(f"[h6-fast] warmup {label} skipped ({exc})", flush=True)
+
+    if img_on_dev and not stop_flag[0]:
+        _run_img_warmup_shape("img_2048_4mp", WARMUP_IMG_4MP_SIZE, "Warmup benchmark still frame.")
 
     if img_on_dev and warmup_extended and not stop_flag[0]:
+        _run_img_warmup_shape("img_2048x1120_2mp", WARMUP_IMG_2MP_SIZE, "Warmup benchmark 2MP cinema frame.")
+
+    if img_on_dev and warmup_extended and not stop_flag[0]:
+        _run_img_warmup_shape("img_4096_16mp", WARMUP_IMG_16MP_SIZE, "Warmup benchmark 16MP frame.")
+
+    if img_on_dev and warmup_extended and not stop_flag[0] and callable(getattr(img_eng.dit, "warmup_synthetic_step", None)):
         try:
             with dev_lock.acquire(PRIO_WARMUP):
                 if not stop_flag[0] and bool(getattr(getattr(img_eng, "dit", None), "_blocks_on_device", True)):
-                    t0 = time.perf_counter()
-                    stats_ref = getattr(img_eng, "_stats", None)
-                    saved_stats = dict(stats_ref) if isinstance(stats_ref, dict) else None
-                    try:
-                        img_eng.generate(
-                            "Warmup benchmark 16MP frame.",
-                            size=WARMUP_IMG_16MP_SIZE,
-                            seed=WARMUP_IMG_SEED,
-                            steps=WARMUP_IMG_STEPS,
-                        )
-                    finally:
-                        if saved_stats is not None and isinstance(stats_ref, dict):
-                            stats_ref.update(saved_stats)
-                        if hasattr(img_eng.dit, "evict_large_ccl_bufs"):
-                            img_eng.dit.evict_large_ccl_bufs()
-                    warmed.append("img_4096_16mp")
-                    print(f"[h6-fast] warmup img_4096_16mp done in {time.perf_counter() - t0:.2f}s", flush=True)
+                    dt = _call_warmup_synthetic(
+                        img_eng.dit,
+                        WARMUP_IMG_1REF_704P_S,
+                        image_mode=True,
+                        num_refs=WARMUP_IMG_1REF_NUM_REFS,
+                        tokens_per_ref=WARMUP_IMG_1REF_TOKENS,
+                        target_tokens=WARMUP_IMG_1REF_TOKENS,
+                    )
+                    warmed.append("img_1ref_1280x704")
+                    print(f"[h6-fast] warmup img_1ref_1280x704 (S={WARMUP_IMG_1REF_704P_S}) done in {dt:.2f}s", flush=True)
         except Exception as exc:
-            print(f"[h6-fast] warmup img_4096_16mp skipped ({exc})", flush=True)
+            print(f"[h6-fast] warmup img_1ref_1280x704 skipped ({exc})", flush=True)
 
     if img_on_dev and not stop_flag[0] and callable(getattr(img_eng.dit, "warmup_synthetic_step", None)):
         try:
             with dev_lock.acquire(PRIO_WARMUP):
                 if not stop_flag[0] and bool(getattr(getattr(img_eng, "dit", None), "_blocks_on_device", True)):
-                    dt = img_eng.dit.warmup_synthetic_step(WARMUP_IMG_16REF_S, image_mode=True)
+                    dt = _call_warmup_synthetic(img_eng.dit, WARMUP_IMG_16REF_S, image_mode=True)
                     warmed.append("img_16ref_4mp")
                     print(f"[h6-fast] warmup img_16ref_4mp (S={WARMUP_IMG_16REF_S}) done in {dt:.2f}s", flush=True)
         except Exception as exc:
@@ -945,6 +1006,7 @@ def main() -> None:
             "total_lock_wait_s": round(cur_lw, ROUND_SUMMARY_DIGITS),
             "ckpt_swaps": cur_sw,
             "load_s": round(cur_load_s, WARMUP_ROUND_DIGITS),
+            **_precision_telemetry(eng, vae, img_dit, img_vae),
         }
         if dram_free is not None:
             out["dram_free_mib_per_card"] = round(dram_free, 1)
@@ -1007,7 +1069,7 @@ def main() -> None:
             if qwen is None or vae_enc is None:
                 raise RuntimeError("--image-ckpt requires --qwen3vl-ckpt and VAE encoder on shared MeshDevice")
             print(
-                f"[h6-fast] loading TP={a.tp} co-resident MiniMax-H3-Image DiT ({dram_mode}) from {a.image_ckpt} ...",
+                f"[h6-fast] loading TP={a.tp} co-resident MiniMax-H3-Image DiT ({dram_mode}, profile={image_profile}) from {a.image_ckpt} ...",
                 flush=True,
             )
             img_dit = H3FastStack(
@@ -1018,6 +1080,7 @@ def main() -> None:
                 oncard=a.oncard,
                 rs_num_links=a.num_links,
                 mesh=eng.mesh,
+                allow_env_hifi4=False,
             )
             print(f"[h6-fast] loading 24-block DP={a.tp} Image VAE Decoder from {a.image_vae_ckpt} ...", flush=True)
             img_vae = H3FastVAEDecoder(a.image_vae_ckpt, tp=a.tp, mesh=eng.mesh)
@@ -1035,7 +1098,7 @@ def main() -> None:
             if use_ram_swap:
                 dt_off = img_dit.offload_blocks_to_host()
                 print(
-                    f"[h6-fast] Mode B ({'auto pristine_bf16' if a.profile == PRISTINE_BF16_PROFILE else '--dit-ram-swap'}): "
+                    f"[h6-fast] Mode B ({f'auto {a.profile}' if a.profile in BF16_WEIGHT_PROFILES else '--dit-ram-swap'}): "
                     f"offloaded Image DiT ({image_profile}) to pinned host RAM in {dt_off:.2f}s",
                     flush=True,
                 )
@@ -1076,6 +1139,12 @@ def main() -> None:
                     "vae_tiles": snap["vae_tiles"],
                     "total_lock_wait_s": snap["total_lock_wait_s"],
                     "ckpt_swaps": snap["ckpt_swaps"],
+                    "pristine_hifi4": snap["pristine_hifi4"],
+                    "image_profile": snap["image_profile"],
+                    "video_vae_hi_prec": snap["video_vae_hi_prec"],
+                    "image_vae_hi_prec": snap["image_vae_hi_prec"],
+                    "image_vae_bf16_act": snap["image_vae_bf16_act"],
+                    "image_vae_hifi4": snap["image_vae_hifi4"],
                 }
 
             img_eng = MiniMaxH3ImageEngine(
@@ -1102,13 +1171,20 @@ def main() -> None:
         load_s = time.perf_counter() - t0
         with dev_lock.acquire(PRIO_MINIMAX, run_hooks=False):
             dram_free_mib = eng.dram_free_mib()
+        prec_tel = _precision_telemetry(eng, vae, img_dit, img_vae)
         dp_tag = f"DP={a.tp}"
+        img_vae_tag = (
+            f"hi={prec_tel['image_vae_hi_prec']},bf16={prec_tel['image_vae_bf16_act']},hifi4={prec_tel['image_vae_hifi4']}"
+            if img_vae
+            else "off"
+        )
         print(
             f"[h6-fast] READY in {load_s:.1f}s | tp={a.tp} | profile={eng.profile} | "
+            f"pristine_hifi4={prec_tel['pristine_hifi4']} | "
             f"vae_dec={dp_tag if vae else 'off'} | vae_enc={f'{dp_tag}(1f+17f)' if vae_enc else 'off'} | "
             f"qwen3vl={f':{qwen_port}({vit_dev})' if qwen else 'off'} | "
             f"flux3={f':{flux3_port}' if flux3 else 'off'} | "
-            f"h3_image={f':{image_port}({dram_mode})' if img_eng else 'off'} | "
+            f"h3_image={f':{image_port}({dram_mode},{image_profile},vae:{img_vae_tag})' if img_eng else 'off'} | "
             f"DRAM free/card={dram_free_mib:.0f} MiB",
             flush=True,
         )
@@ -1144,6 +1220,7 @@ def main() -> None:
                 "frame": "raw",
                 "oncard": eng.oc_level,
                 "token_refiner": bool(eng.tr_w),
+                **prec_tel,
             })
             _atomic_write_json(a.ready, dict(ready_info))
         print(f"[h6-fast] listening on {a.sock}", flush=True)
@@ -1215,6 +1292,7 @@ def main() -> None:
                             eng.set_profile(want)
                         with ready_info_lock:
                             ready_info["profile"] = eng.profile
+                            ready_info["pristine_hifi4"] = _precision_telemetry(eng, vae, img_dit, img_vae)["pristine_hifi4"]
                             ready_info["late_sigma"] = getattr(eng, "late_refine_sigma", 0.0)
                             ready_info["late_mode"] = getattr(eng, "late_refine_mode", "pristine")
                             ready_snap = dict(ready_info)
@@ -1636,6 +1714,7 @@ def main() -> None:
                                 eng.set_profile(want, late_sigma=late_sigma, late_mode=late_mode)
                             with ready_info_lock:
                                 ready_info["profile"] = eng.profile
+                                ready_info["pristine_hifi4"] = _precision_telemetry(eng, vae, img_dit, img_vae)["pristine_hifi4"]
                                 ready_info["late_sigma"] = eng.late_refine_sigma
                                 ready_info["late_mode"] = eng.late_refine_mode
                                 _atomic_write_json(a.ready, dict(ready_info))

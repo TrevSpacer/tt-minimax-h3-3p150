@@ -90,6 +90,25 @@ SPARSE_MAX_CHUNKS = 1024
 SPARSE_GROUP_MAX = 1
 SPARSE_GROUP_TWO = 1
 ACMRMS_MCAST_MIN_ROWS = 2
+
+# Blackhole FP32-dest (HiFi4 + fp32_dest_acc_en=True) minimal_matmul hardware ceilings (subblock_h * subblock_w <= 4)
+HIFI4_MM_MAX_M = 4
+HIFI4_MM_MAX_K = 8
+HIFI4_MM_MAX_N = 8
+HIFI4_MM_MAX_SB = 2
+
+
+def cap_hifi4_mm_cfg(cfg, mm_cls=None):
+    """Clamp minimal_matmul blocking to Blackhole FP32-dest L1 & DST volume (subblock_h*subblock_w <= 4) limits."""
+    ctor = mm_cls if mm_cls is not None else ttnn.MinimalMatmulConfig
+    return ctor(
+        M_block_size=min(HIFI4_MM_MAX_M, cfg.M_block_size),
+        K_block_size=min(HIFI4_MM_MAX_K, cfg.K_block_size),
+        N_block_size=min(HIFI4_MM_MAX_N, cfg.N_block_size),
+        subblock_h=min(HIFI4_MM_MAX_SB, cfg.subblock_h),
+        subblock_w=min(HIFI4_MM_MAX_SB, cfg.subblock_w),
+        compute_with_storage_grid_size=cfg.compute_with_storage_grid_size,
+    )
 ACMRMS_MCAST_SEM_READY = 0
 ACMRMS_MCAST_SEM_DONE = 1
 SPARSE_MAX_ROUTE_SEGS = 24
@@ -317,7 +336,8 @@ FUSED_CB_MIX = 19
 FUSED_BATCH = 4
 FUSED_IO_PAGES = 8
 FUSED_PIN_DB_TILES = 124
-FUSED_PIN_DB_TILES_DEST_REUSE = 168
+FUSED_PIN_DB_TILES_DEST_REUSE = 160
+FUSED_PIN_DB_TILES_BF16_DEST_REUSE = 152
 FUSED_PIN_MAX_WT = 168
 TOPK_CB_SC_W = 2
 TOPK_CB_OUT_W = 3
@@ -9150,12 +9170,15 @@ class H3BlackholeKernels:
             out_h = self._empty_like_or_new(p_sp if p_sp.dtype == out_dtype else x_sp, out_dtype)
             p_bit = 1 if p_dt == ttnn.bfloat8_b else 0
             o_bit = 1 if out_dtype == ttnn.bfloat8_b else 0
+            pin_cap = (
+                FUSED_PIN_DB_TILES_DEST_REUSE
+                if (p_bit == 1 and o_bit == 1)
+                else FUSED_PIN_DB_TILES_BF16_DEST_REUSE
+            )
             pin_t = (
-                (min(w_t, FUSED_PIN_DB_TILES_DEST_REUSE) // FUSED_BATCH) * FUSED_BATCH
+                (min(w_t, pin_cap) // FUSED_BATCH) * FUSED_BATCH
                 if (
-                    p_bit == 1
-                    and o_bit == 1
-                    and w_t <= FUSED_PIN_MAX_WT
+                    w_t <= FUSED_PIN_MAX_WT
                     and (w_t % FUSED_BATCH) == 0
                     and st >= self.ncores
                 )
@@ -9221,9 +9244,10 @@ class H3BlackholeKernels:
                     self._cb(FUSED_CB_ACC, ttnn.float32, FP32_TILE_BYTES, 1),
                     self._cb(FUSED_CB_ACC2, ttnn.float32, FP32_TILE_BYTES, 1),
                     self._cb(FUSED_CB_XNEW, ttnn.bfloat16, BF16_TILE_BYTES, w_t),
-                    # Blackhole L1 SRAM physics invariant (L1_SMALL_BYTES=16384 -> buffer base 1,554,432 B):
-                    # full-pin (pin_t==w_t==168) uses 1,550,464 B (3,968 B headroom) at FUSED_BATCH=4;
-                    # raising CB_OUT_X to io_pages=8 adds +8,192 B and clashes at 1,558,656 B.
+                    # Blackhole L1 SRAM physics invariant (L1_SMALL_BYTES=16384 -> buffer ceiling 1,554,432 B):
+                    # pin_t=168 + CB_OUT_X=4 used 1,550,464 B (3,968 B headroom) and clashed by 128 B with a
+                    # 4 KiB L1 buffer at 1,550,336 B; pin_t=160 + double-buffered CB_OUT_X=8 uses 1,542,272 B
+                    # (12,160 B headroom; 95.2% db L1-pinned, 8-tile tail streamed in idle cb_x).
                     self._cb(FUSED_CB_OUT_X, ttnn.bfloat16, BF16_TILE_BYTES, FUSED_BATCH if pin_t >= w_t else io_pages),
                     self._cb(FUSED_CB_OUT_H, out_dtype, out_tb, io_pages),
                 ]

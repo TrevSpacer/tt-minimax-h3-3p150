@@ -25,7 +25,7 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## MiniMax H3 Video (4x Blackhole P150 K4) — Multi-Ref + Blender Clay + Voice Ref2VA (up to 9p+3v+3a)\n\n- **Instant `~0.6 s` DMA hot-swap:** Automatically switches the 4x P150 engine to `ref2va` in **`~0.6 s`** with zero service restarts.\n- **Full 9p + 3v + 3a Inputs:** Wire up to 9 reference images (`ref_image_1..9`, Hero face in `Ref 1`), up to 3 Blender/reference videos (`ref_video_1..3`, `17k+5` frames), and up to 3 reference voices/audios (`ref_audio_1..3`).\n- **Live Progress, Cancel & LUFS:** Live step progress bar + instant safe Cancel; `cfg_audio_override = -1.0` uses `2.5` APG; set `normalize_lufs = -16.0` for broadcast loudness."
+        "## MiniMax H3 Video (4x Blackhole P150 K4) — Multi-Ref + Blender Clay + Voice Ref2VA (up to 9p+3v+3a)\n\n- **Instant `~0.6 s` DMA hot-swap:** Automatically switches the 4x P150 engine to `ref2va` in **`~0.6 s`** with zero service restarts.\n- **Full 9p + 3v + 3a Inputs:** Wire up to 9 reference images (`ref_image_1..9`, Hero face in `Ref 1`), up to 3 Blender/reference videos (`ref_video_1..3`, `17k+5` frames), and up to 3 reference voices/audios (`ref_audio_1..3`).\n- **Live Progress, Cancel & LUFS:** Live step progress bar + instant safe Cancel; `cfg_audio_override = -1.0` uses `2.5` APG; set `normalize_lufs = -16.0` for broadcast loudness.\n- **Hero depth & precision:** Switch `profile` to **`pristine_hifi4`** (`0 B` instant switch, `HiFi4` FP32-acc dense SDPA) and stay at **`<=16` steps** (`10–16st`) for maximum foreground/background depth."
       ],
       "title": "06 · MiniMax H3 v3 Ref2VA & Blender Guide"
     },
@@ -330,7 +330,8 @@
         -1.0,
         "inherit",
         0.0,
-        0.0
+        0.0,
+        ""
       ],
       "title": "3. MiniMax H3 v3 Ref2VA (5f Look-Dev -> 141f Final)"
     },

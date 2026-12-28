@@ -25,7 +25,7 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## MiniMax H3 4x P150 K4 — 2-Shot Storyboard Continuity (Shot 1 -> Last Frame -> Shot 2)\n\n- **One-wire shot continuity:** `TTMiniMaxH3ExtractFrame (mode='last')` feeds Shot 1's final decoded frame directly into Shot 2's `first_frame` anchor with zero manual batch math.\n- **Single StackLoader:** Both shots share one `TTMiniMaxH3StackLoader` (`~46–48 s/shot` at `1280x704x141f`), saving both `shot1` and `shot2` MP4s after passing `TTMiniMaxH3QualityGate`."
+        "## MiniMax H3 4x P150 K4 — 2-Shot Storyboard Continuity (Shot 1 -> Last Frame -> Shot 2)\n\n- **One-wire shot continuity:** `TTMiniMaxH3ExtractFrame (mode='last')` feeds Shot 1's final decoded frame directly into Shot 2's `first_frame` anchor with zero manual batch math.\n- **Single StackLoader:** Both shots share one `TTMiniMaxH3StackLoader` (`~46–48 s/shot` at `1280x704x141f`), saving both `shot1` and `shot2` MP4s after passing `TTMiniMaxH3QualityGate`.\n- **Hero depth & precision:** Switch `profile` to **`pristine_hifi4`** (`0 B` instant switch, `HiFi4` FP32-acc dense SDPA) and stay at **`<=16` steps** (`10–16st`) for maximum foreground/background depth."
       ],
       "title": "09 · H3 2-Shot Storyboard Continuity Guide"
     },

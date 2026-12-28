@@ -68,6 +68,42 @@ VAE_BATCH_MAX_S = 2112
 VAE_ROPE_SIG_DIGEST_BYTES = 16
 VAE_HS_HGRP_VIDEO = 8
 VAE_HS_HGRP_IMAGE = 8
+HIFI4_MM_MAX_M = int(getattr(_bhk, "HIFI4_MM_MAX_M", 4))
+HIFI4_MM_MAX_K = int(getattr(_bhk, "HIFI4_MM_MAX_K", 8))
+HIFI4_MM_MAX_N = int(getattr(_bhk, "HIFI4_MM_MAX_N", 8))
+HIFI4_MM_MAX_SB = int(getattr(_bhk, "HIFI4_MM_MAX_SB", 2))
+# Silicon-swept bit-exact (max_diff=0.000000 vs (4,8,8,2,2)) 24L Image VAE HiFi4 blockings (-8.5% QKV/OUT)
+VAE_MM_HIFI4_M_LARGE = 8
+VAE_MM_HIFI4_M_FF1 = 4
+VAE_MM_HIFI4_K = 8
+VAE_MM_HIFI4_N = 8
+VAE_MM_HIFI4_SB = 2
+
+
+def _cap_hifi4_mm_cfg(cfg):
+    """Clamp minimal_matmul blocking to Blackhole FP32-dest L1 & DST volume (subblock_h*subblock_w <= 4) limits."""
+    helper = getattr(_bhk, "cap_hifi4_mm_cfg", None)
+    if callable(helper):
+        return helper(cfg, ttnn.MinimalMatmulConfig)
+    return ttnn.MinimalMatmulConfig(
+        M_block_size=min(HIFI4_MM_MAX_M, cfg.M_block_size),
+        K_block_size=min(HIFI4_MM_MAX_K, cfg.K_block_size),
+        N_block_size=min(HIFI4_MM_MAX_N, cfg.N_block_size),
+        subblock_h=min(HIFI4_MM_MAX_SB, cfg.subblock_h),
+        subblock_w=min(HIFI4_MM_MAX_SB, cfg.subblock_w),
+        compute_with_storage_grid_size=cfg.compute_with_storage_grid_size,
+    )
+
+
+def _resolve_vae_precision_flags(*, is_image_2d: bool) -> tuple[bool, bool, bool]:
+    """Resolve (hi_prec, bf16_act, hifi4_prec) from env without affecting Video VAE unless H7_VID_VAE_HI_PREC=1."""
+    hi_prec = bool(
+        (is_image_2d and os.environ.get("H7_IMG_VAE_HI_PREC", "0").strip() == "1")
+        or ((not is_image_2d) and os.environ.get("H7_VID_VAE_HI_PREC", "0").strip() == "1")
+    )
+    bf16_act = bool(hi_prec and os.environ.get("H7_VAE_BF16_ACT", "0").strip() == "1")
+    hifi4_prec = bool(hi_prec and os.environ.get("H7_VAE_HIFI4", "0").strip() == "1")
+    return hi_prec, bf16_act, hifi4_prec
 
 # Canonical MiniMax H3 24-ch latent stats (shared across Video VAE and Image VAE)
 H3_LATENTS_MEAN = (
@@ -244,7 +280,9 @@ class H3FastVAEDecoder:
             self.rot_ratio = float(spec["rot_ratio"])
             self.rot_half = int(spec["rot_half"])
             self.is_image_2d = bool(spec["is_image_2d"])
-            self.hi_prec = bool(self.is_image_2d and os.environ.get("H7_IMG_VAE_HI_PREC", "0").strip() == "1")
+            self.hi_prec, self.bf16_act, self.hifi4_prec = _resolve_vae_precision_flags(
+                is_image_2d=self.is_image_2d
+            )
             self.lofi_blk_start = self.nblocks if self.hi_prec else VAE_LOFI_BLK_START
             self.lofi_blk_end = -1 if self.hi_prec else max(self.lofi_blk_start, self.nblocks - 2)
             self.max_batch_per_card = VAE_IMG_MAX_BATCH_PER_CARD if self.is_image_2d else VAE_MAX_BATCH_PER_CARD
@@ -327,6 +365,24 @@ class H3FastVAEDecoder:
                 N_block_size=VAE_MM_N_BLK_FF1_LARGE,
                 subblock_h=VAE_MM_SB_H,
                 subblock_w=VAE_MM_SB_W,
+                compute_with_storage_grid_size=self.grid,
+            )
+            self.mm_cfg_small_hifi4 = _cap_hifi4_mm_cfg(self.mm_cfg_small)
+            self.mm_cfg_large_hifi4 = ttnn.MinimalMatmulConfig(
+                M_block_size=VAE_MM_HIFI4_M_LARGE,
+                K_block_size=VAE_MM_HIFI4_K,
+                N_block_size=VAE_MM_HIFI4_N,
+                subblock_h=VAE_MM_HIFI4_SB,
+                subblock_w=VAE_MM_HIFI4_SB,
+                compute_with_storage_grid_size=self.grid,
+            )
+            self.mm_cfg_qkv_large_hifi4 = self.mm_cfg_large_hifi4
+            self.mm_cfg_ff1_large_hifi4 = ttnn.MinimalMatmulConfig(
+                M_block_size=VAE_MM_HIFI4_M_FF1,
+                K_block_size=VAE_MM_HIFI4_K,
+                N_block_size=VAE_MM_HIFI4_N,
+                subblock_h=VAE_MM_HIFI4_SB,
+                subblock_w=VAE_MM_HIFI4_SB,
                 compute_with_storage_grid_size=self.grid,
             )
             self.bh_kernels = H3BlackholeKernels(self.mesh, dim=self.dim, eps=VAE_EPS)
@@ -486,7 +542,8 @@ class H3FastVAEDecoder:
                     if self.verbose:
                         print(
                             f"  [h3-vae-fast] DP={self.tp} {kind_tag} flatbuffer cache hit "
-                            f"({self.nblocks} blocks in {time.perf_counter() - t0:.2f}s)",
+                            f"({self.nblocks} blocks in {time.perf_counter() - t0:.2f}s | "
+                            f"hi_prec={self.hi_prec} bf16_act={self.bf16_act} hifi4={self.hifi4_prec})",
                             flush=True,
                         )
                     cache_hit = True
@@ -552,14 +609,27 @@ class H3FastVAEDecoder:
             )
             if self.verbose and (i + 1) % PROGRESS_LOG_STEP == 0:
                 kind_tag = "Image2D" if self.is_image_2d else "Video3D"
+                prec_tag = (
+                    f" | hi_prec={self.hi_prec} bf16_act={self.bf16_act} hifi4={self.hifi4_prec}"
+                    if (i + 1) == self.nblocks
+                    else ""
+                )
                 print(
                     f"  [h3-vae-fast] DP={self.tp} {kind_tag} resident: {i + 1}/{self.nblocks} blocks "
-                    f"({time.perf_counter() - t0:.1f}s)",
+                    f"({time.perf_counter() - t0:.1f}s{prec_tag})",
                     flush=True,
                 )
         if use_cache and cache_dir is not None:
             self._save_to_weight_cache(cache_dir, cache_sig, cache_files)
         self.st.close()
+
+    def precision_summary(self) -> dict[str, bool]:
+        """Return effective precision flags for telemetry/health/startup observability."""
+        return {
+            "hi_prec": bool(getattr(self, "hi_prec", False)),
+            "bf16_act": bool(getattr(self, "bf16_act", False)),
+            "hifi4": bool(getattr(self, "hifi4_prec", False)),
+        }
 
     def release_traces(self) -> None:
         """Atomically release captured TT-Metal VAE traces + persistent IO buffers before FLUX 3 runs."""
@@ -705,14 +775,27 @@ class H3FastVAEDecoder:
         ln = None
         q_1 = k_1 = v_1 = q = k = v = v_h = at = at_in = o_p = h2 = f1 = f2 = None
         try:
+            act_dt = ttnn.bfloat16 if getattr(self, "bf16_act", False) else ttnn.bfloat8_b
+            use_hifi4 = bool(getattr(self, "hifi4_prec", False))
+            ck_hi = self.ck_hifi4 if use_hifi4 else self.ck_hifi2
+            if use_hifi4:
+                if is_large:
+                    mm_cfg = getattr(self, "mm_cfg_large_hifi4", None) or _cap_hifi4_mm_cfg(mm_cfg)
+                    mm_qkv = getattr(self, "mm_cfg_qkv_large_hifi4", None) or _cap_hifi4_mm_cfg(mm_qkv)
+                    mm_ff1 = getattr(self, "mm_cfg_ff1_large_hifi4", None) or _cap_hifi4_mm_cfg(mm_ff1)
+                else:
+                    mm_small_h4 = getattr(self, "mm_cfg_small_hifi4", None) or _cap_hifi4_mm_cfg(mm_cfg)
+                    mm_cfg = mm_small_h4
+                    mm_qkv = mm_small_h4
+                    mm_ff1 = mm_small_h4
             h = ttnn.experimental.dit_fused_distributed_rmsnorm(
                 x_cur, None, self.mesh, [], topology=ttnn.Topology.Linear, epsilon=VAE_EPS,
-                weight=self.W[0]["n1"], dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+                weight=self.W[0]["n1"], dtype=act_dt, compute_kernel_config=self.ck_hifi4,
             )
             for idx, b in enumerate(self.W):
                 in_mid = lofi_s <= idx <= lofi_e
-                ck_mm = self.ck_lofi if in_mid else self.ck_hifi2
-                ck_sdpa = self.ck_lofi if (use_lofi_sdpa and in_mid) else self.ck_hifi2
+                ck_mm = self.ck_lofi if in_mid else ck_hi
+                ck_sdpa = self.ck_lofi if (use_lofi_sdpa and in_mid) else ck_hi
                 q_1, k_1, v_1 = ttnn.experimental.minimal_matmul_split(
                     h, b["qkv_w"], bias_tensor=b["qkv_b"], chunks=QKV_CHUNKS, dim=-1,
                     config=mm_qkv, dtype=ttnn.bfloat16, compute_kernel_config=ck_mm,
@@ -722,7 +805,7 @@ class H3FastVAEDecoder:
                 if use_hs:
                     q, k, v = self.bh_kernels.qkv_nrs_halfsplit_bfp8(
                         q_1, k_1, v_1, self.ones_qk32, self.ones_qk32, cos_use, sin_use,
-                        heads, hgrp=getattr(self, "hs_hgrp", VAE_HS_HGRP_VIDEO),
+                        heads, out_dtype=act_dt, kv_dtype=act_dt, hgrp=getattr(self, "hs_hgrp", VAE_HS_HGRP_VIDEO),
                     )
                     ttnn.deallocate(q_1); q_1 = None
                     ttnn.deallocate(k_1); k_1 = None
@@ -732,17 +815,17 @@ class H3FastVAEDecoder:
                         q_1, None, self.mesh, [], topology=ttnn.Topology.Linear, epsilon=VAE_EPS,
                         num_heads_per_device=heads, per_head_norm=True,
                         transformation_mat=self.tmat_tt, rope_cos=cos_use, rope_sin=sin_use,
-                        dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+                        dtype=act_dt, compute_kernel_config=self.ck_hifi4,
                     )
                     k = ttnn.experimental.dit_fused_distributed_rmsnorm(
                         k_1, None, self.mesh, [], topology=ttnn.Topology.Linear, epsilon=VAE_EPS,
                         num_heads_per_device=heads, per_head_norm=True,
                         transformation_mat=self.tmat_tt, rope_cos=cos_use, rope_sin=sin_use,
-                        dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+                        dtype=act_dt, compute_kernel_config=self.ck_hifi4,
                     )
                     ttnn.deallocate(q_1); q_1 = None
                     ttnn.deallocate(k_1); k_1 = None
-                    if getattr(self, "bh_kernels", None) is not None and hasattr(self.bh_kernels, "v_split_bfp8"):
+                    if act_dt == ttnn.bfloat8_b and getattr(self, "bh_kernels", None) is not None and hasattr(self.bh_kernels, "v_split_bfp8"):
                         v = self.bh_kernels.v_split_bfp8(v_1, heads)
                         ttnn.deallocate(v_1); v_1 = None
                     else:
@@ -751,8 +834,12 @@ class H3FastVAEDecoder:
                             memory_config=ttnn.DRAM_MEMORY_CONFIG,
                         )
                         ttnn.deallocate(v_1); v_1 = None
-                        v = ttnn.typecast(v_h, ttnn.bfloat8_b)
-                        ttnn.deallocate(v_h); v_h = None
+                        if act_dt == ttnn.bfloat8_b:
+                            v = ttnn.typecast(v_h, ttnn.bfloat8_b)
+                            ttnn.deallocate(v_h); v_h = None
+                        else:
+                            v = v_h
+                            v_h = None
 
                 if b_card > 1:
                     at = ttnn.transformer.scaled_dot_product_attention(
@@ -775,8 +862,8 @@ class H3FastVAEDecoder:
                 ttnn.deallocate(q); q = None
                 ttnn.deallocate(k); k = None
                 ttnn.deallocate(v); v = None
-                if at_f.dtype != ttnn.bfloat8_b:
-                    at_in = ttnn.typecast(at_f, ttnn.bfloat8_b)
+                if at_f.dtype != act_dt:
+                    at_in = ttnn.typecast(at_f, act_dt)
                     ttnn.deallocate(at); at = None
                 else:
                     at_in = at_f
@@ -789,8 +876,8 @@ class H3FastVAEDecoder:
                 else:
                     ttnn.deallocate(at_in); at_in = None
 
-                # L1-resident fused add + RMSNorm -> BFP8 (zero DRAM bounce of y!)
-                y, h2 = self.bh_kernels.add_rmsnorm_bfp8(x_cur, o_p, b["n2"])
+                # L1-resident fused add + RMSNorm -> act_dt (BFP8 or BF16, zero DRAM bounce of y!)
+                y, h2 = self.bh_kernels.add_rmsnorm_bfp8(x_cur, o_p, b["n2"], out_dtype=act_dt)
                 ttnn.deallocate(o_p); o_p = None
                 if own_x_cur or idx > 0:
                     ttnn.deallocate(x_cur)
@@ -799,7 +886,7 @@ class H3FastVAEDecoder:
 
                 f1 = ttnn.experimental.minimal_matmul(
                     h2, b["ff1_w"], bias_tensor=b["ff1_b"], config=mm_ff1,
-                    dtype=ttnn.bfloat8_b, compute_kernel_config=ck_mm, fuse_swiglu=True,
+                    dtype=act_dt, compute_kernel_config=ck_mm, fuse_swiglu=True,
                 )
                 ttnn.deallocate(h2); h2 = None
                 f2 = ttnn.experimental.minimal_matmul(
@@ -808,7 +895,7 @@ class H3FastVAEDecoder:
                 )
                 ttnn.deallocate(f1); f1 = None
                 if idx + 1 < len(self.W):
-                    z, h = self.bh_kernels.add_rmsnorm_bfp8(x_cur, f2, self.W[idx + 1]["n1"])
+                    z, h = self.bh_kernels.add_rmsnorm_bfp8(x_cur, f2, self.W[idx + 1]["n1"], out_dtype=act_dt)
                 else:
                     z = ttnn.add(x_cur, f2)
                 ttnn.deallocate(f2); f2 = None
@@ -845,8 +932,10 @@ class H3FastVAEDecoder:
 
         out = None
         try:
+            po_ck = self.ck_hifi4 if getattr(self, "hifi4_prec", False) else self.ck_hifi2
             out = ttnn.experimental.minimal_matmul(
-                ln, self.po_w, bias_tensor=self.po_b, config=mm_cfg, compute_kernel_config=self.ck_hifi2,
+                ln, self.po_w, bias_tensor=self.po_b, config=mm_cfg,
+                compute_kernel_config=po_ck,
             )
         finally:
             ttnn.deallocate(ln)
@@ -915,7 +1004,15 @@ class H3FastVAEDecoder:
             return self._run_mesh_tensor(x_tt, b_card=b_card), True, False
         mapper = getattr(self, "_shard_mapper", None) or ttnn.ShardTensorToMesh(self.mesh, dim=0)
         stage_layout = ttnn.ROW_MAJOR_LAYOUT if hasattr(ttnn, "tilize") else ttnn.TILE_LAYOUT
-        tkey = (self._ctx_sig, b_card, n_patch)
+        tkey = (
+            self._ctx_sig,
+            b_card,
+            n_patch,
+            bool(getattr(self, "hi_prec", False)),
+            bool(getattr(self, "bf16_act", False)),
+            bool(getattr(self, "hifi4_prec", False)),
+            bool(getattr(self, "use_lofi_sdpa", False)),
+        )
         rec = self._traces.get(tkey)
         if rec is None:
             if self._traces:

@@ -9,9 +9,10 @@
 #   - status        : show active stack, lock state, h6.ready, :8198/:8199 health (--deep adds passive sysfs PCIe/AER/therm_trip/fan/EDAC, live stats RPC, /metrics)
 #   - check-cards   : 100% passive card fault/red-light check (therm_trip, heartbeat, PCIe, AER, fan, temp, EDAC; --auto-reset safely resets when idle)
 #   - reset-cards   : idle-guarded graceful stop -> refcnt==0 -> tt-reset-all [--dmc] -> restart active stack
-#   - cache         : inspect h3_tt_weights/ + h3_ref_nvme/ sizes (pass --prune-stale to remove stale flatbuffer dirs)
-#   - verify-deploy : deterministically check byte parity across local & remote ComfyUI nodes/templates + anchor dimensions
-#   - clean-tmp     : inspect expired /tmp/h3_stream_*.mp4 & _h3api_* temp orphans (dry-run by default; pass --apply when idle)
+#   - cache            : inspect h3_tt_weights/ + h3_ref_nvme/ sizes (pass --prune-stale / --prune-metal-cache)
+#   - verify-deploy    : deterministically check byte parity across local & remote ComfyUI nodes/templates + precision drop-in + anchor dimensions
+#   - sync-remote-client : dry-run (default) or --apply atomic sync of allow-listed remote nodes & templates to remote-client
+#   - clean-tmp        : inspect expired /tmp/h3_stream_*.mp4 & _h3api_* temp orphans (dry-run by default; pass --apply when idle)
 #
 # Never touches h6-card-fast.service config; waits for /sys/module/tenstorrent/refcnt == 0
 # between stops and starts so KMD/UMD transitions cleanly without card resets.
@@ -41,6 +42,7 @@ UV_CACHE_DIR="${H3_UV_CACHE_DIR:-${HOME}/.cache/uv}"
 METAL_CACHE_MAX_AGE_DAYS="${H3_METAL_CACHE_MAX_AGE_DAYS:-3}"
 METAL_CACHE_MAX_GIB="${H3_METAL_CACHE_MAX_GIB:-20}"
 CKPT_BIN="${H3_CKPT_BIN:-h3-ckpt}"
+PRECISION_DROPIN_FILE="${H3_PRECISION_DROPIN_FILE:-${HOME}/.config/systemd/user/h6-card-h3family.service.d/65-hifi2-image.conf}"
 REFCNT_FILE="/sys/module/tenstorrent/refcnt"
 TT_RESET_BIN="${TT_RESET_BIN:-./scripts/tt-reset-all}"
 SYSFS_TT_DIR="${H3_SYSFS_TT_DIR:-/sys/class/tenstorrent}"
@@ -323,14 +325,14 @@ show_status() {
     "$s_flux" "$s_img" "$refcnt" "$LOCK_FILE" "$READY" \
     "$QWEN_HEALTH_URL" "$IMAGE_HEALTH_URL" "$VIDEO_METRICS_URL" "$IMAGE_METRICS_URL" \
     "$deep" "$H3_DIR" "$SYSFS_TT_DIR" "$HEARTBEAT_SAMPLE_S" "$EDAC_GLOB" "$EXPECTED_CARDS" \
-    "$EDAC_SYSFS_DIR" "$AER_BASELINE_FILE" "$EDAC_CE_STATE_FILE" "$SOCK" <<'PY'
+    "$EDAC_SYSFS_DIR" "$AER_BASELINE_FILE" "$EDAC_CE_STATE_FILE" "$SOCK" "$PRECISION_DROPIN_FILE" <<'PY'
 import glob, json, os, socket, stat, struct, sys, time, urllib.request
 (
     s_flux, s_img, refcnt, lock_file, ready_file,
     qwen_url, img_health_url, vid_metrics_url, img_metrics_url,
     deep_s, h3_dir, sysfs_dir, sample_s_str, edac_glob, exp_cards_str,
-    edac_dir, base_path, ce_state_path, sock_path,
-) = sys.argv[1:20]
+    edac_dir, base_path, ce_state_path, sock_path, dropin_path,
+) = sys.argv[1:21]
 deep = deep_s == "1"
 
 def _get_json(url, timeout=2.0):
@@ -339,6 +341,36 @@ def _get_json(url, timeout=2.0):
             return json.loads(r.read().decode("utf-8"))
     except Exception:
         return None
+
+def _read_precision_dropin(path):
+    res = {"path": path, "present": False, "env": {}}
+    fd = -1
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 8192:
+            return res
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+            fd = -1
+            raw = fh.read(8192)
+        res["present"] = True
+        for ln in raw.splitlines():
+            s = ln.strip()
+            if not s or s.startswith("#") or not s.startswith("Environment="):
+                continue
+            kv = s[len("Environment="):].strip().strip('"').strip("'")
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                res["env"][k.strip()] = v.strip()
+    except OSError:
+        pass
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    return res
 
 lock_state = {"locked": False, "reason": None, "locked_at": None}
 try:
@@ -373,14 +405,31 @@ if os.path.isfile(ready_file):
     except Exception:
         ready_obj = None
 
+img_health = _get_json(img_health_url)
+dropin_info = _read_precision_dropin(dropin_path)
+r_map = ready_obj if isinstance(ready_obj, dict) else {}
+ih_map = img_health if isinstance(img_health, dict) else {}
+precision_summary = {
+    "video_profile": r_map.get("profile"),
+    "pristine_hifi4": r_map.get("pristine_hifi4"),
+    "image_profile": ih_map.get("image_profile") if ih_map.get("image_profile") is not None else r_map.get("image_profile"),
+    "video_vae_hi_prec": r_map.get("video_vae_hi_prec"),
+    "image_vae_hi_prec": ih_map.get("image_vae_hi_prec") if ih_map.get("image_vae_hi_prec") is not None else r_map.get("image_vae_hi_prec"),
+    "image_vae_bf16_act": ih_map.get("image_vae_bf16_act") if ih_map.get("image_vae_bf16_act") is not None else r_map.get("image_vae_bf16_act"),
+    "image_vae_hifi4": ih_map.get("image_vae_hifi4") if ih_map.get("image_vae_hifi4") is not None else r_map.get("image_vae_hifi4"),
+    "dropin_present": dropin_info["present"],
+}
+
 out = {
     "services": {"flux3": s_flux, "h3image": s_img},
     "lock": lock_state,
     "refcnt": refcnt,
     "ready_file": ready_file,
     "ready": ready_obj,
+    "precision": precision_summary,
+    "precision_dropin": dropin_info,
     "qwen_health": _get_json(qwen_url),
-    "image_health": _get_json(img_health_url),
+    "image_health": img_health,
 }
 
 if deep:
@@ -484,6 +533,13 @@ else:
     print("ready: none")
 print(f":8198/health -> {json.dumps(d['qwen_health']) if d['qwen_health'] is not None else 'down'}")
 print(f":8199/health -> {json.dumps(d['image_health']) if d['image_health'] is not None else 'down'}")
+pr = d.get("precision") or {}
+print(
+    f"precision    -> video={pr.get('video_profile')} hifi4={pr.get('pristine_hifi4')} "
+    f"image={pr.get('image_profile')} img_vae(hi={pr.get('image_vae_hi_prec')},"
+    f"bf16={pr.get('image_vae_bf16_act')},hifi4={pr.get('image_vae_hifi4')}) "
+    f"dropin={'present' if pr.get('dropin_present') else 'absent'}"
+)
 if "cards" in d:
     print("--- deep passive hwmon, PCIe/AER, fan RPM & EDAC (baseline-aware 2-sample, zero tt-smi) ---")
     cards = d["cards"]
@@ -727,7 +783,7 @@ cmd_cache() {
     acquire_stack_op_lock
     check_comfy_idle
   fi
-  python3 - "$H3_DIR" "$prune" "$prune_metal" "$as_json" "$METAL_CACHE_DIR" "$UV_CACHE_DIR" "${COMFY_DIR}/input" "$METAL_CACHE_MAX_AGE_DAYS" "$METAL_CACHE_MAX_GIB" <<'PY'
+  python3 - "$H3_DIR" "$prune" "$prune_metal" "$as_json" "$METAL_CACHE_DIR" "$UV_CACHE_DIR" "${COMFY_DIR}/input" "$METAL_CACHE_MAX_AGE_DAYS" "$METAL_CACHE_MAX_GIB" "$READY" <<'PY'
 import fnmatch, json, math, os, shutil, stat, sys, time
 sys.path.insert(0, sys.argv[1])
 import h3_weight_cache as wc
@@ -735,6 +791,7 @@ prune = sys.argv[2] == "1"
 prune_metal = sys.argv[3] == "1"
 as_json = sys.argv[4] == "1"
 metal_dir, uv_dir, comfy_in = sys.argv[5], sys.argv[6], sys.argv[7]
+ready_file = sys.argv[10]
 try:
     max_age_days = float(sys.argv[8])
     max_gib = float(sys.argv[9])
@@ -756,7 +813,8 @@ def _tree_bytes_and_mtime(root):
     if not os.path.isdir(root) or os.path.islink(root):
         return 0, 0, 0.0
     try:
-        newest = float(os.lstat(root).st_mtime)
+        rst = os.lstat(root)
+        newest = max(float(rst.st_mtime), float(rst.st_atime))
     except OSError:
         newest = 0.0
     for dp, _dn, fns in os.walk(root, followlinks=False):
@@ -767,7 +825,7 @@ def _tree_bytes_and_mtime(root):
                 if stat.S_ISREG(st.st_mode):
                     total += int(st.st_size)
                     count += 1
-                    mt = float(st.st_mtime)
+                    mt = max(float(st.st_mtime), float(st.st_atime))
                     if mt > newest:
                         newest = mt
             except OSError:
@@ -780,10 +838,19 @@ def _tree_bytes(root):
 
 metal_pruned_dirs = 0
 metal_reclaimed_bytes = 0
-if prune_metal and os.path.isdir(metal_dir) and not os.path.islink(metal_dir):
+metal_prunable_entries = 0
+metal_prunable_bytes = 0
+if os.path.isdir(metal_dir) and not os.path.islink(metal_dir):
     now_s = time.time()
     cutoff = now_s - max_age_days * 86400.0
     protect_cutoff = now_s - 3600.0
+    try:
+        if ready_file and os.path.isfile(ready_file):
+            rmt = float(os.lstat(ready_file).st_mtime)
+            if rmt > protect_cutoff and rmt <= now_s:
+                protect_cutoff = rmt
+    except OSError:
+        pass
     my_uid = os.getuid()
     candidates = []
     def _collect_cands(cur_dir, depth):
@@ -804,7 +871,7 @@ if prune_metal and os.path.isdir(metal_dir) and not os.path.islink(metal_dir):
             if stat.S_ISREG(cst.st_mode):
                 has_reg = True
                 if depth == 0:
-                    candidates.append((float(cst.st_mtime), int(cst.st_size), cp, False, cur_dir))
+                    candidates.append((max(float(cst.st_mtime), float(cst.st_atime)), int(cst.st_size), cp, False, cur_dir))
             elif stat.S_ISDIR(cst.st_mode):
                 sub_dirs.append(cp)
         if depth == 0:
@@ -845,15 +912,11 @@ if prune_metal and os.path.isdir(metal_dir) and not os.path.islink(metal_dir):
         except OSError:
             return None
 
+    to_prune = []
     remaining = []
     for cand in candidates:
         if cand[0] < cutoff and cand[0] < protect_cutoff:
-            reclaimed = _delete_cand(cand)
-            if reclaimed is not None:
-                metal_pruned_dirs += 1
-                metal_reclaimed_bytes += reclaimed
-            else:
-                remaining.append(cand)
+            to_prune.append(cand)
         else:
             remaining.append(cand)
 
@@ -866,11 +929,26 @@ if prune_metal and os.path.isdir(metal_dir) and not os.path.islink(metal_dir):
                     break
                 if cand[0] >= protect_cutoff:
                     continue
-                reclaimed = _delete_cand(cand)
-                if reclaimed is not None:
-                    metal_pruned_dirs += 1
-                    metal_reclaimed_bytes += reclaimed
-                    rem_bytes -= reclaimed
+                to_prune.append(cand)
+                rem_bytes -= cand[1]
+
+    metal_prunable_entries = len(to_prune)
+    metal_prunable_bytes = sum(c[1] for c in to_prune)
+
+    if prune_metal:
+        for cand in to_prune:
+            reclaimed = _delete_cand(cand)
+            if reclaimed is not None:
+                metal_pruned_dirs += 1
+                metal_reclaimed_bytes += reclaimed
+        for top in sorted(os.listdir(metal_dir)):
+            top_p = os.path.join(metal_dir, top)
+            try:
+                tst = os.lstat(top_p)
+                if stat.S_ISDIR(tst.st_mode) and tst.st_uid == my_uid and not os.listdir(top_p):
+                    os.rmdir(top_p)
+            except OSError:
+                pass
 
 metal_bytes, metal_files = _tree_bytes(metal_dir)
 uv_bytes, uv_files = _tree_bytes(uv_dir)
@@ -892,6 +970,7 @@ if os.path.isdir(comfy_in) and not os.path.islink(comfy_in):
 
 rep["tt_metal_cache"] = {
     "root": metal_dir, "bytes": metal_bytes, "files": metal_files,
+    "prunable_entries": metal_prunable_entries, "prunable_bytes": metal_prunable_bytes,
     "pruned_entries": metal_pruned_dirs, "reclaimed_bytes": metal_reclaimed_bytes,
 }
 rep["uv_cache"] = {"root": uv_dir, "bytes": uv_bytes, "files": uv_files}
@@ -913,7 +992,11 @@ rn = rep["ref_nvme"]
 print(f"Ref NVMe cache ({rn['root']}): {rn['bytes'] / mib:.1f} MiB across {rn['entries']} entry(s)")
 for ns, info in sorted(rn["by_namespace"].items()):
     print(f"  [{ns}] {info['entries']} entries, {info['bytes'] / mib:.1f} MiB")
-print(f"tt-metal-cache ({metal_dir}): {metal_bytes / gib:.2f} GiB ({metal_files} files; pruned={metal_pruned_dirs}, reclaimed={metal_reclaimed_bytes / gib:.2f} GiB)")
+print(
+    f"tt-metal-cache ({metal_dir}): {metal_bytes / gib:.2f} GiB ({metal_files} files; "
+    f"prunable={metal_prunable_entries}/{metal_prunable_bytes / gib:.2f} GiB, "
+    f"pruned={metal_pruned_dirs}, reclaimed={metal_reclaimed_bytes / gib:.2f} GiB)"
+)
 print(f"uv cache ({uv_dir}): {uv_bytes / gib:.2f} GiB ({uv_files} files)")
 print(f"comfy/input non-anchors ({comfy_in}): {non_anchor_bytes / mib:.1f} MiB ({non_anchor_count} files)")
 PY
@@ -968,16 +1051,76 @@ cmd_verify_deploy() {
 
   _cmp_pair "${H3_DIR}/h3_3card_nodes.py" "${COMFY_DIR}/custom_nodes/h3_3card_nodes.py" "h3_3card_nodes.py"
   _cmp_pair "${H3_DIR}/h6_nodes.py" "${COMFY_DIR}/custom_nodes/h6_nodes.py" "h6_nodes.py"
+  if [ -f "${H3_DIR}/h3_queue_scheduler.py" ] || [ -f "${COMFY_DIR}/custom_nodes/h3_queue_scheduler.py" ]; then
+    _cmp_pair "${H3_DIR}/h3_queue_scheduler.py" "${COMFY_DIR}/custom_nodes/h3_queue_scheduler.py" "h3_queue_scheduler.py"
+  fi
+  if [ -f "${H3_DIR}/tt_minimax_h3/nodes.py" ]; then
+    _cmp_pair "${H3_DIR}/tt_minimax_h3/nodes.py" "${COMFY_DIR}/custom_nodes/tt_minimax_h3/nodes.py" "h3_dir/tt_minimax_h3/nodes.py"
+  fi
   _cmp_pair "${COMFY_DIR}/custom_nodes/tt_minimax_h3/nodes.py" "${FRIEND_DIR}/custom_nodes/tt_minimax_h3/nodes.py" "tt_minimax_h3/nodes.py"
   _cmp_pair "${COMFY_DIR}/custom_nodes/tt_minimax_h3/__init__.py" "${FRIEND_DIR}/custom_nodes/tt_minimax_h3/__init__.py" "tt_minimax_h3/__init__.py"
+  if [ -f "${COMFY_DIR}/custom_nodes/tt_minimax_h3/queue_gate.py" ]; then
+    _cmp_pair "${COMFY_DIR}/custom_nodes/tt_minimax_h3/queue_gate.py" "${FRIEND_DIR}/custom_nodes/tt_minimax_h3/queue_gate.py" "tt_minimax_h3/queue_gate.py"
+  fi
   if [ -f "${COMFY_DIR}/custom_nodes/tt_flux3_ultra/nodes.py" ]; then
     _cmp_pair "${COMFY_DIR}/custom_nodes/tt_flux3_ultra/nodes.py" "${FRIEND_DIR}/custom_nodes/tt_flux3_ultra/nodes.py" "tt_flux3_ultra/nodes.py"
   fi
   if [ "$H3_DIR" = "./tt_minimax_h3" ] || [ -n "${H3_CKPT_BIN:-}" ]; then
     if [ -x "$CKPT_BIN" ]; then
       _record_chk "OK" "h3-ckpt" "present & executable (${CKPT_BIN})"
+      if [ -f "${H3_DIR}/h3_switch_ckpt.sh" ]; then
+        _cmp_pair "${H3_DIR}/h3_switch_ckpt.sh" "$CKPT_BIN" "h3_switch_ckpt.sh"
+      fi
     else
       _record_chk "FAIL" "h3-ckpt" "missing or not executable (${CKPT_BIN})"
+      fail=1
+    fi
+  fi
+  if [ "$H3_DIR" = "./tt_minimax_h3" ] || [ -n "${H3_PRECISION_DROPIN_FILE:-}" ]; then
+    local _dropin_msg
+    if _dropin_msg="$(python3 - "$PRECISION_DROPIN_FILE" <<'PY'
+import os, stat, sys
+p = sys.argv[1]
+want = {
+    "H6_IMAGE_PROFILE": "pristine",
+    "H7_IMG_VAE_HI_PREC": "1",
+    "H7_VAE_BF16_ACT": "1",
+    "H7_VAE_HIFI4": "1",
+}
+fd = -1
+try:
+    fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 8192:
+        print(f"non-regular or oversized drop-in {p}")
+        sys.exit(1)
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+        fd = -1
+        raw = fh.read(8192)
+except OSError as exc:
+    print(f"missing/unreadable drop-in {p}: {exc}")
+    sys.exit(1)
+finally:
+    if fd >= 0:
+        os.close(fd)
+found = {}
+for ln in raw.splitlines():
+    s = ln.strip()
+    if s.startswith("Environment="):
+        kv = s[len("Environment="):].strip().strip('"').strip("'")
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            found[k.strip()] = v.strip()
+bad = [f"{k}={found.get(k)!r}(want {v!r})" for k, v in want.items() if found.get(k) != v]
+if bad:
+    print("precision mismatch: " + ", ".join(bad))
+    sys.exit(1)
+print("54 dB image VAE + pristine image DiT drop-in verified")
+PY
+    )"; then
+      _record_chk "OK" "precision_dropin" "$_dropin_msg"
+    else
+      _record_chk "FAIL" "precision_dropin" "$_dropin_msg"
       fail=1
     fi
   fi
@@ -1149,6 +1292,174 @@ PY
   trap - EXIT RETURN
   if [ "$as_json" != "1" ]; then
     echo "[h3-stack] verify-deploy PASSED"
+  fi
+}
+
+cmd_sync_remote_client() {
+  local apply="0" as_json="0"
+  shift || true
+  for arg in "$@"; do
+    case "$arg" in
+      --apply) apply="1" ;;
+      --json) as_json="1" ;;
+      "") ;;
+      *) echo "ERROR: unknown sync-remote-client flag '$arg' (want --apply|--json)" >&2; exit 2 ;;
+    esac
+  done
+  if [ "$apply" = "1" ]; then
+    acquire_stack_op_lock
+  fi
+  local src_pack="${COMFY_DIR}/custom_nodes/tt_minimax_h3"
+  local dst_pack="${FRIEND_DIR}/custom_nodes/tt_minimax_h3"
+  local dst_ex="${dst_pack}/example_workflows"
+  local dst_user="${FRIEND_DIR}/user/default/workflows"
+  local use_sudo="0"
+  if { [ -e "$dst_pack" ] && [ ! -w "$dst_pack" ]; } || { [ ! -e "$dst_pack" ] && [ ! -w "$FRIEND_DIR" ]; }; then
+    if sudo -n -u remote-client test -d "$FRIEND_DIR" 2>/dev/null; then
+      use_sudo="1"
+    fi
+  fi
+  local -a pairs=()
+  local f bn
+  for bn in nodes.py __init__.py queue_gate.py; do
+    if [ -f "${src_pack}/${bn}" ]; then
+      pairs+=("${src_pack}/${bn}|${dst_pack}/${bn}")
+    fi
+  done
+  if [ -d "${src_pack}/remote_workflows" ]; then
+    for f in "${src_pack}/remote_workflows"/*.json; do
+      [ -f "$f" ] || continue
+      bn="$(basename "$f")"
+      pairs+=("${f}|${dst_ex}/${bn}")
+      if [ -d "$dst_user" ] || { [ "$use_sudo" = "1" ] && sudo -n -u remote-client test -d "$dst_user" 2>/dev/null; }; then
+        pairs+=("${f}|${dst_user}/${bn}")
+      fi
+    done
+  fi
+  if [ "${#pairs[@]}" -eq 0 ]; then
+    echo "ERROR: no allow-listed tt_minimax_h3 files found under ${src_pack}" >&2
+    exit 1
+  fi
+  local changed=0 synced=0 unchanged=0
+  local _s_log
+  _s_log="$(mktemp "${TMPDIR:-/tmp}/.h3_sync_friend_XXXXXX.tsv")"
+  trap "rm -f $(printf '%q' "$_s_log")" EXIT RETURN
+  local entry src dst st_tag
+  for entry in "${pairs[@]}"; do
+    src="${entry%%|*}"
+    dst="${entry#*|}"
+    if cmp -s "$src" "$dst" 2>/dev/null || { [ "$use_sudo" = "1" ] && sudo -n -u remote-client cmp -s - "$dst" < "$src" 2>/dev/null; }; then
+      unchanged=$((unchanged + 1))
+      printf 'UNCHANGED\t%s\t%s\n' "$src" "$dst" >> "$_s_log"
+      continue
+    fi
+    changed=$((changed + 1))
+    if [ "$apply" = "1" ]; then
+      local rel_dst
+      rel_dst="${dst#"${FRIEND_DIR}/"}"
+      if [ "$rel_dst" = "$dst" ] || [ -z "$rel_dst" ]; then
+        echo "ERROR: refusing unsafe sync destination outside FRIEND_DIR: $dst" >&2
+        exit 1
+      fi
+      local -a writer_cmd=(python3)
+      if [ "$use_sudo" = "1" ]; then
+        writer_cmd=(sudo -n -u remote-client python3)
+      fi
+      # Never write as root inside FRIEND_DIR: walk O_DIRECTORY|O_NOFOLLOW as target user and atomically replace via dir_fd.
+      local _sync_py
+      _sync_py='
+import os, secrets, stat, sys
+root_dir, rel_path = sys.argv[1], sys.argv[2]
+data = sys.stdin.buffer.read()
+parts = [p for p in rel_path.split("/") if p and p != "."]
+if not parts or any(p == ".." for p in parts):
+    raise SystemExit(f"unsafe relative path: {rel_path!r}")
+dir_parts, leaf = parts[:-1], parts[-1]
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+cur_fd = os.open(root_dir, dir_flags)
+try:
+    for seg in dir_parts:
+        try:
+            os.mkdir(seg, 0o755, dir_fd=cur_fd)
+        except FileExistsError:
+            pass
+        nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    try:
+        st_dst = os.lstat(leaf, dir_fd=cur_fd)
+        if not stat.S_ISREG(st_dst.st_mode):
+            raise SystemExit(f"refusing to overwrite non-regular destination {rel_path!r}")
+    except FileNotFoundError:
+        pass
+    tmp_name = f".sync_{os.getpid()}_{secrets.token_hex(6)}"
+    tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644, dir_fd=cur_fd)
+    try:
+        mv = memoryview(data)
+        off = 0
+        while off < len(mv):
+            n = os.write(tfd, mv[off:])
+            if n <= 0:
+                raise OSError("short write")
+            off += n
+        os.fchmod(tfd, 0o644)
+        os.fsync(tfd)
+    except BaseException:
+        os.close(tfd)
+        try:
+            os.unlink(tmp_name, dir_fd=cur_fd)
+        except OSError:
+            pass
+        raise
+    os.close(tfd)
+    try:
+        os.replace(tmp_name, leaf, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp_name, dir_fd=cur_fd)
+        except OSError:
+            pass
+        raise
+finally:
+    os.close(cur_fd)
+'
+      "${writer_cmd[@]}" -c "$_sync_py" "$FRIEND_DIR" "$rel_dst" < "$src"
+      synced=$((synced + 1))
+      st_tag="SYNCED"
+    else
+      st_tag="WOULD_SYNC"
+    fi
+    printf '%s\t%s\t%s\n' "$st_tag" "$src" "$dst" >> "$_s_log"
+  done
+  if [ "$as_json" = "1" ]; then
+    python3 - "$_s_log" "$apply" "$changed" "$synced" "$unchanged" <<'PY'
+import json, sys
+items = []
+with open(sys.argv[1], encoding="utf-8") as fh:
+    for ln in fh:
+        parts = ln.rstrip("\n").split("\t", 2)
+        if len(parts) == 3:
+            items.append({"status": parts[0], "src": parts[1], "dst": parts[2]})
+print(json.dumps({
+    "ok": True,
+    "apply": sys.argv[2] == "1",
+    "changed": int(sys.argv[3]),
+    "synced": int(sys.argv[4]),
+    "unchanged": int(sys.argv[5]),
+    "items": items,
+}, indent=2))
+PY
+  else
+    while IFS=$'\t' read -r st_tag src dst; do
+      [ "$st_tag" = "UNCHANGED" ] && continue
+      echo "[${st_tag}] ${dst}"
+    done < "$_s_log"
+    echo "[h3-stack] sync-remote-client (apply=${apply}): changed=${changed}, synced=${synced}, unchanged=${unchanged}"
+  fi
+  rm -f "$_s_log"
+  trap - EXIT RETURN
+  if [ "$apply" = "1" ] && [ "$as_json" != "1" ]; then
+    cmd_verify_deploy
   fi
 }
 
@@ -1610,14 +1921,17 @@ case "$CMD" in
   verify-deploy)
     cmd_verify_deploy "$@"
     ;;
+  sync-remote-client)
+    cmd_sync_remote_client "$@"
+    ;;
   clean-tmp)
     cmd_clean_tmp "$@"
     ;;
   -h|--help)
-    echo "Usage: $(basename "$0") {flux3|h3image|lock [reason]|unlock|status|check-cards|reset-cards|cache|verify-deploy|clean-tmp} [--force|--deep|--json|--auto-reset|--dmc|--prune-stale|--prune-metal-cache|--apply]"
+    echo "Usage: $(basename "$0") {flux3|h3image|lock [reason]|unlock|status|check-cards|reset-cards|cache|verify-deploy|sync-remote-client|clean-tmp} [--force|--deep|--json|--auto-reset|--dmc|--prune-stale|--prune-metal-cache|--apply]"
     ;;
   *)
-    echo "ERROR: unknown command '$CMD' (want flux3|h3image|lock|unlock|status|check-cards|reset-cards|cache|verify-deploy|clean-tmp)" >&2
+    echo "ERROR: unknown command '$CMD' (want flux3|h3image|lock|unlock|status|check-cards|reset-cards|cache|verify-deploy|sync-remote-client|clean-tmp)" >&2
     exit 2
     ;;
 esac

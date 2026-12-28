@@ -15,6 +15,12 @@ _HAS_LOCAL_CARD_NODES = (Path(__file__).resolve().parent.parent / "h3_3card_node
 if _HAS_LOCAL_CARD_NODES:
     NODE_CLASS_MAPPINGS = dict(_ALL_NODES)
     NODE_DISPLAY_NAME_MAPPINGS = dict(_ALL_DISPLAY)
+    try:
+        from . import queue_gate as _queue_gate
+
+        _queue_gate.install_if_available()
+    except Exception as _exc:
+        print(f"[tt_minimax_h3] WARN queue_gate init skipped ({_exc})", flush=True)
 else:
     NODE_CLASS_MAPPINGS = {k: _ALL_NODES[k] for k in REMOTE_NODE_KEYS}
     NODE_DISPLAY_NAME_MAPPINGS = {k: _ALL_DISPLAY[k] for k in REMOTE_NODE_KEYS}

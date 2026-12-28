@@ -29,7 +29,6 @@ import json
 import math
 import os
 from pathlib import Path
-import queue
 import re
 import socket
 import sys
@@ -120,9 +119,11 @@ HTTP_OK = 200
 HTTP_ACCEPTED = 202
 HTTP_BAD_REQUEST = 400
 SAFE_CONTENT_LENGTH_TOKEN_RE = re.compile(r"^[0-9]+$")
+HTTP_FORBIDDEN = 403
 HTTP_NOT_FOUND = 404
 HTTP_CONFLICT = 409
 HTTP_GONE = 410
+HTTP_PAYLOAD_TOO_LARGE = 413
 HTTP_TOO_MANY_REQUESTS = 429
 HTTP_INTERNAL_ERROR = 500
 ROUND_TIMING_DIGITS = 4
@@ -130,8 +131,14 @@ MIN_TILE_DIM = 256
 MAX_SIDE_PX = 8192
 JOB_ID_HEX_CHARS = 12
 SAFE_IMAGE_JOB_ID_RE = re.compile(r"^[0-9a-f]{12}$")
-MAX_ACTIVE_IMAGE_JOBS = 8
-MAX_STORED_IMAGE_JOBS = 32
+MAX_ACTIVE_IMAGE_JOBS = max(8, int(os.environ.get("H3_MAX_ACTIVE_IMAGE_JOBS", "64")))
+MAX_STORED_IMAGE_JOBS = 128
+IMAGE_OWNER_TOKEN_HEADER = "X-H3-Owner-Token"
+DEFAULT_IMAGE_OWNER_TOKEN_FILE = Path.home() / ".config" / "h3-video-api" / "owner.token"
+IMAGE_SCHEDULER_BODY_MAX_BYTES = 16384
+IMAGE_OWNER_TOKEN_MAX_BYTES = 256
+IMAGE_OWNER_TOKEN_MIN_CHARS = 16
+IMAGE_OWNER_FORBIDDEN_MODE = 0o077
 IMAGE_JOB_TTL_S = 600.0
 IMAGE_JOB_RESULT_TTL_S = 180.0
 MAX_STORED_IMAGE_RESULT_BYTES = 256 * 1024 * 1024
@@ -1467,6 +1474,7 @@ class MiniMaxH3ImageEngine:
         output_quality: int = DEFAULT_OUTPUT_QUALITY,
         on_progress: Callable[[int, int, str], None] | None = None,
         cancel_event: threading.Event | None = None,
+        is_warmup: bool = False,
     ) -> tuple[bytes, dict[str, Any]]:
         """Run full 4x P150 MiniMax-H3-Image generation (T2I or 1..16-ref edit) -> (image_bytes, timing_dict)."""
         out_fmt = validate_output_format(output_format)
@@ -1532,6 +1540,7 @@ class MiniMaxH3ImageEngine:
             output_quality=out_qual,
             on_progress=on_progress,
             cancel_event=cancel_event,
+            is_warmup=is_warmup,
         )
         return out_bytes, timing
 
@@ -1554,6 +1563,7 @@ class MiniMaxH3ImageEngine:
         output_quality: int = DEFAULT_OUTPUT_QUALITY,
         on_progress: Callable[[int, int, str], None] | None = None,
         cancel_event: threading.Event | None = None,
+        is_warmup: bool = False,
     ) -> tuple[bytes, np.ndarray | torch.Tensor, dict[str, Any]]:
         """Single-seed MiniMax-H3-Image pass returning (png_bytes, rgb_u8_or_latent, timing_dict)."""
         def _check_cancel(where: str) -> None:
@@ -1675,9 +1685,10 @@ class MiniMaxH3ImageEngine:
             txt_refined = txt_refined_cached
         else:
             txt_refined = self.dit.refine_text(cond_raw[0])  # [L_txt, 5376] bf16
-            self._qwen_encode_lru[q_key] = (cond_raw, text_tags, txt_refined.detach().cpu().contiguous())
-            while len(self._qwen_encode_lru) > QWEN_ENCODE_LRU_MAX:
-                self._qwen_encode_lru.popitem(last=False)
+            if not is_warmup:
+                self._qwen_encode_lru[q_key] = (cond_raw, text_tags, txt_refined.detach().cpu().contiguous())
+                while len(self._qwen_encode_lru) > QWEN_ENCODE_LRU_MAX:
+                    self._qwen_encode_lru.popitem(last=False)
         t_refiner = time.perf_counter() - t_tr0
 
         # 4. Build PackedLayout, condition rows (noise_aug=0.999), and initial Gaussian noise (CPU generator!)
@@ -1802,6 +1813,9 @@ class MiniMaxH3ImageEngine:
             if type(exc).__name__ == "ImageStepCancelledError":
                 raise ImageJobCancelledError(str(exc)) from exc
             raise
+        finally:
+            if is_warmup:
+                self._last_dit_shape_sig = None
         t_dit = time.perf_counter() - t_dit0
 
         # 6. DP=4 24L Image VAE Decode + Optional LANCZOS resize + Optional Rust fdeflate PNG
@@ -1869,8 +1883,9 @@ class MiniMaxH3ImageEngine:
         t_png = time.perf_counter() - t_png0
 
         t_total = time.perf_counter() - t_all0
-        self._stats["requests"] += 1
-        self._stats["last_s"] = round(t_total, ROUND_TIMING_DIGITS)
+        if not is_warmup:
+            self._stats["requests"] += 1
+            self._stats["last_s"] = round(t_total, ROUND_TIMING_DIGITS)
         timing = {
             "total_s": round(t_total, ROUND_TIMING_DIGITS),
             "qwen_s": round(t_qwen, ROUND_TIMING_DIGITS),
@@ -1983,6 +1998,8 @@ def _parse_image_http_request(ct: str, body: bytes, path: str) -> dict[str, Any]
         embed_meta = str(fields.get("embed_metadata", "true")).strip().lower() not in ("0", "false", "no", "off")
         out_fmt = validate_output_format(fields.get("output_format"))
         out_qual = validate_output_quality(fields.get("output_quality"))
+        raw_batch_id = fields.get("batch_id")
+        raw_atomic_grp = fields.get("atomic_group")
     else:
         req = json.loads(body.decode("utf-8"))
         if not isinstance(req, dict):
@@ -2012,6 +2029,8 @@ def _parse_image_http_request(ct: str, body: bytes, path: str) -> dict[str, Any]
         batch_n = validate_batch_count(req.get("n", DEFAULT_BATCH_COUNT))
         out_fmt = validate_output_format(req.get("output_format"))
         out_qual = validate_output_quality(req.get("output_quality"))
+        raw_batch_id = req.get("batch_id")
+        raw_atomic_grp = req.get("atomic_group")
         raw_imgs = req.get("images") or req.get("images_b64") or req.get("image") or []
         if isinstance(raw_imgs, str):
             raw_imgs = [raw_imgs]
@@ -2074,6 +2093,8 @@ def _parse_image_http_request(ct: str, body: bytes, path: str) -> dict[str, Any]
         "embed_metadata": embed_meta,
         "output_format": out_fmt,
         "output_quality": out_qual,
+        "batch_id": _validate_optional_sched_tag(raw_batch_id, "batch_id"),
+        "atomic_group": _validate_optional_sched_tag(raw_atomic_grp, "atomic_group"),
     }
 
 
@@ -2302,30 +2323,224 @@ def _run_image_batch_with_overlapped_png(
     return data_items, timing
 
 
+
+def _import_image_scheduler():
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import h3_queue_scheduler as sched  # type: ignore[import-not-found]
+
+    return sched
+
+
+def _validate_optional_sched_tag(raw: Any, label: str) -> str | None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    s = _import_image_scheduler()
+    return s.validate_tag(raw, label)
+
+
+def _verify_image_owner_token(token_file: Path, presented: str | None) -> bool:
+    return bool(_import_image_scheduler().verify_owner_token(token_file, presented))
+
+
+class _SyncImageRunTracker:
+    """Context manager tracking direct sync /v1/images/{generations,edits} calls in the scheduler."""
+
+    def __init__(self, store: "_AsyncImageJobStore", req: dict[str, Any], *, tenant: str | None, source: str | None) -> None:
+        self._store = store
+        self._req = req
+        self._tenant = tenant
+        self._source = source
+        self._sync_id = ""
+        self._status = "error"
+
+    def __enter__(self) -> "_SyncImageRunTracker":
+        self._sync_id, self._est_s = self._store._begin_sync_run(self._req, tenant=self._tenant, source=self._source)
+        return self
+
+    def __exit__(self, exc_type: Any, _exc: Any, _tb: Any) -> None:
+        st = "success" if exc_type is None else "error"
+        self._store._end_sync_run(self._sync_id, status=st, est_s=self._est_s)
+
+
 class _AsyncImageJobStore:
     """Bounded thread-safe serial-dispatcher async job registry for :8199 live step ProgressBar & safe cancel."""
 
-    def __init__(self, engine: Any, dev_ctx_fn: Callable[[], Any]) -> None:
+    def __init__(self, engine: Any, dev_ctx_fn: Callable[[], Any], *, telemetry: Any = None) -> None:
         self._engine = engine
         self._dev_ctx_fn = dev_ctx_fn
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._sched_mod = _import_image_scheduler()
+        self._sched = self._sched_mod.FairQueueScheduler(
+            kind="image",
+            telemetry=telemetry,
+            arm_grace_s=self._sched_mod.DEFAULT_IMAGE_ARM_GRACE_S,
+            handoff_grace_s=self._sched_mod.DEFAULT_IMAGE_HANDOFF_GRACE_S,
+        )
         self._jobs: dict[str, dict[str, Any]] = {}
+        self._sync_running: dict[str, Any] = {}
         self._errors_total = 0
         self._closed = False
-        self._queue: queue.Queue[str | None] = queue.Queue()
         self._worker_th = threading.Thread(
             target=self._dispatch_loop, name="h3-img-dispatcher", daemon=True
         )
         self._worker_th.start()
 
+    @property
+    def scheduler(self) -> Any:
+        return self._sched
+
+    def _task_meta(self, req: dict[str, Any], max_steps: int) -> tuple[str, str | None]:
+        sz = str(req.get("size") or "auto").strip()
+        n = int(req.get("batch_n") or 1)
+        refs = len(req.get("ref_imgs") or ())
+        parts = ["image", sz, f"{max_steps}st"]
+        if n > 1:
+            parts.append(f"x{n}")
+        if refs > 0:
+            parts.append(f"{refs}ref")
+        summary = self._sched_mod.clean_text(" ".join(parts), self._sched_mod.MAX_SUMMARY_CHARS) or "image"
+        preview = self._sched_mod.clean_text(req.get("prompt"), self._sched_mod.MAX_PROMPT_PREVIEW_CHARS)
+        return summary, preview
+
+    def _task_recipe(self, req: dict[str, Any], max_steps: int) -> dict[str, Any]:
+        rec: dict[str, Any] = {
+            "model": str(req.get("model") or getattr(self._engine, "model_name", None) or "h3image"),
+            "steps": int(max_steps),
+        }
+        sz = str(req.get("size") or "")
+        if "x" in sz:
+            parts = sz.lower().split("x", 1)
+            try:
+                rec["width"], rec["height"] = int(parts[0]), int(parts[1])
+            except ValueError:
+                pass
+        elif isinstance(req.get("width"), int) and isinstance(req.get("height"), int):
+            rec["width"], rec["height"] = int(req["width"]), int(req["height"])
+        return rec
+
+    def _rec_to_work_locked(self, rec: dict[str, Any]) -> Any:
+        return self._sched_mod.QueuedWork(
+            work_id=str(rec["job_id"]),
+            kind="image",
+            tenant=str(rec.get("tenant") or self._sched_mod.OPERATOR),
+            batch_id=rec.get("batch_id"),
+            seq=int(rec.get("seq") or self._sched.seq_for(str(rec["job_id"]))),
+            priority_num=float(rec.get("seq") or 0),
+            atomic_group=rec.get("atomic_group"),
+            resumable=False,
+            created_ms=int(rec.get("created_ms") or 0) or None,
+            source=rec.get("source"),
+            summary=rec.get("summary"),
+            prompt_preview=rec.get("prompt_preview"),
+        )
+
+    def track_sync_run(self, req: dict[str, Any], *, tenant: str | None = None, source: str | None = None) -> _SyncImageRunTracker:
+        return _SyncImageRunTracker(self, req, tenant=tenant, source=source)
+
+    def _current_est_s(self) -> float | None:
+        raw = getattr(self._engine, "_stats", {}).get("last_s")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and float(raw) > 0.0:
+            return float(raw)
+        return None
+
+    def _wait_if_held_all_locked(self) -> None:
+        while not self._closed:
+            with self._sched._lock:
+                rem = self._sched._hold_until - self._sched._clock()
+                held_all = rem > 0.0 and self._sched._hold_mode == "all"
+            if not held_all:
+                return
+            self._cond.wait(timeout=rem)
+
+    def _begin_sync_run(self, req: dict[str, Any], *, tenant: str | None, source: str | None) -> tuple[str, float | None]:
+        with self._lock:
+            self._wait_if_held_all_locked()
+            if self._closed:
+                raise ImageStoreClosedError("Image job store is closed / shutting down")
+            est_s = self._current_est_s()
+        now_ms = int(time.time() * 1000)
+        default_steps = max(1, len(getattr(self._engine, "pdd_sigmas", PDD_DEFAULT_SIGMAS)) - 1)
+        max_steps = int(req.get("steps") or default_steps)
+        tn = self._sched_mod.validate_tag(tenant, "tenant") or self._sched_mod.OPERATOR
+        src = self._sched_mod.validate_tag(source, "source") if isinstance(source, str) else "image-api"
+        bid = req.get("batch_id")
+        summary, preview = self._task_meta(req, max_steps)
+        sync_id = f"sync_{uuid.uuid4().hex[:10]}"
+        seq = self._sched.note_enqueued(
+            sync_id,
+            tenant=tn,
+            batch_id=bid,
+            priority_num=0.0,
+            queue_depth=1,
+            source=src,
+            summary=summary,
+            prompt_preview=preview,
+            created_ms=now_ms,
+            recipe=self._task_recipe(req, max_steps),
+        )
+        w = self._sched_mod.QueuedWork(
+            work_id=sync_id,
+            kind="image",
+            tenant=tn,
+            batch_id=bid,
+            seq=seq,
+            priority_num=0.0,
+            resumable=False,
+            created_ms=now_ms,
+            source=src,
+            summary=summary,
+            prompt_preview=preview,
+        )
+        with self._lock:
+            if self._closed:
+                self._sched.note_finished(sync_id, status="cancelled")
+                raise ImageStoreClosedError("Image job store is closed / shutting down")
+            self._sync_running[sync_id] = w
+        self._sched.note_direct_dispatch(w, reason="sync")
+        return sync_id, est_s
+
+    def _end_sync_run(self, sync_id: str, *, status: str, est_s: float | None = None) -> None:
+        with self._lock:
+            self._sync_running.pop(sync_id, None)
+            self._cond.notify_all()
+        self._sched.note_finished(sync_id, status=status, est_s=est_s)
+
     def _dispatch_loop(self) -> None:
         while True:
-            job_id = self._queue.get()
-            if job_id is None:
-                return
+            with self._lock:
+                while True:
+                    if self._closed:
+                        return
+                    pending_w = [
+                        self._rec_to_work_locked(r)
+                        for r in self._jobs.values()
+                        if r["status"] == "queued" and r.get("req") is not None and not r["cancel_event"].is_set()
+                    ]
+                    running_w = [
+                        self._rec_to_work_locked(r)
+                        for r in self._jobs.values()
+                        if r["status"] in ("running", "cancelling")
+                    ] + list(self._sync_running.values())
+                    chosen, wake_s = self._sched.pick_next(pending_w, running_w)
+                    if chosen is not None:
+                        job_id = chosen.work_id
+                        rec = self._jobs.get(job_id)
+                        if rec is not None and rec["status"] == "queued":
+                            rec["status"] = "running"
+                            rec["stage"] = "Waiting for cards"
+                        break
+                    self._cond.wait(timeout=wake_s)
             self._execute_one(job_id)
+            with self._lock:
+                self._cond.notify_all()
 
     def _execute_one(self, job_id: str) -> None:
+        est_s = self._current_est_s()
+        should_abort = False
+        need_note_cancel = False
         with self._lock:
             r0 = self._jobs.get(job_id)
             if r0 is None:
@@ -2333,12 +2548,18 @@ class _AsyncImageJobStore:
             cancel_ev: threading.Event = r0["cancel_event"]
             req: dict[str, Any] = r0["req"]
             if self._closed or cancel_ev.is_set() or r0["status"] in ("cancelled", "done", "failed") or req is None:
-                if r0["status"] in ("queued", "running", "cancelling"):
+                should_abort = True
+                was_live = r0["status"] in ("queued", "running", "cancelling")
+                if was_live:
                     r0["status"] = "cancelled"
                     r0["stage"] = "Cancelled"
                     r0["finished_at"] = time.monotonic()
+                    need_note_cancel = True
                 r0["req"] = None
-                return
+        if should_abort:
+            if need_note_cancel:
+                self._sched.note_finished(job_id, status="cancelled")
+            return
 
         def _on_prog(st: int, mx: int, stage: str, img_i: int, n_tot: int) -> None:
             with self._lock:
@@ -2357,6 +2578,7 @@ class _AsyncImageJobStore:
                 r["overall_step"] = max(int(r.get("overall_step", 0)), new_overall)
                 r["stage"] = str(stage)
 
+        final_status = "error"
         try:
             if cancel_ev.is_set():
                 raise ImageJobCancelledError("Cancelled while queued")
@@ -2386,6 +2608,7 @@ class _AsyncImageJobStore:
                         r["result_payload"] = None
                         r["result_bytes"] = 0
                     else:
+                        final_status = "success"
                         r["status"] = "done"
                         r["stage"] = "Complete"
                         r["step"] = r["max_steps"]
@@ -2398,6 +2621,7 @@ class _AsyncImageJobStore:
                     r["finished_at"] = time.monotonic()
                     self._prune_locked(r["finished_at"], protect_job_id=job_id)
         except ImageJobCancelledError:
+            final_status = "cancelled"
             with self._lock:
                 r = self._jobs.get(job_id)
                 if r is not None:
@@ -2422,6 +2646,8 @@ class _AsyncImageJobStore:
                     r["req"] = None
                     r["finished_at"] = time.monotonic()
                     self._prune_locked(r["finished_at"], protect_job_id=job_id)
+        finally:
+            self._sched.note_finished(job_id, status=final_status, est_s=est_s)
 
     def close(self, timeout_s: float = IMAGE_DISPATCHER_CLOSE_TIMEOUT_S) -> None:
         with self._lock:
@@ -2442,9 +2668,14 @@ class _AsyncImageJobStore:
                         r["stage"] = "Cancelling"
                     r["result_payload"] = None
                     r["result_bytes"] = 0
-        self._queue.put(None)
+        with self._lock:
+            self._cond.notify_all()
         if self._worker_th.is_alive():
             self._worker_th.join(timeout=float(timeout_s))
+        try:
+            self._sched.telemetry.close()
+        except Exception:
+            pass
 
     def _prune_locked(self, now: float, *, protect_job_id: str | None = None) -> None:
         expired = [
@@ -2505,11 +2736,17 @@ class _AsyncImageJobStore:
         with self._lock:
             self._errors_total += 1
 
-    def submit(self, req: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    def submit(self, req: dict[str, Any], *, tenant: str | None = None, source: str | None = None) -> tuple[str, dict[str, Any]]:
         now = time.monotonic()
+        now_ms = int(time.time() * 1000)
         default_steps = max(1, len(getattr(self._engine, "pdd_sigmas", PDD_DEFAULT_SIGMAS)) - 1)
         max_steps = int(req["steps"] or default_steps)
         batch_n = int(req["batch_n"])
+        tn = self._sched_mod.validate_tag(tenant, "tenant") or self._sched_mod.OPERATOR
+        src = self._sched_mod.validate_tag(source, "source") if isinstance(source, str) else "image-api"
+        bid = req.get("batch_id")
+        agrp = req.get("atomic_group")
+        summary, preview = self._task_meta(req, max_steps)
         with self._lock:
             if self._closed:
                 raise ImageStoreClosedError("Image job store is closed / shutting down")
@@ -2519,9 +2756,29 @@ class _AsyncImageJobStore:
                 raise RuntimeError(f"Too many active image jobs ({active} >= {MAX_ACTIVE_IMAGE_JOBS})")
             job_id = uuid.uuid4().hex[:JOB_ID_HEX_CHARS]
             cancel_ev = threading.Event()
+            seq = self._sched.note_enqueued(
+                job_id,
+                tenant=tn,
+                batch_id=bid,
+                priority_num=float(active + 1),
+                atomic_group=agrp,
+                queue_depth=active + 1,
+                source=src,
+                summary=summary,
+                prompt_preview=preview,
+                created_ms=now_ms,
+                recipe=self._task_recipe(req, max_steps),
+            )
             rec: dict[str, Any] = {
                 "job_id": job_id,
                 "status": "queued",
+                "tenant": tn,
+                "source": src,
+                "summary": summary,
+                "prompt_preview": preview,
+                "batch_id": bid,
+                "atomic_group": agrp,
+                "seq": seq,
                 "step": 0,
                 "max_steps": max_steps,
                 "image_index": 1,
@@ -2530,6 +2787,7 @@ class _AsyncImageJobStore:
                 "overall_max_steps": max_steps * batch_n,
                 "stage": "Queued",
                 "created_at": now,
+                "created_ms": now_ms,
                 "finished_at": None,
                 "error": None,
                 "timing": None,
@@ -2539,8 +2797,58 @@ class _AsyncImageJobStore:
                 "req": req,
             }
             self._jobs[job_id] = rec
-            self._queue.put(job_id)
+            self._cond.notify_all()
         return job_id, self.status(job_id) or {"ok": True, "job_id": job_id, "status": "queued"}
+
+    def wake_dispatcher(self) -> None:
+        with self._lock:
+            self._cond.notify_all()
+
+    def scheduler_snapshot(self) -> dict[str, Any]:
+        now = time.monotonic()
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            self._prune_locked(now)
+            pending_recs = [r for r in self._jobs.values() if r["status"] == "queued" and not r["cancel_event"].is_set()]
+            running_recs = [r for r in self._jobs.values() if r["status"] in ("running", "cancelling")]
+            pending_w = [self._rec_to_work_locked(r) for r in pending_recs]
+            running_w = [self._rec_to_work_locked(r) for r in running_recs] + list(self._sync_running.values())
+            oldest_age = max((max(0.0, now - float(r["created_at"])) for r in pending_recs), default=0.0)
+            has_prio_wait = self._sched.has_matching_priority(pending_w)
+            est_s = float(getattr(self._engine, "_stats", {}).get("last_s") or 0.0)
+        view = self._sched.view(pending_w, running_w, {}, now_ms)
+        view["ok"] = True
+        view["oldest_waiting_age_s"] = round(oldest_age, 1)
+        view["has_priority_waiting"] = bool(has_prio_wait)
+        view["last_image_s"] = round(est_s, 1) if est_s > 0 else None
+        return view
+
+    def cancel_if_present(self, job_id: str, *, actor: str, allowed_tenant: str | None = None) -> dict[str, Any]:
+        jid = self._sched_mod.validate_tag(job_id, "work_id", required=True)
+        act = self._sched_mod.validate_tag(actor, "actor", required=True)
+        assert jid is not None and act is not None
+        outcome = "already_absent"
+        with self._lock:
+            r = self._jobs.get(jid)
+            if r is not None and r["status"] not in ("done", "failed", "cancelled"):
+                if allowed_tenant is not None and r.get("tenant") != allowed_tenant:
+                    raise self._sched_mod.SchedulerError("Cannot cancel another user's image job")
+                if r["status"] == "queued":
+                    r["cancel_event"].set()
+                    r["status"] = "cancelled"
+                    r["stage"] = "Cancelled"
+                    r["finished_at"] = time.monotonic()
+                    r["req"] = None
+                    r["result_payload"] = None
+                    r["result_bytes"] = 0
+                    self._cond.notify_all()
+                    outcome = "deleted_pending"
+                else:
+                    raise self._sched_mod.SchedulerError("Cannot stop a non-resumable image render in progress; waiting for it to finish")
+        if outcome == "deleted_pending":
+            self._sched.note_finished(jid, status="cancelled")
+        self._sched.telemetry.record("cancel_job", actor=act, target={"kind": "image", "work_id": jid}, detail=outcome)
+        return {"ok": True, "work_id": jid, "outcome": outcome}
 
     def status(self, job_id: str) -> dict[str, Any] | None:
         if not SAFE_IMAGE_JOB_ID_RE.match(job_id):
@@ -2571,6 +2879,7 @@ class _AsyncImageJobStore:
     def cancel(self, job_id: str) -> dict[str, Any] | None:
         if not SAFE_IMAGE_JOB_ID_RE.match(job_id):
             return None
+        cancelled_queued = False
         with self._lock:
             r = self._jobs.get(job_id)
             if r is None:
@@ -2582,11 +2891,15 @@ class _AsyncImageJobStore:
                     r["stage"] = "Cancelled"
                     r["finished_at"] = time.monotonic()
                     r["req"] = None
+                    cancelled_queued = True
+                    self._cond.notify_all()
                 elif r["status"] == "running":
                     r["status"] = "cancelling"
                     r["stage"] = "Cancelling"
                 r["result_payload"] = None
                 r["result_bytes"] = 0
+        if cancelled_queued:
+            self._sched.note_finished(job_id, status="cancelled")
         return self.status(job_id)
 
     def peek_result(self, job_id: str) -> tuple[int, dict[str, Any]]:
@@ -2646,8 +2959,12 @@ def start_image_http_background(
             return device_lock.acquire(prio)
         return device_lock
 
-    job_store = _AsyncImageJobStore(engine, _dev_ctx)
+    _sched_mod = _import_image_scheduler()
+    _img_log_path = Path(os.environ.get("H3_IMAGE_EVENTS_LOG", str(_sched_mod.DEFAULT_SCHEDULER_STATE_DIR / "image_events.jsonl")))
+    job_store = _AsyncImageJobStore(engine, _dev_ctx, telemetry=_sched_mod.TelemetryLog(_img_log_path))
     decode_sem = threading.BoundedSemaphore(HTTP_MAX_CONCURRENT_DECODES)
+    _tenant_uids = _sched_mod.parse_tenant_uids(os.environ.get("H3_TENANT_UIDS"))
+    _owner_tok_path = Path(os.environ.get("H3_OWNER_TOKEN_FILE", str(DEFAULT_IMAGE_OWNER_TOKEN_FILE)))
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2696,7 +3013,7 @@ def start_image_http_background(
                 return None
             return length
 
-        def _read_request_body(self) -> tuple[bytes | None, str]:
+        def _read_request_body(self, max_bytes: int = MAX_HTTP_BODY_BYTES) -> tuple[bytes | None, str]:
             if self.headers.get("Transfer-Encoding"):
                 self._send_json(
                     HTTP_BAD_REQUEST,
@@ -2706,6 +3023,13 @@ def start_image_http_background(
                 return None, ""
             length = self._parse_content_length(allow_zero=False)
             if length is None:
+                return None, ""
+            if length > max_bytes:
+                self._send_json(
+                    HTTP_PAYLOAD_TOO_LARGE,
+                    {"ok": False, "error": f"payload too large ({length} > {max_bytes})"},
+                    close=True,
+                )
                 return None, ""
             try:
                 body = self.rfile.read(length)
@@ -2720,6 +3044,25 @@ def start_image_http_background(
                 )
                 return None, ""
             return body, self.headers.get("Content-Type", "")
+
+        def _engine_precision_fields(self) -> dict[str, Any]:
+            dit = getattr(engine, "dit", None)
+            vae_d = getattr(engine, "vae_dec", None)
+            if callable(getattr(vae_d, "precision_summary", None)):
+                vp = vae_d.precision_summary()
+            else:
+                vp = {
+                    "hi_prec": bool(getattr(vae_d, "hi_prec", False)),
+                    "bf16_act": bool(getattr(vae_d, "bf16_act", False)),
+                    "hifi4": bool(getattr(vae_d, "hifi4_prec", False)),
+                }
+            return {
+                "image_profile": getattr(dit, "profile", None) if dit is not None else None,
+                "image_vae_hi_prec": vp["hi_prec"],
+                "image_vae_bf16_act": vp["bf16_act"],
+                "image_vae_hifi4": vp["hifi4"],
+                "super_trace_enabled": bool(getattr(dit, "use_image_step_trace", False)) if dit is not None else False,
+            }
 
         def do_GET(self):
             req_path = urllib.parse.urlsplit(self.path).path
@@ -2741,6 +3084,7 @@ def start_image_http_background(
                         "ref_cache_misses": engine._stats.get("ref_cache_misses", 0),
                         "ref_nvme_hits": engine._stats.get("ref_nvme_hits", 0),
                         "busy": device_lock.locked(),
+                        **self._engine_precision_fields(),
                     },
                 )
                 return
@@ -2760,6 +3104,7 @@ def start_image_http_background(
                                 "pdd_steps": len(engine.pdd_sigmas) - 1,
                                 "supports_batch": True,
                                 "max_batch": MAX_BATCH_COUNT,
+                                **self._engine_precision_fields(),
                             }
                         ],
                     },
@@ -2769,6 +3114,7 @@ def start_image_http_background(
                 extra = metrics_provider() if metrics_provider is not None else {}
                 jm = job_store.metrics_snapshot()
                 pcie, nvme = _passive_pcie_and_nvme_telemetry()
+                eng_prec = self._engine_precision_fields()
                 self._send_json(
                     HTTP_OK,
                     {
@@ -2777,6 +3123,14 @@ def start_image_http_background(
                         "model": PNG_META_MODEL_NAME,
                         "dram_mode": dram_mode,
                         "active_ckpt": extra.get("active_ckpt"),
+                        "active_profile": extra.get("active_profile"),
+                        "pristine_hifi4": extra.get("pristine_hifi4"),
+                        "video_vae_hi_prec": extra.get("video_vae_hi_prec"),
+                        "image_profile": extra.get("image_profile") if extra.get("image_profile") is not None else eng_prec["image_profile"],
+                        "image_vae_hi_prec": extra.get("image_vae_hi_prec") if extra.get("image_vae_hi_prec") is not None else eng_prec["image_vae_hi_prec"],
+                        "image_vae_bf16_act": extra.get("image_vae_bf16_act") if extra.get("image_vae_bf16_act") is not None else eng_prec["image_vae_bf16_act"],
+                        "image_vae_hifi4": extra.get("image_vae_hifi4") if extra.get("image_vae_hifi4") is not None else eng_prec["image_vae_hifi4"],
+                        "super_trace_enabled": eng_prec["super_trace_enabled"],
                         "warmed_shapes": list(extra.get("warmed_shapes") or ()),
                         "dram_free_mib_per_card": extra.get("dram_free_mib_per_card"),
                         "fabric_pkt_bytes": extra.get("fabric_pkt_bytes"),
@@ -2804,6 +3158,13 @@ def start_image_http_background(
                         "errors_total": jm["errors_total"],
                     },
                 )
+                return
+            if req_path == "/v1/images/scheduler":
+                uid = _sched_mod.peer_uid(self.client_address, self.connection.getsockname()[:2])
+                if uid != os.getuid() and not _verify_image_owner_token(_owner_tok_path, self.headers.get(IMAGE_OWNER_TOKEN_HEADER)):
+                    self._send_json(HTTP_FORBIDDEN, {"ok": False, "error": "forbidden"})
+                    return
+                self._send_json(HTTP_OK, job_store.scheduler_snapshot())
                 return
             if req_path.startswith("/v1/images/jobs/"):
                 rest = req_path[len("/v1/images/jobs/") :]
@@ -2856,6 +3217,64 @@ def start_image_http_background(
                 self._send_json(HTTP_OK, st, close=bool(self.close_connection))
                 return
 
+            if req_path == "/v1/images/scheduler":
+                uid = _sched_mod.peer_uid(self.client_address, self.connection.getsockname()[:2])
+                if uid != os.getuid() and not _verify_image_owner_token(_owner_tok_path, self.headers.get(IMAGE_OWNER_TOKEN_HEADER)):
+                    self._send_json(HTTP_FORBIDDEN, {"ok": False, "error": "forbidden"}, close=True)
+                    return
+                raw_b, _ct = self._read_request_body(max_bytes=IMAGE_SCHEDULER_BODY_MAX_BYTES)
+                if raw_b is None:
+                    return
+                try:
+                    payload = json.loads(raw_b.decode("utf-8"))
+                    if not isinstance(payload, dict):
+                        raise _sched_mod.BadSchedulerInputError("body must be JSON object")
+                    action = str(payload.get("action") or "").strip().lower()
+                    actor = str(payload.get("actor") or _sched_mod.OPERATOR)
+                    if action == "priority":
+                        prio_kw: dict[str, Any] = {
+                            "target_tenant": payload.get("target_tenant"),
+                            "target_batch": payload.get("target_batch"),
+                            "mode": str(payload.get("mode") or "cap"),
+                            "ratio": payload.get("ratio"),
+                            "arm_grace_s": payload.get("arm_grace_s"),
+                            "handoff_grace_s": payload.get("handoff_grace_s"),
+                            "order_id": payload.get("order_id"),
+                        }
+                        if "cap" in payload:
+                            prio_kw["cap"] = payload["cap"]
+                        job_store.scheduler.push_priority(actor, **prio_kw)
+                        job_store.wake_dispatcher()
+                    elif action == "clear":
+                        job_store.scheduler.clear_priority(actor, order_id=payload.get("order_id"))
+                        job_store.wake_dispatcher()
+                    elif action == "hold":
+                        job_store.scheduler.set_external_hold(
+                            payload.get("hold_s", 0.0),
+                            mode=str(payload.get("mode") or "non_priority"),
+                            reason=str(payload.get("reason") or ""),
+                            actor=actor,
+                        )
+                        job_store.wake_dispatcher()
+                    elif action == "cancel_if_present":
+                        res = job_store.cancel_if_present(
+                            str(payload.get("work_id") or ""),
+                            actor=actor,
+                            allowed_tenant=payload.get("allowed_tenant"),
+                        )
+                        snap = job_store.scheduler_snapshot()
+                        snap["cancel"] = res
+                        self._send_json(HTTP_OK, snap)
+                        return
+                    else:
+                        raise _sched_mod.BadSchedulerInputError(f"unknown action {action!r}")
+                except (_sched_mod.BadSchedulerInputError, ValueError) as exc:
+                    code = HTTP_CONFLICT if isinstance(exc, _sched_mod.SchedulerError) else HTTP_BAD_REQUEST
+                    self._send_json(code, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTP_OK, job_store.scheduler_snapshot())
+                return
+
             if req_path == "/v1/images/jobs":
                 if not decode_sem.acquire(blocking=False):
                     self._send_json(
@@ -2869,7 +3288,19 @@ def start_image_http_background(
                     if body is None:
                         return
                     req = _parse_image_http_request(ct, body, req_path)
-                    _jid, st = job_store.submit(req)
+                    uid = _sched_mod.peer_uid(self.client_address, self.connection.getsockname()[:2])
+                    tok_ok = _verify_image_owner_token(_owner_tok_path, self.headers.get(IMAGE_OWNER_TOKEN_HEADER))
+                    req_tenant, req_source = _sched_mod.resolve_caller_attribution(
+                        uid=uid,
+                        my_uid=os.getuid(),
+                        tenant_uids=_tenant_uids,
+                        owner_token_valid=tok_ok,
+                        hdr_tenant=self.headers.get(_sched_mod.H3_TENANT_HEADER),
+                        hdr_source=self.headers.get(_sched_mod.H3_SOURCE_HEADER),
+                        default_local_source="image-api",
+                        default_remote_source="lan-client",
+                    )
+                    _jid, st = job_store.submit(req, tenant=req_tenant, source=req_source)
                 except ValueError as exc:
                     self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
@@ -2903,6 +3334,8 @@ def start_image_http_background(
                 if body is None:
                     return
                 req = _parse_image_http_request(ct, body, req_path)
+            except ImageStoreClosedError as exc:
+                self._send_json(HTTP_SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)}, close=True)
             except ValueError as exc:
                 self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
@@ -2912,9 +3345,22 @@ def start_image_http_background(
                 return
             finally:
                 decode_sem.release()
+            uid_s = _sched_mod.peer_uid(self.client_address, self.connection.getsockname()[:2])
+            tok_s = _verify_image_owner_token(_owner_tok_path, self.headers.get(IMAGE_OWNER_TOKEN_HEADER))
+            sync_tenant, sync_source = _sched_mod.resolve_caller_attribution(
+                uid=uid_s,
+                my_uid=os.getuid(),
+                tenant_uids=_tenant_uids,
+                owner_token_valid=tok_s,
+                hdr_tenant=self.headers.get(_sched_mod.H3_TENANT_HEADER),
+                hdr_source=self.headers.get(_sched_mod.H3_SOURCE_HEADER),
+                default_local_source="image-api",
+                default_remote_source="lan-client",
+            )
             try:
-                with _dev_ctx():
-                    data_items, timing = _run_image_batch_with_overlapped_png(engine, req)
+                with job_store.track_sync_run(req, tenant=sync_tenant, source=sync_source):
+                    with _dev_ctx():
+                        data_items, timing = _run_image_batch_with_overlapped_png(engine, req)
                 print(
                     f"[h3-image-http] {req_path} {timing['out_size']} n={req['batch_n']} refs={timing['n_refs']} "
                     f"S={timing['S']} total={timing['total_s']:.2f}s "
@@ -2931,6 +3377,8 @@ def start_image_http_background(
                         "timing": timing,
                     },
                 )
+            except ImageStoreClosedError as exc:
+                self._send_json(HTTP_SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)}, close=True)
             except ValueError as exc:
                 self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
             except Exception as exc:

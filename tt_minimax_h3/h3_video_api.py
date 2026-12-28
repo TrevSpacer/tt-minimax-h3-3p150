@@ -17,7 +17,7 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import glob
 import hashlib
 import hmac
@@ -44,7 +44,20 @@ import urllib.parse
 import urllib.request
 import uuid
 
+_TOOLS_DIR_STR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR_STR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR_STR)
+import h3_queue_scheduler as _sched  # noqa: E402
+
 DEFAULT_BIND_HOST = "127.0.0.1"
+DEFAULT_SCHEDULER_LOG_PATH = Path.home() / ".local" / "state" / "h3-scheduler" / "events.jsonl"
+DEFAULT_QUEUE_WAIT_TIMEOUT_S = float(os.environ.get("H3_QUEUE_WAIT_TIMEOUT_S", str(_sched.DEFAULT_QUEUE_WAIT_TIMEOUT_S)))
+SCHEDULER_WATCHDOG_POLL_S = 2.5
+SCHEDULER_HOLD_LEASE_S = 10.0
+SCHEDULER_HTTP_TIMEOUT_S = 5.0
+SCHEDULER_BODY_MAX_BYTES = 16384
+TELEMETRY_DEFAULT_LIMIT = 500
+TELEMETRY_MAX_LIMIT = 2000
 DEFAULT_BIND_PORT = 8197
 DEFAULT_COMFY_URL = "http://127.0.0.1:8188"
 DEFAULT_COMFY_INPUT_DIR = "./input"
@@ -170,8 +183,8 @@ GATE_METRIC_ROUND_DIGITS = 3
 DEFAULT_FAIL_P16_SENTINEL = 999.0
 JOB_ID_HEX_CHARS = 12
 SAFE_JOB_ID_RE = re.compile(r"^[0-9a-f]{12}$")
-MAX_STORED_JOBS = 32
-MAX_ACTIVE_JOBS = 8
+MAX_STORED_JOBS = 128
+MAX_ACTIVE_JOBS = max(8, int(os.environ.get("H3_MAX_ACTIVE_JOBS", str(_sched.DEFAULT_MAX_ACTIVE_JOBS))))
 JOB_TTL_S = 600.0
 JOB_RESULT_TTL_S = 180.0
 WS_MAX_FRAME_BYTES = 1 * 1024 * 1024
@@ -226,7 +239,18 @@ DEFAULT_GATE_PYTHON_CANDIDATES = (
 )
 
 VALID_MODES = frozenset({"fl2va", "t2va", "ref2va"})
-VALID_PROFILES = frozenset({"bfp8_sparse", "bfp8_sparse_hi", "bfp8_fast", "bfp8_turbo", "pristine", "pristine_bf16"})
+VALID_PROFILES = frozenset(
+    {
+        "bfp8_sparse",
+        "bfp8_sparse_hi",
+        "bfp8_fast",
+        "bfp8_turbo",
+        "pristine",
+        "pristine_hifi4",
+        "pristine_bf16",
+        "pristine_bf16_hifi4",
+    }
+)
 VALID_TIERS = frozenset(
     {
         "fast48_pristine",
@@ -287,7 +311,9 @@ PROFILE_KEY_TO_LABEL: dict[str, str] = {
     "bfp8_fast": "bfp8_fast — 100% Dense HiFi2 (Extreme Fast Action)",
     "bfp8_turbo": "bfp8_turbo — Fast Guided Dense LoFi",
     "pristine": "pristine — HiFi2 Matmul + BF16 Residuals (Co-Resident Final)",
+    "pristine_hifi4": "pristine_hifi4 — HiFi4 Matmuls + BF16 Residuals (33.7 dB Co-Resident, 0 B DRAM)",
     "pristine_bf16": "pristine_bf16 — Pure BF16 Reference (Gold Master)",
+    "pristine_bf16_hifi4": "pristine_bf16_hifi4 — Pure BF16 + HiFi4 Matmuls (35.3 dB Gold Master)",
 }
 TIER_KEY_TO_LABEL: dict[str, str] = {
     "fast48_pristine": "Fast-48s Pristine (10st res_2m, sh=8.0, APG [0.75,0.96] stride=1) [Default]",
@@ -353,6 +379,11 @@ class GatewayConfig:
     stack_switch_cooldown_s: float = DEFAULT_STACK_SWITCH_COOLDOWN_S
     stack_switch_timeout_s: float = DEFAULT_STACK_SWITCH_TIMEOUT_S
     stack_switch_fn: Callable[[str, bool, float], tuple[bool, str]] | None = None
+    tenant_uids: dict[int, str] = field(default_factory=lambda: _sched.parse_tenant_uids(os.environ.get("H3_TENANT_UIDS")))
+    queue_wait_timeout_s: float = DEFAULT_QUEUE_WAIT_TIMEOUT_S
+    max_active_jobs: int = MAX_ACTIVE_JOBS
+    scheduler_log_path: Path | None = None
+    telemetry_retention_s: float = _sched.DEFAULT_TELEMETRY_RETENTION_S
 
 
 @dataclass(frozen=True)
@@ -385,6 +416,8 @@ class GenerateRequest:
     shift_video_override: float = 0.0
     soundscape: str | None = None
     music: str | None = None
+    batch_id: str | None = None
+    atomic_group: str | None = None
 
 
 def _parse_int_bounded(raw: Any, default: int, lo: int, hi: int, label: str) -> int:
@@ -709,7 +742,18 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
         shift_video_override=shift_v_ov,
         soundscape=soundscape_opt,
         music=music_opt,
+        batch_id=_parse_opt_sched_tag(payload.get("batch_id"), "batch_id"),
+        atomic_group=_parse_opt_sched_tag(payload.get("atomic_group"), "atomic_group"),
     )
+
+
+def _parse_opt_sched_tag(raw: Any, label: str) -> str | None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    try:
+        return _sched.validate_tag(raw, label)
+    except _sched.BadSchedulerInputError as exc:
+        raise BadRequestError(str(exc)) from exc
 
 
 def format_h3_positive_prompt(
@@ -1599,28 +1643,36 @@ class _ComfyWsProgressMonitor:
 
 
 def _cancel_comfy_prompt(base_url: str, prompt_id: str, *, interrupt_if_queue_unavailable: bool = False) -> None:
-    """Safely cancel a specific ComfyUI prompt: delete from pending queue and ONLY interrupt if THIS prompt is running."""
+    """Check live presence before cancelling: delete if pending, targeted interrupt ONLY if THIS prompt is running."""
     pid = str(prompt_id or "").strip()
     if not pid:
         return
     base = base_url.rstrip("/")
-    try:
-        _http_post_json(f"{base}/api/queue", {"delete": [pid]}, HTTP_CLIENT_TIMEOUT_S)
-    except Exception as exc:
-        print(f"[h3-video-api] WARN: comfy queue delete failed for {pid} ({exc})", flush=True)
-    should_interrupt = False
+    in_pending = False
+    in_running = False
+    queue_known = False
     try:
         q = _http_get_json(f"{base}/api/queue", HEALTH_TIMEOUT_S)
-        running = q.get("queue_running") or []
-        should_interrupt = any(
+        queue_known = isinstance(q, dict)
+        in_pending = any(
             isinstance(item, (list, tuple)) and len(item) >= 2 and str(item[1]) == pid
-            for item in running
+            for item in (q.get("queue_pending") or ())
+        )
+        in_running = any(
+            isinstance(item, (list, tuple)) and len(item) >= 2 and str(item[1]) == pid
+            for item in (q.get("queue_running") or ())
         )
     except Exception:
-        should_interrupt = bool(interrupt_if_queue_unavailable)
+        queue_known = False
+    if in_pending or in_running or not queue_known:
+        try:
+            _http_post_json(f"{base}/api/queue", {"delete": [pid]}, HTTP_CLIENT_TIMEOUT_S)
+        except Exception as exc:
+            print(f"[h3-video-api] WARN: comfy queue delete failed for {pid} ({exc})", flush=True)
+    should_interrupt = in_running if queue_known else bool(interrupt_if_queue_unavailable)
     if should_interrupt:
         try:
-            _http_post_json(f"{base}/api/interrupt", {}, HTTP_CLIENT_TIMEOUT_S)
+            _http_post_json(f"{base}/api/interrupt", {"prompt_id": pid}, HTTP_CLIENT_TIMEOUT_S)
         except Exception as exc:
             print(f"[h3-video-api] WARN: comfy interrupt failed for {pid} ({exc})", flush=True)
 
@@ -1732,6 +1784,8 @@ def _stage_request_inputs(
         shift_video_override=req.shift_video_override,
         soundscape=req.soundscape,
         music=req.music,
+        batch_id=req.batch_id,
+        atomic_group=req.atomic_group,
     )
     return staged_paths, staged_names, slim_req
 
@@ -1748,6 +1802,10 @@ def _run_comfy_attempt(
     on_prompt_id: Callable[[str], None] | None = None,
     on_progress: Callable[[int | None, int | None, str | None], None] | None = None,
     deadline: float | None = None,
+    owner: str = _sched.OPERATOR,
+    source: str | None = None,
+    render_time_out: list[float] | None = None,
+    render_budget_override_s: float | None = None,
 ) -> bytes:
     """Dispatch one ComfyUI render attempt, read MP4 bytes safely, and unlink its temp output immediately."""
     out_subfolder = ""
@@ -1790,6 +1848,8 @@ def _run_comfy_attempt(
                 shift_video_override=req.shift_video_override,
                 soundscape=req.soundscape,
                 music=req.music,
+                batch_id=req.batch_id,
+                atomic_group=req.atomic_group,
             )
         )
         suffix = "" if attempt_idx == 0 else f"_a{attempt_idx}"
@@ -1798,15 +1858,34 @@ def _run_comfy_attempt(
         base = cfg.comfy_url.rstrip("/")
         client_id = f"h3api_{job_id}_{attempt_idx}"
         ws_interrupted = [False]
+        ws_started_render = [False]
         if on_progress is not None:
             def _ws_cb(val: int | None, mx: int | None, stg: str | None, intr: bool) -> None:
                 if intr:
                     ws_interrupted[0] = True
+                else:
+                    ws_started_render[0] = True
                 on_progress(val, mx, stg)
 
             ws_mon = _ComfyWsProgressMonitor(base, client_id, _ws_cb, wakeup_event=ws_wakeup)
             ws_mon.start()
-        queued = _http_post_json(f"{base}/api/prompt", {"prompt": graph, "client_id": client_id}, HTTP_CLIENT_TIMEOUT_S)
+        extra_data: dict[str, Any] = {
+            _sched.H3_TENANT_KEY: owner,
+            _sched.H3_SOURCE_KEY: source or ("friend-ui" if owner == _sched.DEFAULT_FRIEND else "video-api"),
+            _sched.H3_SUMMARY_KEY: f"{att_req.mode} {att_req.length}f {att_req.width}x{att_req.height}",
+        }
+        p_prev = _sched.clean_text(att_req.positive_prompt, _sched.MAX_PROMPT_PREVIEW_CHARS)
+        if p_prev:
+            extra_data[_sched.H3_PROMPT_PREVIEW_KEY] = p_prev
+        if att_req.batch_id:
+            extra_data[_sched.H3_BATCH_KEY] = att_req.batch_id
+        if att_req.atomic_group:
+            extra_data[_sched.H3_ATOMIC_GROUP_KEY] = att_req.atomic_group
+        queued = _http_post_json(
+            f"{base}/api/prompt",
+            {"prompt": graph, "client_id": client_id, "extra_data": extra_data},
+            HTTP_CLIENT_TIMEOUT_S,
+        )
         prompt_id = str(queued.get("prompt_id") or "")
         if not prompt_id:
             raise RuntimeError(f"ComfyUI rejected prompt: {queued}")
@@ -1815,12 +1894,78 @@ def _run_comfy_attempt(
         if on_prompt_id is not None:
             on_prompt_id(prompt_id)
 
-        eff_deadline = deadline if deadline is not None else (time.perf_counter() + cfg.job_timeout_s)
+        t_submit = time.perf_counter()
+        render_budget_s = max(1.0, float(cfg.job_timeout_s if render_budget_override_s is None else render_budget_override_s))
+        eff_deadline = deadline if deadline is not None else (t_submit + render_budget_s)
+        wait_cap_deadline = t_submit + max(render_budget_s, float(cfg.queue_wait_timeout_s))
+        render_started_at: float | None = None
         entry: dict[str, Any] | None = None
         first_poll_err_t: float | None = None
         last_queue_check_t = time.monotonic()
         missing_queue_probes = 0
-        while time.perf_counter() < eff_deadline:
+        while True:
+            now_pc = time.perf_counter()
+            if render_started_at is None and ws_started_render[0]:
+                render_started_at = now_pc
+                eff_deadline = render_started_at + render_budget_s
+            if now_pc >= eff_deadline:
+                # Rush-safe timeout: queue_pending time uses wait_cap_deadline; first sighting in queue_running starts the render clock.
+                if render_started_at is None and now_pc < wait_cap_deadline:
+                    in_pending = False
+                    in_running = False
+                    q_check_failed = False
+                    try:
+                        q_chk = _http_get_json(f"{base}/api/queue", HEALTH_TIMEOUT_S)
+                        first_poll_err_t = None
+                        in_pending = any(
+                            isinstance(it, (list, tuple)) and len(it) >= 2 and str(it[1]) == prompt_id
+                            for it in (q_chk.get("queue_pending") or ())
+                        )
+                        in_running = any(
+                            isinstance(it, (list, tuple)) and len(it) >= 2 and str(it[1]) == prompt_id
+                            for it in (q_chk.get("queue_running") or ())
+                        )
+                    except Exception:
+                        q_check_failed = True
+                    if q_check_failed:
+                        now_err = time.monotonic()
+                        if first_poll_err_t is None:
+                            first_poll_err_t = now_err
+                        if (now_err - first_poll_err_t) < HISTORY_POLL_MAX_RETRY_S:
+                            time.sleep(HISTORY_POLL_RETRY_SLEEP_S)
+                            continue
+                        break
+                    if in_pending:
+                        eff_deadline = min(wait_cap_deadline, now_pc + render_budget_s)
+                    elif in_running:
+                        render_started_at = now_pc
+                        eff_deadline = render_started_at + render_budget_s
+                    else:
+                        try:
+                            hist_end = _http_get_json(
+                                f"{base}/api/history/{urllib.parse.quote(prompt_id)}", HEALTH_TIMEOUT_S
+                            )
+                            if prompt_id in hist_end:
+                                entry = hist_end[prompt_id]
+                                if render_time_out is not None:
+                                    r0 = render_started_at if render_started_at is not None else t_submit
+                                    render_time_out.append(max(0.0, time.perf_counter() - r0))
+                        except Exception:
+                            pass
+                        break
+                else:
+                    try:
+                        hist_end = _http_get_json(
+                            f"{base}/api/history/{urllib.parse.quote(prompt_id)}", HEALTH_TIMEOUT_S
+                        )
+                        if prompt_id in hist_end:
+                            entry = hist_end[prompt_id]
+                            if render_time_out is not None:
+                                r0 = render_started_at if render_started_at is not None else t_submit
+                                render_time_out.append(max(0.0, time.perf_counter() - r0))
+                    except Exception:
+                        pass
+                    break
             if cancel_event is not None and cancel_event.is_set():
                 _cancel_comfy_prompt(base, prompt_id)
                 raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
@@ -1843,6 +1988,9 @@ def _run_comfy_attempt(
                 continue
             if prompt_id in hist:
                 entry = hist[prompt_id]
+                if render_time_out is not None:
+                    r0 = render_started_at if render_started_at is not None else t_submit
+                    render_time_out.append(max(0.0, time.perf_counter() - r0))
                 break
             now_m = time.monotonic()
             if (now_m - last_queue_check_t) >= QUEUE_LIVENESS_CHECK_INTERVAL_S:
@@ -1851,10 +1999,19 @@ def _run_comfy_attempt(
                     q_obj = _http_get_json(f"{base}/api/queue", HEALTH_TIMEOUT_S)
                     if _prompt_in_comfy_queue(q_obj, prompt_id):
                         missing_queue_probes = 0
+                        if render_started_at is None and any(
+                            isinstance(it, (list, tuple)) and len(it) >= 2 and str(it[1]) == prompt_id
+                            for it in (q_obj.get("queue_running") or ())
+                        ):
+                            render_started_at = time.perf_counter()
+                            eff_deadline = render_started_at + render_budget_s
                     else:
                         hist2 = _http_get_json(f"{base}/api/history/{urllib.parse.quote(prompt_id)}", HEALTH_TIMEOUT_S)
                         if prompt_id in hist2:
                             entry = hist2[prompt_id]
+                            if render_time_out is not None:
+                                r0 = render_started_at if render_started_at is not None else t_submit
+                                render_time_out.append(max(0.0, time.perf_counter() - r0))
                             break
                         missing_queue_probes += 1
                         if missing_queue_probes >= QUEUE_MISSING_FAIL_PROBES:
@@ -1921,6 +2078,8 @@ def execute_generate(
     on_prompt_id: Callable[[str], None] | None = None,
     on_progress: Callable[[int | None, int | None, str | None, int], None] | None = None,
     pre_staged: tuple[list[Path], dict[str, Any]] | None = None,
+    owner: str = _sched.OPERATOR,
+    source: str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     t0 = time.perf_counter()
     overall_deadline = t0 + float(cfg.job_timeout_s)
@@ -1949,6 +2108,8 @@ def execute_generate(
                 on_prompt_id=on_prompt_id,
                 on_progress=_att_prog(1),
                 deadline=overall_deadline,
+                owner=owner,
+                source=source,
             )
             elapsed_s = round(time.perf_counter() - t0, METRICS_ROUND_DIGITS)
             metrics = {
@@ -1973,12 +2134,16 @@ def execute_generate(
         best_p16 = DEFAULT_FAIL_P16_SENTINEL
         best_seed = work_req.seed
         best_att: dict[str, Any] | None = None
+        active_render_s = 0.0
         for idx in range(work_req.max_retries + 1):
             if cancel_event is not None and cancel_event.is_set():
                 raise _JobCancelledError("Job cancelled before retry attempt")
-            if time.perf_counter() >= overall_deadline:
+            if idx > 0 and active_render_s >= float(cfg.job_timeout_s):
                 raise TimeoutError(f"MiniMax H3 quality-gate render exceeded cumulative timeout {cfg.job_timeout_s:.0f}s")
+            rem_render_budget = max(1.0, float(cfg.job_timeout_s) - active_render_s)
             seed_i = _derive_retry_seed(work_req.seed, idx)
+            att_rtimes: list[float] = []
+            t_att0 = time.perf_counter()
             mp4_i = _run_comfy_attempt(
                 cfg,
                 work_req,
@@ -1989,8 +2154,13 @@ def execute_generate(
                 cancel_event=cancel_event,
                 on_prompt_id=on_prompt_id,
                 on_progress=_att_prog(idx + 1),
-                deadline=overall_deadline,
+                deadline=None,
+                owner=owner,
+                source=source,
+                render_time_out=att_rtimes,
+                render_budget_override_s=rem_render_budget,
             )
+            active_render_s += att_rtimes[0] if att_rtimes else max(0.0, time.perf_counter() - t_att0)
             if cancel_event is not None and cancel_event.is_set():
                 raise _JobCancelledError("Job cancelled before quality gate")
             if on_progress is not None:
@@ -2363,35 +2533,7 @@ def read_stack_lock_state(lock_file: Path) -> tuple[bool, str | None]:
 
 def verify_owner_token(token_file: Path, presented: str | None) -> bool:
     """Verify X-H3-Owner-Token against a strict 0o600 regular file owned by current UID (constant-time)."""
-    if not isinstance(presented, str):
-        return False
-    cand = presented.strip()
-    if len(cand) < MIN_OWNER_TOKEN_CHARS or len(cand) > MAX_OWNER_TOKEN_BYTES:
-        return False
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(str(token_file), flags)
-    except OSError:
-        return False
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & OWNER_FORBIDDEN_MODE_MASK) != 0:
-            os.close(fd)
-            return False
-        if st.st_size > MAX_OWNER_TOKEN_BYTES:
-            os.close(fd)
-            return False
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            expected = fh.read(MAX_OWNER_TOKEN_BYTES + 1).strip()
-        if len(expected) < MIN_OWNER_TOKEN_CHARS:
-            return False
-        return hmac.compare_digest(cand.encode("utf-8"), expected.encode("utf-8"))
-    except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        return False
+    return bool(_sched.verify_owner_token(token_file, presented))
 
 
 def _is_connection_refused(exc: BaseException) -> bool:
@@ -2747,6 +2889,8 @@ def _request_idempotency_digest(req: GenerateRequest) -> str:
         "shift_video_override": req.shift_video_override,
         "soundscape": req.soundscape,
         "music": req.music,
+        "batch_id": req.batch_id,
+        "atomic_group": req.atomic_group,
     }
     h.update(json.dumps(scalar_meta, sort_keys=True, separators=(",", ":")).encode("utf-8"))
 
@@ -3280,6 +3424,8 @@ class _AsyncJobStore:
         req: GenerateRequest,
         *,
         idempotency_key: str | None = None,
+        owner: str = _sched.OPERATOR,
+        source: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
         now = time.monotonic()
         clean_ikey: str | None = None
@@ -3307,8 +3453,9 @@ class _AsyncJobStore:
                 sum(1 for rec in self._jobs.values() if rec["status"] in ("queued", "running", "cancelling"))
                 + len(self._terminating_jobs)
             )
-            if active >= MAX_ACTIVE_JOBS:
-                raise RuntimeError(f"Too many active jobs ({active} >= {MAX_ACTIVE_JOBS})")
+            max_act = max(1, int(self._cfg.max_active_jobs))
+            if active >= max_act:
+                raise RuntimeError(f"Too many active jobs ({active} >= {max_act})")
             job_id = uuid.uuid4().hex[:JOB_ID_HEX_CHARS]
 
         # Stage input blobs before spawning worker so queued jobs hold 0 MiB of raw media RAM
@@ -3335,13 +3482,14 @@ class _AsyncJobStore:
                 sum(1 for rec in self._jobs.values() if rec["status"] in ("queued", "running", "cancelling"))
                 + len(self._terminating_jobs)
             )
-            if active >= MAX_ACTIVE_JOBS:
+            max_act = max(1, int(self._cfg.max_active_jobs))
+            if active >= max_act:
                 for sp in staged_paths:
                     try:
                         sp.unlink()
                     except OSError:
                         pass
-                raise RuntimeError(f"Too many active jobs ({active} >= {MAX_ACTIVE_JOBS})")
+                raise RuntimeError(f"Too many active jobs ({active} >= {max_act})")
             cancel_ev = threading.Event()
             rec: dict[str, Any] = {
                 "job_id": job_id,
@@ -3438,6 +3586,10 @@ class _AsyncJobStore:
                     "on_prompt_id": _on_pid,
                     "on_progress": _on_prog,
                 }
+                if owner != _sched.OPERATOR:
+                    exec_kw["owner"] = owner
+                if source is not None and source != "video-api":
+                    exec_kw["source"] = source
                 if staged_paths:
                     exec_kw["pre_staged"] = (staged_paths, staged_names)
                 mp4_bytes, metrics = execute_generate(self._cfg, slim_req, **exec_kw)
@@ -3728,6 +3880,572 @@ class _AsyncJobStore:
         return code, mp4, metrics
 
 
+
+
+COMFY_QUEUE_EXTRA_IDX = 3
+COMFY_QUEUE_EXTRA_MIN_LEN = 4
+ORDER_ID_HEX_CHARS = 10
+
+
+def _read_local_owner_token(token_file: Path) -> str | None:
+    return _sched.read_owner_token(token_file)
+
+
+def _http_json_with_headers(
+    method: str,
+    url: str,
+    payload: dict[str, Any] | None,
+    timeout_s: float,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    hdrs = dict(headers or {})
+    data: bytes | None = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read()
+            obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+            return int(resp.status), obj if isinstance(obj, dict) else {}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        try:
+            obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+        except Exception:
+            obj = {"ok": False, "error": raw.decode("utf-8", errors="replace")[:COMFY_ERROR_MAX_CHARS]}
+        return int(exc.code), obj if isinstance(obj, dict) else {"ok": False, "error": str(exc)}
+
+
+class _SchedulerCoordinator:
+    """Unified coordinator aggregating :8188 video gate, :8199 image scheduler, external AI tasks & 2-day telemetry."""
+
+    def __init__(self, cfg: GatewayConfig) -> None:
+        self._cfg = cfg
+        self._telemetry = _sched.TelemetryLog(cfg.scheduler_log_path, retention_s=cfg.telemetry_retention_s)
+        self._external = _sched.ExternalTaskRegistry(telemetry=self._telemetry)
+        self._fallback_sched = _sched.FairQueueScheduler(kind="video", telemetry=self._telemetry)
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._hold_lock = threading.Lock()
+        self._holding = False
+        self._holding_image = False
+        self._last_gate_ok = False
+        self._last_image_ok = False
+        self._watch_th = threading.Thread(target=self._watchdog_loop, name="h3-sched-watchdog", daemon=True)
+        self._watch_th.start()
+
+    @property
+    def telemetry(self) -> _sched.TelemetryLog:
+        return self._telemetry
+
+    @property
+    def external_tasks(self) -> _sched.ExternalTaskRegistry:
+        return self._external
+
+    def close(self) -> None:
+        self._stop.set()
+        self._wake.set()
+        if self._watch_th.is_alive():
+            self._watch_th.join(timeout=2.0)
+        try:
+            self._telemetry.close()
+        except Exception:
+            pass
+
+    def _tok_headers(self) -> dict[str, str]:
+        tok = _read_local_owner_token(self._cfg.owner_token_file)
+        return {OWNER_TOKEN_HEADER: tok} if tok else {}
+
+    def _comfy_sched_get(self) -> dict[str, Any]:
+        base = self._cfg.comfy_url.rstrip("/")
+        try:
+            code, obj = _http_json_with_headers("GET", f"{base}/tt_h3/scheduler", None, SCHEDULER_HTTP_TIMEOUT_S, self._tok_headers())
+            if code == HTTP_OK and isinstance(obj, dict) and obj.get("ok"):
+                self._last_gate_ok = True
+                return obj
+        except Exception:
+            pass
+        # Fallback to raw /api/queue + /api/history when queue_gate is not installed yet
+        self._last_gate_ok = False
+        q = _http_get_json(f"{base}/api/queue", SCHEDULER_HTTP_TIMEOUT_S)
+        try:
+            hist = _http_get_json(f"{base}/api/history?max_items=60", SCHEDULER_HTTP_TIMEOUT_S)
+        except Exception:
+            hist = {}
+        def _to_w(it: Any) -> _sched.QueuedWork:
+            num = float(it[0]) if len(it) >= 1 else 0.0
+            pid = str(it[1]) if len(it) >= 2 else ""
+            g = it[2] if len(it) >= 3 and isinstance(it[2], dict) else {}
+            ex = it[3] if len(it) >= 4 and isinstance(it[3], dict) else {}
+            tn = str(ex.get(_sched.H3_TENANT_KEY) or _sched.OPERATOR)
+            bid = ex.get(_sched.H3_BATCH_KEY) or _sched.extract_graph_batch_id(g)
+            ct = ex.get("create_time")
+            return _sched.QueuedWork(work_id=pid, kind="video", tenant=tn, batch_id=bid, seq=self._fallback_sched.seq_for(pid), priority_num=num, created_ms=int(ct) if isinstance(ct, (int, float)) else None)
+        run_raw = q.get("queue_running") or []
+        pend_raw = q.get("queue_pending") or []
+        pend_w = [_to_w(x) for x in pend_raw]
+        run_w = [_to_w(x) for x in run_raw]
+        self._fallback_sched.prune_stale_ids({w.work_id for w in pend_w} | {w.work_id for w in run_w})
+        graphs = {str(it[1]): it[2] for it in list(run_raw) + list(pend_raw) if isinstance(it, (list, tuple)) and len(it) >= 3}
+        ctimes = {str(it[1]): int(it[3]["create_time"]) for it in list(run_raw) + list(pend_raw) if isinstance(it, (list, tuple)) and len(it) >= 4 and isinstance(it[3], dict) and isinstance(it[3].get("create_time"), (int, float))}
+        view = self._fallback_sched.view(pend_w, run_w, hist, int(time.time() * 1000), graphs_by_id=graphs, create_times_by_id=ctimes)
+        view["ok"] = True
+        view["gate_active"] = False
+        return view
+
+    def _comfy_sched_post(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        base = self._cfg.comfy_url.rstrip("/")
+        return _http_json_with_headers("POST", f"{base}/tt_h3/scheduler", payload, SCHEDULER_HTTP_TIMEOUT_S, self._tok_headers())
+
+    def _image_sched_get(self) -> dict[str, Any] | None:
+        base = self._cfg.image_backend_url.rstrip("/")
+        try:
+            code, obj = _http_json_with_headers("GET", f"{base}/v1/images/scheduler", None, STACK_HEALTH_PROBE_TIMEOUT_S, self._tok_headers())
+            if code == HTTP_OK and isinstance(obj, dict) and obj.get("ok"):
+                self._last_image_ok = True
+                return obj
+        except Exception:
+            pass
+        self._last_image_ok = False
+        return None
+
+    def _image_sched_post(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+        base = self._cfg.image_backend_url.rstrip("/")
+        try:
+            return _http_json_with_headers("POST", f"{base}/v1/images/scheduler", payload, STACK_HEALTH_PROBE_TIMEOUT_S, self._tok_headers())
+        except Exception:
+            return None
+
+    def sync_external_holds(self) -> None:
+        """Synchronously apply or release mode='all' holds across both :8188 video and :8199 image schedulers."""
+        with self._hold_lock:
+            ext_active = self._external.has_running_card_holder()
+            if ext_active:
+                hold_pl = {
+                    "action": "hold",
+                    "hold_s": SCHEDULER_HOLD_LEASE_S,
+                    "mode": "all",
+                    "reason": "external_ai_task_running",
+                    "actor": "system",
+                }
+                try:
+                    code, _ = self._comfy_sched_post(hold_pl)
+                    if code == HTTP_OK:
+                        self._holding = True
+                except Exception:
+                    pass
+                img_res = self._image_sched_post(hold_pl)
+                if img_res is not None and img_res[0] == HTTP_OK:
+                    self._holding_image = True
+                return
+            rel_pl = {"action": "hold", "hold_s": 0.0, "mode": "all", "reason": "clear", "actor": "system"}
+            if self._holding:
+                try:
+                    code, _ = self._comfy_sched_post(rel_pl)
+                    if code == HTTP_OK:
+                        self._holding = False
+                except Exception:
+                    pass
+            if self._holding_image:
+                img_res = self._image_sched_post(rel_pl)
+                if img_res is None or img_res[0] == HTTP_OK:
+                    self._holding_image = False
+
+    def _watchdog_loop(self) -> None:
+        while not self._stop.is_set():
+            self._wake.wait(timeout=SCHEDULER_WATCHDOG_POLL_S)
+            self._wake.clear()
+            if self._stop.is_set():
+                break
+            try:
+                with self._hold_lock:
+                    ext_active = self._external.has_running_card_holder()
+                    if ext_active:
+                        hold_pl = {
+                            "action": "hold",
+                            "hold_s": SCHEDULER_HOLD_LEASE_S,
+                            "mode": "all",
+                            "reason": "external_ai_task_running",
+                            "actor": "system",
+                        }
+                        try:
+                            code, _ = self._comfy_sched_post(hold_pl)
+                            if code == HTTP_OK:
+                                self._holding = True
+                        except Exception:
+                            pass
+                        img_res = self._image_sched_post(hold_pl)
+                        if img_res is not None and img_res[0] == HTTP_OK:
+                            self._holding_image = True
+                        continue
+                    if self._holding_image:
+                        self._image_sched_post(
+                            {"action": "hold", "hold_s": 0.0, "mode": "all", "reason": "clear", "actor": "system"}
+                        )
+                        self._holding_image = False
+                    want_mode: str | None = None
+                    want_reason = ""
+                    img = self._image_sched_get()
+                    if img is not None:
+                        if img.get("has_priority_waiting"):
+                            want_mode = "non_priority"
+                            want_reason = "priority_images_waiting"
+                        elif float(img.get("oldest_waiting_age_s") or 0.0) >= _sched.IMAGE_YIELD_WAIT_S:
+                            want_mode = "non_priority"
+                            want_reason = "image_yield_aging"
+                    if want_mode is not None:
+                        code, _ = self._comfy_sched_post({
+                            "action": "hold",
+                            "hold_s": SCHEDULER_HOLD_LEASE_S,
+                            "mode": want_mode,
+                            "reason": want_reason,
+                            "actor": "system",
+                        })
+                        if code == HTTP_OK:
+                            self._holding = True
+                    elif self._holding:
+                        self._comfy_sched_post({
+                            "action": "hold",
+                            "hold_s": 0.0,
+                            "mode": "non_priority",
+                            "reason": "clear",
+                            "actor": "system",
+                        })
+                        self._holding = False
+            except Exception:
+                pass
+
+    def get_unified_queue(self) -> dict[str, Any]:
+        vid = self._comfy_sched_get()
+        img = self._image_sched_get()
+        ext = self._external.snapshot()
+        now_ms = int(time.time() * 1000)
+
+        # Merge batches across video + image queues
+        bmap: dict[str, dict[str, Any]] = {}
+        for src_b in (vid.get("batches") or ()):
+            bid = str(src_b["batch_id"])
+            bmap[bid] = dict(src_b)
+        if img is not None:
+            for src_b in (img.get("batches") or ()):
+                bid = str(src_b["batch_id"])
+                if bid in bmap:
+                    bmap[bid]["images"] = int(bmap[bid].get("images", 0)) + int(src_b.get("images", 0))
+                    bmap[bid]["running"] = int(bmap[bid].get("running", 0)) + int(src_b.get("running", 0))
+                    bmap[bid]["waiting"] = int(bmap[bid].get("waiting", 0)) + int(src_b.get("waiting", 0))
+                else:
+                    bmap[bid] = dict(src_b)
+
+        # Merge recent press/activity events newest-first (dedup shared order_id across gateway/video/image)
+        merged_ev: list[dict[str, Any]] = []
+        seen_keys: set[tuple[Any, ...]] = set()
+        for src_list in (
+            self._telemetry.recent(limit=_sched.RECENT_EVENTS_LIMIT, event_types=_sched.PRESS_EVENT_TYPES, now_ms=now_ms),
+            vid.get("recent_events") or (),
+            (img.get("recent_events") or ()) if img is not None else (),
+        ):
+            for ev in src_list:
+                if not isinstance(ev, dict):
+                    continue
+                ev_type = str(ev.get("type", ""))
+                tgt = ev.get("target") if isinstance(ev.get("target"), dict) else {}
+                oid = tgt.get("order_id")
+                if isinstance(oid, str) and oid and ev_type in ("priority_push", "priority_clear"):
+                    k: tuple[Any, ...] = ("oid", ev_type, oid)
+                else:
+                    k = (int(ev.get("ts_ms", 0)), ev_type, str(ev.get("actor", "")), str(ev.get("detail", "")))
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    merged_ev.append(ev)
+        merged_ev.sort(key=lambda e: int(e.get("ts_ms", 0)), reverse=True)
+
+        # Merge priority_stack across video + image schedulers by order_id so image-only priorities stay visible
+        merged_pstack: list[dict[str, Any]] = []
+        seen_poids: set[str] = set()
+        for p_item in list(vid.get("priority_stack") or ()) + list((img.get("priority_stack") or ()) if img is not None else ()):
+            if not isinstance(p_item, dict):
+                continue
+            poid = str(p_item.get("order_id") or "")
+            if poid and poid in seen_poids:
+                continue
+            if poid:
+                seen_poids.add(poid)
+            merged_pstack.append(p_item)
+
+        v_tel = vid.get("telemetry") if isinstance(vid.get("telemetry"), dict) else None
+        i_tel = img.get("telemetry") if isinstance(img, dict) and isinstance(img.get("telemetry"), dict) else None
+        tel = _sched.merge_telemetry_summaries(self._telemetry.summary(now_ms=now_ms), v_tel, i_tel)
+        tel["comfy_gate_active"] = bool(vid.get("gate_active", False))
+        tel["image_scheduler_ok"] = img is not None
+        tel["video_dispatched"] = (v_tel or {}).get("dispatched_by_kind_tenant", {})
+        tel["image_dispatched"] = (i_tel or {}).get("dispatched_by_kind_tenant", {})
+        tel["active_holds"] = (1 if vid.get("hold") else 0) + (1 if (img is not None and img.get("hold")) else 0)
+
+        merged_tasks = self._merge_recent_tasks(
+            self._telemetry.recent_tasks(limit=_sched.RECENT_TASKS_LIMIT, now_ms=now_ms),
+            vid.get("recent_tasks") if isinstance(vid, dict) else None,
+            img.get("recent_tasks") if isinstance(img, dict) else None,
+        )
+
+        return {
+            "ok": True,
+            "now": vid.get("now"),
+            "now_image": img.get("now") if img is not None else None,
+            "waiting": vid.get("waiting") or [],
+            "waiting_total": int(vid.get("waiting_total") if vid.get("waiting_total") is not None else len(vid.get("waiting") or [])),
+            "waiting_images": (img.get("waiting") or []) if img is not None else [],
+            "waiting_images_total": int(img.get("waiting_total") if (img is not None and img.get("waiting_total") is not None) else len((img.get("waiting") or []) if img is not None else [])),
+            "batches": list(bmap.values()),
+            "if_sent_now": vid.get("if_sent_now") or {},
+            "priority_stack": merged_pstack,
+            "paused_count": int(vid.get("paused_count") or 0),
+            "hold": vid.get("hold") or (img.get("hold") if img is not None else None),
+            "external_tasks": ext,
+            "recent_events": merged_ev[: _sched.RECENT_EVENTS_LIMIT],
+            "recent_tasks": merged_tasks,
+            "telemetry": tel,
+        }
+
+    @staticmethod
+    def _merge_recent_tasks(*lists: Any) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen: set[tuple[int, str, str]] = set()
+        for src in lists:
+            if not isinstance(src, list):
+                continue
+            for item in src:
+                if not isinstance(item, dict):
+                    continue
+                k = (int(item.get("ts_ms") or 0), str(item.get("kind") or ""), str(item.get("work_id") or ""))
+                if k in seen:
+                    continue
+                seen.add(k)
+                out.append(dict(item))
+        out.sort(key=lambda r: int(r.get("ts_ms") or 0), reverse=True)
+        return out[: _sched.RECENT_TASKS_LIMIT]
+
+    def get_telemetry(self, *, since_s: float | None = None, limit: int = TELEMETRY_DEFAULT_LIMIT) -> dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        since_ms = None if since_s is None else (now_ms - int(max(0.0, since_s) * 1000))
+        cap = max(1, min(TELEMETRY_MAX_LIMIT, int(limit)))
+        events = self._telemetry.recent(limit=cap, since_ms=since_ms, now_ms=now_ms)
+        try:
+            vid = self._comfy_sched_get()
+            v_evs = vid.get("recent_events") or []
+        except Exception:
+            vid = None
+            v_evs = []
+        try:
+            img = self._image_sched_get()
+            i_evs = (img.get("recent_events") or []) if isinstance(img, dict) else []
+        except Exception:
+            img = None
+            i_evs = []
+        v_tel = vid.get("telemetry") if isinstance(vid, dict) and isinstance(vid.get("telemetry"), dict) else None
+        i_tel = img.get("telemetry") if isinstance(img, dict) and isinstance(img.get("telemetry"), dict) else None
+        tel = _sched.merge_telemetry_summaries(self._telemetry.summary(now_ms=now_ms), v_tel, i_tel)
+        tel["comfy_gate_active"] = bool(vid.get("gate_active", False)) if isinstance(vid, dict) else False
+        tel["image_scheduler_ok"] = img is not None
+        recent_tasks = self._merge_recent_tasks(
+            self._telemetry.recent_tasks(limit=_sched.RECENT_TASKS_LIMIT, since_ms=since_ms, now_ms=now_ms),
+            vid.get("recent_tasks") if isinstance(vid, dict) else None,
+            img.get("recent_tasks") if isinstance(img, dict) else None,
+        )
+        return {
+            "ok": True,
+            "summary": tel,
+            "events": events,
+            "video_events": v_evs,
+            "image_events": i_evs,
+            "recent_tasks": recent_tasks,
+        }
+
+    def get_insights(self, *, days: int = _sched.DEFAULT_INSIGHTS_DAYS) -> dict[str, Any]:
+        arch = self._telemetry.archive
+        if arch is None:
+            return {
+                "ok": True,
+                "window_days": max(1, min(_sched.MAX_INSIGHTS_DAYS, int(days))),
+                "total_jobs": 0,
+                "success_jobs": 0,
+                "failed_jobs": 0,
+                "cancelled_jobs": 0,
+                "success_rate_pct": None,
+                "busy_s": 0.0,
+                "idle_s": 0.0,
+                "switch_s": 0.0,
+                "card_hours": 0.0,
+                "utilization_pct": None,
+                "switch_overhead_pct": 0.0,
+                "wait_p50_s": None,
+                "wait_p95_s": None,
+                "wait_max_s": None,
+                "est_median_abs_err_s": None,
+                "by_tenant": {},
+                "by_model": {},
+                "thermal": {"max_temp_c": None, "avg_peak_power_w": None, "jobs_over_86c": 0, "jobs_over_90c": 0, "hottest_card": None},
+                "stack_switches": {"count": 0, "total_switch_s": 0.0},
+                "daily": [],
+                "archive_rows_total": 0,
+                "archive_bytes": 0,
+            }
+        return arch.insights(days=days)
+
+    def apply_turn_action(self, actor: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        action = str(payload.get("action") or "").strip().lower()
+        if action == "priority":
+            t_tenant = _sched.validate_tag(payload.get("target_tenant"), "target_tenant")
+            t_batch = _sched.validate_tag(payload.get("target_batch"), "target_batch")
+            if t_tenant is None and t_batch is None:
+                t_tenant = actor
+            mode = str(payload.get("mode") or "cap").strip().lower()
+            cap = payload.get("cap", _sched.DEFAULT_PRIORITY_CAP if mode == "cap" else None)
+            ratio = payload.get("ratio", _sched.DEFAULT_RUSH_RATIO if mode == "rush" else None)
+            if mode not in _sched.VALID_PRIORITY_MODES:
+                raise _sched.BadSchedulerInputError(f"Invalid mode {mode!r}; expected 'cap', 'full', or 'rush'")
+            if mode == "cap":
+                cap = _sched.parse_int_range(cap, 1, _sched.MAX_PRIORITY_CAP, "cap")
+            elif mode == "rush":
+                ratio = _sched.parse_int_range(ratio, _sched.MIN_RUSH_RATIO, _sched.MAX_RUSH_RATIO, "ratio")
+                if cap is not None:
+                    cap = _sched.parse_int_range(cap, 1, _sched.MAX_PRIORITY_CAP, "cap")
+            shared_oid = uuid.uuid4().hex[:ORDER_ID_HEX_CHARS]
+            fwd: dict[str, Any] = {
+                "action": "priority",
+                "actor": actor,
+                "target_tenant": t_tenant,
+                "target_batch": t_batch,
+                "mode": mode,
+                "ratio": ratio,
+                "order_id": shared_oid,
+            }
+            if cap is not None:
+                fwd["cap"] = cap
+            v_code, v_obj = self._comfy_sched_post(fwd)
+            if v_code not in (HTTP_OK, HTTP_NOT_FOUND):
+                return v_code, v_obj
+            if v_code == HTTP_NOT_FOUND:
+                fb_kw: dict[str, Any] = {
+                    "target_tenant": t_tenant,
+                    "target_batch": t_batch,
+                    "mode": mode,
+                    "ratio": ratio,
+                    "order_id": shared_oid,
+                }
+                if cap is not None:
+                    fb_kw["cap"] = cap
+                self._fallback_sched.push_priority(actor, **fb_kw)
+            self._image_sched_post(fwd)
+            self._external.on_priority_pushed(actor=actor, reason=f"priority:{t_batch or t_tenant}")
+            target_desc = f"batch={t_batch}" if t_batch else f"tenant={t_tenant}"
+            mode_lbl = "full" if mode == "full" else (f"rush {ratio}:1" if mode == "rush" else f"cap={cap}")
+            self._telemetry.record(
+                "priority_push",
+                actor=actor,
+                target={
+                    "order_id": shared_oid,
+                    "target_tenant": t_tenant,
+                    "target_batch": t_batch,
+                    "mode": mode,
+                    "cap": cap,
+                    "ratio": ratio if mode == "rush" else None,
+                },
+                detail=f"Priority ({mode_lbl}) for {target_desc}",
+            )
+            self._wake.set()
+            return HTTP_OK, self.get_unified_queue()
+
+        if action == "clear":
+            oid = _sched.validate_tag(payload.get("order_id"), "order_id")
+            fwd = {"action": "clear", "actor": actor, "order_id": oid}
+            v_code, v_obj = self._comfy_sched_post(fwd)
+            if v_code not in (HTTP_OK, HTTP_NOT_FOUND):
+                return v_code, v_obj
+            if v_code == HTTP_NOT_FOUND:
+                self._fallback_sched.clear_priority(actor, order_id=oid)
+            self._image_sched_post(fwd)
+            self._external.on_priority_cleared(actor=actor)
+            self._telemetry.record("priority_clear", actor=actor, target={"order_id": oid}, detail="Resumed normal turns")
+            self._wake.set()
+            return HTTP_OK, self.get_unified_queue()
+
+        if action == "cancel":
+            wid = _sched.validate_tag(payload.get("work_id"), "work_id", required=True)
+            kind = str(payload.get("kind") or "video").strip().lower()
+            if kind not in ("video", "image"):
+                raise _sched.BadSchedulerInputError(f"Invalid kind {kind!r}")
+            allowed = None if actor == _sched.OPERATOR else actor
+            fwd = {"action": "cancel_if_present", "actor": actor, "work_id": wid, "allowed_tenant": allowed}
+            if kind == "image":
+                res = self._image_sched_post(fwd)
+                if res is None:
+                    return HTTP_BAD_GATEWAY, {"ok": False, "error": "Image scheduler is not answering"}
+                code, obj = res
+            else:
+                code, obj = self._comfy_sched_post(fwd)
+                if code == HTTP_NOT_FOUND:
+                    q_fb = _http_get_json(f"{self._cfg.comfy_url.rstrip('/')}/api/queue", SCHEDULER_HTTP_TIMEOUT_S)
+                    found_state: str | None = None
+                    for bucket, is_running in ((q_fb.get("queue_pending") or (), False), (q_fb.get("queue_running") or (), True)):
+                        for it in bucket:
+                            if isinstance(it, (list, tuple)) and len(it) >= 2 and str(it[1]) == str(wid):
+                                ex = it[COMFY_QUEUE_EXTRA_IDX] if len(it) >= COMFY_QUEUE_EXTRA_MIN_LEN and isinstance(it[COMFY_QUEUE_EXTRA_IDX], dict) else {}
+                                item_tenant = str(ex.get(_sched.H3_TENANT_KEY) or _sched.OPERATOR)
+                                if allowed is not None and item_tenant != allowed:
+                                    raise _sched.SchedulerError("Cannot cancel another user's job")
+                                if is_running and not bool(ex.get(_sched.H3_RESUMABLE_KEY, False)):
+                                    raise _sched.SchedulerError("Cannot stop a non-resumable render in progress; waiting for it to finish")
+                                found_state = "running" if is_running else "pending"
+                    if found_state is None:
+                        code, obj = HTTP_OK, {"cancel": {"outcome": "already_absent"}}
+                    elif found_state == "pending":
+                        _http_post_json(
+                            f"{self._cfg.comfy_url.rstrip('/')}/api/queue",
+                            {"delete": [str(wid)]},
+                            SCHEDULER_HTTP_TIMEOUT_S,
+                        )
+                        code, obj = HTTP_OK, {"cancel": {"outcome": "deleted_pending"}}
+                    else:
+                        _cancel_comfy_prompt(self._cfg.comfy_url, str(wid))
+                        code, obj = HTTP_OK, {"cancel": {"outcome": "interrupted_running"}}
+            if code != HTTP_OK:
+                return code, obj
+            outcome = (obj.get("cancel") or {}).get("outcome", "ok")
+            self._telemetry.record("cancel_job", actor=actor, target={"kind": kind, "work_id": wid}, detail=str(outcome))
+            out = self.get_unified_queue()
+            out["cancel"] = obj.get("cancel")
+            return HTTP_OK, out
+
+        if action == "pause_external_task":
+            tid = _sched.validate_tag(payload.get("task_id"), "task_id", required=True)
+            assert tid is not None
+            task_info = self._external.request_pause(tid, actor=actor, reason=f"pause_requested_by:{actor}")
+            self._wake.set()
+            out = self.get_unified_queue()
+            out["task"] = task_info
+            return HTTP_OK, out
+
+        if action == "resume_external_task":
+            tid = _sched.validate_tag(payload.get("task_id"), "task_id", required=True)
+            assert tid is not None
+            task_info = self._external.resume_task(tid, actor=actor)
+            self._wake.set()
+            out = self.get_unified_queue()
+            out["task"] = task_info
+            return HTTP_OK, out
+
+        raise _sched.BadSchedulerInputError(f"Unknown action {action!r}")
+
+    def metrics_summary(self) -> dict[str, Any]:
+        return {
+            "comfy_gate_active": bool(self._last_gate_ok),
+            "image_scheduler_ok": bool(self._last_image_ok),
+            "external_tasks_active": len(self._external.snapshot()),
+        }
+
+
 class _ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -3736,6 +4454,7 @@ class _ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
 def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer:
     job_store = _AsyncJobStore(cfg)
     stack_manager = _StackSwitchManager(cfg, job_store)
+    sched_coord = _SchedulerCoordinator(cfg)
 
     class _Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -3743,6 +4462,28 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
 
         def log_message(self, fmt: str, *args: Any) -> None:
             print(f"[h3-video-api] {self.address_string()} - {fmt % args}", flush=True)
+
+        def _caller_uid_and_role(self) -> tuple[int | None, str | None]:
+            srv_addr = self.connection.getsockname()[:2] if self.connection is not None else self.server.server_address
+            uid = _sched.peer_uid(self.client_address, srv_addr)
+            role = _sched.resolve_tenant(uid, my_uid=os.getuid(), tenant_uids=cfg.tenant_uids)
+            return uid, role
+
+        def _caller_attribution(self) -> tuple[int | None, str, str]:
+            srv_addr = self.connection.getsockname()[:2] if self.connection is not None else self.server.server_address
+            uid = _sched.peer_uid(self.client_address, srv_addr)
+            tok_ok = verify_owner_token(cfg.owner_token_file, self.headers.get(OWNER_TOKEN_HEADER))
+            tenant, source = _sched.resolve_caller_attribution(
+                uid=uid,
+                my_uid=os.getuid(),
+                tenant_uids=cfg.tenant_uids,
+                owner_token_valid=tok_ok,
+                hdr_tenant=self.headers.get(_sched.H3_TENANT_HEADER),
+                hdr_source=self.headers.get(_sched.H3_SOURCE_HEADER),
+                default_local_source="video-api",
+                default_remote_source="lan-client",
+            )
+            return uid, tenant, source
 
         def _send_json(self, code: int, obj: dict[str, Any], *, close: bool = False, head_only: bool = False) -> None:
             raw = json.dumps(obj).encode("utf-8")
@@ -4087,7 +4828,41 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 return
             if req_path == "/metrics":
                 info = get_metrics_info(cfg, job_store, stack_manager)
+                info["scheduler"] = sched_coord.metrics_summary()
                 self._send_json(HTTP_OK, info)
+                return
+            if req_path == "/queue":
+                try:
+                    self._send_json(HTTP_OK, sched_coord.get_unified_queue())
+                except Exception as exc:
+                    self._send_json(HTTP_BAD_GATEWAY, {"ok": False, "error": f"ComfyUI queue unreachable: {exc}"})
+                return
+            if req_path == "/queue/telemetry":
+                qs = urllib.parse.parse_qs(parsed.query)
+                since_raw = (qs.get("since_s") or [None])[0]
+                limit_raw = (qs.get("limit") or [str(TELEMETRY_DEFAULT_LIMIT)])[0]
+                try:
+                    since_s = _sched._require_finite_float(since_raw, "since_s") if since_raw is not None else None
+                    if since_s is not None and since_s < 0.0:
+                        raise _sched.BadSchedulerInputError("since_s must be >= 0")
+                    limit_n = _sched.parse_int_range(limit_raw, 1, TELEMETRY_MAX_LIMIT, "limit")
+                except (_sched.BadSchedulerInputError, ValueError) as exc:
+                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTP_OK, sched_coord.get_telemetry(since_s=since_s, limit=limit_n))
+                return
+            if req_path == "/queue/insights":
+                qs = urllib.parse.parse_qs(parsed.query)
+                days_raw = (qs.get("days") or [str(_sched.DEFAULT_INSIGHTS_DAYS)])[0]
+                try:
+                    days_n = _sched.parse_int_range(days_raw, 1, _sched.MAX_INSIGHTS_DAYS, "days")
+                except (_sched.BadSchedulerInputError, ValueError) as exc:
+                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTP_OK, sched_coord.get_insights(days=days_n))
+                return
+            if req_path == "/scheduler/tasks":
+                self._send_json(HTTP_OK, {"ok": True, "tasks": sched_coord.external_tasks.snapshot()})
                 return
             if req_path == "/capabilities":
                 self._send_json(HTTP_OK, get_capabilities_info(cfg))
@@ -4145,21 +4920,126 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 if payload is None:
                     return
                 owner_tok = self.headers.get(OWNER_TOKEN_HEADER)
+                prev_stack = stack_manager.get_stack_status().get("active_stack")
                 code, resp_obj = stack_manager.request_switch(
                     payload.get("stack"),
                     owner_token=owner_tok,
                     caller_prompt_id=payload.get("caller_prompt_id"),
                 )
+                if code == HTTP_OK and resp_obj.get("switched"):
+                    sched_coord._telemetry.record(
+                        "stack_switch",
+                        actor=_sched.OPERATOR,
+                        target={"from_stack": prev_stack, "to_stack": resp_obj.get("active_stack")},
+                        detail=f"Switched {prev_stack} -> {resp_obj.get('active_stack')}",
+                        metrics={"switch_s": float(resp_obj.get("elapsed_s") or 0.0)},
+                    )
                 self._send_json(code, resp_obj)
+                return
+            if req_path == "/queue/turns":
+                uid, role = self._caller_uid_and_role()
+                if role is None:
+                    self._send_json(HTTP_FORBIDDEN, {"ok": False, "error": "unrecognized local caller"}, close=True)
+                    return
+                payload = self._parse_json_object(SCHEDULER_BODY_MAX_BYTES)
+                if payload is None:
+                    return
+                actor = role
+                if uid == os.getuid() and payload.get("as") is not None:
+                    try:
+                        actor = _sched.validate_tag(payload.get("as"), "as", required=True) or role
+                    except _sched.BadSchedulerInputError as exc:
+                        self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
+                        return
+                try:
+                    code, resp_obj = sched_coord.apply_turn_action(actor, payload)
+                except _sched.BadSchedulerInputError as exc:
+                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                except _sched.SchedulerError as exc:
+                    self._send_json(HTTP_CONFLICT, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(HTTP_BAD_GATEWAY, {"ok": False, "error": f"Scheduler unreachable: {exc}"})
+                    return
+                self._send_json(code, resp_obj)
+                return
+            if req_path == "/scheduler/tasks/register" or req_path.startswith("/scheduler/tasks/"):
+                uid, _role = self._caller_uid_and_role()
+                authed = (uid == os.getuid()) or verify_owner_token(cfg.owner_token_file, self.headers.get(OWNER_TOKEN_HEADER))
+                if not authed:
+                    self._send_json(HTTP_FORBIDDEN, {"ok": False, "error": "forbidden"}, close=True)
+                    return
+                payload = self._parse_json_object(SCHEDULER_BODY_MAX_BYTES)
+                if payload is None:
+                    return
+                try:
+                    if req_path == "/scheduler/tasks/register":
+                        task_obj = sched_coord.external_tasks.register(
+                            str(payload.get("task_id") or ""),
+                            name=str(payload.get("name") or ""),
+                            tenant=str(payload.get("tenant") or _sched.OPERATOR),
+                            resumable=bool(payload.get("resumable", True)),
+                            batch_id=payload.get("batch_id"),
+                            source=payload.get("source") or self.headers.get(_sched.H3_SOURCE_HEADER),
+                            heartbeat_ttl_s=payload.get("heartbeat_ttl_s", _sched.DEFAULT_TASK_HEARTBEAT_TTL_S),
+                            progress=str(payload.get("progress") or ""),
+                        )
+                        sched_coord.sync_external_holds()
+                        sched_coord._wake.set()
+                        self._send_json(HTTP_OK, {"ok": True, "task": task_obj})
+                        return
+                    rest = req_path[len("/scheduler/tasks/") :]
+                    if rest.endswith("/heartbeat"):
+                        tid = rest[: -len("/heartbeat")]
+                        try:
+                            q_snap = sched_coord.get_unified_queue()
+                            prio_act = bool(q_snap.get("priority_stack"))
+                            cards_idle = (
+                                (q_snap.get("now") is None)
+                                and (q_snap.get("now_image") is None)
+                                and not (q_snap.get("waiting") or [])
+                                and not (q_snap.get("waiting_images") or [])
+                                and not prio_act
+                            )
+                        except Exception:
+                            prio_act, cards_idle = False, False
+                        hb = sched_coord.external_tasks.heartbeat(
+                            tid,
+                            progress=payload.get("progress"),
+                            priority_active=prio_act,
+                            cards_idle_for_resume=cards_idle,
+                        )
+                        self._send_json(HTTP_OK, hb)
+                        return
+                    if rest.endswith("/state"):
+                        tid = rest[: -len("/state")]
+                        task_obj = sched_coord.external_tasks.set_state(
+                            tid,
+                            str(payload.get("state") or ""),
+                            progress=payload.get("progress"),
+                        )
+                        sched_coord.sync_external_holds()
+                        sched_coord._wake.set()
+                        self._send_json(HTTP_OK, {"ok": True, "task": task_obj})
+                        return
+                except _sched.BadSchedulerInputError as exc:
+                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                except _sched.SchedulerError as exc:
+                    self._send_json(HTTP_CONFLICT, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
                 return
             if req_path == "/jobs":
                 req = self._parse_generate_request()
                 if req is None:
                     return
                 idem_key = self.headers.get(IDEMPOTENCY_KEY_HEADER)
+                _uid, req_owner, req_source = self._caller_attribution()
                 try:
                     _jid, st = stack_manager.try_enter_job_submission(
-                        lambda: job_store.submit(req, idempotency_key=idem_key)
+                        lambda: job_store.submit(req, idempotency_key=idem_key, owner=req_owner, source=req_source)
                     )
                 except BadRequestError as exc:
                     self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
@@ -4243,12 +5123,15 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
 
             eof_th = threading.Thread(target=_watch_client_eof, name=f"h3-eof-{sync_id[:10]}", daemon=True)
             eof_th.start()
+            _uid, sync_owner, sync_source = self._caller_attribution()
             try:
                 mp4_bytes, metrics = execute_generate(
                     cfg,
                     req,
                     cancel_event=sync_cancel,
                     on_prompt_id=sync_on_pid,
+                    owner=sync_owner,
+                    source=sync_source,
                 )
             except _JobCancelledError as exc:
                 self._send_json(HTTP_GONE, {"ok": False, "error": str(exc)})
@@ -4277,6 +5160,14 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
     server = _ReusableThreadingHTTPServer((cfg.host, cfg.port), _Handler)
     server.job_store = job_store  # type: ignore[attr-defined]
     server.stack_manager = stack_manager  # type: ignore[attr-defined]
+    server.scheduler_coord = sched_coord  # type: ignore[attr-defined]
+    orig_close = job_store.close
+
+    def _close_all() -> None:
+        sched_coord.close()
+        orig_close()
+
+    job_store.close = _close_all  # type: ignore[method-assign]
     return server
 
 
@@ -4325,6 +5216,12 @@ def main() -> None:
         allow_stack_switch=not args.disable_stack_switch,
         stack_switch_cooldown_s=max(0.0, float(args.stack_cooldown_s)),
         stack_switch_timeout_s=max(MIN_STACK_SWITCH_TIMEOUT_S, float(args.stack_timeout_s)),
+        scheduler_log_path=Path(os.environ.get("H3_SCHEDULER_LOG_PATH", str(DEFAULT_SCHEDULER_LOG_PATH))),
+        telemetry_retention_s=max(
+            60.0,
+            float(os.environ.get("H3_SCHEDULER_RETENTION_DAYS", str(_sched.DEFAULT_TELEMETRY_RETENTION_DAYS)))
+            * _sched.SECONDS_PER_DAY,
+        ),
     )
     reconciled = reconcile_orphan_prompts_on_startup(cfg)
     if reconciled:

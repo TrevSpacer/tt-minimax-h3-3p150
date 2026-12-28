@@ -553,3 +553,32 @@ def test_floor17_golden_compare_and_public_sync_audit(tmp_path: Path, monkeypatc
         drifts = psa.check_cross_repo_drift({"Minimaxh3-Flux3-4p150": r1, "Minimaxh3-Video-Image-4p150": r2})
         assert any(d["file"] == "tt_minimax_h3/stray_only_here.py" for d in drifts)
 
+
+def test_floor18_golden_pristine_hifi4_pillar_and_flags(tmp_path: Path) -> None:
+    """Floor 18 Wave 4 (#43-#45): pristine_hifi4 pillar, 4096x4096 image cancel, 30s/20s budgets, --profile & --job-timeout."""
+    import h3_golden_compare as gc
+
+    assert "pristine_hifi4" in gc.FAMILY_GATE_PILLARS
+    assert gc.DEFAULT_IMAGE_CANCEL_SIZE == "4096x4096"
+    assert gc.DEFAULT_CANCEL_POLL_TIMEOUT_S == 30.0
+    assert gc.DEFAULT_CANCEL_DRAIN_MAX_S == 20.0
+
+    calls: list[str] = []
+    rc, rep = gc.run_h3_family_gate(
+        out_dir=tmp_path / "gate_f18",
+        profile="pristine_hifi4",
+        job_timeout_s=1200.0,
+        hooks=gc.FamilyGateHooks(
+            fl2va=lambda: (calls.append("fl2va"), {"passed": True})[1],
+            hotswap=lambda: (calls.append("hotswap"), {"passed": True})[1],
+            pristine_hifi4=lambda: (calls.append("pristine_hifi4"), {"passed": True, "to_hifi4_s": 0.02, "to_back_s": 0.02, "dram_loss_mib": 0.0})[1],
+            ref2va=lambda: (calls.append("ref2va"), {"passed": True})[1],
+            image16=lambda: (calls.append("image16"), {"passed": True, "image_profile": "pristine", "image_vae_hifi4": True})[1],
+            hw_safety=lambda: (calls.append("hw_safety"), {"passed": True})[1],
+        ),
+    )
+    assert rc == 0 and rep["passed"] is True
+    assert "pristine_hifi4" in calls
+    md = (tmp_path / "gate_f18" / "H3_FAMILY_GATE.md").read_text(encoding="utf-8")
+    assert "`pristine_hifi4`" in md
+

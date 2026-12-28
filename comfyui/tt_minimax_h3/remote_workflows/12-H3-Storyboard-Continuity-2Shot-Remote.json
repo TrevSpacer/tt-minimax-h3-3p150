@@ -25,7 +25,7 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## Remote 2-Shot Storyboard Continuity (Shot 1 -> ExtractVideoFrame -> Shot 2)\n\n- Uses `TTMiniMaxH3ExtractVideoFrame (mode='last')` to grab Shot 1's final frame directly from `VIDEO` via PyAV seek and wire it straight into Shot 2's `first_frame`."
+        "## Remote 2-Shot Storyboard Continuity (Shot 1 -> ExtractVideoFrame -> Shot 2)\n\n- Uses `TTMiniMaxH3ExtractVideoFrame (mode='last')` to grab Shot 1's final frame directly from `VIDEO` via PyAV seek and wire it straight into Shot 2's `first_frame`.\n- **Hero depth & precision:** Switch `profile` to **`pristine_hifi4`** (`0 B` instant switch, `HiFi4` FP32-acc dense SDPA) and stay at **`<=16` steps** (`10–16st`) for maximum foreground/background depth."
       ],
       "title": "12 · Remote 2-Shot Storyboard Continuity Guide"
     },
@@ -249,7 +249,8 @@
         -1.0,
         "inherit",
         0.0,
-        0.0
+        0.0,
+        ""
       ],
       "title": "3. MiniMax H3 v3 Generator (4x P150 · Sub-90s)"
     },
@@ -458,7 +459,8 @@
         -1.0,
         "inherit",
         0.0,
-        0.0
+        0.0,
+        ""
       ],
       "title": "Shot 2 · Generate H3 Video (Remote 4x P150)"
     },

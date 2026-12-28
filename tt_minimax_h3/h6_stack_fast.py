@@ -287,14 +287,59 @@ SPARSE_HD_SEQ_THRESH = 24000
 SPARSE_FRAME_STRIDE_HD = (3, 4)
 SPARSE_FRAME_STRIDE_SD = (1, 2)
 RS_BFP8_NUM_LINKS = 8
-BH_FAST_PROFILES = ("bfp8_fast", "bfp8_turbo", "bfp8_sparse", "bfp8_sparse_hi")
+BF16_WEIGHT_PROFILES = ("pristine_bf16", "pristine_bf16_hifi4")
+PRISTINE_PROFILES = ("pristine", "pristine_hifi4", "pristine_bf16", "pristine_bf16_hifi4")
+HIFI4_PROFILES = ("pristine_hifi4", "pristine_bf16_hifi4")
+BH_FAST_PROFILES = (
+    "pristine",
+    "pristine_hifi4",
+    "pristine_bf16",
+    "pristine_bf16_hifi4",
+    "bfp8_fast",
+    "bfp8_turbo",
+    "bfp8_sparse",
+    "bfp8_sparse_hi",
+)
 
 MM_CFG_MOD_GATHER = (8, 1, 8, 2, 4)
 MM_CFG_SMALL_FALLBACK = (4, 8, 8, 2, 4)
+HIFI4_MM_MAX_M = int(getattr(_bhk, "HIFI4_MM_MAX_M", 4))
+HIFI4_MM_MAX_K = int(getattr(_bhk, "HIFI4_MM_MAX_K", 8))
+HIFI4_MM_MAX_N = int(getattr(_bhk, "HIFI4_MM_MAX_N", 8))
+HIFI4_MM_MAX_SB = int(getattr(_bhk, "HIFI4_MM_MAX_SB", 2))
+# Silicon-swept bit-exact (max_diff=0.000000 vs (4,8,8,2,2)) 4x P150 HiFi4+fp32_dest_acc_en blockings (-0.945 ms/blk)
+MM_CFG_TP4_HIFI4_QKV = (8, 8, 8, 4, 1)
+MM_CFG_TP4_HIFI4_OUT = (8, 6, 8, 2, 2)
+MM_CFG_TP4_HIFI4_FC1 = (8, 8, 8, 1, 4)
+MM_CFG_TP4_HIFI4_FC2 = (8, 8, 8, 1, 4)
 SMALL_M_THRESHOLD = 1024
 
-PROFILES = ("pristine", "pristine_bf16", "bfp8_fast", "bfp8_turbo", "bfp8_sparse", "bfp8_sparse_hi")
+PROFILES = (
+    "pristine",
+    "pristine_hifi4",
+    "pristine_bf16",
+    "pristine_bf16_hifi4",
+    "bfp8_fast",
+    "bfp8_turbo",
+    "bfp8_sparse",
+    "bfp8_sparse_hi",
+)
 _DTYPE_MAP = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32}
+
+
+def _cap_hifi4_mm_cfg(cfg):
+    """Clamp minimal_matmul blocking to Blackhole FP32-dest L1 & DST volume (subblock_h*subblock_w <= 4) limits."""
+    helper = getattr(_bhk, "cap_hifi4_mm_cfg", None)
+    if callable(helper):
+        return helper(cfg, ttnn.MinimalMatmulConfig)
+    return ttnn.MinimalMatmulConfig(
+        M_block_size=min(HIFI4_MM_MAX_M, cfg.M_block_size),
+        K_block_size=min(HIFI4_MM_MAX_K, cfg.K_block_size),
+        N_block_size=min(HIFI4_MM_MAX_N, cfg.N_block_size),
+        subblock_h=min(HIFI4_MM_MAX_SB, cfg.subblock_h),
+        subblock_w=min(HIFI4_MM_MAX_SB, cfg.subblock_w),
+        compute_with_storage_grid_size=cfg.compute_with_storage_grid_size,
+    )
 
 
 def _kclass(kind: str) -> str:
@@ -744,6 +789,7 @@ class H3FastStack:
         lora=None,
         mesh: ttnn.MeshDevice | None = None,
         fabric_pkt_bytes: int | None = None,
+        allow_env_hifi4: bool = True,
         verbose: bool = False,
     ) -> None:
         if profile not in PROFILES:
@@ -775,7 +821,7 @@ class H3FastStack:
         self.fidelity = "HiFi2"
         self.fp32_acc = False
 
-        self.w_dt = ttnn.bfloat16 if profile == "pristine_bf16" else ttnn.bfloat8_b
+        self.w_dt = ttnn.bfloat16 if profile in BF16_WEIGHT_PROFILES else ttnn.bfloat8_b
         self.is_bfp8 = self.w_dt == ttnn.bfloat8_b
         self.hc = HEADS // tp
         self.hd_c = self.hc * HDIM
@@ -856,7 +902,17 @@ class H3FastStack:
             self.cfg_fc1_lofi = self.cfg_fc1
             self.cfg_fc1_lofi_small = self.cfg_fc1
             self.cfg_fc2_lofi = self.cfg_fc2
-            self.bh_kernels = None
+            self.bh_kernels = H3BlackholeKernels(self.mesh, dim=HID, eps=EPS)
+        if self.tp == TP4_RANK_COUNT:
+            self.cfg_qkv_hifi4 = _mm_cfg(self.grid, MM_CFG_TP4_HIFI4_QKV)
+            self.cfg_out_hifi4 = _mm_cfg(self.grid, MM_CFG_TP4_HIFI4_OUT)
+            self.cfg_fc1_hifi4 = _mm_cfg(self.grid, MM_CFG_TP4_HIFI4_FC1)
+            self.cfg_fc2_hifi4 = _mm_cfg(self.grid, MM_CFG_TP4_HIFI4_FC2)
+        else:
+            self.cfg_qkv_hifi4 = _cap_hifi4_mm_cfg(self.cfg_qkv)
+            self.cfg_out_hifi4 = _cap_hifi4_mm_cfg(self.cfg_out)
+            self.cfg_fc1_hifi4 = _cap_hifi4_mm_cfg(self.cfg_fc1)
+            self.cfg_fc2_hifi4 = _cap_hifi4_mm_cfg(self.cfg_fc2)
         self.lofi_sdpa_start, self.lofi_sdpa_end = _parse_lofi_sdpa_range()
         self.sparse_k_override = _parse_sparse_k()
         self.sparse_bookends = _parse_sparse_bookends()
@@ -929,6 +985,7 @@ class H3FastStack:
         self._route_step_idx = 0
         self._out_lofi_loaded = False
         self.cfg_small = _mm_cfg(self.grid, MM_CFG_SMALL_FALLBACK)
+        self.cfg_small_hifi4 = _cap_hifi4_mm_cfg(self.cfg_small)
         self.cfg_mod = _mm_cfg(self.grid, MM_CFG_MOD_GATHER)
 
         # Interleaved 32x32 rotary transformation matrix for dit_fused_distributed_rmsnorm
@@ -1013,6 +1070,8 @@ class H3FastStack:
         if self.late_refine_mode not in LATE_REFINE_MODES:
             raise ValueError(f"Unsupported H6_LATE_REFINE_MODE={self.late_refine_mode!r}; expected {LATE_REFINE_MODES}")
         self.last_step_late_refine = False
+        self.pristine_bf16_qkv = (not self.is_bfp8) and (os.environ.get("H6_PRISTINE_BF16_QKV", "0").strip() == "1")
+        self.pristine_hifi4 = bool(allow_env_hifi4 and os.environ.get("H6_PRISTINE_HIFI4", "0").strip() == "1")
         self.image_lofi_mid_sdpa = (not self.audio_enabled) and (
             os.environ.get("H6_IMAGE_LOFI_MID_SDPA", "0").strip() != "0"
         )
@@ -2400,6 +2459,20 @@ class H3FastStack:
                 flush=True,
             )
 
+    def _use_hifi4_mm(self) -> bool:
+        """Return True when DiT matmuls should use HiFi4 + fp32_dest_acc_en=True."""
+        return (self.profile in HIFI4_PROFILES) or (
+            self.profile in PRISTINE_PROFILES and bool(getattr(self, "pristine_hifi4", False))
+        )
+
+    def _qkv_dtype(self):
+        """Return QKV activation dtype (BF16 only when BF16-weight profile + H6_PRISTINE_BF16_QKV=1)."""
+        return (
+            ttnn.bfloat16
+            if (self.profile in BF16_WEIGHT_PROFILES and bool(getattr(self, "pristine_bf16_qkv", False)))
+            else ttnn.bfloat8_b
+        )
+
     def set_profile(
         self,
         profile: str,
@@ -2414,15 +2487,18 @@ class H3FastStack:
             raise ValueError(f"late_sigma must be in [0.0, 1.0], got {late_sigma!r}")
         if late_mode not in LATE_REFINE_MODES:
             raise ValueError(f"Supported late_mode values: {LATE_REFINE_MODES}, got {late_mode!r}")
-        if (profile == "pristine_bf16") != (self.profile == "pristine_bf16"):
+        if (profile in BF16_WEIGHT_PROFILES) != (self.profile in BF16_WEIGHT_PROFILES):
             raise ValueError(
                 f"Cannot runtime-switch {self.profile!r} -> {profile!r} (different weight dtype); "
                 "relaunch server with --profile"
             )
         self.late_refine_sigma = ls
         self.late_refine_mode = late_mode
-        if profile == self.profile:
+        clear_env_hifi4 = (profile not in HIFI4_PROFILES) and bool(getattr(self, "pristine_hifi4", False))
+        if profile == self.profile and not clear_env_hifi4:
             return
+        if clear_env_hifi4:
+            self.pristine_hifi4 = False
         if profile == "bfp8_turbo":
             self._ensure_out_lofi()
         self.release_traces()
@@ -2803,9 +2879,9 @@ class H3FastStack:
             qc, kc = _select_sdpa_chunks(S, self.sdpa_q_override, self.sdpa_k_override)
             bookend_zeros_at = (
                 _track(
-                    self._rep(torch.zeros(1, 1, s_pad - s_tile, self.hd_c, dtype=torch.bfloat16), ttnn.bfloat8_b)
+                    self._rep(torch.zeros(1, 1, s_pad - s_tile, self.hd_c, dtype=torch.bfloat16), self.w_dt)
                 )
-                if (getattr(self, "is_bfp8", False) and s_pad > s_tile)
+                if (s_pad > s_tile)
                 else None
             )
             pc_sdpa = ttnn.SDPAProgramConfig(
@@ -3196,9 +3272,19 @@ class H3FastStack:
         self._route_cache = {}
         self._route_cache_key = None
 
-    def warmup_synthetic_step(self, seq_len: int, *, image_mode: bool = False) -> float:
+    def warmup_synthetic_step(
+        self,
+        seq_len: int,
+        *,
+        image_mode: bool = False,
+        num_refs: int = WARMUP_IMG_16REF_NUM_REFS,
+        tokens_per_ref: int = WARMUP_IMG_16REF_TOKENS_PER_REF,
+        target_tokens: int = WARMUP_IMG_TARGET_TOKENS,
+    ) -> float:
         """Run one zero-input synthetic step to hydrate ttnn ProgramCache for a hero shape, then free all synthetic device state."""
         t0 = time.perf_counter()
+        if callable(getattr(self, "release_traces", None)):
+            self.release_traces()
         s_tot = int(seq_len)
         rope = torch.zeros(1, s_tot, 1, HALF, WARMUP_ROPE_MAT_DIM, WARMUP_ROPE_MAT_DIM, dtype=torch.float32)
         rope[..., 0, 0] = 1.0
@@ -3224,8 +3310,10 @@ class H3FastStack:
             prev_cache_keys[cache_attr] = set(cache_d.keys()) if isinstance(cache_d, dict) else set()
         try:
             if image_mode:
-                ref_tot = WARMUP_IMG_16REF_NUM_REFS * WARMUP_IMG_16REF_TOKENS_PER_REF
-                n_vid = WARMUP_IMG_TARGET_TOKENS
+                n_refs = max(0, int(num_refs))
+                tok_per_ref = max(0, int(tokens_per_ref))
+                ref_tot = n_refs * tok_per_ref
+                n_vid = max(TILE, int(target_tokens))
                 n_txt = max(TILE, s_tot - ref_tot - n_vid)
                 s_tot = n_txt + ref_tot + n_vid
                 if int(rope.shape[1]) != s_tot:
@@ -3234,15 +3322,22 @@ class H3FastStack:
                     rope[..., 1, 1] = 1.0
                 kinds: list[tuple[int, int, str]] = [(0, n_txt, "text")]
                 pos = n_txt
-                for _ in range(WARMUP_IMG_16REF_NUM_REFS):
-                    kinds.append((pos, pos + WARMUP_IMG_16REF_TOKENS_PER_REF, "ref_img"))
-                    pos += WARMUP_IMG_16REF_TOKENS_PER_REF
+                for _ in range(n_refs):
+                    if tok_per_ref > 0:
+                        kinds.append((pos, pos + tok_per_ref, "ref_img"))
+                        pos += tok_per_ref
                 va, vb = pos, pos + n_vid
                 kinds.append((va, vb, "video"))
-                mod_segs = [(0, n_txt, 0), (n_txt, va, WARMUP_MOD_ROWS_PER_T), (va, vb, 0)]
-                n_rows = 2 * WARMUP_MOD_ROWS_PER_T
-                t_emb = torch.zeros(2, t_dim, dtype=torch.float32)
-                self.set_context(rope, mod_segs, n_rows, s_tot, rope_hash=f"warmup_img_{s_tot}")
+                if ref_tot > 0:
+                    mod_segs = [(0, n_txt, 0), (n_txt, va, WARMUP_MOD_ROWS_PER_T), (va, vb, 0)]
+                    n_rows = 2 * WARMUP_MOD_ROWS_PER_T
+                    t_emb = torch.zeros(2, t_dim, dtype=torch.float32)
+                else:
+                    mod_segs = [(0, s_tot, 0)]
+                    n_rows = WARMUP_MOD_ROWS_PER_T
+                    t_emb = torch.zeros(1, t_dim, dtype=torch.float32)
+                tag = f"warmup_img_{s_tot}_r{n_refs}"
+                self.set_context(rope, mod_segs, n_rows, s_tot, rope_hash=tag)
                 warmup_sig = getattr(self, "_sig", None)
                 self.set_oncard({"kinds": kinds, "final": [[va, vb, 0]]}, s_tot)
                 io_d = {
@@ -3250,7 +3345,7 @@ class H3FastStack:
                     "v": torch.zeros(ref_tot + n_vid, VIDEO_PATCH_DIM, dtype=torch.bfloat16),
                     "t_emb": t_emb,
                 }
-                self.run_io(io_d, "both", sigma_v=WARMUP_SIGMA_VAL, txt_key=f"warmup_img_{s_tot}")
+                self.run_io(io_d, "both", sigma_v=WARMUP_SIGMA_VAL, txt_key=tag)
             else:
                 n_aud = WARMUP_VID_AUDIO_TOKENS if self.audio_enabled else 0
                 n_vid = min(WARMUP_VID_TARGET_TOKENS, max(TILE, s_tot - n_aud - TILE))
@@ -3285,6 +3380,8 @@ class H3FastStack:
                     io_d["a"] = torch.zeros(n_aud, pa_dim, dtype=torch.bfloat16)
                 self.run_io(io_d, "both", sigma_v=WARMUP_SIGMA_VAL, txt_key=f"warmup_vid_{s_tot}")
         finally:
+            if callable(getattr(self, "release_traces", None)):
+                self.release_traces()
             self.evict_large_ccl_bufs()
             if callable(getattr(self, "_free_route_cache", None)):
                 self._free_route_cache()
@@ -3435,43 +3532,45 @@ class H3FastStack:
     def _ensure_sp_ccl_bufs(self, s_pad: int) -> None:
         """Pre-warm persistent AG & RS Ring CCL buffers OUTSIDE begin_trace_capture (prevents Event Sync TT_FATAL)."""
         full_shape = (1, 1, int(s_pad), HID)
-        dt = ttnn.bfloat8_b
-        key = (full_shape, dt)
+        ag_dt = self.w_dt
+        rs_dt = ttnn.bfloat16 if self.profile in PRISTINE_PROFILES else ttnn.bfloat8_b
+        ag_key = (full_shape, ag_dt)
+        rs_key = (full_shape, rs_dt)
         if self.use_hbw_ag and hasattr(ttnn.experimental, "high_bw_all_gather"):
-            buf = self._ag_bufs.get(key)
+            buf = self._ag_bufs.get(ag_key)
             if buf is not None:
-                del self._ag_bufs[key]
-                self._ag_bufs[key] = buf
+                del self._ag_bufs[ag_key]
+                self._ag_bufs[ag_key] = buf
             else:
                 _evict_sp_ccl_cache(
                     self._ag_bufs, AG_BUF_CACHE_MAX, SP_CCL_CACHE_MAX_TOTAL_ROWS, int(s_pad), ttnn.deallocate
                 )
-                self._ag_bufs[key] = ttnn.empty(
+                self._ag_bufs[ag_key] = ttnn.empty(
                     full_shape,
-                    dtype=dt,
+                    dtype=ag_dt,
                     layout=ttnn.TILE_LAYOUT,
                     device=self.mesh,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
         if getattr(self, "use_fast_rs", False):
-            slot_list = self._rs_bufs.get(key)
+            slot_list = self._rs_bufs.get(rs_key)
             if slot_list is not None:
-                del self._rs_bufs[key]
-                self._rs_bufs[key] = slot_list
+                del self._rs_bufs[rs_key]
+                self._rs_bufs[rs_key] = slot_list
             else:
                 _evict_sp_ccl_cache(
                     self._rs_bufs, RS_BUF_CACHE_MAX, SP_CCL_CACHE_MAX_TOTAL_ROWS, int(s_pad), self._dealloc_rs_slots
                 )
                 x_tmp = ttnn.empty(
                     full_shape,
-                    dtype=dt,
+                    dtype=rs_dt,
                     layout=ttnn.TILE_LAYOUT,
                     device=self.mesh,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
                 out_shape = (1, 1, int(s_pad) // self.tp, HID)
                 try:
-                    self._rs_bufs[key] = self._alloc_rs_slots(x_tmp, out_shape, dt)
+                    self._rs_bufs[rs_key] = self._alloc_rs_slots(x_tmp, out_shape, rs_dt)
                 finally:
                     ttnn.deallocate(x_tmp)
 
@@ -3484,10 +3583,19 @@ class H3FastStack:
         npad = self.npad
         ba = i * MOD_CHUNKS * npad
         use_small = S_tile < SMALL_M_THRESHOLD
-        c_qkv = self.cfg_small if use_small else self.cfg_qkv
-        c_out = self.cfg_small if use_small else self.cfg_out
-        c_fc1 = self.cfg_small if use_small else self.cfg_fc1
-        c_fc2 = self.cfg_small if use_small else self.cfg_fc2
+        use_hifi4_mm = self._use_hifi4_mm()
+        qkv_dt = self._qkv_dtype()
+        ck_mm = self.ck_hifi4 if use_hifi4_mm else self.ck_hifi2
+        if use_hifi4_mm:
+            c_qkv = self.cfg_small_hifi4 if use_small else self.cfg_qkv_hifi4
+            c_out = self.cfg_small_hifi4 if use_small else self.cfg_out_hifi4
+            c_fc1 = self.cfg_small_hifi4 if use_small else self.cfg_fc1_hifi4
+            c_fc2 = self.cfg_small_hifi4 if use_small else self.cfg_fc2_hifi4
+        else:
+            c_qkv = self.cfg_small if use_small else self.cfg_qkv
+            c_out = self.cfg_small if use_small else self.cfg_out
+            c_fc1 = self.cfg_small if use_small else self.cfg_fc1
+            c_fc2 = self.cfg_small if use_small else self.cfg_fc2
         ck_sdpa = self._sdpa_compute_cfg()
 
         succeeded = False
@@ -3538,14 +3646,15 @@ class H3FastStack:
             # 3. Fused QKV split3 (emits BF16 for dit_fused_distributed_rmsnorm)
             q_1, k_1, v_1 = ttnn.experimental.minimal_matmul_split(
                 hf, w["qkv"], chunks=QKV_CHUNKS, dim=-1, config=c_qkv,
-                dtype=ttnn.bfloat16, compute_kernel_config=self.ck_hifi2,
+                dtype=ttnn.bfloat16, compute_kernel_config=ck_mm,
             )
             self._release_ag(hf); hf = None
 
-            # 4. Fused per-head QK-norm + head-split + RoPE -> direct BFP8!
+            # 4. Fused per-head QK-norm + head-split + RoPE -> qkv_dt (BFP8 or BF16)
             if getattr(self, "use_halfsplit_rope", False) and self.bh_kernels is not None:
                 q, k, v = self.bh_kernels.qkv_nrs_halfsplit_bfp8(
-                    q_1, k_1, v_1, w["qn32"], w["kn32"], self.cos_tt, self.sin_tt, self.hc, hgrp=self.qkv_hgrp,
+                    q_1, k_1, v_1, w["qn32"], w["kn32"], self.cos_tt, self.sin_tt, self.hc,
+                    out_dtype=qkv_dt, kv_dtype=qkv_dt, hgrp=self.qkv_hgrp,
                 )
                 ttnn.deallocate(q_1); q_1 = None
                 ttnn.deallocate(k_1); k_1 = None
@@ -3556,14 +3665,14 @@ class H3FastStack:
                     topology=ttnn.Topology.Linear, epsilon=EPS, weight=w["qn"],
                     num_heads_per_device=self.hc, per_head_norm=True,
                     transformation_mat=self.tmat_tt, rope_cos=self.cos_tt, rope_sin=self.sin_tt,
-                    dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+                    dtype=qkv_dt, compute_kernel_config=self.ck_hifi4,
                 )
                 k = ttnn.experimental.dit_fused_distributed_rmsnorm(
                     k_1, None, self.mesh, [],
                     topology=ttnn.Topology.Linear, epsilon=EPS, weight=w["kn"],
                     num_heads_per_device=self.hc, per_head_norm=True,
                     transformation_mat=self.tmat_tt, rope_cos=self.cos_tt, rope_sin=self.sin_tt,
-                    dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+                    dtype=qkv_dt, compute_kernel_config=self.ck_hifi4,
                 )
                 ttnn.deallocate(q_1); q_1 = None
                 ttnn.deallocate(k_1); k_1 = None
@@ -3572,8 +3681,12 @@ class H3FastStack:
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
                 ttnn.deallocate(v_1); v_1 = None
-                v = ttnn.typecast(v_h, ttnn.bfloat8_b)
-                ttnn.deallocate(v_h); v_h = None
+                if qkv_dt == ttnn.bfloat16:
+                    v = v_h
+                    v_h = None
+                else:
+                    v = ttnn.typecast(v_h, qkv_dt)
+                    ttnn.deallocate(v_h); v_h = None
 
             # 5. SDPA with exact logical S (padded == S_tile == ceil(S/32)*32) + output_concat_heads=True
             if S < S_tile:
@@ -3600,7 +3713,7 @@ class H3FastStack:
 
             # 6. to_out (emits BF16 directly -> BF16 RS -> BF16 residual, zero residual quantization noise!)
             at_p = ttnn.experimental.minimal_matmul(
-                at_in, w["out"], config=c_out, dtype=ttnn.bfloat16, compute_kernel_config=self.ck_hifi2,
+                at_in, w["out"], config=c_out, dtype=ttnn.bfloat16, compute_kernel_config=ck_mm,
             )
             ttnn.deallocate(at_in); at_in = None
             if S_pad > S:
@@ -3656,11 +3769,11 @@ class H3FastStack:
             ttnn.deallocate(h2); h2 = None
             f1 = ttnn.experimental.minimal_matmul(
                 hf2, w["fc1"], config=c_fc1, dtype=self.w_dt,
-                compute_kernel_config=self.ck_hifi2, fuse_swiglu=True,
+                compute_kernel_config=ck_mm, fuse_swiglu=True,
             )
             self._release_ag(hf2); hf2 = None
             f2 = ttnn.experimental.minimal_matmul(
-                f1, w["fc2"], config=c_fc2, dtype=ttnn.bfloat16, compute_kernel_config=self.ck_hifi2,
+                f1, w["fc2"], config=c_fc2, dtype=ttnn.bfloat16, compute_kernel_config=ck_mm,
             )
             ttnn.deallocate(f1); f1 = None
             f2_rs = self._reduce_scatter_sp(f2, slot=1)
@@ -3756,8 +3869,10 @@ class H3FastStack:
         # and rows [S..S_pad) are identically 0.0 via the zero-pad modulation slot `n_rows`.
         # On MiniMax-H3-Image dense 16MP (8192 <= S <= image_dense_max_s), LoFi blks 2..47 + 1.0525x out_lofi
         # is 1:1 eye-indistinguishable from HiFi2 (PSNR=31.37 dB) and saves ~1.3-2.0s.
+        is_pristine_prof = self.profile in PRISTINE_PROFILES
         turbo = (
-            (self.profile == "bfp8_turbo" or (getattr(self, "image_lofi_mid_sdpa", False) and not use_sparse_profile))
+            (not is_pristine_prof)
+            and (self.profile == "bfp8_turbo" or (getattr(self, "image_lofi_mid_sdpa", False) and not use_sparse_profile))
             and S >= LOFI_SDPA_MIN_SEQ
         )
         sp_blk_start = self.sparse_bookends
@@ -3838,11 +3953,16 @@ class H3FastStack:
             else:
                 dw1 = self._expand_mod_row(mod_dev, 0, MOD_SC_MSA)
                 db1 = self._expand_mod_row(mod_dev, 0, MOD_SH_MSA)
+            act_dt = self.w_dt
+            res_dt = ttnn.bfloat16 if is_pristine_prof else ttnn.bfloat8_b
+            use_hifi4_mm = self._use_hifi4_mm()
+            ck_hi = self.ck_hifi4 if use_hifi4_mm else self.ck_hifi2
+            qkv_dt = self._qkv_dtype()
             h = ttnn.experimental.dit_fused_distributed_rmsnorm(
                 x_sp, None, self.mesh, [],
                 topology=ttnn.Topology.Linear, epsilon=EPS,
                 weight=dw1, bias=db1, affine_tile_row_map=self.tmap_tt,
-                dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+                dtype=act_dt, compute_kernel_config=self.ck_hifi4,
             )
             ttnn.deallocate(dw1)
             dw1 = None
@@ -3886,14 +4006,18 @@ class H3FastStack:
         hf_pad = hf = q_1 = k_1 = v_1 = q = k = v = at = at_in = at_p = at_rs = None
         dg = dw2 = db2 = h2 = hf2 = f1 = f2 = f2_rs = dgm = dw1_n = db1_n = None
         try:
+            c_qkv_hi = self.cfg_qkv_hifi4 if use_hifi4_mm else self.cfg_qkv
+            c_out_hi = self.cfg_out_hifi4 if use_hifi4_mm else self.cfg_out
+            c_fc1_hi = self.cfg_fc1_hifi4 if use_hifi4_mm else self.cfg_fc1
+            c_fc2_hi = self.cfg_fc2_hifi4 if use_hifi4_mm else self.cfg_fc2
             for i in range(self.nblocks):
                 w = self.W[i]
-                use_lofi_mm = LOFI_MM_BLK_START <= i <= LOFI_MM_BLK_END
-                ck_mm = self.ck_lofi if use_lofi_mm else self.ck_hifi2
-                c_qkv = qkv_lofi_use if use_lofi_mm else self.cfg_qkv
-                c_out = self.cfg_out_lofi if use_lofi_mm else self.cfg_out
-                c_fc1 = fc1_lofi_use if use_lofi_mm else self.cfg_fc1
-                c_fc2 = self.cfg_fc2_lofi if use_lofi_mm else self.cfg_fc2
+                use_lofi_mm = (not is_pristine_prof) and (LOFI_MM_BLK_START <= i <= LOFI_MM_BLK_END)
+                ck_mm = self.ck_lofi if use_lofi_mm else ck_hi
+                c_qkv = qkv_lofi_use if use_lofi_mm else c_qkv_hi
+                c_out = self.cfg_out_lofi if use_lofi_mm else c_out_hi
+                c_fc1 = fc1_lofi_use if use_lofi_mm else c_fc1_hi
+                c_fc2 = self.cfg_fc2_lofi if use_lofi_mm else c_fc2_hi
                 use_lofi_sdpa = turbo and (self.lofi_sdpa_start <= i <= self.lofi_sdpa_end) and ("out_lofi" in w)
                 is_long_inner_bk = use_long_inner_bk and (i == 1 or i == self.nblocks - 2)
                 is_hi_k_bookend = (
@@ -3935,10 +4059,15 @@ class H3FastStack:
                     if getattr(self, "use_halfsplit_rope", False):
                         q, k, v = bh.qkv_nrs_halfsplit_bfp8(
                             q_1, k_1, v_1, w["qn32"], w["kn32"], cos_use, sin_use, self.hc,
+                            out_dtype=qkv_dt, kv_dtype=qkv_dt,
                             out_seq_len=S_tile if skip_bookend_slice else None,
                             hgrp=self.qkv_hgrp,
                         )
                     else:
+                        if qkv_dt == ttnn.bfloat16:
+                            raise ValueError(
+                                "H6_PRISTINE_BF16_QKV=1 requires H6_HALFSPLIT_ROPE=1 (legacy qkv_nrs_bfp8 emits BFP8 only)"
+                            )
                         q, k, v = bh.qkv_nrs_bfp8(
                             q_1, k_1, v_1, w["qn32"], w["kn32"], cos_use, sin_use, self.tmat_tt, self.hc,
                             out_seq_len=S_tile if skip_bookend_slice else None,
@@ -3952,18 +4081,24 @@ class H3FastStack:
                         topology=ttnn.Topology.Linear, epsilon=EPS, weight=w["qn"],
                         num_heads_per_device=self.hc, per_head_norm=True,
                         transformation_mat=self.tmat_tt, rope_cos=cos_use, rope_sin=sin_use,
-                        dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+                        dtype=qkv_dt, compute_kernel_config=self.ck_hifi4,
                     )
                     k = ttnn.experimental.dit_fused_distributed_rmsnorm(
                         k_1, None, self.mesh, [],
                         topology=ttnn.Topology.Linear, epsilon=EPS, weight=w["kn"],
                         num_heads_per_device=self.hc, per_head_norm=True,
                         transformation_mat=self.tmat_tt, rope_cos=cos_use, rope_sin=sin_use,
-                        dtype=ttnn.bfloat8_b, compute_kernel_config=self.ck_hifi4,
+                        dtype=qkv_dt, compute_kernel_config=self.ck_hifi4,
                     )
                     ttnn.deallocate(q_1); q_1 = None
                     ttnn.deallocate(k_1); k_1 = None
-                    v = bh.v_split_bfp8(v_1, self.hc)
+                    if qkv_dt == ttnn.bfloat16:
+                        v, _, _ = ttnn.experimental.nlp_create_qkv_heads(
+                            v_1, num_heads=self.hc, num_kv_heads=0, transpose_k_heads=False,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        )
+                    else:
+                        v = bh.v_split_bfp8(v_1, self.hc)
                     ttnn.deallocate(v_1); v_1 = None
 
                 # 3. Attention: crisp Sq=256 Sk=256 multi-ref sparse HiFi2 SDPA, 64-aligned LoFi SDPA, or dense HiFi2
@@ -4057,8 +4192,8 @@ class H3FastStack:
                     ttnn.deallocate(q); q = None
                     ttnn.deallocate(k); k = None
                     ttnn.deallocate(v); v = None
-                    if at.dtype != ttnn.bfloat8_b:
-                        at_in = ttnn.typecast(at, ttnn.bfloat8_b)
+                    if at.dtype != act_dt:
+                        at_in = ttnn.typecast(at, act_dt)
                         ttnn.deallocate(at); at = None
                     else:
                         at_in = at
@@ -4079,7 +4214,7 @@ class H3FastStack:
                     at_in = at_in_p
 
                 at_p = ttnn.experimental.minimal_matmul(
-                    at_in, w_out, config=c_out, dtype=ttnn.bfloat8_b, compute_kernel_config=ck_mm,
+                    at_in, w_out, config=c_out, dtype=res_dt, compute_kernel_config=ck_mm,
                 )
                 ttnn.deallocate(at_in); at_in = None
                 at_rs = self._reduce_scatter_sp(at_p, slot=0)
@@ -4105,7 +4240,7 @@ class H3FastStack:
                     dg = self._expand_mod_row(mod_dev, i, MOD_GA_MSA)
                     dw2 = self._expand_mod_row(mod_dev, i, MOD_SC_MLP)
                     db2 = self._expand_mod_row(mod_dev, i, MOD_SH_MLP)
-                y, h2 = bh.addcmul_rmsnorm_tilerow(x_sp, at_rs, dg, dw2, db2, rle, ttnn.bfloat8_b)
+                y, h2 = bh.addcmul_rmsnorm_tilerow(x_sp, at_rs, dg, dw2, db2, rle, act_dt)
                 self._release_rs(at_rs); at_rs = None
                 ttnn.deallocate(dg); dg = None
                 ttnn.deallocate(dw2); dw2 = None
@@ -4113,16 +4248,16 @@ class H3FastStack:
                 ttnn.deallocate(x_sp)
                 x_sp = y
 
-                # 6. AG(BFP8) -> fused SwiGLU fc1 -> fc2 (BFP8) -> BFP8 RS
+                # 6. AG(act_dt) -> fused SwiGLU fc1 -> fc2 (res_dt) -> RS(res_dt)
                 hf2 = self._all_gather_sp(h2)
                 ttnn.deallocate(h2); h2 = None
                 f1 = ttnn.experimental.minimal_matmul(
-                    hf2, w["fc1"], config=c_fc1, dtype=ttnn.bfloat8_b,
+                    hf2, w["fc1"], config=c_fc1, dtype=act_dt,
                     compute_kernel_config=ck_mm, fuse_swiglu=True,
                 )
                 self._release_ag(hf2); hf2 = None
                 f2 = ttnn.experimental.minimal_matmul(
-                    f1, w["fc2"], config=c_fc2, dtype=ttnn.bfloat8_b, compute_kernel_config=ck_mm,
+                    f1, w["fc2"], config=c_fc2, dtype=res_dt, compute_kernel_config=ck_mm,
                 )
                 ttnn.deallocate(f1); f1 = None
                 f2_rs = self._reduce_scatter_sp(f2, slot=1)
@@ -4142,7 +4277,7 @@ class H3FastStack:
                         dgm = self._expand_mod_row(mod_dev, i, MOD_GM_MLP)
                         dw1_n = self._expand_mod_row(mod_dev, i + 1, MOD_SC_MSA)
                         db1_n = self._expand_mod_row(mod_dev, i + 1, MOD_SH_MSA)
-                    z, h = bh.addcmul_rmsnorm_tilerow(x_sp, f2_rs, dgm, dw1_n, db1_n, rle, ttnn.bfloat8_b)
+                    z, h = bh.addcmul_rmsnorm_tilerow(x_sp, f2_rs, dgm, dw1_n, db1_n, rle, act_dt)
                     ttnn.deallocate(dw1_n); dw1_n = None
                     ttnn.deallocate(db1_n); db1_n = None
                     self._release_rs(f2_rs); f2_rs = None
@@ -4936,7 +5071,7 @@ class H3FastStack:
         t_rows = int(self.oc_kinds[0][1])
         has_cond = cond_rows is not None and int(cond_rows.shape[0]) > 0
         eff_r = int(getattr(self, "eff_rows", 0))
-        use_rm = self._can_use_rm_mod()
+        use_rm = self._can_use_bh_fast() and self._can_use_rm_mod()
         can_super_trace = (
             use_rm
             and (not has_cond)
@@ -4956,7 +5091,8 @@ class H3FastStack:
             digest_size=TRACE_SIG_DIGEST_BYTES,
         ).digest()
         sig_key = tuple(round(float(s), SIGMA_KEY_DECIMALS) for s in sigmas)
-        tkey = (self._sig, self.profile, eff_r, S_pad, va, vb, vr, sig_key, t_embs_sig)
+        use_hifi4_key = self._use_hifi4_mm()
+        tkey = (self._sig, self.profile, use_hifi4_key, eff_r, S_pad, va, vb, vr, sig_key, t_embs_sig)
 
         # Fast path: ZERO-ALLOCATION replay of unified 6-step super_tid!
         if can_super_trace:
@@ -5067,8 +5203,12 @@ class H3FastStack:
                     )
                     mod_owned_flags.append(True)
                 else:
-                    mod_devs.append(self._stage_step_mods(t_embs[s_idx]))
-                    mod_owned_flags.append(False)
+                    tf = t_embs[s_idx].detach().cpu().float().contiguous()
+                    mh = self._compute_mod_host_buf(tf).reshape(
+                        1, 1, self.nblocks * MOD_CHUNKS * self.npad, HID
+                    )
+                    mod_devs.append(self._rep(mh, ttnn.bfloat16))
+                    mod_owned_flags.append(True)
 
             grid = self.pdd_sigmas
             norm_w_cpu = self.oc_w.get("norm_w")
@@ -5192,6 +5332,7 @@ class H3FastStack:
                         except Exception:
                             pass
                     _safe_dealloc(out_v_rm)
+                    self._step_trace_warmed.clear()
                     self.use_image_step_trace = False
                     print(f"[h3-fast] image 6-step super_tid unavailable ({exc}); running eager cleanly", flush=True)
                 except BaseException:
@@ -5212,7 +5353,7 @@ class H3FastStack:
                 cancel_event=cancel_event,
             )
             v_final = self._readback_image_latent_rm(v_rm, va, vb)
-            if can_super_trace:
+            if can_super_trace and self.use_image_step_trace:
                 self._step_trace_warmed.add(tkey)
             return v_final, step_times
         finally:

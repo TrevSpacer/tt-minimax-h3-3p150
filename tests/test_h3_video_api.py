@@ -65,6 +65,10 @@ def test_validate_request_sanitizes_and_rejects_bad_inputs() -> None:
     assert set(api.MODE_KEY_TO_LABEL.values()).issubset(set(h3_pack.MODE_LABELS))
     assert "fast48_pristine" in api.VALID_TIERS and "smart12_cinema" in api.VALID_TIERS and "final_16_full" in api.VALID_TIERS
     assert "pristine" in api.VALID_PROFILES
+    assert "pristine_hifi4" in api.VALID_PROFILES
+    assert "pristine_bf16_hifi4" in api.VALID_PROFILES
+    assert "pristine_hifi4" in api.PROFILE_KEY_TO_LABEL
+    assert "pristine_bf16_hifi4" in api.PROFILE_KEY_TO_LABEL
 
     # Invalid mode / profile / tier / empty prompt / bad image magic / too many refs
     with pytest.raises(api.BadRequestError, match="mode"):
@@ -2243,3 +2247,131 @@ def test_floor17_video_api_unlink_terminating_ws_eta_sse_and_ref2va(tmp_path: Pa
         srv.shutdown()
         srv.server_close()
 
+
+
+def test_rush_safe_timeout_survives_long_queue_wait_then_running_and_qg_retry(tmp_path, monkeypatch):
+    """A job held in queue_pending past job_timeout_s must NOT die once dispatched to queue_running or on QG retry."""
+    out_dir = tmp_path / "comfy_out"
+    (out_dir / "video").mkdir(parents=True)
+    in_dir = tmp_path / "comfy_in"
+    in_dir.mkdir(parents=True)
+
+    # Fake clock: advances 40s per poll; job stays pending for 8 polls (320s > job_timeout_s=100s),
+    # then moves to queue_running for 2 polls (80s < 100s), then completes!
+    fake_t = [1000.0]
+    attempt_polls = [0]
+    attempt_num = [0]
+
+    def fake_pc():
+        return fake_t[0]
+
+    monkeypatch.setattr(api.time, "perf_counter", fake_pc)
+    monkeypatch.setattr(api.time, "sleep", lambda _s: None)
+
+    def fake_post(url, payload, timeout_s):
+        attempt_num[0] += 1
+        attempt_polls[0] = 0
+        return {"prompt_id": f"pid-{attempt_num[0]}"}
+
+    def fake_get(url, timeout_s):
+        pid = f"pid-{attempt_num[0]}"
+        if "/api/history/" in url:
+            attempt_polls[0] += 1
+            fake_t[0] += 40.0
+            if attempt_polls[0] >= 10:
+                return {
+                    pid: {
+                        "status": {"status_str": "success", "messages": []},
+                        "outputs": {"11": {"videos": [{"subfolder": "video", "filename": f"out_{pid}.mp4"}]}},
+                    }
+                }
+            return {}
+        if "/api/queue" in url:
+            if attempt_polls[0] <= 8:
+                return {"queue_running": [], "queue_pending": [[1, pid, {}, {}]]}
+            return {"queue_running": [[1, pid, {}, {}]], "queue_pending": []}
+        return {}
+
+    class _FakeResp:
+        def __init__(self):
+            self._done = False
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self, _n=-1):
+            if self._done:
+                return b""
+            self._done = True
+            return b"FAKE_MP4_DATA"
+
+    monkeypatch.setattr(api, "_http_post_json", fake_post)
+    monkeypatch.setattr(api, "_http_get_json", fake_get)
+    monkeypatch.setattr(api.urllib.request, "urlopen", lambda req, timeout=30: _FakeResp())
+    monkeypatch.setattr(api, "_cancel_comfy_prompt", lambda *a, **kw: None)
+
+    qg_calls = [0]
+    def fake_gate(mp4_bytes):
+        qg_calls[0] += 1
+        if qg_calls[0] == 1:
+            return {"passed": False, "p16_luma": 10.0, "failures": ["dark"]}
+        return {"passed": True, "p16_luma": 80.0, "failures": []}
+
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url="http://127.0.0.1:8188",
+        comfy_input_dir=in_dir,
+        comfy_output_dir=out_dir,
+        ready_file=tmp_path / "h6.ready",
+        job_timeout_s=100.0,
+        queue_wait_timeout_s=3600.0,
+        poll_interval_s=0.0,
+        gate_eval_fn=fake_gate,
+    )
+    req = api.validate_generate_payload({
+        "mode": "t2va",
+        "positive_prompt": "Test sunrise",
+        "width": 1280,
+        "height": 704,
+        "length": 61,
+        "quality_gate": True,
+        "max_retries": 1,
+    })
+    mp4, metrics = api.execute_generate(cfg, req)
+    assert mp4 == b"FAKE_MP4_DATA"
+    assert qg_calls[0] == 2
+    assert metrics["quality_gate"]["passed"] is True
+
+
+def test_rush_turns_and_insights_http_endpoints(tmp_path):
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url="http://127.0.0.1:9",
+        image_backend_url="http://127.0.0.1:9",
+        comfy_input_dir=tmp_path / "in",
+        comfy_output_dir=tmp_path / "out",
+        ready_file=tmp_path / "h6.ready",
+        scheduler_log_path=tmp_path / "sched" / "events.jsonl",
+    )
+    cfg.comfy_input_dir.mkdir(parents=True)
+    cfg.comfy_output_dir.mkdir(parents=True)
+    srv = api.create_gateway_server(cfg)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/queue/insights?days=14")
+        r = conn.getresponse()
+        body = json.loads(r.read().decode("utf-8"))
+        assert r.status == 200, body
+        assert body["ok"] is True
+        assert body["window_days"] == 14
+        assert "utilization_pct" in body
+        assert "thermal" in body
+        conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()

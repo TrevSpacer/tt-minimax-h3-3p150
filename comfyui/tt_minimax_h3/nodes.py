@@ -1,20 +1,21 @@
 # Copyright 2026 TrevSpacer
 # SPDX-License-Identifier: Apache-2.0
-"""Ergonomic ComfyUI custom nodes for the 3-Card Blackhole P150 MiniMax H3 v3 stack.
+"""Ergonomic ComfyUI custom nodes for the 4-Card Blackhole P150 K4 MiniMax H3-Family stack.
 
-Provides three composable high-level nodes (zero duplication with h3_3card_nodes.py / h6_nodes.py):
+Provides composable high-level nodes (zero duplication with h3_3card_nodes.py / h6_nodes.py):
   1. TTMiniMaxH3StackLoader
        Replaces 8 boilerplate loader/patch nodes with one clean node: scopes H3_BLOCK_WEIGHTS=skip
        (saving ~36 GiB host RAM under comfy.service --cache-none), caches the lightweight host shell,
-       verifies or auto-switches h6-card-fast.service between fl2va and ref2va, hot-switches the
-       active precision profile (default: bfp8_sparse v3), connects Card 2 Qwen3-VL-32B (0 host RAM),
-       and emits /32-legal width/height and 17k+5-legal length so positive & negative never drift.
+       verifies or auto-switches the 4-Card P150 K4 daemon between fl2va and ref2va (0.57 s DMA hot-swap),
+       hot-switches the active precision profile (default: bfp8_sparse, plus instant 0 B pristine_hifi4),
+       connects TP=4 Qwen3-VL-32B (0 host RAM), and emits /32-legal width/height and 17k+5-legal length
+       so positive & negative never drift.
   2. TTMiniMaxH3PromptBuilder
        Formats MiniMax H3's structured multimodal prompt schema (integrated_multimodal_description,
        mid-motion opening lead, optional <Picture 1> anchor prefix, optional Blender anti-clay guard,
        overall_soundscape, non_diegetic_music) plus matched cinema / Blender negative presets.
   3. TTMiniMaxH3CinemaSampler
-       Packages locked 24fps v3 sampling tiers (beta57 + ClownSampler_Beta multistep/res_2m eta=0.25
+       Packages locked 24fps sampling tiers (beta57 + ClownSampler_Beta multistep/res_2m eta=0.25
        + TTMiniMaxH3AVGuider APG + RandomNoise) for direct wiring into SamplerCustomAdvanced.
 """
 
@@ -116,11 +117,14 @@ PROFILE_TABLE: tuple[tuple[str, str], ...] = (
     ("bfp8_fast", "bfp8_fast — 100% Dense HiFi2 (Extreme Fast Action)"),
     ("bfp8_turbo", "bfp8_turbo — Fast Guided Dense LoFi"),
     ("pristine", "pristine — HiFi2 Matmul + BF16 Residuals (Co-Resident Final)"),
+    ("pristine_hifi4", "pristine_hifi4 — HiFi4 Matmuls + BF16 Residuals (33.7 dB Co-Resident, 0 B DRAM)"),
     ("pristine_bf16", "pristine_bf16 — Pure BF16 Reference (Gold Master)"),
+    ("pristine_bf16_hifi4", "pristine_bf16_hifi4 — Pure BF16 + HiFi4 Matmuls (35.3 dB Gold Master)"),
 )
 PROFILE_LABELS = [label for _, label in PROFILE_TABLE]
 PROFILE_LABEL_TO_KEY = {label: key for key, label in PROFILE_TABLE}
-PROFILE_VALID_KEYS = frozenset({"bfp8_sparse", "bfp8_sparse_hi", "bfp8_fast", "bfp8_turbo", "pristine_bf16", "pristine"})
+PROFILE_VALID_KEYS = frozenset(key for key, _ in PROFILE_TABLE)
+BF16_WEIGHT_PROFILE_KEYS = frozenset({"pristine_bf16", "pristine_bf16_hifi4"})
 DEFAULT_PROFILE_LABEL = PROFILE_LABELS[0]
 
 CUSTOM_CANVAS_LABEL = "Custom (use custom_width & custom_height — snapped /32)"
@@ -758,7 +762,7 @@ def _get_sampler_hooks() -> _SamplerHooks:
 
 
 class TTMiniMaxH3StackLoader:
-    """All-in-one 3-Card Blackhole P150 loader for MiniMax H3 (replaces 8 raw wiring nodes)."""
+    """All-in-one 4-Card Blackhole P150 K4 loader for MiniMax H3 (replaces 8 raw wiring nodes)."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -773,8 +777,8 @@ class TTMiniMaxH3StackLoader:
                     {
                         "default": True,
                         "tooltip": (
-                            "Automatically switch h6-card-fast.service between fl2va and ref2va "
-                            "via h3-ckpt when the requested mode differs (~45-65s)."
+                            "Automatically switch the 4-Card P150 K4 daemon between fl2va and ref2va "
+                            "(0.57 s DMA hot-swap within the same weight dtype, or h3-ckpt on dtype change)."
                         ),
                     },
                 ),
@@ -848,13 +852,13 @@ class TTMiniMaxH3StackLoader:
         active_profile = str(stat_info.get("profile") or "")
         needs_mode_restart = active_mode is not None and active_mode != mode_key
         needs_weight_restart = bool(active_profile) and (
-            (active_profile == "pristine_bf16") != (profile_key == "pristine_bf16")
+            (active_profile in BF16_WEIGHT_PROFILE_KEYS) != (profile_key in BF16_WEIGHT_PROFILE_KEYS)
         )
         if needs_mode_restart or needs_weight_restart:
             if not auto_switch_ckpt:
                 raise RuntimeError(
-                    f"h6-card-fast.service is currently serving {active_mode!r}/{active_profile!r}, "
-                    f"but this workflow requires {mode_key!r}/{profile_key!r} (requires daemon restart). "
+                    f"4-Card P150 H3 daemon is currently serving {active_mode!r}/{active_profile!r}, "
+                    f"but this workflow requires {mode_key!r}/{profile_key!r} (requires daemon switch). "
                     f"Enable auto_switch_ckpt or run `h3-ckpt {mode_key} {profile_key}`."
                 )
             swapped_fast = False
@@ -866,7 +870,7 @@ class TTMiniMaxH3StackLoader:
                 swapped_fast = bool(hooks.hot_swap_ckpt(sock_clean, mode_key))
             if not swapped_fast:
                 print(
-                    f"[tt-h3] Auto-switching Cards 0+1 daemon: {active_mode}/{active_profile} -> {mode_key}/{profile_key}...",
+                    f"[tt-h3] Auto-switching 4-Card P150 K4 daemon: {active_mode}/{active_profile} -> {mode_key}/{profile_key}...",
                     flush=True,
                 )
                 hooks.switch_ckpt(mode_key, profile_key)
@@ -946,8 +950,13 @@ class TTMiniMaxH3StackLoader:
         clip = hooks.load_clip(card2_url, int(timeout_s))
 
         dram_free = stat_info.get("dram_free_mib_per_card", "?")
+        hifi4_active = (profile_key in ("pristine_hifi4", "pristine_bf16_hifi4")) or bool(
+            stat_info.get("pristine_hifi4", False)
+        )
+        img_prof = stat_info.get("image_profile") or "off"
         status_info = (
-            f"MiniMax H3 3-Card Ready | mode={mode_key} | profile={profile_key} | "
+            f"MiniMax H3 4-Card P150 K4 Ready | mode={mode_key} | profile={profile_key} | "
+            f"hifi4={hifi4_active} | img_profile={img_prof} | "
             f"{width}x{height}x{length}f (24fps) | free_dram={dram_free} MiB/card"
         )
         return (model, clip, fast_video_vae, audio_vae, width, height, length, status_info)
@@ -1591,6 +1600,7 @@ DEFAULT_REMOTE_API_URL = os.environ.get("H3_VIDEO_SERVER_URL", "http://127.0.0.1
 DEFAULT_REMOTE_TIMEOUT_S = 900
 MIN_REMOTE_TIMEOUT_S = 30
 MAX_REMOTE_TIMEOUT_S = 1800
+MAX_REMOTE_QUEUE_WAIT_S = 21600
 REMOTE_TIMEOUT_STEP_S = 30
 MAX_REMOTE_REFS = 9
 UINT8_MAX_F = 255.0
@@ -1840,7 +1850,9 @@ def _remote_post_via_async_jobs(
     if interrupt_check_fn is not None:
         interrupt_check_fn()
     body_bytes = payload_bytes if payload_bytes is not None else json.dumps(payload).encode("utf-8")
-    deadline = time.monotonic() + float(timeout_s)
+    t_poll0 = time.monotonic()
+    deadline = t_poll0 + float(timeout_s)
+    wait_cap_deadline = t_poll0 + max(float(timeout_s), float(MAX_REMOTE_QUEUE_WAIT_S))
     idem_key = f"comfy-{uuid.uuid4().hex}"
     code, raw, _hdrs = _post_jobs_with_idempotency_retry(
         http_fn,
@@ -1885,6 +1897,8 @@ def _remote_post_via_async_jobs(
                 raise RuntimeError(f"MiniMax H3 Video API HTTP {sc} polling /jobs/{job_id}: {sraw.decode('utf-8', errors='replace')}")
             st_obj = json.loads(sraw.decode("utf-8"))
             status = str(st_obj.get("status") or "")
+            if status == "queued":
+                deadline = min(wait_cap_deadline, time.monotonic() + float(timeout_s))
             step = int(st_obj.get("step") or 0)
             max_steps = max(1, int(st_obj.get("max_steps") or 1))
             attempt = int(st_obj.get("attempt") or 1)
@@ -2138,6 +2152,13 @@ class TTMiniMaxH3GenerateRemote:
                         "tooltip": "0.0 = use locked tier shift_video (8.0 for Fast-48s 10st; 12.0 for 12st/16st).",
                     },
                 ),
+                "batch_id": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": "Optional batch tag shared across videos and images for one-click Priority targeting.",
+                    },
+                ),
             },
         }
 
@@ -2188,6 +2209,7 @@ class TTMiniMaxH3GenerateRemote:
         audio_mode: str = "inherit",
         normalize_lufs: float = REMOTE_DEFAULT_LUFS,
         shift_video_override: float = MIN_OVERRIDE_DISABLE,
+        batch_id: str = "",
     ):
         mode_key = resolve_remote_mode_key(mode)
         profile_key = resolve_profile_key(profile)
@@ -2253,6 +2275,8 @@ class TTMiniMaxH3GenerateRemote:
         }
         if sv_raw > 0.0:
             payload["shift_video_override"] = sv_raw
+        if isinstance(batch_id, str) and batch_id.strip():
+            payload["batch_id"] = batch_id.strip()
 
         if mode_key == "fl2va":
             if first_frame is not None:
@@ -2324,6 +2348,7 @@ IMAGE_TIMEOUT_STEP_S = 15
 IMAGE_SIZE_TABLE: tuple[tuple[str | None, str], ...] = (
     ("2048x2048", "2048x2048 · 4 MP Square (1:1 · ~2s) [Default]"),
     ("4096x4096", "4096x4096 · 16 MP Ultra Square (1:1 · ~7s)"),
+    ("2048x1120", "2048x1120 · 2.3 MP Cinema 16:9 (~2.5s)"),
     ("2752x1536", "2752x1536 · 4 MP Cinema 16:9"),
     ("5472x3072", "5472x3072 · 16 MP Cinema 16:9"),
     ("1536x2752", "1536x2752 · 4 MP Portrait 9:16"),
@@ -2437,7 +2462,9 @@ def _image_post_via_async_jobs(
     if not job_id:
         raise RuntimeError(f"MiniMax-H3-Image /v1/images/jobs missing job_id: {raw.decode('utf-8', errors='replace')}")
 
-    deadline = time.monotonic() + float(timeout_s)
+    t_ipoll0 = time.monotonic()
+    deadline = t_ipoll0 + float(timeout_s)
+    wait_cap_deadline = t_ipoll0 + max(float(timeout_s), float(MAX_REMOTE_QUEUE_WAIT_S))
     last_step = -1
     last_max = 0
     last_log_sig: tuple[str, int, int] | None = None
@@ -2461,6 +2488,8 @@ def _image_post_via_async_jobs(
                 )
             st_obj = json.loads(sraw.decode("utf-8"))
             status = str(st_obj.get("status") or "")
+            if status == "queued":
+                deadline = min(wait_cap_deadline, time.monotonic() + float(timeout_s))
             step = int(st_obj.get("overall_step", st_obj.get("step", 0)) or 0)
             max_steps = max(1, int(st_obj.get("overall_max_steps", st_obj.get("max_steps", 1)) or 1))
             img_i = int(st_obj.get("image_index", 1) or 1)
@@ -2849,6 +2878,13 @@ class TTMiniMaxH3ImageGenerate:
                         "tooltip": "Optional cap on reference image short edge (Auto=2048px 1-4 refs / 1MP 5-16 refs, or explicit 1024/1536/2048).",
                     },
                 ),
+                "batch_id": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": "Optional batch tag shared across videos and images for one-click Priority targeting.",
+                    },
+                ),
             }
         )
         return {
@@ -2897,6 +2933,7 @@ class TTMiniMaxH3ImageGenerate:
         max_retries: int = QUALITY_GATE_MAX_RETRIES,
         batch_count: int = IMAGE_DEFAULT_BATCH_COUNT,
         ref_max_short_edge: str = DEFAULT_IMAGE_REF_MAX_SHORT_EDGE_LABEL,
+        batch_id: str = "",
         **ref_slots: Any,
     ):
         from concurrent.futures import ThreadPoolExecutor
@@ -2937,6 +2974,8 @@ class TTMiniMaxH3ImageGenerate:
             payload["max_retries"] = max(0, min(QUALITY_GATE_MAX_RETRIES, int(max_retries)))
         if size_str is not None:
             payload["size"] = size_str
+        if isinstance(batch_id, str) and batch_id.strip():
+            payload["batch_id"] = batch_id.strip()
         base_url = server_url.strip().rstrip("/")
         if ref_b64s:
             payload["images"] = ref_b64s
@@ -3506,10 +3545,10 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "TTMiniMaxH3StackLoader": "TT MiniMax H3 · 3-Card All-In-One Stack (P150)",
+    "TTMiniMaxH3StackLoader": "TT MiniMax H3 · 4-Card All-In-One Stack (P150 K4)",
     "TTMiniMaxH3PromptBuilder": "TT MiniMax H3 · Structured Cinema Prompt Builder",
     "TTMiniMaxH3CinemaSampler": "TT MiniMax H3 · 24fps Cinema Sampler Setup",
-    "TTMiniMaxH3GenerateRemote": "TT MiniMax H3 · 3-Card Video Generator (Remote API)",
+    "TTMiniMaxH3GenerateRemote": "TT MiniMax H3 · 4-Card Video Generator (Remote API)",
     "TTMiniMaxH3ImageGenerate": "TT MiniMax H3 · 4-Card Image Generator & 16-Ref Editor (16 MP)",
     "TTMiniMaxH3QualityGate": "TT MiniMax H3 · Per-Frame Quality Gate (Zero-Dot Guard)",
     "TTMiniMaxH3StackSwitch": "TT MiniMax H3 · Stack Switch (h3image <-> flux3)",

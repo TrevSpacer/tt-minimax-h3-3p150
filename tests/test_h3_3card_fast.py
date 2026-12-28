@@ -4209,7 +4209,7 @@ def test_floor4_wave3_sparse_sdpa_row_mcast_schedule() -> None:
 
 
 def test_floor4_wave3_acmrms_rm_mcast_dest_reuse() -> None:
-    """Floor 4/6: verify 1-pass DEST_TO_SRCA 100% L1 PIN_T=168 + NOC-mcast pinned ACMRMS kernels."""
+    """Floor 4/6 + 2026-12-27 L1 clash fix: 1-pass DEST_TO_SRCA L1 PIN_T=160 leaves >=12 KiB L1 headroom (<1,550,336 B)."""
     import importlib
     import types
 
@@ -4220,7 +4220,25 @@ def test_floor4_wave3_acmrms_rm_mcast_dest_reuse() -> None:
         import h3_bh_kernels as bhk  # noqa: E402
         importlib.reload(bhk)
 
-        assert bhk.FUSED_PIN_DB_TILES_DEST_REUSE == 168
+        assert bhk.FUSED_PIN_DB_TILES_DEST_REUSE == 160
+        assert bhk.FUSED_PIN_DB_TILES_DEST_REUSE % bhk.FUSED_BATCH == 0
+        # Exact Blackhole L1 CB end check (L1_SMALL_BYTES=16384 -> buffer ceiling 1,554,432 B;
+        # a single 4 KiB L1 page lands at 1,550,336 B — CB region must stay >= 8 KiB clear!).
+        w_t = bhk.FUSED_PIN_MAX_WT
+        pin_t = bhk.FUSED_PIN_DB_TILES_DEST_REUSE
+        out_x_pages = bhk.FUSED_BATCH if pin_t >= w_t else bhk.FUSED_IO_PAGES
+        cb_bytes = (
+            (3 * w_t + pin_t + bhk.FUSED_IO_PAGES + out_x_pages) * bhk.BF16_TILE_BYTES
+            + (2 * bhk.FUSED_IO_PAGES) * bhk.BFP8_TILE_BYTES
+            + bhk.FUSED_FP32_AUX_CBS * bhk.FP32_TILE_BYTES
+        )
+        l1_unreserved_base = 111_744
+        l1_ceiling = 1_554_432
+        cb_end = l1_unreserved_base + cb_bytes
+        assert cb_end <= l1_ceiling - 8192, (
+            f"acmrms_v7 CB end {cb_end} leaves only {l1_ceiling - cb_end} B below {l1_ceiling} B "
+            f"(clashes with 4 KiB L1 buffer at 1,550,336 B!)"
+        )
         assert "h3_acmrms_pin_mcast_reader.cpp" in bhk._KERNEL_SOURCES
         assert "mul_reuse_dest_tiles" in bhk._FUSED_ACMRMS_PIN_COMPUTE_CPP
         assert "add_reuse_dest_tiles" in bhk._FUSED_ACMRMS_PIN_COMPUTE_CPP
@@ -5375,6 +5393,37 @@ def test_pristine_bf16_coresidency_auto_enables_ram_swap_and_bfp8_image(monkeypa
     assert use_swap4 is False
     assert dmode4 == "all_resident"
     assert img_prof4 == "pristine_bf16"
+
+    # Optional H6_IMAGE_PROFILE override lets :8199 run pristine HiFi2 independently of Video bfp8_sparse
+    monkeypatch.setenv("H6_IMAGE_PROFILE", "pristine")
+    use_swap5, dmode5, img_prof5 = srv._resolve_image_coresidency("bfp8_sparse", "/path/img.safetensors", False)
+    assert use_swap5 is False
+    assert dmode5 == "all_resident"
+    assert img_prof5 == "pristine"
+
+    # Under pristine_bf16 Video Gold Master, H6_IMAGE_PROFILE=pristine still uses ram_swap safely (never BF16 double-load)
+    use_swap6, dmode6, img_prof6 = srv._resolve_image_coresidency("pristine_bf16", "/path/img.safetensors", False)
+    assert use_swap6 is True
+    assert dmode6 == "ram_swap"
+    assert img_prof6 == "pristine"
+
+    # Reject unsupported H6_IMAGE_PROFILE or pristine_bf16 double-load
+    monkeypatch.setenv("H6_IMAGE_PROFILE", "invalid_prof")
+    with pytest.raises(ValueError, match="H6_IMAGE_PROFILE"):
+        srv._resolve_image_coresidency("bfp8_sparse", "/path/img.safetensors", False)
+    monkeypatch.setenv("H6_IMAGE_PROFILE", "pristine_bf16")
+    with pytest.raises(ValueError, match="H6_IMAGE_PROFILE"):
+        srv._resolve_image_coresidency("bfp8_sparse", "/path/img.safetensors", False)
+
+    # Verify run_image_pdd_loop gates ROW_MAJOR mods on _can_use_bh_fast() and allocates owned tiled mods
+    # (never evicting earlier PDD steps through the 2-entry _stage_step_mods LRU when profile=='pristine').
+    from pathlib import Path
+
+    stack_src = Path(ENGINE_DIR, "h6_stack_fast.py").read_text(encoding="utf-8")
+    assert "use_rm = self._can_use_bh_fast() and self._can_use_rm_mod()" in stack_src
+    pdd_idx = stack_src.index("def run_image_pdd_loop(")
+    pdd_body = stack_src[pdd_idx : pdd_idx + 7000]
+    assert "self._stage_step_mods(" not in pdd_body
 
 
 def test_floor9_server_switch_ckpt_path_allowlist_and_cwe22(monkeypatch, tmp_path) -> None:
@@ -7459,4 +7508,378 @@ def test_floor17_wave1_wave2_core_kernels_qwen_cache_and_nodes(tmp_path) -> None
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = old_v
+
+
+def test_fused_l1_pristine_hifi4_and_54db_vae_contracts(monkeypatch) -> None:
+    """Red-first gate (A1+A2): Fused L1 pristine/HiFi4 profiles, 54 dB HiFi4+BF16-act Image VAE, and h3-ckpt wiring."""
+    import importlib
+    from pathlib import Path
+    import types
+
+    # 1. h3_bh_kernels BF16 L1-pinning constant & guard
+    tdir = Path(TOOLS_DIR)
+    bhk_src = (Path(ENGINE_DIR) / "h3_bh_kernels.py").read_text(encoding="utf-8")
+    assert "FUSED_PIN_DB_TILES_BF16_DEST_REUSE = 152" in bhk_src
+    assert "pin_cap =" in bhk_src
+
+    # 2. Stubbed ttnn + models.tt_dit namespace to test h6_stack_fast, h7_vae_fast, h6_server_fast pure helpers
+    class _FakeMMCfg:
+        def __init__(self, *, M_block_size, K_block_size, N_block_size, subblock_h, subblock_w, compute_with_storage_grid_size):
+            self.M_block_size = M_block_size
+            self.K_block_size = K_block_size
+            self.N_block_size = N_block_size
+            self.subblock_h = subblock_h
+            self.subblock_w = subblock_w
+            self.compute_with_storage_grid_size = compute_with_storage_grid_size
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.CoreCoord = lambda x, y: (x, y)
+    fake_ttnn.MathFidelity = types.SimpleNamespace(LoFi=0, HiFi2=1, HiFi4=2)
+    fake_ttnn.DataType = types.SimpleNamespace(BFLOAT16=0, BFLOAT8_B=1, FLOAT32=2)
+    fake_ttnn.bfloat16 = "BF16"
+    fake_ttnn.bfloat8_b = "BFP8"
+    fake_ttnn.float32 = "FP32"
+    fake_ttnn.TILE_LAYOUT = "TILE"
+    fake_ttnn.ROW_MAJOR_LAYOUT = "RM"
+    fake_ttnn.DRAM_MEMORY_CONFIG = "DRAM"
+    fake_ttnn.MinimalMatmulConfig = _FakeMMCfg
+    fake_ttnn.experimental = types.SimpleNamespace()
+
+    fake_mochi = types.ModuleType("models.tt_dit.utils.mochi")
+    fake_mochi.get_rot_transformation_mat = lambda: None
+    fake_tensor = types.ModuleType("models.tt_dit.utils.tensor")
+    fake_tensor.prepare_for_fused_swiglu = lambda *a, **kw: None
+    fake_adaln = types.ModuleType("models.tt_dit.models.transformers.minimax_h3.adaln_tilerow")
+    fake_adaln.tilerow_remap = lambda *a, **kw: None
+    fake_attn = types.ModuleType("models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3")
+    fake_attn.prepare_rope_tables = lambda *a, **kw: None
+    fake_attn.rope_channel_permutation = lambda *a, **kw: None
+    fake_models = types.ModuleType("models")
+    fake_tt_dit = types.ModuleType("models.tt_dit")
+    fake_utils = types.ModuleType("models.tt_dit.utils")
+    fake_dit_models = types.ModuleType("models.tt_dit.models")
+    fake_dit_tf = types.ModuleType("models.tt_dit.models.transformers")
+    fake_dit_h3 = types.ModuleType("models.tt_dit.models.transformers.minimax_h3")
+    fake_dit_vae = types.ModuleType("models.tt_dit.models.vae")
+    fake_dit_vae_h3 = types.ModuleType("models.tt_dit.models.vae.minimax_h3")
+    fake_vae_rope = types.ModuleType("models.tt_dit.models.vae.minimax_h3.rope_minimax_h3")
+    fake_vae_rope.head_lane_permutation = lambda *a, **kw: None
+    fake_models.tt_dit = fake_tt_dit
+    fake_tt_dit.utils = fake_utils
+    fake_tt_dit.models = fake_dit_models
+    fake_dit_models.transformers = fake_dit_tf
+    fake_dit_models.vae = fake_dit_vae
+    fake_dit_tf.minimax_h3 = fake_dit_h3
+    fake_dit_vae.minimax_h3 = fake_dit_vae_h3
+    fake_dit_vae_h3.rope_minimax_h3 = fake_vae_rope
+    fake_dit_h3.adaln_tilerow = fake_adaln
+    fake_dit_h3.attention_minimax_h3 = fake_attn
+    fake_utils.mochi = fake_mochi
+    fake_utils.tensor = fake_tensor
+    fake_h3k = types.ModuleType("h3_bh_kernels")
+    for name, val in (
+        ("H3BlackholeKernels", object),
+        ("SPARSE_ADAPTIVE_DELTA_LOGIT", 2.0),
+        ("SPARSE_HDIM_SQRT", 128.0 ** 0.5),
+        ("adaptive_k_min_for_plan", lambda *a, **kw: 32),
+        ("adaptive_delta_logit_for_plan", lambda *a, **kw: 2.0),
+        ("build_multiref_route_plan", lambda *a, **kw: {}),
+        ("halfsplit_head_perm", lambda d: list(range(d))),
+        ("to_halfsplit_rope", lambda x: x),
+    ):
+        setattr(fake_h3k, name, val)
+
+    injected = {
+        "ttnn": fake_ttnn,
+        "models": fake_models,
+        "models.tt_dit": fake_tt_dit,
+        "models.tt_dit.utils": fake_utils,
+        "models.tt_dit.utils.mochi": fake_mochi,
+        "models.tt_dit.utils.tensor": fake_tensor,
+        "models.tt_dit.models": fake_dit_models,
+        "models.tt_dit.models.transformers": fake_dit_tf,
+        "models.tt_dit.models.transformers.minimax_h3": fake_dit_h3,
+        "models.tt_dit.models.transformers.minimax_h3.adaln_tilerow": fake_adaln,
+        "models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3": fake_attn,
+        "models.tt_dit.models.vae": fake_dit_vae,
+        "models.tt_dit.models.vae.minimax_h3": fake_dit_vae_h3,
+        "models.tt_dit.models.vae.minimax_h3.rope_minimax_h3": fake_vae_rope,
+        "h3_bh_kernels": fake_h3k,
+    }
+    saved = {k: sys.modules.get(k) for k in (*injected.keys(), "h6_stack_fast", "h7_vae_fast", "h6_server_fast", "h7_vae_enc_fast")}
+    sys.modules.update(injected)
+    sys.modules["h7_vae_enc_fast"] = types.SimpleNamespace(H3FastVAEEncoder=object)
+    try:
+        for k in ("h6_stack_fast", "h7_vae_fast", "h6_server_fast"):
+            sys.modules.pop(k, None)
+        smod = importlib.import_module("h6_stack_fast")
+        vmod = importlib.import_module("h7_vae_fast")
+        srv = importlib.import_module("h6_server_fast")
+
+        # Profile tables: 4 pristine variants in PROFILES, PRISTINE_PROFILES, BH_FAST_PROFILES
+        for p in ("pristine", "pristine_hifi4", "pristine_bf16", "pristine_bf16_hifi4"):
+            assert p in smod.PROFILES
+            assert p in smod.PRISTINE_PROFILES
+            assert p in smod.BH_FAST_PROFILES
+        assert set(smod.HIFI4_PROFILES) == {"pristine_hifi4", "pristine_bf16_hifi4"}
+        assert set(smod.BF16_WEIGHT_PROFILES) == {"pristine_bf16", "pristine_bf16_hifi4"}
+
+        # HiFi4 matmul config capping respects Blackhole FP32-dest L1 + DST volume <= 4 limits
+        big_cfg = _FakeMMCfg(
+            M_block_size=12, K_block_size=16, N_block_size=12, subblock_h=4, subblock_w=2, compute_with_storage_grid_size=(11, 10)
+        )
+        c_h6 = smod._cap_hifi4_mm_cfg(big_cfg)
+        assert (c_h6.M_block_size, c_h6.K_block_size, c_h6.N_block_size, c_h6.subblock_h, c_h6.subblock_w) == (4, 8, 8, 2, 2)
+        assert c_h6.compute_with_storage_grid_size == (11, 10)
+        c_v = vmod._cap_hifi4_mm_cfg(big_cfg)
+        assert (c_v.M_block_size, c_v.K_block_size, c_v.N_block_size, c_v.subblock_h, c_v.subblock_w) == (4, 8, 8, 2, 2)
+        assert c_v.compute_with_storage_grid_size == (11, 10)
+
+        # Runtime set_profile: instant switch within BFP8 family or within BF16 family; reject cross-family
+        st = object.__new__(smod.H3FastStack)
+        st.profile = "bfp8_sparse"
+        st.late_refine_sigma = 0.0
+        st.late_refine_mode = "pristine"
+        st.release_traces = lambda: None
+        st._free_route_cache = lambda: None
+        st._rebuild_sparse_plan = lambda: None
+        st.set_profile("pristine_hifi4")
+        assert st.profile == "pristine_hifi4"
+        with pytest.raises(ValueError, match="different weight dtype"):
+            st.set_profile("pristine_bf16_hifi4")
+        st.profile = "pristine_bf16"
+        st.set_profile("pristine_bf16_hifi4")
+        assert st.profile == "pristine_bf16_hifi4"
+        with pytest.raises(ValueError, match="different weight dtype"):
+            st.set_profile("pristine_hifi4")
+
+        # Co-resident Image DiT resolution under pristine_hifi4 and pristine_bf16_hifi4
+        monkeypatch.delenv("H6_IMAGE_PROFILE", raising=False)
+        use_swap, dmode, img_prof = srv._resolve_image_coresidency("pristine_bf16_hifi4", "/path/img.safetensors", False)
+        assert (use_swap, dmode, img_prof) == (True, "ram_swap", "bfp8_sparse")
+        monkeypatch.setenv("H6_IMAGE_PROFILE", "pristine_hifi4")
+        use_swap2, dmode2, img_prof2 = srv._resolve_image_coresidency("bfp8_sparse", "/path/img.safetensors", False)
+        assert (use_swap2, dmode2, img_prof2) == (False, "all_resident", "pristine_hifi4")
+        monkeypatch.setenv("H6_IMAGE_PROFILE", "pristine_bf16_hifi4")
+        with pytest.raises(ValueError, match="H6_IMAGE_PROFILE"):
+            srv._resolve_image_coresidency("bfp8_sparse", "/path/img.safetensors", False)
+
+        # VAE precision env gating: H7_IMG_VAE_HI_PREC + H7_VAE_BF16_ACT + H7_VAE_HIFI4 applies ONLY to Image2D unless H7_VID_VAE_HI_PREC=1
+        monkeypatch.setenv("H7_IMG_VAE_HI_PREC", "1")
+        monkeypatch.delenv("H7_VID_VAE_HI_PREC", raising=False)
+        monkeypatch.setenv("H7_VAE_BF16_ACT", "1")
+        monkeypatch.setenv("H7_VAE_HIFI4", "1")
+        assert vmod._resolve_vae_precision_flags(is_image_2d=True) == (True, True, True)
+        assert vmod._resolve_vae_precision_flags(is_image_2d=False) == (False, False, False)
+        monkeypatch.setenv("H7_VID_VAE_HI_PREC", "1")
+        assert vmod._resolve_vae_precision_flags(is_image_2d=False) == (True, True, True)
+    finally:
+        for k, old_v in saved.items():
+            if old_v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = old_v
+
+    # 3. h3_3card_nodes & h3_switch_ckpt.sh accept pristine_hifi4 and pristine_bf16_hifi4
+    assert "pristine_hifi4" in nodes_3c.PROFILE_CHOICES
+    assert "pristine_bf16_hifi4" in nodes_3c.PROFILE_CHOICES
+    ckpt_sh = (Path(TOOLS_DIR).parent / "scripts" / "h3-ckpt.sh").read_text(encoding="utf-8")
+    assert "pristine_hifi4" in ckpt_sh
+    assert "pristine_bf16_hifi4" in ckpt_sh
+
+
+def test_floor18_hifi4_tuning_warmup_and_h3_stack_sync(tmp_path: Path, monkeypatch) -> None:
+    """Floor 18 Waves 1 & 3: TP4 HiFi4 blockings, set_profile pristine_hifi4 reset, allow_env_hifi4, precision_summary, h3-stack sync-remote-client."""
+    import importlib
+    from pathlib import Path
+    import subprocess
+    import types
+
+    class _FakeMMCfg:
+        def __init__(self, **kw):
+            for k, v in kw.items():
+                setattr(self, k, v)
+
+    fake_ttnn = types.SimpleNamespace(
+        MinimalMatmulConfig=_FakeMMCfg,
+        bfloat8_b="bfp8",
+        bfloat16="bf16",
+        float32="f32",
+    )
+    fake_bh = types.SimpleNamespace(
+        H3BlackholeKernels=object,
+        SPARSE_ADAPTIVE_DELTA_LOGIT=2.0,
+        SPARSE_HDIM_SQRT=11.3137,
+        adaptive_k_min_for_plan=lambda *_a, **_kw: 20,
+        build_multiref_route_plan=lambda *_a, **_kw: {},
+        HIFI4_MM_MAX_M=4,
+        HIFI4_MM_MAX_K=8,
+        HIFI4_MM_MAX_N=8,
+        HIFI4_MM_MAX_SB=2,
+    )
+    saved = {
+        k: sys.modules.get(k)
+        for k in (
+            "ttnn",
+            "h3_bh_kernels",
+            "h6_stack_fast",
+            "h7_vae_fast",
+            "h6_server_fast",
+            "h7_vae_enc_fast",
+            "models",
+            "models.tt_dit",
+            "models.tt_dit.models",
+            "models.tt_dit.models.transformers",
+            "models.tt_dit.models.transformers.minimax_h3",
+            "models.tt_dit.models.transformers.minimax_h3.adaln_tilerow",
+            "models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3",
+            "models.tt_dit.models.vae",
+            "models.tt_dit.models.vae.minimax_h3",
+            "models.tt_dit.models.vae.minimax_h3.rope_minimax_h3",
+            "models.tt_dit.utils",
+            "models.tt_dit.utils.mochi",
+            "models.tt_dit.utils.tensor",
+        )
+    }
+    stub_mods = {
+        "ttnn": fake_ttnn,
+        "h3_bh_kernels": fake_bh,
+        "h7_vae_enc_fast": types.SimpleNamespace(H3FastVAEEncoder=object),
+        "models": types.ModuleType("models"),
+        "models.tt_dit": types.ModuleType("models.tt_dit"),
+        "models.tt_dit.models": types.ModuleType("models.tt_dit.models"),
+        "models.tt_dit.models.transformers": types.ModuleType("models.tt_dit.models.transformers"),
+        "models.tt_dit.models.transformers.minimax_h3": types.ModuleType("models.tt_dit.models.transformers.minimax_h3"),
+        "models.tt_dit.models.transformers.minimax_h3.adaln_tilerow": types.SimpleNamespace(tilerow_remap=object),
+        "models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3": types.SimpleNamespace(
+            prepare_rope_tables=object, rope_channel_permutation=object
+        ),
+        "models.tt_dit.models.vae": types.ModuleType("models.tt_dit.models.vae"),
+        "models.tt_dit.models.vae.minimax_h3": types.ModuleType("models.tt_dit.models.vae.minimax_h3"),
+        "models.tt_dit.models.vae.minimax_h3.rope_minimax_h3": types.SimpleNamespace(head_lane_permutation=object),
+        "models.tt_dit.utils": types.ModuleType("models.tt_dit.utils"),
+        "models.tt_dit.utils.mochi": types.SimpleNamespace(get_rot_transformation_mat=object),
+        "models.tt_dit.utils.tensor": types.SimpleNamespace(prepare_for_fused_swiglu=object),
+    }
+    sys.modules.update(stub_mods)
+    try:
+        for k in ("h6_stack_fast", "h7_vae_fast", "h6_server_fast"):
+            sys.modules.pop(k, None)
+        smod = importlib.import_module("h6_stack_fast")
+        vmod = importlib.import_module("h7_vae_fast")
+        srv = importlib.import_module("h6_server_fast")
+
+        # #1 & #2: Silicon-swept TP4 HiFi4 matmul blockings obey FP32 DST volume <= 4
+        for tup in (
+            smod.MM_CFG_TP4_HIFI4_QKV,
+            smod.MM_CFG_TP4_HIFI4_OUT,
+            smod.MM_CFG_TP4_HIFI4_FC1,
+            smod.MM_CFG_TP4_HIFI4_FC2,
+        ):
+            assert tup[3] * tup[4] <= 4 and tup[0] % tup[3] == 0 and tup[2] % tup[4] == 0
+        assert (vmod.VAE_MM_HIFI4_M_LARGE, vmod.VAE_MM_HIFI4_K, vmod.VAE_MM_HIFI4_N, vmod.VAE_MM_HIFI4_SB) == (8, 8, 8, 2)
+
+        # #3: set_profile("pristine") clears stale env pristine_hifi4=True
+        st = object.__new__(smod.H3FastStack)
+        st.profile = "pristine"
+        st.pristine_hifi4 = True
+        st.pristine_bf16_qkv = False
+        st.late_refine_sigma = 0.0
+        st.late_refine_mode = "pristine"
+        rel_n = [0]
+        st.release_traces = lambda: rel_n.__setitem__(0, rel_n[0] + 1)
+        st._free_route_cache = lambda: None
+        st._rebuild_sparse_plan = lambda: None
+        assert st._use_hifi4_mm() is True
+        st.set_profile("pristine")
+        assert st.pristine_hifi4 is False and st._use_hifi4_mm() is False and rel_n[0] == 1
+
+        # #11 & #32: precision_summary and _precision_telemetry
+        v = object.__new__(vmod.H3FastVAEDecoder)
+        v.hi_prec, v.bf16_act, v.hifi4_prec = True, True, True
+        assert v.precision_summary() == {"hi_prec": True, "bf16_act": True, "hifi4": True}
+        pt = srv._precision_telemetry(
+            types.SimpleNamespace(profile="pristine_hifi4", _use_hifi4_mm=lambda: True),
+            types.SimpleNamespace(hi_prec=False),
+            types.SimpleNamespace(profile="pristine"),
+            v,
+        )
+        assert pt == {
+            "pristine_hifi4": True,
+            "image_profile": "pristine",
+            "video_vae_hi_prec": False,
+            "image_vae_hi_prec": True,
+            "image_vae_bf16_act": True,
+            "image_vae_hifi4": True,
+        }
+    finally:
+        for k, old_v in saved.items():
+            if old_v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = old_v
+
+    # #36/#38/#39: h3-stack sync-remote-client (dry-run & --apply), status --json precision_dropin, cache prunable_entries
+    h3_stack_p = Path(TOOLS_DIR) / "h3-stack"
+    if not h3_stack_p.is_file():
+        return
+    comfy = tmp_path / "comfy"
+    friend = tmp_path / "friend"
+    h3dir = tmp_path / "h3"
+    src_pack = comfy / "custom_nodes" / "tt_minimax_h3"
+    (src_pack / "remote_workflows").mkdir(parents=True)
+    (friend / "custom_nodes" / "tt_minimax_h3" / "example_workflows").mkdir(parents=True)
+    (friend / "user" / "default" / "workflows").mkdir(parents=True)
+    h3dir.mkdir()
+    (src_pack / "nodes.py").write_text("# v2\n", encoding="utf-8")
+    (src_pack / "__init__.py").write_text("# init v2\n", encoding="utf-8")
+    (src_pack / "queue_gate.py").write_text("# qg v2\n", encoding="utf-8")
+    (src_pack / "remote_workflows" / "04-test.json").write_text('{"nodes": []}\n', encoding="utf-8")
+    (friend / "custom_nodes" / "tt_minimax_h3" / "nodes.py").write_text("# old\n", encoding="utf-8")
+
+    dropin = tmp_path / "65-hifi2-image.conf"
+    dropin.write_text(
+        "[Service]\nEnvironment=H6_IMAGE_PROFILE=pristine\nEnvironment=H7_IMG_VAE_HI_PREC=1\n"
+        "Environment=H7_VAE_BF16_ACT=1\nEnvironment=H7_VAE_HIFI4=1\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env.update({
+        "H3_DIR": str(h3dir),
+        "H3_COMFY_DIR": str(comfy),
+        "H3_COMFYFRIEND_DIR": str(friend),
+        "H3_PRECISION_DROPIN_FILE": str(dropin),
+        "H3_QWEN_HEALTH_URL": "http://127.0.0.1:1",
+        "H3_IMAGE_HEALTH_URL": "http://127.0.0.1:1",
+    })
+    r_dry = subprocess.run([str(h3_stack_p), "sync-remote-client", "--json"], env=env, capture_output=True, text=True, timeout=15)
+    assert r_dry.returncode == 0
+    d_dry = json.loads(r_dry.stdout)
+    assert d_dry["apply"] is False and d_dry["changed"] == 5 and d_dry["synced"] == 0
+    assert (friend / "custom_nodes" / "tt_minimax_h3" / "nodes.py").read_text() == "# old\n"
+
+    r_app = subprocess.run([str(h3_stack_p), "sync-remote-client", "--apply", "--json"], env=env, capture_output=True, text=True, timeout=15)
+    assert r_app.returncode == 0
+    d_app = json.loads(r_app.stdout)
+    assert d_app["apply"] is True and d_app["synced"] == 5
+    assert (friend / "custom_nodes" / "tt_minimax_h3" / "nodes.py").read_text() == "# v2\n"
+    assert (friend / "user" / "default" / "workflows" / "04-test.json").is_file()
+
+    r_st = subprocess.run([str(h3_stack_p), "status", "--json"], env=env, capture_output=True, text=True, timeout=15)
+    assert r_st.returncode == 0
+    d_st = json.loads(r_st.stdout)
+    assert d_st["precision_dropin"]["present"] is True
+    assert d_st["precision_dropin"]["env"]["H7_VAE_HIFI4"] == "1"
+    assert d_st["precision"]["dropin_present"] is True
+
+    # /saudit VULN-1: symlink destination under FRIEND_DIR must be refused cleanly
+    evil_target = tmp_path / "evil_outside"
+    evil_target.write_text("do-not-overwrite\n", encoding="utf-8")
+    dst_nodes = friend / "custom_nodes" / "tt_minimax_h3" / "nodes.py"
+    dst_nodes.unlink()
+    dst_nodes.symlink_to(evil_target)
+    r_evil = subprocess.run([str(h3_stack_p), "sync-remote-client", "--apply", "--json"], env=env, capture_output=True, text=True, timeout=15)
+    assert r_evil.returncode != 0
+    assert evil_target.read_text(encoding="utf-8") == "do-not-overwrite\n"
+
 

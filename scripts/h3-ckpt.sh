@@ -5,8 +5,8 @@
 #
 # Usage:
 #   h3_switch_ckpt.sh status
-#   h3_switch_ckpt.sh fl2va [bfp8_fast|bfp8_turbo|bfp8_sparse|bfp8_sparse_hi|pristine|pristine_bf16] [--force] [--restart]
-#   h3_switch_ckpt.sh ref2va [bfp8_fast|bfp8_turbo|bfp8_sparse|bfp8_sparse_hi|pristine|pristine_bf16] [--force] [--restart]
+#   h3_switch_ckpt.sh fl2va [bfp8_fast|bfp8_turbo|bfp8_sparse|bfp8_sparse_hi|pristine|pristine_hifi4|pristine_bf16|pristine_bf16_hifi4] [--force] [--restart]
+#   h3_switch_ckpt.sh ref2va [bfp8_fast|bfp8_turbo|bfp8_sparse|bfp8_sparse_hi|pristine|pristine_hifi4|pristine_bf16|pristine_bf16_hifi4] [--force] [--restart]
 #
 # Fast path (default when hot_swap_ckpt=true and profile matches running service):
 #   Switches fl2va <-> ref2va in-process via h6.sock `switch_ckpt` RPC (~0.57s, 0.0 MiB DRAM loss)
@@ -28,11 +28,11 @@ for arg in "$@"; do
     --force) FORCE="--force" ;;
     --restart) RESTART="--restart" ;;
     --json) AS_JSON="1" ;;
-    bfp8_fast|bfp8_turbo|bfp8_sparse|bfp8_sparse_hi|pristine|pristine_bf16)
+    bfp8_fast|bfp8_turbo|bfp8_sparse|bfp8_sparse_hi|pristine|pristine_hifi4|pristine_bf16|pristine_bf16_hifi4)
       PROFILE="$arg"
       PROFILE_EXPLICIT="1"
       ;;
-    *) echo "ERROR: unknown argument '$arg' (want bfp8_fast|bfp8_turbo|bfp8_sparse|bfp8_sparse_hi|pristine|pristine_bf16|--force|--restart|--json)" >&2; exit 2 ;;
+    *) echo "ERROR: unknown argument '$arg' (want bfp8_fast|bfp8_turbo|bfp8_sparse|bfp8_sparse_hi|pristine|pristine_hifi4|pristine_bf16|pristine_bf16_hifi4|--force|--restart|--json)" >&2; exit 2 ;;
   esac
 done
 REFCNT_FILE="${H3_REFCNT_FILE:-/sys/module/tenstorrent/refcnt}"
@@ -73,7 +73,7 @@ read_active_profile() {
   [ -f "$READY" ] || { echo "bfp8_sparse"; return 0; }
   python3 - "$READY" <<'PY'
 import json, sys
-VALID = {"bfp8_fast", "bfp8_turbo", "bfp8_sparse", "bfp8_sparse_hi", "pristine", "pristine_bf16"}
+VALID = {"bfp8_fast", "bfp8_turbo", "bfp8_sparse", "bfp8_sparse_hi", "pristine", "pristine_hifi4", "pristine_bf16", "pristine_bf16_hifi4"}
 try:
     with open(sys.argv[1], "r", encoding="utf-8") as fh:
         obj = json.load(fh)
@@ -213,7 +213,7 @@ case "$MODE" in
     TARGET_CKPT="$CKPT_REF2VA"
     ;;
   -h|--help)
-    echo "Usage: $(basename "$0") {status|fl2va|ref2va} [bfp8_fast|bfp8_turbo|bfp8_sparse|bfp8_sparse_hi|pristine|pristine_bf16] [--force] [--restart] [--json]"
+    echo "Usage: $(basename "$0") {status|fl2va|ref2va} [bfp8_fast|bfp8_turbo|bfp8_sparse|bfp8_sparse_hi|pristine|pristine_hifi4|pristine_bf16|pristine_bf16_hifi4] [--force] [--restart] [--json]"
     exit 0
     ;;
   *)

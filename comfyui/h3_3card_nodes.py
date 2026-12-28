@@ -67,7 +67,16 @@ BLOB_LEN_STRUCT = "<Q"
 HDR_LEN_BYTES = 4
 BLOB_LEN_BYTES = 8
 RAW_ALIGN_BYTES = 64
-PROFILE_CHOICES = ("pristine", "pristine_bf16", "bfp8_fast", "bfp8_turbo", "bfp8_sparse", "bfp8_sparse_hi")
+PROFILE_CHOICES = (
+    "pristine",
+    "pristine_hifi4",
+    "pristine_bf16",
+    "pristine_bf16_hifi4",
+    "bfp8_fast",
+    "bfp8_turbo",
+    "bfp8_sparse",
+    "bfp8_sparse_hi",
+)
 GUIDANCE_MODES = ("apg", "cfg")
 AUDIO_GUIDANCE_MODES = ("inherit", "apg", "cfg")
 PACKED_LATENT_NDIM = 3

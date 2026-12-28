@@ -20,7 +20,7 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "## 11 MASTER PIPELINE — MiniMax-H3-Image 4 MP (`127.0.0.1:8199`) -> MiniMax-H3-Video (`127.0.0.1:8197`)\n\n1. **Stage 1 (MiniMax-H3-Image on `127.0.0.1:8199`, `~1.8–4 s`):** Generates a cinema 16:9 4 MP keyframe (`2752x1536`, 6-step PDD, 100% `HiFi2`). Select **Optional Ref 1 (`Picture 1`)** and press **`Ctrl+B`** to anchor an existing character/scene.\n2. **Stage 2 (MiniMax-H3-Video on `127.0.0.1:8197`, `~48–52 s`):** Automatically animates the generated keyframe at `1280x704 x 141f` (24fps + 32 kHz stereo `256 kbps` AAC, `cfg_audio=2.5` APG, optional `-16 LUFS`) and saves directly to your ComfyUI output folder.\n- **Works LIVE right now on `h3-stack h3image` (`h6-card-h3family.service`)!**"
+        "## 11 MASTER PIPELINE — MiniMax-H3-Image 4 MP (`127.0.0.1:8199`) -> MiniMax-H3-Video (`127.0.0.1:8197`)\n\n1. **Stage 1 (MiniMax-H3-Image on `127.0.0.1:8199`, `~2.5–4 s`, `54 dB` `HiFi4+BF16-act` VAE):** Generates a cinema 16:9 4 MP keyframe (`2752x1536`, 6-step PDD, 100% `HiFi2`). Select **Optional Ref 1 (`Picture 1`)** and press **`Ctrl+B`** to anchor an existing character/scene.\n2. **Stage 2 (MiniMax-H3-Video on `127.0.0.1:8197`, `~48–52 s`):** Automatically animates the generated keyframe at `1280x704 x 141f` (24fps + 32 kHz stereo `256 kbps` AAC, `cfg_audio=2.5` APG, optional `-16 LUFS`). Switch profile to `pristine_hifi4` (`0 B` instant switch, `<=16st`) for hero depth shots.\n- **Works LIVE right now on `h3-stack h3image` (`h6-card-h3family.service`)!**"
       ],
       "title": "11 · MiniMax-H3-Image -> MiniMax-H3-Video Master Pipeline",
       "color": "#1b3b4b",
@@ -117,7 +117,8 @@
         false,
         3,
         1,
-        "Auto"
+        "Auto",
+        ""
       ],
       "title": "Stage 1 · MiniMax-H3-Image Hero Keyframe (127.0.0.1:8199)"
     },
@@ -277,7 +278,8 @@
         -1.0,
         "inherit",
         0.0,
-        0.0
+        0.0,
+        ""
       ],
       "title": "Stage 2 · MiniMax-H3-Video Generator (127.0.0.1:8197)"
     },

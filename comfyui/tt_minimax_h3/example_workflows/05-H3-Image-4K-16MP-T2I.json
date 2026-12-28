@@ -25,9 +25,9 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## MiniMax-H3-Image 4x P150 K4 \u2014 Native 16 MP (4096x4096) Text-to-Image\n\n- Requires `h3-stack h3image` (`h6-card-h3family.service` on `http://127.0.0.1:8199`).\n- **6-step PDD** (100% `HiFi2`, zero dots): `2048x1120` in **`~1.06 s`** \u00b7 `2048x2048` (4 MP) in **`~1.84 s`** \u00b7 **`4096x4096` (16 MP)** in **`~8.9 s`**.\n- Shares resident `TP=4` Qwen3-VL-32B (`:8198`) with MiniMax-H3-Video (0 GiB duplicate encoder RAM)."
+        "## MiniMax-H3-Image 4x P150 K4 — Native 16 MP (4096x4096) Text-to-Image\n\n- Requires `h3-stack h3image` (`h6-card-h3family.service` on `http://127.0.0.1:8199`).\n- **6-step PDD** (100% `HiFi2` DiT + **`54 dB` `HiFi4+BF16-act` 24L Image VAE**, zero dots): `2048x1120` (2.3 MP) in **`~2.5 s`** · `2048x2048` (4 MP) in **`~2.9 s`** · **`4096x4096` (16 MP)** in **`~11.8 s`**.\n- Shares resident `TP=4` Qwen3-VL-32B (`:8198`) with MiniMax-H3-Video (0 GiB duplicate encoder RAM)."
       ],
-      "title": "05 \u00b7 MiniMax-H3-Image 16 MP T2I Guide"
+      "title": "05 · MiniMax-H3-Image 16 MP T2I Guide"
     },
     {
       "id": 2,
@@ -65,7 +65,7 @@
       },
       "widgets_values": [
         "An editorial overhead photograph of a rustic wooden baker's table dusted with fresh white flour, golden sourdough loaves cooling beside a hand-forged bread knife, linen cloth, warm morning window light, shot on medium-format Hasselblad 100MP, tack-sharp micro-texture.",
-        "4096x4096 \u00b7 16 MP Ultra Square (1:1 \u00b7 ~7s)",
+        "4096x4096 · 16 MP Ultra Square (1:1 · ~7s)",
         7919,
         "fixed",
         6,
@@ -77,9 +77,10 @@
         false,
         3,
         1,
-        "Auto"
+        "Auto",
+        ""
       ],
-      "title": "MiniMax-H3-Image (4x P150 \u00b7 16-Ref \u00b7 4-16 MP)"
+      "title": "MiniMax-H3-Image (4x P150 · 16-Ref · 4-16 MP)"
     },
     {
       "id": 3,

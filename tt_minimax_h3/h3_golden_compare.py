@@ -65,6 +65,8 @@ DEFAULT_FRAMES = 141
 POLL_SLEEP_S = 0.1
 HTTP_TIMEOUT_S = 30
 DEFAULT_JOB_TIMEOUT_S = 900.0
+DEFAULT_LIVE_PROFILE = "bfp8_sparse"
+DEFAULT_PROFILE_SWITCH_MAX_S = 0.5
 BEAT_FRACTIONS = (0.0, 0.33, 0.67, 1.0)
 DEFAULT_IMAGE_API_URL = "http://127.0.0.1:8199"
 DEFAULT_VIDEO_API_URL = "http://127.0.0.1:8197"
@@ -82,8 +84,8 @@ DEFAULT_IMAGE_BATCH2_N = 2
 DEFAULT_IMAGE_BATCH2_PROMPT = (
     "A dramatic sunlit bronze astrolabe resting on a dark carved oak library table, 35mm cinema film, crisp detail."
 )
-DEFAULT_CANCEL_POLL_TIMEOUT_S = 15.0
-DEFAULT_CANCEL_DRAIN_MAX_S = 10.0
+DEFAULT_CANCEL_POLL_TIMEOUT_S = 30.0
+DEFAULT_CANCEL_DRAIN_MAX_S = 20.0
 DEFAULT_CANCEL_RECOVERY_TIMEOUT_S = 120.0
 DEFAULT_CANCEL_RECOVERY_FRAMES = 5
 DEFAULT_REF2VA_FRAMES = 39
@@ -99,13 +101,14 @@ DEFAULT_IMAGE16_EDIT2_PROMPT = (
     "A twilight golden-hour museum diorama uniting the traveler from Picture 1 with visual elements from "
     "Picture 2 through Picture 16, warm lantern reflections on stone, 35mm cinema film."
 )
-DEFAULT_IMAGE_CANCEL_SIZE = "2048x2048"
+DEFAULT_IMAGE_CANCEL_SIZE = "4096x4096"
 DEFAULT_IMAGE_CANCEL_STEPS = 12
 DEFAULT_STREAM_TMP_GLOB = "/tmp/h3_stream_*.mp4"
 DEFAULT_VIDEO_API_TEMP_PREFIX = "_h3api_"
 FAMILY_GATE_PILLARS = (
     "fl2va",
     "hotswap",
+    "pristine_hifi4",
     "ref2va",
     "image16",
     "video_api_cancel",
@@ -122,6 +125,7 @@ class FamilyGateHooks:
     ref2va: Callable[[], dict[str, Any]]
     image16: Callable[[], dict[str, Any]]
     hw_safety: Callable[[], dict[str, Any]]
+    pristine_hifi4: Callable[[], dict[str, Any]] | None = None
     video_api_cancel: Callable[[], dict[str, Any]] | None = None
     image_api_cancel: Callable[[], dict[str, Any]] | None = None
     image_batch2: Callable[[], dict[str, Any]] | None = None
@@ -627,6 +631,7 @@ def run_live_suite(
     comfy_url: str,
     comfy_output_dir: Path,
     out_dir: Path,
+    profile: str = DEFAULT_LIVE_PROFILE,
     job_timeout_s: float = DEFAULT_JOB_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Render selected canonical scenes live on ComfyUI and run h3_frame_gate on every clip."""
@@ -642,7 +647,7 @@ def run_live_suite(
         _cool_if_warm()
         req = api.validate_generate_payload({
             "mode": "fl2va",
-            "profile": "bfp8_sparse",
+            "profile": profile,
             "tier": tier,
             "width": DEFAULT_W,
             "height": DEFAULT_H,
@@ -879,6 +884,8 @@ def _default_family_gate_hooks(
     frames: int,
     ref2va_frames: int,
     seed: int,
+    profile: str = DEFAULT_LIVE_PROFILE,
+    job_timeout_s: float = DEFAULT_JOB_TIMEOUT_S,
     gate_started_since: str | None = None,
 ) -> FamilyGateHooks:
     import h3_audio_gate as ag
@@ -889,7 +896,7 @@ def _default_family_gate_hooks(
         _cool_if_warm()
         req = api.validate_generate_payload({
             "mode": mode,
-            "profile": "bfp8_sparse",
+            "profile": profile,
             "tier": tier,
             "width": DEFAULT_W,
             "height": DEFAULT_H,
@@ -908,7 +915,7 @@ def _default_family_gate_hooks(
             headers={"Content-Type": "application/json"},
         )
         pid = _http_read_json(post, timeout_s=HTTP_TIMEOUT_S)["prompt_id"]
-        deadline = time.perf_counter() + DEFAULT_JOB_TIMEOUT_S
+        deadline = time.perf_counter() + float(job_timeout_s)
         entry = None
         while time.perf_counter() < deadline:
             hist = _http_read_json(f"{base}/api/history/{urllib.parse.quote(str(pid))}", timeout_s=HTTP_TIMEOUT_S)
@@ -985,6 +992,36 @@ def _default_family_gate_hooks(
             "failures": [] if passed else [f"hotswap_check_failed(dt2={dt2:.2f}s,dt3={dt3:.2f}s,loss={dram_loss:.1f}MiB)"],
         }
 
+    def _pristine_hifi4() -> dict[str, Any]:
+        st0, _ = c3._call_h6_pickle(h6_sock, "stat")
+        dram0 = float(st0.get("dram_free_mib_per_card") or 0.0)
+        t0 = time.perf_counter()
+        sw1, _ = c3._call_h6_pickle(h6_sock, "set_profile", extra_hdr={"profile": "pristine_hifi4"})
+        dt1 = time.perf_counter() - t0
+        st1, _ = c3._call_h6_pickle(h6_sock, "stat")
+        t1 = time.perf_counter()
+        sw2, _ = c3._call_h6_pickle(h6_sock, "set_profile", extra_hdr={"profile": profile})
+        dt2 = time.perf_counter() - t1
+        st2, _ = c3._call_h6_pickle(h6_sock, "stat")
+        dram2 = float(st2.get("dram_free_mib_per_card") or 0.0)
+        dram_loss = max(0.0, dram0 - dram2)
+        failures: list[str] = []
+        if not sw1.get("ok") or st1.get("profile") != "pristine_hifi4" or not bool(st1.get("pristine_hifi4", False)):
+            failures.append(f"enter_pristine_hifi4_failed(sw1={sw1},prof={st1.get('profile')},hifi4={st1.get('pristine_hifi4')})")
+        if not sw2.get("ok") or st2.get("profile") != profile:
+            failures.append(f"exit_pristine_hifi4_failed(sw2={sw2},prof={st2.get('profile')})")
+        if dt1 > DEFAULT_PROFILE_SWITCH_MAX_S or dt2 > DEFAULT_PROFILE_SWITCH_MAX_S:
+            failures.append(f"profile_switch_slow(dt1={dt1:.3f}s,dt2={dt2:.3f}s>{DEFAULT_PROFILE_SWITCH_MAX_S}s)")
+        if dram_loss > DEFAULT_HOTSWAP_MAX_DRAM_DRIFT_MIB:
+            failures.append(f"profile_switch_dram_loss={dram_loss:.1f}MiB")
+        return {
+            "passed": not failures,
+            "to_hifi4_s": round(dt1, ROUND_DIGITS),
+            "to_back_s": round(dt2, ROUND_DIGITS),
+            "dram_loss_mib": round(dram_loss, 1),
+            "failures": failures,
+        }
+
     def _ref2va() -> dict[str, Any]:
         spec = CANONICAL_SCENES["S1_face"]
         return _run_comfy_clip(
@@ -993,6 +1030,13 @@ def _default_family_gate_hooks(
 
     def _image16() -> dict[str, Any]:
         _cool_if_warm()
+        img_health = _http_read_json(f"{image_api_url.rstrip('/')}/health", timeout_s=HTTP_TIMEOUT_S)
+        prec_failures: list[str] = []
+        if img_health.get("image_profile") != "pristine":
+            prec_failures.append(f"image_profile={img_health.get('image_profile')!r}(want 'pristine')")
+        for k in ("image_vae_hi_prec", "image_vae_bf16_act", "image_vae_hifi4"):
+            if img_health.get(k) is not True:
+                prec_failures.append(f"{k}={img_health.get(k)!r}(want True)")
         cand_pngs = sorted(p for p in comfy_input_dir.glob("*.png") if p.is_file() and not p.name.startswith("_h3api_"))
         if not cand_pngs:
             raise FileNotFoundError(f"No anchor PNGs found in {comfy_input_dir}")
@@ -1011,7 +1055,7 @@ def _default_family_gate_hooks(
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        resp = _http_read_json(req, timeout_s=DEFAULT_JOB_TIMEOUT_S)
+        resp = _http_read_json(req, timeout_s=float(job_timeout_s))
         wall = time.perf_counter() - t0
         raw_png = base64.b64decode(resp["data"][0]["b64_json"])
         dst = out_dir / "image_16ref_4mp.png"
@@ -1030,7 +1074,7 @@ def _default_family_gate_hooks(
             data=json.dumps(payload2).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        resp2 = _http_read_json(req2, timeout_s=DEFAULT_JOB_TIMEOUT_S)
+        resp2 = _http_read_json(req2, timeout_s=float(job_timeout_s))
         wall2 = time.perf_counter() - t1
         raw_png2 = base64.b64decode(resp2["data"][0]["b64_json"])
         dst2 = out_dir / "image_16ref_4mp_edit2.png"
@@ -1044,7 +1088,7 @@ def _default_family_gate_hooks(
         t2_map = resp2.get("timing") or {}
         e2_hits = int(t2_map.get("ref_cache_hits", 0) or 0)
         e2_misses = int(t2_map.get("ref_cache_misses", -1))
-        failures = list(rep.failures) + [f"edit2:{f}" for f in rep2.failures]
+        failures = list(prec_failures) + list(rep.failures) + [f"edit2:{f}" for f in rep2.failures]
         if e2_hits != DEFAULT_IMAGE16_REFS or e2_misses != 0:
             failures.append(f"edit2_ref_cache_miss(hits={e2_hits},misses={e2_misses})")
         return {
@@ -1053,6 +1097,10 @@ def _default_family_gate_hooks(
             "edit2_wall_s": round(wall2, ROUND_DIGITS),
             "edit2_ref_cache_hits": e2_hits,
             "edit2_ref_cache_misses": e2_misses,
+            "image_profile": img_health.get("image_profile"),
+            "image_vae_hi_prec": img_health.get("image_vae_hi_prec"),
+            "image_vae_bf16_act": img_health.get("image_vae_bf16_act"),
+            "image_vae_hifi4": img_health.get("image_vae_hifi4"),
             "n_refs": len(b64s),
             "size": f"{rgb.shape[1]}x{rgb.shape[0]}",
             "max_p16": round(max(rep.max_p16, rep2.max_p16), ROUND_DIGITS),
@@ -1305,6 +1353,7 @@ def _default_family_gate_hooks(
     return FamilyGateHooks(
         fl2va=_fl2va,
         hotswap=_hotswap,
+        pristine_hifi4=_pristine_hifi4,
         ref2va=_ref2va,
         image16=_image16,
         video_api_cancel=_video_api_cancel,
@@ -1320,8 +1369,8 @@ def _format_pcie_links_compact(links: Any) -> str:
     specs = []
     for item in links:
         if isinstance(item, dict):
-            spd = str(item.get("speed") or item.get("cur_speed") or "?")
-            wid = str(item.get("width") or item.get("cur_width") or "?")
+            spd = str(item.get("current_link_speed") or item.get("speed") or item.get("cur_speed") or "?")
+            wid = str(item.get("current_link_width") or item.get("width") or item.get("cur_width") or "?")
             specs.append(f"{spd} x{wid}" if not wid.startswith("x") else f"{spd} {wid}")
         else:
             specs.append(str(item))
@@ -1381,13 +1430,15 @@ def run_h3_family_gate(
     video_api_url: str = DEFAULT_VIDEO_API_URL,
     h6_sock: str = DEFAULT_H6_SOCK,
     tier: str = "fast48_pristine",
+    profile: str = DEFAULT_LIVE_PROFILE,
+    job_timeout_s: float = DEFAULT_JOB_TIMEOUT_S,
     frames: int = DEFAULT_FRAMES,
     ref2va_frames: int = DEFAULT_REF2VA_FRAMES,
     seed: int = DEFAULT_SEED,
     pillars: Sequence[str] | None = None,
     fail_fast: bool = False,
 ) -> tuple[int, dict[str, Any]]:
-    """Permanent 1-command H3-Family hardware regression gate (fl2va+audio, hot-swap, ref2va, 16-ref 4MP, cancel, batch2, HW safety)."""
+    """Permanent 1-command H3-Family hardware regression gate (fl2va+audio, hot-swap, pristine_hifi4, ref2va, 16-ref 4MP, cancel, batch2, HW safety)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     selected_set: set[str] | None = None
     if pillars is not None:
@@ -1409,6 +1460,8 @@ def run_h3_family_gate(
         video_api_url=video_api_url,
         h6_sock=h6_sock,
         tier=tier,
+        profile=profile,
+        job_timeout_s=job_timeout_s,
         frames=frames,
         ref2va_frames=ref2va_frames,
         seed=seed,
@@ -1417,9 +1470,13 @@ def run_h3_family_gate(
     pillar_fns: list[tuple[str, Callable[[], dict[str, Any]]]] = [
         ("fl2va", active.fl2va),
         ("hotswap", active.hotswap),
+    ]
+    if active.pristine_hifi4 is not None:
+        pillar_fns.append(("pristine_hifi4", active.pristine_hifi4))
+    pillar_fns.extend([
         ("ref2va", active.ref2va),
         ("image16", active.image16),
-    ]
+    ])
     if active.video_api_cancel is not None:
         pillar_fns.append(("video_api_cancel", active.video_api_cancel))
     if active.image_api_cancel is not None:
@@ -1433,19 +1490,23 @@ def run_h3_family_gate(
             raise ValueError(f"Selected pillars {sorted(selected_set)} have no configured hooks to execute")
 
     initial_ckpt_mode: str | None = None
+    initial_profile: str | None = None
     if hooks is None and os.path.exists(h6_sock):
         try:
             import h3_3card_nodes as c3
 
             st0, _ = c3._call_h6_pickle(h6_sock, "stat")
             initial_ckpt_mode = _detect_ckpt_mode_from_stat(st0)
+            initial_profile = str(st0.get("profile") or "").strip() or None
         except Exception:
             initial_ckpt_mode = None
+            initial_profile = None
 
     results: dict[str, dict[str, Any]] = {}
     failed: list[str] = []
     t0 = time.perf_counter()
     ckpt_restore_ok: bool | None = None
+    profile_restore_ok: bool | None = None
     try:
         for pname, fn in pillar_fns:
             try:
@@ -1458,27 +1519,44 @@ def run_h3_family_gate(
                 if fail_fast:
                     break
     finally:
-        if hooks is None and initial_ckpt_mode is not None and os.path.exists(h6_sock):
+        if hooks is None and os.path.exists(h6_sock) and (initial_ckpt_mode is not None or initial_profile is not None):
             try:
                 import h3_3card_nodes as c3
 
                 st_end, _ = c3._call_h6_pickle(h6_sock, "stat")
-                cur_mode = _detect_ckpt_mode_from_stat(st_end)
-                if cur_mode != initial_ckpt_mode:
-                    sw_res, _ = c3._call_h6_pickle(h6_sock, "switch_ckpt", extra_hdr={"target": initial_ckpt_mode})
-                    ckpt_restore_ok = bool(sw_res.get("ok"))
-                else:
-                    ckpt_restore_ok = True
+                if initial_ckpt_mode is not None:
+                    cur_mode = _detect_ckpt_mode_from_stat(st_end)
+                    if cur_mode != initial_ckpt_mode:
+                        sw_res, _ = c3._call_h6_pickle(h6_sock, "switch_ckpt", extra_hdr={"target": initial_ckpt_mode})
+                        ckpt_restore_ok = bool(sw_res.get("ok"))
+                    else:
+                        ckpt_restore_ok = True
+                if initial_profile is not None:
+                    cur_prof = str(st_end.get("profile") or "").strip()
+                    if cur_prof != initial_profile:
+                        pr_res, _ = c3._call_h6_pickle(h6_sock, "set_profile", extra_hdr={"profile": initial_profile})
+                        profile_restore_ok = bool(pr_res.get("ok"))
+                    else:
+                        profile_restore_ok = True
             except Exception as exc:
-                ckpt_restore_ok = False
-                print(f"[h3-family-gate] WARN: failed to restore initial ckpt {initial_ckpt_mode}: {exc}", flush=True)
+                if initial_ckpt_mode is not None and ckpt_restore_ok is None:
+                    ckpt_restore_ok = False
+                if initial_profile is not None and profile_restore_ok is None:
+                    profile_restore_ok = False
+                print(
+                    f"[h3-family-gate] WARN: failed to restore initial state ({initial_ckpt_mode}/{initial_profile}): {exc}",
+                    flush=True,
+                )
             if ckpt_restore_ok is False:
                 failed.append("ckpt_restore")
+            if profile_restore_ok is False:
+                failed.append("profile_restore")
 
     report = {
         "passed": not failed,
         "failed_pillars": failed,
         "ckpt_restore_ok": ckpt_restore_ok,
+        "profile_restore_ok": profile_restore_ok,
         "total_wall_s": round(time.perf_counter() - t0, ROUND_DIGITS),
         "pillars": results,
     }
@@ -1497,6 +1575,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--fail-fast", action="store_true", help="Stop --h3-family-gate immediately after the first failed pillar")
     ap.add_argument("--scenes", default="S1_face,S2_wool_jacket,S3_anime_fight,S4_rope_at_sea,S5_night_torches,S6_fast_action")
     ap.add_argument("--tier", default="fast48_pristine")
+    ap.add_argument("--profile", default=DEFAULT_LIVE_PROFILE, help="Precision profile for --live / --h3-family-gate")
+    ap.add_argument("--job-timeout", type=float, default=DEFAULT_JOB_TIMEOUT_S, help="Per-job timeout seconds")
     ap.add_argument("--frames", type=int, default=DEFAULT_FRAMES)
     ap.add_argument("--ref2va-frames", type=int, default=DEFAULT_REF2VA_FRAMES)
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED)
@@ -1536,6 +1616,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             video_api_url=args.video_api_url,
             h6_sock=args.h6_sock,
             tier=args.tier,
+            profile=args.profile,
+            job_timeout_s=float(args.job_timeout),
             frames=args.frames,
             ref2va_frames=args.ref2va_frames,
             seed=args.seed,
@@ -1554,6 +1636,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             comfy_url=args.comfy_url,
             comfy_output_dir=Path(args.comfy_output_dir),
             out_dir=out_dir,
+            profile=args.profile,
+            job_timeout_s=float(args.job_timeout),
         )
         print(json.dumps(res, indent=2))
         return 0 if all(v.get("passed") for v in res.values()) else 1

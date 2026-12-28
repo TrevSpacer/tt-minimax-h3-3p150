@@ -76,7 +76,11 @@ def test_resolve_mode_and_profile_labels_and_raw_keys() -> None:
     assert h3_pack.resolve_profile_key(h3_pack.DEFAULT_PROFILE_LABEL) == "bfp8_sparse"
     assert h3_pack.resolve_profile_key("bfp8_sparse") == "bfp8_sparse"
     assert h3_pack.resolve_profile_key("pristine") == "pristine"
+    assert h3_pack.resolve_profile_key("pristine_hifi4") == "pristine_hifi4"
     assert h3_pack.resolve_profile_key("pristine_bf16") == "pristine_bf16"
+    assert h3_pack.resolve_profile_key("pristine_bf16_hifi4") == "pristine_bf16_hifi4"
+    for key, label in h3_pack.PROFILE_TABLE:
+        assert h3_pack.resolve_profile_key(label) == key
     with pytest.raises(ValueError, match="profile"):
         h3_pack.resolve_profile_key("bogus_profile")
 
@@ -619,6 +623,47 @@ def test_stack_loader_same_mode_bfp8_pristine_bf16_autoswitch(monkeypatch, tmp_p
     )
     assert switched_ckpts == [("fl2va", "pristine_bf16"), ("fl2va", "bfp8_sparse")]
 
+    # Same weight family: bfp8_sparse -> pristine_hifi4 must NOT restart via h3-ckpt (0 B instant RPC switch)
+    loader.load(
+        mode="fl2va",
+        profile="pristine_hifi4",
+        canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+        duration=h3_pack.DEFAULT_DURATION_LABEL,
+        auto_switch_ckpt=False,
+        h6_sock=sock_path,
+    )
+    assert switched_ckpts == [("fl2va", "pristine_bf16"), ("fl2va", "bfp8_sparse")]
+
+    # Crossing BFP8 -> BF16 weight family (pristine_hifi4 -> pristine_bf16_hifi4) requires h3-ckpt restart
+    ready_path.write_text(
+        json.dumps({"ckpt": "./models/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors", "profile": "pristine_hifi4"}),
+        encoding="utf-8",
+    )
+    loader.load(
+        mode="fl2va",
+        profile="pristine_bf16_hifi4",
+        canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+        duration=h3_pack.DEFAULT_DURATION_LABEL,
+        auto_switch_ckpt=True,
+        h6_sock=sock_path,
+    )
+    assert switched_ckpts == [
+        ("fl2va", "pristine_bf16"),
+        ("fl2va", "bfp8_sparse"),
+        ("fl2va", "pristine_bf16_hifi4"),
+    ]
+
+    # Within BF16 weight family: pristine_bf16_hifi4 -> pristine_bf16 is instant (no h3-ckpt restart)
+    loader.load(
+        mode="fl2va",
+        profile="pristine_bf16",
+        canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+        duration=h3_pack.DEFAULT_DURATION_LABEL,
+        auto_switch_ckpt=False,
+        h6_sock=sock_path,
+    )
+    assert len(switched_ckpts) == 3
+
 
 def test_reset_sock_pool_uses_real_drop_and_resets_card_sock() -> None:
     """Red-first gate (P2 #12 + Wave 3): _reset_sock_pool must call _H6SockPool.drop(sock) and close _Card.sock."""
@@ -751,7 +796,7 @@ def test_tt_minimax_h3_quality_gate_node_passes_clean_and_flags_dots() -> None:
 
     # Verify TTMiniMaxH3GenerateRemote appends quality_gate, max_retries, Floor 9 audio/LUFS, and Floor 15 shift_video_override without shifting order
     rem_opt = list(h3_pack.TTMiniMaxH3GenerateRemote.INPUT_TYPES()["optional"].keys())
-    assert rem_opt[-6:] == ["quality_gate", "max_retries", "cfg_audio_override", "audio_mode", "normalize_lufs", "shift_video_override"]
+    assert rem_opt[-7:] == ["quality_gate", "max_retries", "cfg_audio_override", "audio_mode", "normalize_lufs", "shift_video_override", "batch_id"]
 
     # Floor 7 /saudit VULN-3 red-first: malformed empty / 2D / 1-channel tensors raise clean ValueError
     with pytest.raises(ValueError, match="images"):
@@ -835,8 +880,8 @@ def test_all_workflows_match_comfyui_050_widget_counts_autogrow_and_quality_gate
         "TTMiniMaxH3CinemaSampler": 10,
         "TTMiniMaxH3DecodeAV": 2,
         "TTMiniMaxH3QualityGate": 4,
-        "TTMiniMaxH3ImageGenerate": 14,
-        "TTMiniMaxH3GenerateRemote": 24,
+        "TTMiniMaxH3ImageGenerate": 15,
+        "TTMiniMaxH3GenerateRemote": 25,
         "CreateVideo": 5,
     }
     ex_dir = TOOLS_DIR / "tt_minimax_h3" / "example_workflows"
@@ -1084,7 +1129,7 @@ def test_floor10_remote_multiref_9p3v3a_progress_cancel_and_image_batch(monkeypa
 
     # 2. TTMiniMaxH3ImageGenerate appends batch_count (1..4, default 1) and ref_max_short_edge at end of optional
     img_opt = h3_pack.TTMiniMaxH3ImageGenerate.INPUT_TYPES()["optional"]
-    assert list(img_opt.keys())[-2:] == ["batch_count", "ref_max_short_edge"]
+    assert list(img_opt.keys())[-3:] == ["batch_count", "ref_max_short_edge", "batch_id"]
     assert img_opt["batch_count"][1]["default"] == 1
     assert img_opt["batch_count"][1]["max"] == 4
 
@@ -1238,7 +1283,7 @@ def test_floor12_image_node_ref_max_short_edge_and_progress_poll(monkeypatch, ca
     """Floor 12 Items 17 & 18 red-first: ref_max_short_edge appended at end of optional, pre-submit interrupt check & stage log."""
     it = h3_pack.TTMiniMaxH3ImageGenerate.INPUT_TYPES()
     opt_keys = list(it["optional"].keys())
-    assert opt_keys[-1] == "ref_max_short_edge", f"ref_max_short_edge must be last optional key, got {opt_keys[-3:]}"
+    assert opt_keys[-2:] == ["ref_max_short_edge", "batch_id"], f"ref_max_short_edge, batch_id must be last optional keys, got {opt_keys[-3:]}"
     edge_choices = it["optional"]["ref_max_short_edge"][0]
     assert edge_choices == ["Auto", "1024", "1536", "2048"]
 
@@ -1378,7 +1423,7 @@ def test_stack_auto_switch_image_node_and_stack_switch_node(monkeypatch, tmp_pat
     # 2. TTMiniMaxH3ImageGenerate widget order UNCHANGED (no breaking changes to existing workflow JSONs!)
     img_it = h3_pack.TTMiniMaxH3ImageGenerate.INPUT_TYPES()
     assert list(img_it["required"].keys()) == ["prompt", "size_preset", "seed", "steps"]
-    assert list(img_it["optional"].keys())[-2:] == ["batch_count", "ref_max_short_edge"]
+    assert list(img_it["optional"].keys())[-3:] == ["batch_count", "ref_max_short_edge", "batch_id"]
 
     # 3. Auto-switch triggers POST /stack {"stack": "h3image"} when local :8199 serves FLUX 3
     calls: list[tuple[str, str, dict, dict]] = []
@@ -2231,4 +2276,26 @@ def test_floor17_nodes_workflows_stack_and_ckpt_refinements(tmp_path: Path, monk
     res_app = subprocess.run([str(h3_stack_bin), "clean-tmp", "--apply", "--json"], env=env, capture_output=True, text=True, timeout=15)
     assert res_app.returncode == 0
     assert not old_shm.exists() and fresh_shm.exists()
+
+
+def test_floor18_nodes_4card_labels_2mp_preset_and_workflows() -> None:
+    """Floor 18 Wave 3 (#40-#42): 2048x1120 preset, 4-Card display names, no Floor 9 stickies, trailing batch_id."""
+    import nodes as nmod
+
+    vals = [v for v, _lbl in nmod.IMAGE_SIZE_TABLE]
+    assert "2048x1120" in vals
+    assert vals.index("2048x1120") < vals.index(None)
+    for k, disp in nmod.NODE_DISPLAY_NAME_MAPPINGS.items():
+        assert "3-Card" not in disp, f"Stale 3-Card display name on {k}: {disp}"
+
+    for sub in ("example_workflows", "remote_workflows"):
+        for p in sorted((TOOLS_DIR / "tt_minimax_h3" / sub).glob("*.json")):
+            raw = p.read_text(encoding="utf-8")
+            assert "Floor 9" not in raw, f"Stale Floor 9 in {p.name}"
+            d = json.loads(raw)
+            for n in d.get("nodes", []):
+                if n.get("type") == "TTMiniMaxH3ImageGenerate":
+                    assert len(n["widgets_values"]) == 15 and n["widgets_values"][-1] == ""
+                elif n.get("type") == "TTMiniMaxH3GenerateRemote":
+                    assert len(n["widgets_values"]) == 25 and n["widgets_values"][-1] == ""
 

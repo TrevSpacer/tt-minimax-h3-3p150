@@ -341,7 +341,12 @@ HTTP_LOCKED = 423
 HTTP_NOT_FOUND = 404
 HTTP_INTERNAL_ERROR = 500
 HTTP_BAD_GATEWAY = 502
+HTTP_SERVICE_UNAVAILABLE = 503
 HTTP_GATEWAY_TIMEOUT = 504
+
+
+class _ServiceShuttingDownError(RuntimeError):
+    """Raised when a job is submitted after graceful shutdown has begun (maps to HTTP 503)."""
 
 
 class BadRequestError(ValueError):
@@ -995,18 +1000,22 @@ def _safe_read_under(root_dir: Path, subfolder: str, filename: str) -> bytes | N
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_RESPONSE_MP4_BYTES:
             os.close(fd)
+            fd = -1
             return None
         if not os.path.samefile(fd, resolved):
             os.close(fd)
+            fd = -1
             return None
         with os.fdopen(fd, "rb") as fh:
+            fd = -1
             data = fh.read(MAX_RESPONSE_MP4_BYTES + 1)
             return data if len(data) <= MAX_RESPONSE_MP4_BYTES else None
     except OSError:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         return None
 
 
@@ -1063,7 +1072,10 @@ def _http_post_json(url: str, payload: dict[str, Any], timeout_s: float) -> dict
                 return {}
             return json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            body = exc.read().decode("utf-8", errors="replace")
+        finally:
+            exc.close()
         raise RuntimeError(f"ComfyUI HTTP {exc.code} at {url}: {body}") from exc
 
 
@@ -2444,6 +2456,12 @@ def get_health_info(cfg: GatewayConfig) -> dict[str, Any]:
         "queue_pending": q_pend,
         "active_ckpt": Path(str(ready.get("ckpt", ""))).name if ready.get("ckpt") else None,
         "active_profile": ready.get("profile"),
+        "pristine_hifi4": bool(ready.get("pristine_hifi4", False)),
+        "image_profile": ready.get("image_profile"),
+        "video_vae_hi_prec": bool(ready.get("video_vae_hi_prec", False)),
+        "image_vae_hi_prec": bool(ready.get("image_vae_hi_prec", False)),
+        "image_vae_bf16_act": bool(ready.get("image_vae_bf16_act", False)),
+        "image_vae_hifi4": bool(ready.get("image_vae_hifi4", False)),
         "hot_swap_ckpt": bool(ready.get("hot_swap_ckpt", False)),
         "dram_free_mib_per_card": ready.get("dram_free_mib_per_card"),
         "warmed_shapes": list(ready.get("warmed_shapes") or ()),
@@ -2514,8 +2532,10 @@ def read_stack_lock_state(lock_file: Path) -> tuple[bool, str | None]:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_LOCK_FILE_BYTES:
             os.close(fd)
+            fd = -1
             return True, "lock file non-regular or oversized"
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
             obj = json.loads(fh.read(MAX_LOCK_FILE_BYTES + 1))
         if not isinstance(obj, dict):
             return True, "lock file corrupt"
@@ -2524,10 +2544,11 @@ def read_stack_lock_state(lock_file: Path) -> tuple[bool, str | None]:
             return True, reason
         return False, None
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         return True, "lock file corrupt"
 
 
@@ -2927,6 +2948,12 @@ def get_metrics_info(
         "comfy_ok": h["comfy_ok"],
         "active_ckpt": h["active_ckpt"],
         "active_profile": h["active_profile"],
+        "pristine_hifi4": h["pristine_hifi4"],
+        "image_profile": h["image_profile"],
+        "video_vae_hi_prec": h["video_vae_hi_prec"],
+        "image_vae_hi_prec": h["image_vae_hi_prec"],
+        "image_vae_bf16_act": h["image_vae_bf16_act"],
+        "image_vae_hifi4": h["image_vae_hifi4"],
         "warmed_shapes": h["warmed_shapes"],
         "dram_free_mib_per_card": h["dram_free_mib_per_card"],
         "fabric_pkt_bytes": h["fabric_pkt_bytes"],
@@ -3438,6 +3465,8 @@ class _AsyncJobStore:
         req_digest = _request_idempotency_digest(req) if clean_ikey is not None else None
 
         with self._lock:
+            if self.is_shutting_down():
+                raise _ServiceShuttingDownError("Video API gateway is shutting down")
             self._prune_locked(now)
             if clean_ikey is not None:
                 existing_jid = self._idempotency_map.get(clean_ikey)
@@ -3462,6 +3491,13 @@ class _AsyncJobStore:
         staged_paths, staged_names, slim_req = _stage_request_inputs(self._cfg.comfy_input_dir, job_id, req)
 
         with self._lock:
+            if self.is_shutting_down():
+                for sp in staged_paths:
+                    try:
+                        sp.unlink()
+                    except OSError:
+                        pass
+                raise _ServiceShuttingDownError("Video API gateway is shutting down")
             now2 = time.monotonic()
             if clean_ikey is not None:
                 existing_jid = self._idempotency_map.get(clean_ikey)
@@ -3910,7 +3946,10 @@ def _http_json_with_headers(
             obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
             return int(resp.status), obj if isinstance(obj, dict) else {}
     except urllib.error.HTTPError as exc:
-        raw = exc.read()
+        try:
+            raw = exc.read()
+        finally:
+            exc.close()
         try:
             obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
         except Exception:
@@ -4081,10 +4120,11 @@ class _SchedulerCoordinator:
                             self._holding_image = True
                         continue
                     if self._holding_image:
-                        self._image_sched_post(
+                        img_rel = self._image_sched_post(
                             {"action": "hold", "hold_s": 0.0, "mode": "all", "reason": "clear", "actor": "system"}
                         )
-                        self._holding_image = False
+                        if img_rel is not None and img_rel[0] == HTTP_OK:
+                            self._holding_image = False
                     want_mode: str | None = None
                     want_reason = ""
                     img = self._image_sched_get()
@@ -4106,14 +4146,15 @@ class _SchedulerCoordinator:
                         if code == HTTP_OK:
                             self._holding = True
                     elif self._holding:
-                        self._comfy_sched_post({
+                        code_rel, _ = self._comfy_sched_post({
                             "action": "hold",
                             "hold_s": 0.0,
                             "mode": "non_priority",
                             "reason": "clear",
                             "actor": "system",
                         })
-                        self._holding = False
+                        if code_rel == HTTP_OK:
+                            self._holding = False
             except Exception:
                 pass
 
@@ -4200,7 +4241,7 @@ class _SchedulerCoordinator:
             "batches": list(bmap.values()),
             "if_sent_now": vid.get("if_sent_now") or {},
             "priority_stack": merged_pstack,
-            "paused_count": int(vid.get("paused_count") or 0),
+            "paused_count": int(vid.get("paused_count") or 0) + int((img.get("paused_count") if img is not None else 0) or 0),
             "hold": vid.get("hold") or (img.get("hold") if img is not None else None),
             "external_tasks": ext,
             "recent_events": merged_ev[: _sched.RECENT_EVENTS_LIMIT],
@@ -4777,6 +4818,11 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 return None
             return payload
 
+        def _build_metrics_payload(self) -> dict[str, Any]:
+            info = get_metrics_info(cfg, job_store, stack_manager)
+            info["scheduler"] = sched_coord.metrics_summary()
+            return info
+
         def do_HEAD(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
             req_path = parsed.path
@@ -4788,8 +4834,7 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 self._send_json(HTTP_OK, stack_manager.get_stack_status(), head_only=True)
                 return
             if req_path == "/metrics":
-                info = get_metrics_info(cfg, job_store, stack_manager)
-                self._send_json(HTTP_OK, info, head_only=True)
+                self._send_json(HTTP_OK, self._build_metrics_payload(), head_only=True)
                 return
             if req_path == "/capabilities":
                 self._send_json(HTTP_OK, get_capabilities_info(cfg), head_only=True)
@@ -4827,9 +4872,7 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 self._send_json(HTTP_OK, stack_manager.get_stack_status())
                 return
             if req_path == "/metrics":
-                info = get_metrics_info(cfg, job_store, stack_manager)
-                info["scheduler"] = sched_coord.metrics_summary()
-                self._send_json(HTTP_OK, info)
+                self._send_json(HTTP_OK, self._build_metrics_payload())
                 return
             if req_path == "/queue":
                 try:
@@ -4920,9 +4963,12 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 if payload is None:
                     return
                 owner_tok = self.headers.get(OWNER_TOKEN_HEADER)
-                prev_stack = stack_manager.get_stack_status().get("active_stack")
+                req_stack = payload.get("stack")
+                prev_stack: str | None = None
+                if cfg.allow_stack_switch and isinstance(req_stack, str) and req_stack.strip() in VALID_STACKS:
+                    prev_stack = stack_manager.get_stack_status().get("active_stack")
                 code, resp_obj = stack_manager.request_switch(
-                    payload.get("stack"),
+                    req_stack,
                     owner_token=owner_tok,
                     caller_prompt_id=payload.get("caller_prompt_id"),
                 )
@@ -5043,6 +5089,9 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                     )
                 except BadRequestError as exc:
                     self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                except _ServiceShuttingDownError as exc:
+                    self._send_json(HTTP_SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)}, close=True)
                     return
                 except (_StackSwitchingConflictError, _IdempotencyConflictError) as exc:
                     self._send_json(HTTP_CONFLICT, {"ok": False, "error": str(exc)})

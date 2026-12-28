@@ -177,16 +177,13 @@ def _is_remote_fs(path: str | os.PathLike) -> bool:
     except OSError:
         return True
 
-_MP4_YUV_POOL: ThreadPoolExecutor | None = None
-_MP4_YUV_POOL_LOCK = threading.Lock()
-
-
 def _get_mp4_yuv_pool() -> ThreadPoolExecutor:
-    global _MP4_YUV_POOL
-    with _MP4_YUV_POOL_LOCK:
-        if _MP4_YUV_POOL is None:
-            _MP4_YUV_POOL = ThreadPoolExecutor(max_workers=FAST_MP4_YUV_WORKERS, thread_name_prefix="h3-mp4-yuv")
-        return _MP4_YUV_POOL
+    with _SHARED_RT.mp4_yuv_pool_lock:
+        if _SHARED_RT.mp4_yuv_pool is None:
+            _SHARED_RT.mp4_yuv_pool = ThreadPoolExecutor(
+                max_workers=FAST_MP4_YUV_WORKERS, thread_name_prefix="h3-mp4-yuv"
+            )
+        return _SHARED_RT.mp4_yuv_pool
 PIXEL_U8_MAX = 255.0
 H6_RPC_POLL_S = 1.0
 H6_RPC_DEFAULT_TIMEOUT_S = 240.0
@@ -316,6 +313,17 @@ def _ensure_shared_core_fields(mod: types.ModuleType) -> types.ModuleType:
         mod.vae_hydrate_lock = threading.Lock()
     if not hasattr(mod, "atexit_vae_shm_registered"):
         mod.atexit_vae_shm_registered = False
+    if not hasattr(mod, "atexit_h6_sock_registered"):
+        mod.atexit_h6_sock_registered = False
+    if not hasattr(mod, "atexit_preencoded_registered"):
+        mod.atexit_preencoded_registered = False
+    if not hasattr(mod, "atexit_pools_registered"):
+        mod.atexit_pools_registered = False
+    for pname in ("mp4_yuv_pool", "audio_resblock_pool", "vae_stitch_pool", "noise_prefetch_pool"):
+        if not hasattr(mod, pname):
+            setattr(mod, pname, None)
+        if not hasattr(mod, f"{pname}_lock"):
+            setattr(mod, f"{pname}_lock", threading.Lock())
     return mod
 
 
@@ -347,6 +355,26 @@ if not _SHARED_RT.atexit_vae_shm_registered:
     _SHARED_RT.atexit_vae_shm_registered = True
 
 
+def _shutdown_shared_pools() -> None:
+    for pname in ("mp4_yuv_pool", "audio_resblock_pool", "vae_stitch_pool", "noise_prefetch_pool"):
+        lock = getattr(_SHARED_RT, f"{pname}_lock", None)
+        if lock is None:
+            continue
+        with lock:
+            pool = getattr(_SHARED_RT, pname, None)
+            if pool is not None:
+                setattr(_SHARED_RT, pname, None)
+                try:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                except Exception:
+                    pass
+
+
+if not _SHARED_RT.atexit_pools_registered:
+    atexit.register(_shutdown_shared_pools)
+    _SHARED_RT.atexit_pools_registered = True
+
+
 class _H6SockPool:
     """Persistent Unix-socket client pool keyed on (<sock_path>, <ready_mtime_ns>) for zero connect overhead."""
 
@@ -362,15 +390,26 @@ class _H6SockPool:
             return None
 
     @classmethod
+    def _connect_new(cls, sock_path: str) -> socket.socket:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.settimeout(SOCK_CONNECT_TIMEOUT_S)
+            s.connect(sock_path)
+            s.settimeout(H6_RPC_DEFAULT_TIMEOUT_S)
+            return s
+        except BaseException:
+            try:
+                s.close()
+            except OSError:
+                pass
+            raise
+
+    @classmethod
     def acquire(cls, sock_path: str) -> tuple[socket.socket, bool]:
         """Return (sock, is_pooled). Ephemeral test sockets without a .ready file are never pooled."""
         ident = cls._ready_ident(sock_path)
         if ident is None:
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.settimeout(SOCK_CONNECT_TIMEOUT_S)
-            s.connect(sock_path)
-            s.settimeout(H6_RPC_DEFAULT_TIMEOUT_S)
-            return s, False
+            return cls._connect_new(sock_path), False
         entry = cls._pool.get(sock_path)
         if entry is not None:
             s, cached_id = entry
@@ -382,10 +421,7 @@ class _H6SockPool:
                 pass
             cls._pool.pop(sock_path, None)
             _close_all_vae_shm_mappings()
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(SOCK_CONNECT_TIMEOUT_S)
-        s.connect(sock_path)
-        s.settimeout(H6_RPC_DEFAULT_TIMEOUT_S)
+        s = cls._connect_new(sock_path)
         cls._pool[sock_path] = (s, ident)
         return s, True
 
@@ -410,6 +446,11 @@ class _H6SockPool:
                     pass
             cls._pool.clear()
         _close_all_vae_shm_mappings()
+
+
+if not _SHARED_RT.atexit_h6_sock_registered:
+    atexit.register(_H6SockPool.drop_all)
+    _SHARED_RT.atexit_h6_sock_registered = True
 
 
 def _validate_vae_shm_name(name: str) -> str:
@@ -441,28 +482,44 @@ _VAE_SHM_DTYPES: dict[str, torch.dtype] = {
 def _open_vae_shm_view(shm_info: dict) -> torch.Tensor:
     """Zero-copy read-only mmap tensor view over server-written /dev/shm slot (O_NOFOLLOW, uid+S_ISREG)."""
     path = _validate_vae_shm_name(str(shm_info.get("name", "")))
-    dt_name = str(shm_info.get("dtype", ""))
-    dt = _VAE_SHM_DTYPES.get(dt_name)
-    if dt is None:
-        raise ValueError(f"Unsupported VAE SHM dtype: {dt_name!r}")
-    raw_shape = shm_info.get("shape")
-    if not isinstance(raw_shape, (list, tuple)) or not raw_shape:
-        raise ValueError(f"Invalid VAE SHM shape: {raw_shape!r}")
-    shape = [int(x) for x in raw_shape]
-    if any(d <= 0 for d in shape):
-        raise ValueError(f"VAE SHM shape dims must be positive: {shape!r}")
-    numel = 1
-    for d in shape:
-        numel *= d
-    nbytes = int(shm_info.get("nbytes", 0))
-    expected_bytes = numel * dt.itemsize
-    if nbytes <= 0 or nbytes != expected_bytes:
-        raise ValueError(f"VAE SHM nbytes mismatch ({nbytes} != {expected_bytes})")
     my_uid = os.getuid()
     oneshot = bool(shm_info.get("oneshot", False))
+
+    def _unlink_owned_oneshot() -> None:
+        if not oneshot:
+            return
+        try:
+            st_u = os.lstat(path)
+            if stat.S_ISREG(st_u.st_mode) and st_u.st_uid == my_uid:
+                os.unlink(path)
+        except OSError:
+            pass
+
+    try:
+        dt_name = str(shm_info.get("dtype", ""))
+        dt = _VAE_SHM_DTYPES.get(dt_name)
+        if dt is None:
+            raise ValueError(f"Unsupported VAE SHM dtype: {dt_name!r}")
+        raw_shape = shm_info.get("shape")
+        if not isinstance(raw_shape, (list, tuple)) or not raw_shape:
+            raise ValueError(f"Invalid VAE SHM shape: {raw_shape!r}")
+        shape = [int(x) for x in raw_shape]
+        if any(d <= 0 for d in shape):
+            raise ValueError(f"VAE SHM shape dims must be positive: {shape!r}")
+        numel = 1
+        for d in shape:
+            numel *= d
+        nbytes = int(shm_info.get("nbytes", 0))
+        expected_bytes = numel * dt.itemsize
+        if nbytes <= 0 or nbytes != expected_bytes:
+            raise ValueError(f"VAE SHM nbytes mismatch ({nbytes} != {expected_bytes})")
+    except BaseException:
+        _unlink_owned_oneshot()
+        raise
     if oneshot:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         fd = -1
+        mm = None
         try:
             fd = os.open(path, flags)
             st_fd = os.fstat(fd)
@@ -480,15 +537,17 @@ def _open_vae_shm_view(shm_info: dict) -> torch.Tensor:
             fd = -1
             return _frombuffer_readonly_silent(mm, dt, numel).reshape(shape)
         except BaseException:
+            if mm is not None:
+                try:
+                    mm.close()
+                except Exception:
+                    pass
             if fd >= 0:
                 try:
                     os.close(fd)
                 except OSError:
                     pass
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+            _unlink_owned_oneshot()
             raise
 
     with _VAE_SHM_LOCK:
@@ -699,6 +758,10 @@ class _BoundedLRU:
 
     def __setitem__(self, key, val) -> None:
         self.put(key, val)
+
+    def pop(self, key, default=None):
+        with self._lock:
+            return self._data.pop(key, default)
 
     def clear(self) -> None:
         with self._lock:
@@ -1139,10 +1202,16 @@ class _TTCard2CLIP:
                 if "exc" in box:
                     exc = box["exc"]
                     if isinstance(exc, urllib.error.HTTPError):
-                        detail = exc.read().decode("utf-8", errors="replace")
+                        try:
+                            detail = exc.read().decode("utf-8", errors="replace")
+                        finally:
+                            try:
+                                exc.close()
+                            except Exception:
+                                pass
                         if allow_key_only and exc.code == HTTP_CONFLICT_STATUS:
                             for mk in sent_keys:
-                                _CARD2_SERVER_MEDIA_KEYS.put((self.url, mk), None)
+                                _CARD2_SERVER_MEDIA_KEYS.pop((self.url, mk), None)
                             continue
                         raise RuntimeError(f"Card 2 Qwen3-VL HTTP {exc.code} from {self.url}/encode: {detail}") from exc
                     if isinstance(exc, urllib.error.URLError):
@@ -1234,6 +1303,20 @@ class TTMiniMaxH3Qwen3VLCard2:
         try:
             with urllib.request.urlopen(f"{clean_url}/health", timeout=HEALTH_TIMEOUT_S) as resp:
                 info = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                detail = str(exc)
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            raise RuntimeError(
+                f"Card 2 Qwen3-VL health check failed at {clean_url}/health (HTTP {exc.code}): {detail}. "
+                "Start h3_qwen3vl_card2.py --serve-http on TT_VISIBLE_DEVICES=2."
+            ) from exc
         except Exception as exc:
             raise RuntimeError(
                 f"Card 2 Qwen3-VL health check failed at {clean_url}/health: {exc}. "
@@ -1510,19 +1593,14 @@ class _CpuThreadCap:
         return False
 
 
-_AUDIO_RESBLOCK_POOL: ThreadPoolExecutor | None = None
-_AUDIO_RESBLOCK_POOL_LOCK = threading.Lock()
-
-
 def _get_audio_resblock_pool() -> ThreadPoolExecutor:
-    global _AUDIO_RESBLOCK_POOL
-    with _AUDIO_RESBLOCK_POOL_LOCK:
-        if _AUDIO_RESBLOCK_POOL is None:
-            _AUDIO_RESBLOCK_POOL = ThreadPoolExecutor(
+    with _SHARED_RT.audio_resblock_pool_lock:
+        if _SHARED_RT.audio_resblock_pool is None:
+            _SHARED_RT.audio_resblock_pool = ThreadPoolExecutor(
                 max_workers=AUDIO_VAE_RESBLOCK_WORKERS,
                 thread_name_prefix="h3-audio-res",
             )
-        return _AUDIO_RESBLOCK_POOL
+        return _SHARED_RT.audio_resblock_pool
 
 
 def _tensor_cache_tag(t: torch.Tensor) -> tuple[int, int]:
@@ -1863,16 +1941,13 @@ def _vae_tile_epilogue(dec, out_x: torch.Tensor, meta: tuple, device) -> torch.T
     return o.reshape(b, dec.out_channels, lt * dec.patch_size_t, lh * dec.patch_size, lw * dec.patch_size)
 
 
-_VAE_STITCH_POOL: ThreadPoolExecutor | None = None
-_VAE_STITCH_POOL_LOCK = threading.Lock()
-
-
 def _get_vae_stitch_pool() -> ThreadPoolExecutor:
-    global _VAE_STITCH_POOL
-    with _VAE_STITCH_POOL_LOCK:
-        if _VAE_STITCH_POOL is None:
-            _VAE_STITCH_POOL = ThreadPoolExecutor(max_workers=VAE_STITCH_WORKERS, thread_name_prefix="h3-vae-stitch")
-        return _VAE_STITCH_POOL
+    with _SHARED_RT.vae_stitch_pool_lock:
+        if _SHARED_RT.vae_stitch_pool is None:
+            _SHARED_RT.vae_stitch_pool = ThreadPoolExecutor(
+                max_workers=VAE_STITCH_WORKERS, thread_name_prefix="h3-vae-stitch"
+            )
+        return _SHARED_RT.vae_stitch_pool
 
 
 _FAST_MEDIA_MOD = None
@@ -1920,7 +1995,9 @@ def _cleanup_preencoded_videos() -> None:
         _PREENCODED_AUDIO_CACHE.clear()
 
 
-atexit.register(_cleanup_preencoded_videos)
+if not _SHARED_RT.atexit_preencoded_registered:
+    atexit.register(_cleanup_preencoded_videos)
+    _SHARED_RT.atexit_preencoded_registered = True
 
 
 def _video_frames_fingerprint(t: torch.Tensor, *, layout: str) -> bytes:
@@ -2375,6 +2452,7 @@ class TTMiniMaxH3FastVAE:
         # 384px was rejected at 41.85 dB due to visible 16x16 patch seams).
         dec = model.decoder
         dec._h3_fast_sock = sock
+        dec._h6_sock = sock
         model._h3_fast_sock = sock
         model._h3_decode_tile_size = int(tile_size) if tile_size and tile_size > 0 else 0
         model._h3_vae_auto_hydrate_enc = True
@@ -2392,7 +2470,8 @@ class TTMiniMaxH3FastVAE:
 
         def single_forward(x: torch.Tensor) -> torch.Tensor:
             xh, rope, meta = _vae_tile_prologue(dec, x)
-            _, out = _call_h6_pickle(dec._h3_fast_sock, "vae", {"x": xh, "rope": rope})
+            sock_now = getattr(dec, "_h6_sock", None) or dec._h3_fast_sock
+            _, out = _call_h6_pickle(sock_now, "vae", {"x": xh, "rope": rope})
             return _vae_tile_epilogue(dec, out["x"], meta, x.device)
 
         rope_cache_shared = _VAE_ROPE_CACHE
@@ -2624,8 +2703,10 @@ class TTMiniMaxH3ProfileSwitch:
         if profile not in PROFILE_CHOICES:
             raise ValueError(f"Unsupported profile {profile!r}; expected one of {PROFILE_CHOICES}")
         # Check current profile first so switching to the active profile is a <1 ms no-op
+        # (never skip if pristine_hifi4 env flag disagrees with requested profile, so set_profile clears it).
         stat_hdr, _ = _call_h6_pickle(sock, "stat")
-        if stat_hdr.get("profile") == profile:
+        want_hifi4 = profile in ("pristine_hifi4", "pristine_bf16_hifi4")
+        if stat_hdr.get("profile") == profile and bool(stat_hdr.get("pristine_hifi4", False)) == want_hifi4:
             print(f"[h3-3card] Cards 0,1 already on profile={profile}", flush=True)
             return (model,)
         # Prefer instant RPC switch (works even with persistent clients open); fall back to .profile file
@@ -2644,8 +2725,10 @@ class TTMiniMaxH3ProfileSwitch:
         with open(prof_file, "w", encoding="utf-8") as fh:
             fh.write(profile + "\n")
         for _ in range(PROFILE_POLL_MAX_ITERS):
+            _check_comfy_interrupted()
             if os.path.exists(ack_file):
-                ack = json.loads(open(ack_file, encoding="utf-8").read())
+                with open(ack_file, encoding="utf-8") as fh:
+                    ack = json.loads(fh.read())
                 if not ack.get("ok"):
                     raise RuntimeError(f"Profile switch to {profile!r} failed: {ack}")
                 print(f"[h3-3card] Switched Cards 0,1 profile: {ack['previous']} -> {ack['applied']}", flush=True)
@@ -3897,16 +3980,11 @@ def _install_fast_video_save() -> bool:
     return True
 
 
-_NOISE_PREFETCH_POOL: ThreadPoolExecutor | None = None
-_NOISE_PREFETCH_LOCK = threading.Lock()
-
-
 def _get_noise_prefetch_pool() -> ThreadPoolExecutor:
-    global _NOISE_PREFETCH_POOL
-    with _NOISE_PREFETCH_LOCK:
-        if _NOISE_PREFETCH_POOL is None:
-            _NOISE_PREFETCH_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-noise-pf")
-        return _NOISE_PREFETCH_POOL
+    with _SHARED_RT.noise_prefetch_pool_lock:
+        if _SHARED_RT.noise_prefetch_pool is None:
+            _SHARED_RT.noise_prefetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-noise-pf")
+        return _SHARED_RT.noise_prefetch_pool
 
 
 def _patch_noise_generator_module(mod) -> bool:
@@ -4370,7 +4448,15 @@ def _install_lean_vae_loader() -> bool:
             clean_sd = {k: v for k, v in state_dict.items() if k not in metas}
             res = orig_mm_load_sd(self, clean_sd, strict=False, assign=assign)
             missing = [k for k in res.missing_keys if k not in metas]
-            return torch.nn.modules.module._IncompatibleKeys(missing, list(res.unexpected_keys))
+            unexpected = list(res.unexpected_keys)
+            if strict and (missing or unexpected):
+                parts = []
+                if missing:
+                    parts.append(f"Missing key(s) in state_dict: {', '.join(repr(k) for k in missing)}.")
+                if unexpected:
+                    parts.append(f"Unexpected key(s) in state_dict: {', '.join(repr(k) for k in unexpected)}.")
+                raise RuntimeError("Error(s) in loading state_dict for MiniMaxH3VideoVAE:\n\t" + "\n\t".join(parts))
+            return torch.nn.modules.module._IncompatibleKeys(missing, unexpected)
 
         _lean_mm_load_sd._h3_vae_skip_wrapped = True
         _mm_vae.MiniMaxH3VideoVAE.load_state_dict = _lean_mm_load_sd

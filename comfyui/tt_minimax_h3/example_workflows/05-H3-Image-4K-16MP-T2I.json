@@ -25,7 +25,7 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## MiniMax-H3-Image 4x P150 K4 — Native 16 MP (4096x4096) Text-to-Image\n\n- Requires `h3-stack h3image` (`h6-card-h3family.service` on `http://127.0.0.1:8199`).\n- **6-step PDD** (100% `HiFi2` DiT + **`54 dB` `HiFi4+BF16-act` 24L Image VAE**, zero dots): `2048x1120` (2.3 MP) in **`~2.5 s`** · `2048x2048` (4 MP) in **`~2.9 s`** · **`4096x4096` (16 MP)** in **`~11.8 s`**.\n- Shares resident `TP=4` Qwen3-VL-32B (`:8198`) with MiniMax-H3-Video (0 GiB duplicate encoder RAM)."
+        "## MiniMax-H3-Image 4x P150 K4 — Native 16 MP (4096x4096) Text-to-Image\n\n- Auto-switches `flux3 -> h3image` via `:8197/stack` when idle (`h6-card-h3family.service` on `http://127.0.0.1:8199`).\n- **6-step PDD** (100% `HiFi2` DiT + **`54 dB` `HiFi4+BF16-act` 24L Image VAE**, zero dots): `2048x1120` (2.3 MP) in **`~2.5 s`** · `2048x2048` (4 MP) in **`~2.9 s`** · **`4096x4096` (16 MP)** in **`~11.8 s`**.\n- Shares resident `TP=4` Qwen3-VL-32B (`:8198`) with MiniMax-H3-Video (0 GiB duplicate encoder RAM)."
       ],
       "title": "05 · MiniMax-H3-Image 16 MP T2I Guide"
     },

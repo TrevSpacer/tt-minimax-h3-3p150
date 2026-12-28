@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import atexit
 import copy
 import heapq
 import json
@@ -59,6 +60,7 @@ class ComfyQueueGate:
         self._timer_lock = threading.Lock()
         self._pending_handle: Any = None
         self._pending_timer: threading.Timer | None = None
+        self._pending_wake_at: float | None = None
         self._orig_put = prompt_queue.put
         self._orig_get = prompt_queue.get
         self._orig_task_done = prompt_queue.task_done
@@ -106,6 +108,25 @@ class ComfyQueueGate:
         )
 
     def wake_worker(self) -> None:
+        with self._timer_lock:
+            old_t = self._pending_timer
+            old_h = self._pending_handle
+            self._pending_wake_at = None
+            self._pending_timer = None
+            self._pending_handle = None
+        if old_t is not None:
+            try:
+                old_t.cancel()
+            except Exception:
+                pass
+        if old_h is not None:
+            try:
+                if self._loop is not None:
+                    self._loop.call_soon_threadsafe(old_h.cancel)
+                else:
+                    old_h.cancel()
+            except Exception:
+                pass
         with self._q.not_empty:
             self._q.not_empty.notify_all()
         cb = getattr(self._q, "on_change", None)
@@ -117,20 +138,27 @@ class ComfyQueueGate:
 
     def _schedule_wake(self, delay_s: float) -> None:
         d = max(WAKE_MIN_S, float(delay_s))
+        target_at = time.monotonic() + d
         with self._timer_lock:
+            if self._pending_wake_at is not None and self._pending_wake_at <= target_at:
+                return
             if self._pending_timer is not None:
                 self._pending_timer.cancel()
                 self._pending_timer = None
+            self._pending_wake_at = target_at
             if self._loop is not None:
                 try:
                     def _arm() -> None:
                         with self._timer_lock:
+                            if self._pending_wake_at is None or target_at > self._pending_wake_at:
+                                return
                             if self._pending_handle is not None:
                                 try:
                                     self._pending_handle.cancel()
                                 except Exception:
                                     pass
-                            self._pending_handle = self._loop.call_later(d, self.wake_worker)
+                            rem_d = max(WAKE_MIN_S, target_at - time.monotonic())
+                            self._pending_handle = self._loop.call_later(rem_d, self.wake_worker)
 
                     self._loop.call_soon_threadsafe(_arm)
                     return
@@ -230,13 +258,13 @@ class ComfyQueueGate:
                     pid = str(cur[1])
                     if len(cur) >= COMFY_ITEM_MIN_GRAPH_LEN and isinstance(cur[COMFY_ITEM_GRAPH_IDX], dict):
                         graph = cur[COMFY_ITEM_GRAPH_IDX]
-                if pid is not None:
+            res = self._orig_task_done(item_id, history_result, status, process_item=process_item)
+            if pid:
+                with q.mutex:
                     if hasattr(q, "get_history"):
                         hist_snap = q.get_history(max_items=HISTORY_LIMIT_DEFAULT)
                     else:
                         hist_snap = dict(getattr(q, "history", {}))
-            res = self._orig_task_done(item_id, history_result, status, process_item=process_item)
-            if pid:
                 est_s: float | None = None
                 try:
                     if hist_snap:
@@ -314,8 +342,26 @@ class ComfyQueueGate:
                             raise s.SchedulerError("Cannot cancel another user's job")
                         if not w.resumable:
                             raise s.SchedulerError("Cannot stop a non-resumable render in progress; waiting for it to finish")
-                        if hasattr(q, "interrupt_if_running") and q.interrupt_if_running(pid):
-                            outcome = "interrupted_running"
+                        if hasattr(q, "interrupt_if_running"):
+                            if q.interrupt_if_running(pid):
+                                outcome = "interrupted_running"
+                        else:
+                            interrupted = False
+                            for mod_name, fn_name in (
+                                ("comfy.model_management", "interrupt_current_processing"),
+                                ("nodes", "interrupt_processing"),
+                            ):
+                                try:
+                                    mod = __import__(mod_name, fromlist=[fn_name])
+                                    fn = getattr(mod, fn_name, None)
+                                    if callable(fn):
+                                        fn(True)
+                                        interrupted = True
+                                        break
+                                except Exception:
+                                    continue
+                            if interrupted:
+                                outcome = "interrupted_running"
                         break
         if outcome == "deleted_pending":
             try:
@@ -386,7 +432,9 @@ def install_if_available(token_file: Path | None = None) -> ComfyQueueGate | Non
     v_tel = s.TelemetryLog(log_path)
     gate = install_on_queue(pq, loop=getattr(srv, "loop", None), telemetry=v_tel)
     if gate is None:
+        v_tel.close()
         return None
+    atexit.register(v_tel.close)
     tok_path = token_file if token_file is not None else Path(os.environ.get("H3_OWNER_TOKEN_FILE", str(DEFAULT_OWNER_TOKEN_FILE)))
 
     def _authed(request: Any) -> bool:

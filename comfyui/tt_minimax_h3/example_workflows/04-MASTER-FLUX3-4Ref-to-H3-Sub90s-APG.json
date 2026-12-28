@@ -25,7 +25,7 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## 04 MASTER PIPELINE — FLUX 3 Ultra-v2 (`127.0.0.1:8199`, `h3-stack flux3`) -> MiniMax H3 Video (`4x P150 K4`)\n\n1. **Stage 1 (Co-Resident FLUX 3 on `127.0.0.1:8199`, `2.1–5.7 s`):** Requires `h3-stack flux3` (`h6-card-fast.service`). Compose Face A + Traits B + Merged Styles 1 & 2 (`ultra` `~2.1 s` 2K T2I, `~2.5 s` 1-ref, `~5.7 s` 10-ref; `Ctrl+B` to enable Refs 2–4).\n2. **Optional Studio Push (`Ctrl+B`):** Un-bypass `UGP Project -> UGP Shot -> UGP Use Picture` to upload the 2K still straight into UGP Production Studio.\n3. **Stage 2 (MiniMax H3 Video, `~48 s` `141f` / `~87 s` `243f`):** `TTMiniMaxH3StackLoader` (`fl2va`, `bfp8_sparse`) animates the locked FLUX 3 keyframe at 24fps + 32 kHz stereo audio (`cfg_audio=2.5` APG, optional `-16 LUFS`).\n- **Hero depth & precision:** Switch `profile` to **`pristine_hifi4`** (`0 B` instant switch, `HiFi4` FP32-acc dense SDPA) and stay at **`<=16` steps** (`10–16st`) for maximum foreground/background depth."
+        "## 04 MASTER PIPELINE — FLUX 3 Ultra-v2 (`127.0.0.1:8199`, auto-switches via `:8197/stack`) -> MiniMax H3 Video (`4x P150 K4`)\n\n1. **Stage 1 (Co-Resident FLUX 3 on `127.0.0.1:8199`, `2.1–5.7 s`):** Auto-switches `h3image -> flux3` via `:8197/stack` when idle (`h6-card-fast.service`). Compose Face A + Traits B + Merged Styles 1 & 2 (`ultra` `~2.1 s` 2K T2I, `~2.5 s` 1-ref, `~5.7 s` 10-ref; `Ctrl+B` to enable Refs 2–4).\n2. **Optional Studio Push (`Ctrl+B`):** Un-bypass `UGP Project -> UGP Shot -> UGP Use Picture` to upload the 2K still straight into UGP Production Studio.\n3. **Stage 2 (MiniMax H3 Video, `~48 s` `141f` / `~87 s` `243f`):** `TTMiniMaxH3StackLoader` (`fl2va`, `bfp8_sparse`) animates the locked FLUX 3 keyframe at 24fps + 32 kHz stereo audio (`cfg_audio=2.5` APG, optional `-16 LUFS`).\n- **Hero depth & precision:** Switch `profile` to **`pristine_hifi4`** (`0 B` instant switch, `HiFi4` FP32-acc dense SDPA) and stay at **`<=16` steps** (`10–16st`) for maximum foreground/background depth."
       ],
       "title": "04 · Master Pipeline Guide (FLUX 3 -> H3 v3)"
     },
@@ -541,7 +541,8 @@
         256,
         "/tmp/tt_minimax_h3_h6.sock",
         "http://127.0.0.1:8198",
-        180
+        180,
+        ""
       ],
       "title": "Stage 2 · H3 4-Card Stack (fl2va · bfp8_sparse v3)"
     },

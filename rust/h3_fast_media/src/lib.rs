@@ -414,8 +414,10 @@ fn unpatchify_and_stitch_impl(
     }
 
     let direct_single_col = n_cols == 1 && col_specs[0].1 == width && tw == width;
+    let direct_single_row = n_rows == 1 && row_specs[0].1 == height && th == height;
     let tile_scratch_len = if direct_single_col { 0 } else { tile_px };
     let prev_strip_len = if n_rows > 1 { strip_px } else { 0 };
+    let cur_strip_len = if direct_single_row { 0 } else { strip_px };
     let x_weights: Vec<Vec<(f32, f32)>> = (0..n_cols)
         .map(|j| {
             let (_ox, eff_w) = col_specs[j];
@@ -440,6 +442,8 @@ fn unpatchify_and_stitch_impl(
     // Parallelize across (c, t) planes on bounded 4-thread pool; separable 2D bilinear stitch
     // (horizontal blend across full 0..th into cur_strip, then vertical blend with prev_strip)
     // eliminates (i>0, j>0) corner discontinuities while reusing one scratch set per rayon worker.
+    // For single-row layouts (e.g. 1280x704 n_rows=1, n_cols=2), Pass 1 writes directly into `plane`
+    // eliminating the per-frame full-plane Pass 2 memcpy (~2.63 GB per 243f clip, bit-exact).
     media_pool()?.install(|| {
         canvas
             .par_chunks_exact_mut(plane_len)
@@ -450,7 +454,7 @@ fn unpatchify_and_stitch_impl(
                         vec![0.0f32; tile_scratch_len],
                         vec![0.0f32; tile_scratch_len],
                         vec![0.0f32; prev_strip_len],
-                        vec![0.0f32; strip_px],
+                        vec![0.0f32; cur_strip_len],
                     )
                 },
                 |(cur_tile, prev_x_tile, prev_strip, cur_strip), (plane_idx, plane)| {
@@ -461,14 +465,19 @@ fn unpatchify_and_stitch_impl(
 
                     for i in 0..n_rows {
                         let (oy, eff_h) = row_specs[i];
-                        // Pass 1: Horizontal stitch across full tile height (0..th) into cur_strip
+                        let strip_dst: &mut [f32] = if direct_single_row {
+                            plane
+                        } else {
+                            cur_strip.as_mut_slice()
+                        };
+                        // Pass 1: Horizontal stitch across full tile height (0..th) into strip_dst
                         for j in 0..n_cols {
                             let (ox, eff_w) = col_specs[j];
                             let tile_idx = i * n_cols + j;
                             if direct_single_col {
                                 unpack_tile_plane(
                                     raw, is_bf16, tile_idx, n_tokens, patch_dim, lh, lw, pt, ph, pw,
-                                    c, t_idx, t_rem, cur_strip,
+                                    c, t_idx, t_rem, strip_dst,
                                 );
                                 continue;
                             }
@@ -496,7 +505,7 @@ fn unpatchify_and_stitch_impl(
                                     let d_off = r * width + ox;
                                     let s_off = r * tw;
                                     let p_off = s_off + x0;
-                                    let dst_ov = &mut cur_strip[d_off..d_off + ov_x];
+                                    let dst_ov = &mut strip_dst[d_off..d_off + ov_x];
                                     let cur_ov = &cur_tile[s_off..s_off + ov_x];
                                     let prev_ov = &prev_x_tile[p_off..p_off + ov_x];
                                     for col in 0..ov_x {
@@ -504,7 +513,7 @@ fn unpatchify_and_stitch_impl(
                                         dst_ov[col] = cur_ov[col] * wx + prev_ov[col] * omw;
                                     }
                                     if eff_w > ov_x {
-                                        cur_strip[d_off + ov_x..d_off + eff_w]
+                                        strip_dst[d_off + ov_x..d_off + eff_w]
                                             .copy_from_slice(&cur_tile[s_off + ov_x..s_off + eff_w]);
                                     }
                                 }
@@ -512,11 +521,15 @@ fn unpatchify_and_stitch_impl(
                                 for r in 0..th {
                                     let d_off = r * width + ox;
                                     let s_off = r * tw;
-                                    cur_strip[d_off..d_off + eff_w]
+                                    strip_dst[d_off..d_off + eff_w]
                                         .copy_from_slice(&cur_tile[s_off..s_off + eff_w]);
                                 }
                             }
                             std::mem::swap(prev_x_tile, cur_tile);
+                        }
+
+                        if direct_single_row {
+                            continue;
                         }
 
                         // Pass 2: Vertical blend of horizontally-stitched cur_strip with prev_strip into plane
@@ -1249,11 +1262,6 @@ fn frames_f32_to_yuv420p_ptr<'py>(
     layout: u8,
     bt709: bool,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let src_bytes = src_elems
-        .checked_mul(std::mem::size_of::<f32>())
-        .ok_or_else(|| PyValueError::new_err("src_elems byte-size overflow"))?;
-    validate_ptr_range("src_ptr", src_ptr, src_bytes, std::mem::align_of::<f32>())
-        .map_err(PyValueError::new_err)?;
     if layout > LAYOUT_NHWC {
         return Err(PyValueError::new_err(format!("unsupported layout {layout}")));
     }
@@ -1267,6 +1275,14 @@ fn frames_f32_to_yuv420p_ptr<'py>(
             "src_elems={src_elems} != expected {expected_elems}"
         )));
     }
+    if t == 0 {
+        return Ok(PyBytes::new(py, &[]));
+    }
+    let src_bytes = src_elems
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| PyValueError::new_err("src_elems byte-size overflow"))?;
+    validate_ptr_range("src_ptr", src_ptr, src_bytes, std::mem::align_of::<f32>())
+        .map_err(PyValueError::new_err)?;
     PyBytes::new_with(py, total_out, |dst| {
         py.allow_threads(|| {
             // SAFETY: Caller passes a live C-contiguous float32 tensor pinned on the calling thread.
@@ -1298,6 +1314,27 @@ fn frames_f32_to_yuv420p_into_ptr(
     layout: u8,
     bt709: bool,
 ) -> PyResult<()> {
+    if layout > LAYOUT_NHWC {
+        return Err(PyValueError::new_err(format!("unsupported layout {layout}")));
+    }
+    let (hw, _fb, total_out) = yuv420p_expected_bytes(t, h, w).map_err(PyValueError::new_err)?;
+    let expected_elems = t
+        .checked_mul(RGB_CHANNELS)
+        .and_then(|v| v.checked_mul(hw))
+        .ok_or_else(|| PyValueError::new_err("src expected_elems overflow"))?;
+    if src_elems != expected_elems {
+        return Err(PyValueError::new_err(format!(
+            "src_elems={src_elems} != expected {expected_elems}"
+        )));
+    }
+    if dst_nbytes != total_out {
+        return Err(PyValueError::new_err(format!(
+            "dst_nbytes={dst_nbytes} != expected {total_out}"
+        )));
+    }
+    if t == 0 {
+        return Ok(());
+    }
     let src_bytes = src_elems
         .checked_mul(std::mem::size_of::<f32>())
         .ok_or_else(|| PyValueError::new_err("src_elems byte-size overflow"))?;
@@ -1738,6 +1775,55 @@ mod tests {
         frames_f32_to_yuv420p_into_slice(&cthw, &mut out_cthw, t, h, w, LAYOUT_CTHW, true).unwrap();
         assert_eq!(out_nhwc, out_nchw);
         assert_eq!(out_nhwc, out_cthw);
+        // Empty t == 0 must succeed cleanly without touching slices
+        let mut empty_out: Vec<u8> = Vec::new();
+        frames_f32_to_yuv420p_into_slice(&[], &mut empty_out, 0, h, w, LAYOUT_CTHW, true).unwrap();
+    }
+
+    #[test]
+    fn test_floor19_direct_single_row_stitch_bit_exact() {
+        // 1x2 horizontal overlap stitch (1280x704 shape class: n_rows=1, n_cols=2, th==height)
+        // Verify direct_single_row path produces exact horizontal linear blend values bit-for-bit.
+        let (lt, lh, lw, c_out, pt, ph, pw) = (1usize, 2usize, 2usize, 3usize, 1usize, 2usize, 2usize);
+        let th = lh * ph; // 4
+        let n_tokens = lt * lh * lw;
+        let patch_dim = c_out * pt * ph * pw;
+        let tile0 = vec![0.25f32; n_tokens * patch_dim];
+        let tile1 = vec![0.75f32; n_tokens * patch_dim];
+        let mut raw = Vec::with_capacity(2 * n_tokens * patch_dim * 4);
+        for v in tile0.iter().chain(tile1.iter()) {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        // height=4, width=6, x_idx=[0, 2], x_overlap=[2] -> cols 0..2 from tile0 (0.25),
+        // cols 2..4 blended (wx=0 -> 0.25, wx=0.5 -> 0.50), cols 4..6 from tile1 (0.75)
+        let mut canvas = vec![0.0f32; c_out * th * 6];
+        unpatchify_and_stitch_impl(
+            &raw,
+            &mut canvas,
+            false,
+            2,
+            n_tokens,
+            lt,
+            lh,
+            lw,
+            c_out,
+            pt,
+            ph,
+            pw,
+            &[0],
+            &[],
+            &[0, 2],
+            &[2],
+            th,
+            6,
+        )
+        .expect("single-row stitch");
+        for c in 0..c_out {
+            for r in 0..th {
+                let row = &canvas[c * th * 6 + r * 6..c * th * 6 + (r + 1) * 6];
+                assert_eq!(row, &[0.25, 0.25, 0.25, 0.50, 0.75, 0.75]);
+            }
+        }
     }
 
     #[test]

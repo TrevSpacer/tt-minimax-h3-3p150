@@ -412,26 +412,57 @@ def evaluate_frames(
 
     per_frame: list[FrameMetrics] = []
     chroma_stds: list[float] = []
+    h_px, w_px = int(frames_rgb.shape[1]), int(frames_rgb.shape[2])
+    r_f = np.empty((h_px, w_px), dtype=np.float32)
+    g_f = np.empty((h_px, w_px), dtype=np.float32)
+    b_f = np.empty((h_px, w_px), dtype=np.float32)
+    lum_pair = (np.empty((h_px, w_px), dtype=np.float32), np.empty((h_px, w_px), dtype=np.float32))
+    cb_pair = (np.empty((h_px, w_px), dtype=np.float32), np.empty((h_px, w_px), dtype=np.float32))
+    cr_pair = (np.empty((h_px, w_px), dtype=np.float32), np.empty((h_px, w_px), dtype=np.float32))
+    scratch = np.empty((h_px, w_px), dtype=np.float32)
     prev_lum: np.ndarray | None = None
     prev_cb: np.ndarray | None = None
     prev_cr: np.ndarray | None = None
     for t in range(n_frames):
         fr_t = frames_rgb[t]
-        r_f = fr_t[..., 0].astype(np.float32) * scale
-        g_f = fr_t[..., 1].astype(np.float32) * scale
-        b_f = fr_t[..., 2].astype(np.float32) * scale
-        cur_lum = LUMA_R * r_f + LUMA_G * g_f + LUMA_B * b_f
-        cur_cb = CHROMA_CB_R * r_f + CHROMA_CB_G * g_f + CHROMA_CB_B * b_f
-        cur_cr = CHROMA_CR_R * r_f + CHROMA_CR_G * g_f + CHROMA_CR_B * b_f
+        np.copyto(r_f, fr_t[..., 0], casting="unsafe")
+        np.copyto(g_f, fr_t[..., 1], casting="unsafe")
+        np.copyto(b_f, fr_t[..., 2], casting="unsafe")
+        if scale != 1.0:
+            r_f *= scale
+            g_f *= scale
+            b_f *= scale
+        slot = t & 1
+        cur_lum, cur_cb, cur_cr = lum_pair[slot], cb_pair[slot], cr_pair[slot]
+        np.multiply(r_f, LUMA_R, out=cur_lum)
+        np.multiply(g_f, LUMA_G, out=scratch)
+        cur_lum += scratch
+        np.multiply(b_f, LUMA_B, out=scratch)
+        cur_lum += scratch
+        np.multiply(r_f, CHROMA_CB_R, out=cur_cb)
+        np.multiply(g_f, CHROMA_CB_G, out=scratch)
+        cur_cb += scratch
+        np.multiply(b_f, CHROMA_CB_B, out=scratch)
+        cur_cb += scratch
+        np.multiply(r_f, CHROMA_CR_R, out=cur_cr)
+        np.multiply(g_f, CHROMA_CR_G, out=scratch)
+        cur_cr += scratch
+        np.multiply(b_f, CHROMA_CR_B, out=scratch)
+        cur_cr += scratch
         fm = _measure_single_luma(cur_lum, t)
         fm.cb_mean = float(cur_cb.mean())
         fm.cr_mean = float(cur_cr.mean())
         chroma_stds.append(float(max(cur_cb.std(), cur_cr.std())))
         if prev_lum is not None and prev_cb is not None and prev_cr is not None:
-            fm.jump_mad = float(np.abs(cur_lum - prev_lum).mean())
-            fm.chroma_jump = float(
-                max(np.abs(cur_cb - prev_cb).mean(), np.abs(cur_cr - prev_cr).mean())
-            )
+            np.subtract(cur_lum, prev_lum, out=scratch)
+            np.abs(scratch, out=scratch)
+            fm.jump_mad = float(scratch.mean())
+            np.subtract(cur_cb, prev_cb, out=scratch)
+            np.abs(scratch, out=scratch)
+            cb_jump = float(scratch.mean())
+            np.subtract(cur_cr, prev_cr, out=scratch)
+            np.abs(scratch, out=scratch)
+            fm.chroma_jump = float(max(cb_jump, float(scratch.mean())))
         prev_lum, prev_cb, prev_cr = cur_lum, cur_cb, cur_cr
         per_frame.append(fm)
 
@@ -743,7 +774,10 @@ def load_media_frames_rgb(path: str | Path) -> np.ndarray:
         if w <= 0 or h <= 0:
             raise ValueError(f"Invalid video dimensions {w}x{h} in {p}")
         raw = subprocess.check_output(
-            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(p), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            [
+                "ffmpeg", "-nostdin", "-v", "error", "-noautorotate", "-i", str(p),
+                "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            ],
             stdin=subprocess.DEVNULL,
             timeout=MEDIA_SUBPROC_TIMEOUT_S,
         )

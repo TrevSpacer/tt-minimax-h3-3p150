@@ -582,3 +582,73 @@ def test_floor18_golden_pristine_hifi4_pillar_and_flags(tmp_path: Path) -> None:
     md = (tmp_path / "gate_f18" / "H3_FAMILY_GATE.md").read_text(encoding="utf-8")
     assert "`pristine_hifi4`" in md
 
+
+def test_floor19_golden_hw_warnings_and_public_audit_dryrun_overlay(tmp_path: Path) -> None:
+    """Floor 19 #40-#44: hw_safety preserves edac_ce_burst warnings; public audit --dry-run overlays pending sanitized text."""
+    import h3_golden_compare as gc
+
+    pcie = {
+        "pcie_links": [
+            {
+                "dev_id": 0,
+                "degraded": False,
+                "aer_cor": 0,
+                "aer_nonfatal": 0,
+                "aer_fatal": 0,
+                "therm_trip_count": 0,
+                "heartbeat": 100,
+                "temp_c": 45.0,
+            }
+        ],
+        "degraded_links": 0,
+        "aer_cor_total": 0,
+        "aer_nonfatal_total": 0,
+        "aer_fatal_total": 0,
+        "therm_trip_total": 0,
+        "fan_rpms": {"0": 1500},
+    }
+    prev_pcie = {
+        **pcie,
+        "pcie_links": [{**pcie["pcie_links"][0], "heartbeat": 99}],
+    }
+    hw = gc.evaluate_hw_safety(
+        temp_c=45.0,
+        ue=0,
+        a142=0,
+        leaked=0,
+        pcie=pcie,
+        prev_pcie=prev_pcie,
+        edac_ce_delta=500,
+        expected_cards=1,
+    )
+    assert hw["passed"] is True
+    assert any("edac_ce_burst" in w for w in hw["warnings"])
+
+    # Public sync audit: H3_REMOTE_CLIENT_DIR scrubbed, substring remote-client caught, dry-run overlay audits unsynced content
+    import importlib.util
+
+    psa_path = Path(__file__).resolve().parent / "h3_public_sync_audit.py"
+    if psa_path.is_file():
+        spec = importlib.util.spec_from_file_location("psa_f19", psa_path)
+        assert spec is not None and spec.loader is not None
+        psa = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(psa)
+
+        tok_cf = "COMFY" + "FRIEND"
+        tok_env = "H3_" + tok_cf + "_DIR"
+        san = psa.sanitize_public_text(f'FRIEND_DIR="${{{tok_env}:-/home/{"comfy" + "friend"}/comfy}}"\n', "scripts/demo.sh")
+        assert tok_cf not in san.upper() and "H3_REMOTE_CLIENT_DIR" in san
+
+        r1 = tmp_path / "r1"
+        r1.mkdir()
+        (r1 / "LICENSE").write_text("Apache-2.0\n", encoding="utf-8")
+        # Overlay catches private substring & invalid bash syntax without touching disk
+        ov_priv = {"r1": {"tt_minimax_h3/x.py": f"# SPDX-License-Identifier: Apache-2.0\nX='{tok_env}'\n"}}
+        rep_priv = psa.audit_public_repos({"r1": r1}, overlays=ov_priv)
+        assert rep_priv["ok"] is False and rep_priv["repos"]["r1"]["private_hits"]
+
+        ov_bad_sh = {"r1": {"scripts/bad.sh": "#!/usr/bin/env bash\n# SPDX-License-Identifier: Apache-2.0\nif then fi\n"}}
+        rep_sh = psa.audit_public_repos({"r1": r1}, overlays=ov_bad_sh)
+        assert rep_sh["ok"] is False and any("scripts/bad.sh" in e for e in rep_sh["repos"]["r1"]["syntax_errors"])
+
+

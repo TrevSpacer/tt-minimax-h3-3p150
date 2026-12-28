@@ -25,7 +25,7 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## MiniMax-H3-Image 4x P150 K4 — 1-Reference 16 MP (4096x4096) Edit\n\n- Requires `h3-stack h3image` (`http://127.0.0.1:8199`). Reference `Picture 1` directly in the prompt (without angle brackets).\n- Preserves face identity, typography, and micro-detail with **`54 dB` `HiFi4+BF16-act` VAE** (`~3.4 s` at `1280x704` · **`~14.2 s` warm** at native 16 MP `4096x4096`).\n- Host-RAM BLAKE2b ViT + VAE latent LRU skips reference re-encoding on prompt/seed iterations."
+        "## MiniMax-H3-Image 4x P150 K4 — 1-Reference 16 MP (4096x4096) Edit\n\n- Auto-switches `flux3 -> h3image` via `:8197/stack` when idle (`http://127.0.0.1:8199`). Reference `Picture 1` directly in the prompt (without angle brackets).\n- Preserves face identity, typography, and micro-detail with **`54 dB` `HiFi4+BF16-act` VAE** (`~3.4 s` at `1280x704` · **`~14.2 s` warm** at native 16 MP `4096x4096`).\n- Host-RAM BLAKE2b ViT + VAE latent LRU skips reference re-encoding on prompt/seed iterations."
       ],
       "title": "06 · MiniMax-H3-Image 1-Ref 4K Edit Guide"
     },

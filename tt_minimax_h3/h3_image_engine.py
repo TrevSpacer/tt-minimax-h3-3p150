@@ -1639,7 +1639,7 @@ class MiniMaxH3ImageEngine:
                     if va is not None:
                         return va
                     src_im = entry.get("pil_img") if entry.get("pil_img") is not None else refs_in[entry["idx"]]
-                    rgb_src = src_im if src_im.mode == "RGB" else src_im.convert("RGB")
+                    rgb_src = _normalize_pil_to_rgb(src_im)
                     va = np.asarray(_pil_resize_rgb(rgb_src, entry["vis_wh"]), dtype=np.uint8)
                     entry["vis_arr"] = va
                     return va
@@ -2347,16 +2347,38 @@ def _verify_image_owner_token(token_file: Path, presented: str | None) -> bool:
 class _SyncImageRunTracker:
     """Context manager tracking direct sync /v1/images/{generations,edits} calls in the scheduler."""
 
-    def __init__(self, store: "_AsyncImageJobStore", req: dict[str, Any], *, tenant: str | None, source: str | None) -> None:
+    def __init__(
+        self,
+        store: "_AsyncImageJobStore",
+        req: dict[str, Any],
+        *,
+        tenant: str | None,
+        source: str | None,
+        defer_dispatch: bool = False,
+    ) -> None:
         self._store = store
         self._req = req
         self._tenant = tenant
         self._source = source
+        self._defer_dispatch = bool(defer_dispatch)
         self._sync_id = ""
+        self._work: Any = None
+        self._dispatched = False
         self._status = "error"
 
+    def mark_dispatched(self) -> None:
+        if not self._dispatched and self._work is not None:
+            self._dispatched = True
+            self._store._mark_sync_dispatched(self._work)
+
     def __enter__(self) -> "_SyncImageRunTracker":
-        self._sync_id, self._est_s = self._store._begin_sync_run(self._req, tenant=self._tenant, source=self._source)
+        self._sync_id, self._est_s, self._work = self._store._begin_sync_run(
+            self._req,
+            tenant=self._tenant,
+            source=self._source,
+            defer_dispatch=self._defer_dispatch,
+        )
+        self._dispatched = not self._defer_dispatch
         return self
 
     def __exit__(self, exc_type: Any, _exc: Any, _tb: Any) -> None:
@@ -2437,8 +2459,15 @@ class _AsyncImageJobStore:
             prompt_preview=rec.get("prompt_preview"),
         )
 
-    def track_sync_run(self, req: dict[str, Any], *, tenant: str | None = None, source: str | None = None) -> _SyncImageRunTracker:
-        return _SyncImageRunTracker(self, req, tenant=tenant, source=source)
+    def track_sync_run(
+        self,
+        req: dict[str, Any],
+        *,
+        tenant: str | None = None,
+        source: str | None = None,
+        defer_dispatch: bool = False,
+    ) -> _SyncImageRunTracker:
+        return _SyncImageRunTracker(self, req, tenant=tenant, source=source, defer_dispatch=defer_dispatch)
 
     def _current_est_s(self) -> float | None:
         raw = getattr(self._engine, "_stats", {}).get("last_s")
@@ -2446,22 +2475,51 @@ class _AsyncImageJobStore:
             return float(raw)
         return None
 
-    def _wait_if_held_all_locked(self) -> None:
+    def _wait_sync_slot_locked(self, tenant: str, batch_id: str | None) -> None:
+        synth = self._sched_mod.QueuedWork(
+            work_id="__sync__",
+            kind="image",
+            tenant=tenant,
+            batch_id=batch_id,
+            seq=0,
+            priority_num=0.0,
+        )
         while not self._closed:
+            async_running = any(r["status"] in ("running", "cancelling") for r in self._jobs.values())
+            sync_busy = bool(self._sync_running)
             with self._sched._lock:
                 rem = self._sched._hold_until - self._sched._clock()
-                held_all = rem > 0.0 and self._sched._hold_mode == "all"
-            if not held_all:
+                hold_mode = self._sched._hold_mode
+                top = self._sched._priority_stack[-1] if self._sched._priority_stack else None
+            held_all = rem > 0.0 and hold_mode == "all"
+            held_non_prio = rem > 0.0 and hold_mode == "non_priority" and (top is None or not top.matches(synth))
+            prio_async_waiting = (
+                top is not None
+                and not top.matches(synth)
+                and any(
+                    r["status"] == "queued"
+                    and r.get("req") is not None
+                    and not r["cancel_event"].is_set()
+                    and top.matches(self._rec_to_work_locked(r))
+                    for r in self._jobs.values()
+                )
+            )
+            if not async_running and not sync_busy and not held_all and not held_non_prio and not prio_async_waiting:
                 return
-            self._cond.wait(timeout=rem)
+            wait_t = rem if (held_all or held_non_prio) and not (async_running or sync_busy or prio_async_waiting) else None
+            self._cond.wait(timeout=wait_t)
 
-    def _begin_sync_run(self, req: dict[str, Any], *, tenant: str | None, source: str | None) -> tuple[str, float | None]:
-        with self._lock:
-            self._wait_if_held_all_locked()
-            if self._closed:
-                raise ImageStoreClosedError("Image job store is closed / shutting down")
-            est_s = self._current_est_s()
-        now_ms = int(time.time() * 1000)
+    def _mark_sync_dispatched(self, work: Any) -> None:
+        self._sched.note_direct_dispatch(work, reason="sync")
+
+    def _begin_sync_run(
+        self,
+        req: dict[str, Any],
+        *,
+        tenant: str | None,
+        source: str | None,
+        defer_dispatch: bool = False,
+    ) -> tuple[str, float | None, Any]:
         default_steps = max(1, len(getattr(self._engine, "pdd_sigmas", PDD_DEFAULT_SIGMAS)) - 1)
         max_steps = int(req.get("steps") or default_steps)
         tn = self._sched_mod.validate_tag(tenant, "tenant") or self._sched_mod.OPERATOR
@@ -2469,38 +2527,42 @@ class _AsyncImageJobStore:
         bid = req.get("batch_id")
         summary, preview = self._task_meta(req, max_steps)
         sync_id = f"sync_{uuid.uuid4().hex[:10]}"
-        seq = self._sched.note_enqueued(
-            sync_id,
-            tenant=tn,
-            batch_id=bid,
-            priority_num=0.0,
-            queue_depth=1,
-            source=src,
-            summary=summary,
-            prompt_preview=preview,
-            created_ms=now_ms,
-            recipe=self._task_recipe(req, max_steps),
-        )
-        w = self._sched_mod.QueuedWork(
-            work_id=sync_id,
-            kind="image",
-            tenant=tn,
-            batch_id=bid,
-            seq=seq,
-            priority_num=0.0,
-            resumable=False,
-            created_ms=now_ms,
-            source=src,
-            summary=summary,
-            prompt_preview=preview,
-        )
+        recipe = self._task_recipe(req, max_steps)
         with self._lock:
+            self._wait_sync_slot_locked(tn, bid)
             if self._closed:
-                self._sched.note_finished(sync_id, status="cancelled")
                 raise ImageStoreClosedError("Image job store is closed / shutting down")
+            est_s = self._current_est_s()
+            now_ms = int(time.time() * 1000)
+            seq = self._sched.note_enqueued(
+                sync_id,
+                tenant=tn,
+                batch_id=bid,
+                priority_num=0.0,
+                queue_depth=1,
+                source=src,
+                summary=summary,
+                prompt_preview=preview,
+                created_ms=now_ms,
+                recipe=recipe,
+            )
+            w = self._sched_mod.QueuedWork(
+                work_id=sync_id,
+                kind="image",
+                tenant=tn,
+                batch_id=bid,
+                seq=seq,
+                priority_num=0.0,
+                resumable=False,
+                created_ms=now_ms,
+                source=src,
+                summary=summary,
+                prompt_preview=preview,
+            )
             self._sync_running[sync_id] = w
-        self._sched.note_direct_dispatch(w, reason="sync")
-        return sync_id, est_s
+        if not defer_dispatch:
+            self._sched.note_direct_dispatch(w, reason="sync")
+        return sync_id, est_s, w
 
     def _end_sync_run(self, sync_id: str, *, status: str, est_s: float | None = None) -> None:
         with self._lock:
@@ -2514,6 +2576,9 @@ class _AsyncImageJobStore:
                 while True:
                     if self._closed:
                         return
+                    if self._sync_running:
+                        self._cond.wait()
+                        continue
                     pending_w = [
                         self._rec_to_work_locked(r)
                         for r in self._jobs.values()
@@ -2523,7 +2588,7 @@ class _AsyncImageJobStore:
                         self._rec_to_work_locked(r)
                         for r in self._jobs.values()
                         if r["status"] in ("running", "cancelling")
-                    ] + list(self._sync_running.values())
+                    ]
                     chosen, wake_s = self._sched.pick_next(pending_w, running_w)
                     if chosen is not None:
                         job_id = chosen.work_id
@@ -2971,6 +3036,11 @@ def start_image_http_background(
         timeout = HTTP_CONN_TIMEOUT_S
 
         def log_message(self, fmt, *args):
+            # Suppress 200-OK journal spam from high-frequency /v1/images/scheduler & /health polling
+            if len(args) >= 2 and str(args[1]) == str(HTTP_OK):
+                req_line = str(args[0])
+                if req_line.startswith(("GET /v1/images/scheduler ", "GET /v1/images/scheduler?", "GET /health ", "GET /health?")):
+                    return
             print(f"[h3-image-http] {self.address_string()} - {fmt % args}", flush=True)
 
         def _send_json(self, code: int, payload: dict[str, Any], *, close: bool = False) -> bool:
@@ -3336,6 +3406,7 @@ def start_image_http_background(
                 req = _parse_image_http_request(ct, body, req_path)
             except ImageStoreClosedError as exc:
                 self._send_json(HTTP_SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)}, close=True)
+                return
             except ValueError as exc:
                 self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
@@ -3358,8 +3429,9 @@ def start_image_http_background(
                 default_remote_source="lan-client",
             )
             try:
-                with job_store.track_sync_run(req, tenant=sync_tenant, source=sync_source):
+                with job_store.track_sync_run(req, tenant=sync_tenant, source=sync_source, defer_dispatch=True) as sync_tr:
                     with _dev_ctx():
+                        sync_tr.mark_dispatched()
                         data_items, timing = _run_image_batch_with_overlapped_png(engine, req)
                 print(
                     f"[h3-image-http] {req_path} {timing['out_size']} n={req['batch_n']} refs={timing['n_refs']} "
@@ -3379,6 +3451,7 @@ def start_image_http_background(
                 )
             except ImageStoreClosedError as exc:
                 self._send_json(HTTP_SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)}, close=True)
+                return
             except ValueError as exc:
                 self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
             except Exception as exc:

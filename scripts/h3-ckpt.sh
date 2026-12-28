@@ -39,6 +39,7 @@ REFCNT_FILE="${H3_REFCNT_FILE:-/sys/module/tenstorrent/refcnt}"
 READY="${H3_READY_FILE:-/tmp/tt_minimax_h3_h6.ready}"
 SOCK="${H3_SOCK_FILE:-/tmp/tt_minimax_h3_h6.sock}"
 H3_DIR="${H3_DIR:-$(dirname "$READY")}"
+H3_PYTHON_BIN="${H3_PYTHON_BIN:-python3}"
 LOCK_FILE="${H3_STACK_LOCK_FILE:-${H3_DIR}/h3_stack.lock}"
 STACK_OP_FLOCK="${H3_STACK_OP_FLOCK:-${H3_DIR}/.h3_stack_op.flock}"
 LAST_STACK_FILE="${H3_LAST_STACK_FILE:-${H3_DIR}/.h3_last_stack}"
@@ -228,7 +229,10 @@ fi
 
 # Serialize against concurrent h3-stack switches / card resets BEFORE resolving target unit (prevents dual-daemon race).
 mkdir -p "$(dirname "$STACK_OP_FLOCK")" 2>/dev/null || true
-exec 9>"$STACK_OP_FLOCK"
+if [ -L "$STACK_OP_FLOCK" ]; then
+  fail_switch 4 "flock" "" "refusing symlink lock file: $STACK_OP_FLOCK"
+fi
+exec 9>>"$STACK_OP_FLOCK"
 if ! flock -w 30 9; then
   fail_switch 4 "flock" "" "another h3-stack / h3-ckpt operation holds $STACK_OP_FLOCK"
 fi
@@ -426,8 +430,11 @@ fi
 
 # Sub-0.6s RPC fast-path when hot_swap_ckpt=true and profile already matches running service.
 if [ -z "$RESTART" ] && [ -S "$SOCK" ] && ready_matches "" "$PROFILE" 1 && systemctl --user is-active --quiet "$UNIT"; then
-  if RPC_OUT="$(python3 - "$SOCK" "$MODE" <<'PY'
+  RPC_ERR_FILE="$(mktemp "${TMPDIR:-/tmp}/.h3_ckpt_rpc_err.XXXXXX")"
+  if RPC_OUT="$(python3 - "$SOCK" "$MODE" 2>"$RPC_ERR_FILE" <<'PY'
 import json, socket, struct, sys, time
+MAX_HDR_BYTES = 1 * 1024 * 1024
+MAX_BODY_BYTES = 16 * 1024 * 1024
 sock_path, target = sys.argv[1], sys.argv[2]
 t0 = time.perf_counter()
 hdr = json.dumps({"op": "switch_ckpt", "target": target}).encode("utf-8")
@@ -448,6 +455,8 @@ try:
         return bytes(buf)
     hl = struct.unpack("<I", _recvn(4))[0]
     bl = struct.unpack("<Q", _recvn(8))[0]
+    if hl > MAX_HDR_BYTES or bl > MAX_BODY_BYTES:
+        raise ValueError(f"oversized RPC frame (hl={hl}, bl={bl})")
     ack = json.loads(_recvn(hl).decode("utf-8"))
     if bl:
         _recvn(bl)
@@ -459,6 +468,7 @@ finally:
     s.close()
 PY
 )"; then
+    rm -f "$RPC_ERR_FILE"
     if [ "$AS_JSON" = "1" ]; then
       emit_json_outcome "1" "rpc_hotswap" "$UNIT" "RPC hot-swap OK (${UNIT} -> $MODE, $PROFILE)" "$RPC_OUT"
     else
@@ -466,7 +476,9 @@ PY
     fi
     exit 0
   else
-    echo "[h3-ckpt] WARN: RPC hot-swap failed (${RPC_OUT}); falling back to systemd restart..." >&2
+    RPC_ERR_MSG="$(tr '\n' ' ' < "$RPC_ERR_FILE" 2>/dev/null | head -c 240 || true)"
+    rm -f "$RPC_ERR_FILE"
+    echo "[h3-ckpt] WARN: RPC hot-swap failed (${RPC_OUT:-${RPC_ERR_MSG:-unknown}}); falling back to systemd restart..." >&2
   fi
 fi
 
@@ -488,6 +500,12 @@ if [ "$_rc_final" != "0" ]; then
   fail_switch 1 "systemd_restart" "$UNIT" "timed out waiting for $REFCNT_FILE == 0 before restarting ${UNIT} (current=${_rc_final})"
 fi
 
+EXEC_PY="$H3_PYTHON_BIN"
+case "$EXEC_PY" in
+  /*) ;;
+  *) EXEC_PY="$(command -v "$EXEC_PY" 2>/dev/null || echo "$EXEC_PY")" ;;
+esac
+EXEC_H3_DIR="$(realpath -m "$H3_DIR" 2>/dev/null || echo "$H3_DIR")"
 mkdir -p "$DROPIN_DIR"
 TMP_CONF="$(mktemp "${DROPIN_DIR}/.10-ckpt.conf.XXXXXX")"
 trap 'rm -f "$TMP_CONF"' EXIT
@@ -495,7 +513,7 @@ cat > "$TMP_CONF" <<EOF
 # Managed by h3_switch_ckpt.sh — active checkpoint: ${MODE} (${PROFILE})
 [Service]
 ExecStart=
-ExecStart=python3 -u ./tt_minimax_h3/h6_server_fast.py --ckpt "${TARGET_CKPT}" --profile "${PROFILE}" --oncard both --sock "${SOCK}" --ready "${READY}" \$H3_EXTRA_ARGS
+ExecStart=${EXEC_PY} -u ${EXEC_H3_DIR}/h6_server_fast.py --ckpt "${TARGET_CKPT}" --profile "${PROFILE}" --oncard both --sock "${SOCK}" --ready "${READY}" \$H3_EXTRA_ARGS
 EOF
 chmod 0644 "$TMP_CONF"
 mv -f "$TMP_CONF" "$DROPIN"

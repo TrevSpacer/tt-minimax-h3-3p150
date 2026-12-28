@@ -592,12 +592,36 @@ def validate_cache_dir(
             st = os.lstat(tp)
             if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid:
                 return False
-            exp_sz = int(files_map[fname])
+            raw_sz = files_map[fname]
+            if isinstance(raw_sz, bool) or not isinstance(raw_sz, int):
+                return False
+            exp_sz = int(raw_sz)
             if exp_sz <= 0 or st.st_size != exp_sz:
                 return False
         return True
     except Exception:
         return False
+
+
+def ensure_private_cache_dir(cache_dir: str | Path) -> Path:
+    """Create a weight-cache directory with owner-only 0o700 mode, rejecting symlinks & non-owned dirs via O_NOFOLLOW fd."""
+    cdir = Path(cache_dir)
+    if cdir.is_symlink():
+        raise ValueError(f"Refusing symlink weight-cache directory: {cdir}")
+    cdir.mkdir(parents=True, mode=CACHE_DIR_MODE, exist_ok=True)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(cdir), flags)
+    except OSError as exc:
+        raise ValueError(f"Refusing unsafe/symlink weight-cache directory {cdir}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            raise ValueError(f"Refusing non-owned or non-directory weight-cache path: {cdir}")
+        os.fchmod(fd, CACHE_DIR_MODE)
+    finally:
+        os.close(fd)
+    return cdir
 
 
 def invalidate_manifest(cache_dir: str | Path) -> None:
@@ -819,39 +843,45 @@ class NvmeTensorDiskCache:
                 return None
             with os.fdopen(fd, "rb") as fh:
                 fd = -1
-                raw = fh.read(self.max_entry_bytes + 1)
-            if len(raw) > self.max_entry_bytes or not raw.startswith(DISK_CACHE_MAGIC):
-                _fail(unlink_corrupt=True)
-                return None
-            hdr_off = len(DISK_CACHE_MAGIC)
-            hdr_len = struct.unpack(DISK_CACHE_HDR_STRUCT, raw[hdr_off : hdr_off + DISK_CACHE_HDR_LEN_BYTES])[0]
-            if hdr_len == 0 or hdr_len > DISK_CACHE_HDR_MAX_BYTES:
-                _fail(unlink_corrupt=True)
-                return None
-            body_off = hdr_off + DISK_CACHE_HDR_LEN_BYTES + hdr_len
-            if body_off > len(raw):
-                _fail(unlink_corrupt=True)
-                return None
-            hdr = json.loads(raw[hdr_off + DISK_CACHE_HDR_LEN_BYTES : body_off].decode("utf-8"))
-            if not isinstance(hdr, dict) or hdr.get("v") != DISK_CACHE_SCHEMA_VERSION:
-                _fail(unlink_corrupt=True)
-                return None
-            specs = hdr.get("tensors")
-            meta = hdr.get("meta")
-            if not isinstance(specs, list) or not specs or not isinstance(meta, dict):
-                _fail(unlink_corrupt=True)
-                return None
-            payload = memoryview(raw)[body_off:]
-            try:
+                prefix_len = len(DISK_CACHE_MAGIC) + DISK_CACHE_HDR_LEN_BYTES
+                prefix = fh.read(prefix_len)
+                if len(prefix) != prefix_len or not prefix.startswith(DISK_CACHE_MAGIC):
+                    _fail(unlink_corrupt=True)
+                    return None
+                hdr_off = len(DISK_CACHE_MAGIC)
+                hdr_len = struct.unpack(DISK_CACHE_HDR_STRUCT, prefix[hdr_off : prefix_len])[0]
+                if hdr_len == 0 or hdr_len > DISK_CACHE_HDR_MAX_BYTES:
+                    _fail(unlink_corrupt=True)
+                    return None
+                body_off = prefix_len + hdr_len
+                if body_off > st.st_size or body_off > self.max_entry_bytes:
+                    _fail(unlink_corrupt=True)
+                    return None
+                hdr_bytes = fh.read(hdr_len)
+                if len(hdr_bytes) != hdr_len:
+                    _fail(unlink_corrupt=True)
+                    return None
+                hdr = json.loads(hdr_bytes.decode("utf-8"))
+                if not isinstance(hdr, dict) or hdr.get("v") != DISK_CACHE_SCHEMA_VERSION:
+                    _fail(unlink_corrupt=True)
+                    return None
+                specs = hdr.get("tensors")
+                meta = hdr.get("meta")
                 exp_b2b = hdr.get("payload_blake2b")
-                if not isinstance(exp_b2b, str) or len(exp_b2b) != DISK_CACHE_CHECKSUM_BYTES * 2:
+                if (
+                    not isinstance(specs, list)
+                    or not specs
+                    or not isinstance(meta, dict)
+                    or not isinstance(exp_b2b, str)
+                    or len(exp_b2b) != DISK_CACHE_CHECKSUM_BYTES * 2
+                ):
                     _fail(unlink_corrupt=True)
                     return None
-                got_b2b = hashlib.blake2b(payload, digest_size=DISK_CACHE_CHECKSUM_BYTES).hexdigest()
-                if got_b2b != exp_b2b:
-                    _fail(unlink_corrupt=True)
-                    return None
-                tensors: dict[str, Any] = {}
+                payload_len = int(st.st_size) - body_off
+                parsed_specs: list[tuple[str, str, list[int], int, int]] = []
+                seen_names: set[str] = set()
+                contiguous = True
+                cur_off = 0
                 max_end = 0
                 for sp in specs:
                     if not isinstance(sp, dict):
@@ -870,14 +900,14 @@ class NvmeTensorDiskCache:
                     if (
                         not isinstance(name, str)
                         or not name
-                        or name in tensors
+                        or name in seen_names
                         or dt_name not in DISK_CACHE_ALLOWED_DTYPES
                         or not isinstance(shape, list)
                         or len(shape) > DISK_CACHE_MAX_NDIM
                         or any((isinstance(d, bool) or not isinstance(d, int) or d < 0) for d in shape)
                         or off < 0
                         or nb < 0
-                        or (off + nb) > len(payload)
+                        or (off + nb) > payload_len
                     ):
                         _fail(unlink_corrupt=True)
                         return None
@@ -887,20 +917,62 @@ class NvmeTensorDiskCache:
                     if numel * DISK_CACHE_ALLOWED_DTYPES[dt_name] != nb:
                         _fail(unlink_corrupt=True)
                         return None
-                    dt = getattr(torch, dt_name)
-                    if nb == 0:
-                        t_out = torch.empty(shape, dtype=dt)
-                    else:
-                        buf = bytearray(payload[off : off + nb])
-                        t_out = torch.frombuffer(buf, dtype=dt).reshape(shape)
-                    tensors[name] = t_out
+                    seen_names.add(name)
+                    if off != cur_off:
+                        contiguous = False
+                    cur_off += nb
                     if (off + nb) > max_end:
                         max_end = off + nb
-                if max_end != len(payload):
+                    parsed_specs.append((name, dt_name, shape, off, nb))
+                if max_end != payload_len:
                     _fail(unlink_corrupt=True)
                     return None
-            finally:
-                payload.release()
+                tensors: dict[str, Any] = {}
+                hasher = hashlib.blake2b(digest_size=DISK_CACHE_CHECKSUM_BYTES)
+                if contiguous:
+                    # Single-pass streaming read directly into per-tensor buffers (cuts peak RAM 2x vs read()+slice copy).
+                    for name, dt_name, shape, _off, nb in parsed_specs:
+                        dt = getattr(torch, dt_name)
+                        if nb == 0:
+                            tensors[name] = torch.empty(shape, dtype=dt)
+                            continue
+                        buf = bytearray(nb)
+                        mv = memoryview(buf)
+                        try:
+                            got = 0
+                            while got < nb:
+                                nread = fh.readinto(mv[got:])
+                                if not nread:
+                                    _fail(unlink_corrupt=True)
+                                    return None
+                                got += nread
+                            hasher.update(mv)
+                        finally:
+                            mv.release()
+                        tensors[name] = torch.frombuffer(buf, dtype=dt).reshape(shape)
+                    if fh.read(1):
+                        _fail(unlink_corrupt=True)
+                        return None
+                else:
+                    raw_payload = fh.read(payload_len + 1)
+                    if len(raw_payload) != payload_len:
+                        _fail(unlink_corrupt=True)
+                        return None
+                    payload = memoryview(raw_payload)
+                    try:
+                        hasher.update(payload)
+                        for name, dt_name, shape, off, nb in parsed_specs:
+                            dt = getattr(torch, dt_name)
+                            if nb == 0:
+                                tensors[name] = torch.empty(shape, dtype=dt)
+                            else:
+                                buf = bytearray(payload[off : off + nb])
+                                tensors[name] = torch.frombuffer(buf, dtype=dt).reshape(shape)
+                    finally:
+                        payload.release()
+                if hasher.hexdigest() != exp_b2b:
+                    _fail(unlink_corrupt=True)
+                    return None
             now_hit = time.time()
             with self._lock:
                 self._access_ts[ep_name] = now_hit

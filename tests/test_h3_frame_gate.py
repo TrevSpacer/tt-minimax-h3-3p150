@@ -334,3 +334,22 @@ def test_floor17_frame_gate_small_uint16_nan_3d_and_hidden_dirs(tmp_path: Path) 
     found = fg.expand_media_paths([tmp_path])
     assert vis in found and hid not in found
 
+
+def test_floor19_frame_gate_scratch_buffers_and_ffmpeg_flags() -> None:
+    """Floor 19 #37: pre-allocated float32 scratch buffers preserve exact metrics; ffmpeg fallback maps 0:v:0 + -noautorotate."""
+    rng = np.random.default_rng(19)
+    fr = rng.integers(0, 255, size=(5, 48, 64, 3), dtype=np.uint8)
+    rep = fg.evaluate_frames(fr)
+    assert rep.num_frames == 5 and len(rep.per_frame) == 5
+    # Verify exact BT.601 luma mean & frame-to-frame MAD on frame 0 -> 1 against independent reference
+    f0 = fr[0].astype(np.float32)
+    f1 = fr[1].astype(np.float32)
+    l0 = fg.LUMA_R * f0[..., 0] + fg.LUMA_G * f0[..., 1] + fg.LUMA_B * f0[..., 2]
+    l1 = fg.LUMA_R * f1[..., 0] + fg.LUMA_G * f1[..., 1] + fg.LUMA_B * f1[..., 2]
+    assert abs(rep.per_frame[0].luma_mean - float(l0.mean())) < 1e-4
+    assert abs(rep.per_frame[1].jump_mad - float(np.abs(l1 - l0).mean())) < 1e-4
+
+    src = Path(fg.__file__).read_text(encoding="utf-8")
+    assert '"-noautorotate"' in src and '"-map", "0:v:0"' in src
+
+

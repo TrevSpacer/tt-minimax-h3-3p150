@@ -131,7 +131,8 @@
         256,
         "/tmp/tt_minimax_h3_h6.sock",
         "http://127.0.0.1:8198",
-        180
+        180,
+        ""
       ],
       "title": "1. H3 4-Card Stack (fl2va · bfp8_sparse v3)"
     },

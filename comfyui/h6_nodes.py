@@ -36,6 +36,7 @@ Drop into `ComfyUI/custom_nodes/`. Three nodes, and each exists for a measured r
 """
 
 from collections import OrderedDict
+import atexit
 import hashlib
 import io
 import json
@@ -45,6 +46,7 @@ import os
 import socket
 import struct
 import sys
+import threading
 import time
 import types
 import weakref
@@ -113,9 +115,12 @@ _ST_DTYPE = {n: getattr(torch, a, None) for n, a in (
 
 _H2C = {"armed": False, "mode": None, "skipped_keys": 0, "skipped_bytes": 0,
         "dropped_meta": 0, "freed_bytes": 0, "guarded_blocks": 0}
+_BLOCK_SKIP_TL = threading.local()
 
 
 def _block_weight_mode():
+    if getattr(_BLOCK_SKIP_TL, "active", False):
+        return "skip"
     v = os.environ.get("H3_BLOCK_WEIGHTS", "skip").strip().lower() or "skip"
     if v not in _BW_MODES:
         raise RuntimeError(
@@ -189,18 +194,27 @@ def _free_block_weights(dit):
        it is why the guards above are installed in the same breath.
     """
     freed = 0
-    for b in dit.blocks:
-        for mod in b.modules():
-            for nm, p in list(mod.named_parameters(recurse=False)):
-                if p is None:
-                    continue
-                freed += p.nelement() * p.element_size()
-                p.data = torch.empty(0, dtype=p.dtype, device=p.device)
-            for nm, buf in list(mod.named_buffers(recurse=False)):
-                if buf is None or not torch.is_tensor(buf):
-                    continue
-                freed += buf.nelement() * buf.element_size()
-                setattr(mod, nm, torch.empty(0, dtype=buf.dtype, device=buf.device))
+    with torch.inference_mode(False), torch.no_grad():
+        for b in dit.blocks:
+            for mod in b.modules():
+                for nm, p in list(mod.named_parameters(recurse=False)):
+                    if p is None:
+                        continue
+                    freed += p.nelement() * p.element_size()
+                    mod.register_parameter(
+                        nm,
+                        torch.nn.Parameter(torch.empty(0, dtype=p.dtype, device=p.device), requires_grad=False),
+                    )
+                non_persist = getattr(mod, "_non_persistent_buffers_set", ())
+                for nm, buf in list(mod.named_buffers(recurse=False)):
+                    if buf is None or not torch.is_tensor(buf):
+                        continue
+                    freed += buf.nelement() * buf.element_size()
+                    mod.register_buffer(
+                        nm,
+                        torch.empty(0, dtype=buf.dtype, device=buf.device),
+                        persistent=(nm not in non_persist),
+                    )
     _H2C["freed_bytes"] = freed
     return freed
 
@@ -284,7 +298,18 @@ def _install_lean_loader():
                     root_log.removeFilter(flt)
         return orig_lmw(self, sd, unet_prefix, assign)
 
-    def load_diffusion_model(unet_path, model_options={}, disable_dynamic=False):
+    def _reload_lean_diffusion_model(unet_path, model_options_copy, disable_dynamic_flag):
+        prev = getattr(_BLOCK_SKIP_TL, "active", False)
+        _BLOCK_SKIP_TL.active = True
+        try:
+            return load_diffusion_model(
+                unet_path, model_options=dict(model_options_copy or {}), disable_dynamic=bool(disable_dynamic_flag)
+            )
+        finally:
+            _BLOCK_SKIP_TL.active = prev
+
+    def load_diffusion_model(unet_path, model_options=None, disable_dynamic=False):
+        model_options = {} if model_options is None else model_options
         mode = _block_weight_mode()
         _H2C["mode"] = mode
         if mode != "skip" or not str(unet_path).lower().endswith((".safetensors", ".sft")):
@@ -313,7 +338,10 @@ def _install_lean_loader():
             raise RuntimeError(f"H-2c: could not detect model type of {unet_path} with "
                                f"{len(skipped)} block tensors handed over as meta. "
                                f"Re-run with H3_BLOCK_WEIGHTS=load and report this.")
-        model.cached_patcher_init = (load_diffusion_model, (unet_path, model_options))
+        model.cached_patcher_init = (
+            _reload_lean_diffusion_model,
+            (unet_path, dict(model_options), bool(disable_dynamic)),
+        )
 
         # 🔴 FITNESS, NOT PRESENCE (`R-SA2-2`). It is not enough that we skipped 532 keys; each
         #    one must correspond to a real constructed parameter of the SAME SHAPE, or we have
@@ -450,12 +478,18 @@ _H6_HOST_CACHES = _H6_SHARED.host_caches
 def purge_h6_host_caches() -> int:
     """Clear all registered h6_nodes host-RAM LRU caches (preprocess_text_embeds, condition_proj, rope_freqs, txt_hash)."""
     cleared = 0
-    for c in list(_H6_HOST_CACHES):
+    alive_refs = []
+    for ref in list(_H6_HOST_CACHES):
+        c = ref() if isinstance(ref, weakref.ReferenceType) else ref
+        if c is None:
+            continue
+        alive_refs.append(ref)
         try:
             cleared += len(c)
             c.clear()
         except Exception:
             pass
+    _H6_HOST_CACHES[:] = alive_refs
     try:
         cleared += len(_Card.txt_hash_cache)
         _Card.txt_hash_cache.clear()
@@ -559,9 +593,16 @@ class _Card:
     TEXT_STATES_BATCHED_NDIM = 3
     conn_gen = 0
     txt_hash_cache = [] # tiny 4-entry [(tensor_ref, data_ptr, T, hex_digest), ...]
+    _lock = threading.RLock()
+    _RETRYABLE_OPS = frozenset({"ctx", "octx", "refine_text", "stat", "stats", "vae"})
 
     @classmethod
     def connect(cls, path, timeout_s=H6_CONNECT_DEFAULT_TIMEOUT_S):
+        with cls._lock:
+            return cls._connect_locked(path, timeout_s=timeout_s)
+
+    @classmethod
+    def _connect_locked(cls, path, timeout_s=H6_CONNECT_DEFAULT_TIMEOUT_S):
         # ⚠️ THE DOCSTRING ABOVE SAID "reopened if the server restarts" AND THE CODE DID NOT DO
         #    THAT — it keyed the cache on the PATH ALONE, so a server restarted at the SAME path
         #    handed back a dead file descriptor. Sibling of `R-H20-SOCK` (see MiniMaxH3VAETTCard):
@@ -670,7 +711,10 @@ class _Card:
         try:
             s.sendall(struct.pack("<I", len(hb)) + struct.pack("<Q", len(blob)) + hb + blob)
         finally:
-            s.settimeout(prev_to)
+            try:
+                s.settimeout(prev_to)
+            except OSError:
+                pass
 
     @classmethod
     def _recvn(cls, s, n, timeout_s=None):
@@ -854,84 +898,95 @@ class _Card:
     @classmethod
     def reset(cls):
         """Drop socket & per-connection LRU state cleanly (prevents framed desync after mid-render cancel)."""
-        if cls.sock is not None:
-            try:
-                cls.sock.close()
-            except Exception:
-                pass
-        cls.sock = None
-        cls.path = None
-        cls.ident = None
-        cls.wire = None
-        cls.frame = None
-        cls.srv_oncard = None
-        cls.oncard = None
-        cls.srv_ctx_lru = 0
-        cls.srv_ctx_raw = False
-        cls.srv_txt_key = False
-        cls.srv_token_refiner = False
-        cls.ctx_lru = []
-        cls.txt_key_lru = []
-        cls.txt_hash_cache = []
-        _OC["res"] = None
-        _OC["okinds"] = None
-        _OC["ofin"] = None
-        _OC["known_kinds"] = []
+        with cls._lock:
+            if cls.sock is not None:
+                try:
+                    cls.sock.close()
+                except Exception:
+                    pass
+            cls.sock = None
+            cls.path = None
+            cls.ident = None
+            cls.wire = None
+            cls.frame = None
+            cls.srv_oncard = None
+            cls.oncard = None
+            cls.srv_ctx_lru = 0
+            cls.srv_ctx_raw = False
+            cls.srv_txt_key = False
+            cls.srv_token_refiner = False
+            cls.ctx_lru = []
+            cls.txt_key_lru = []
+            cls.txt_hash_cache = []
+            _OC["res"] = None
+            _OC["okinds"] = None
+            _OC["ofin"] = None
+            _OC["known_kinds"] = []
 
     @classmethod
     def call(cls, path, op, payload=None, hdr=None):
-        s = cls.connect(path)
-        t0 = time.perf_counter()
-        raw = payload is not None and op in ("run", "refine_text") and cls.frame == "raw"
-        ctx_raw = payload is not None and op == "ctx" and cls.frame == "raw" and cls.srv_ctx_raw
-        octx_json = payload is not None and op == "octx" and cls.frame == "raw" and cls.srv_ctx_raw
-        blob = b""
-        if payload is not None and not raw and not ctx_raw and not octx_json:
-            buf = io.BytesIO()
-            torch.save(payload, buf)
-            blob = buf.getvalue()
-        t1 = time.perf_counter()
-        try:
-            if raw:
-                n_out = cls._send_raw(s, dict(hdr or {}, op=op), payload)
-            elif ctx_raw:
-                rope_t = payload.get("rope")
-                t_map = {"rope": rope_t} if rope_t is not None else {}
-                chdr = dict(hdr or {}, op="ctx", segs=payload["segs"], n_rows=payload["n_rows"], S=payload["S"], rope_hash=payload.get("rope_hash", ""))
-                n_out = cls._send_raw(s, chdr, t_map)
-            elif octx_json:
-                ohdr = dict(hdr or {}, op="octx", info=payload)
-                cls._send(s, ohdr, b"")
-                n_out = 0
+        with cls._lock:
+            max_attempts = 2 if op in cls._RETRYABLE_OPS else 1
+            for attempt in range(max_attempts):
+                s = cls.connect(path)
+                t0 = time.perf_counter()
+                raw = payload is not None and op in ("run", "refine_text") and cls.frame == "raw"
+                ctx_raw = payload is not None and op == "ctx" and cls.frame == "raw" and cls.srv_ctx_raw
+                octx_json = payload is not None and op == "octx" and cls.frame == "raw" and cls.srv_ctx_raw
+                blob = b""
+                if payload is not None and not raw and not ctx_raw and not octx_json:
+                    buf = io.BytesIO()
+                    torch.save(payload, buf)
+                    blob = buf.getvalue()
+                t1 = time.perf_counter()
+                try:
+                    if raw:
+                        n_out = cls._send_raw(s, dict(hdr or {}, op=op), payload)
+                    elif ctx_raw:
+                        rope_t = payload.get("rope")
+                        t_map = {"rope": rope_t} if rope_t is not None else {}
+                        chdr = dict(hdr or {}, op="ctx", segs=payload["segs"], n_rows=payload["n_rows"], S=payload["S"], rope_hash=payload.get("rope_hash", ""))
+                        n_out = cls._send_raw(s, chdr, t_map)
+                    elif octx_json:
+                        ohdr = dict(hdr or {}, op="octx", info=payload)
+                        cls._send(s, ohdr, b"")
+                        n_out = 0
+                    else:
+                        cls._send(s, dict(hdr or {}, op=op), blob)
+                        n_out = len(blob)
+                    t2 = time.perf_counter()
+                    h, b, t_wait, t_wire = cls._recv(s)
+                    break
+                except (BrokenPipeError, ConnectionResetError, EOFError, ConnectionError):
+                    cls.reset()
+                    if attempt + 1 < max_attempts:
+                        continue
+                    raise
+                except RuntimeError as exc:
+                    if "h6 server error:" not in str(exc):
+                        cls.reset()
+                    raise
+                except BaseException:
+                    cls.reset()
+                    raise
+            t3 = time.perf_counter()
+            if not len(b):
+                out = None
+            elif h.get("raw"):
+                out = cls._raw_views(h["raw"], b)
             else:
-                cls._send(s, dict(hdr or {}, op=op), blob)
-                n_out = len(blob)
-            t2 = time.perf_counter()
-            h, b, t_wait, t_wire = cls._recv(s)
-        except RuntimeError as exc:
-            if "h6 server error:" not in str(exc):
-                cls.reset()
-            raise
-        except BaseException:
-            cls.reset()
-            raise
-        t3 = time.perf_counter()
-        if not len(b):
-            out = None
-        elif h.get("raw"):
-            out = cls._raw_views(h["raw"], b)
-        else:
-            out = torch.load(io.BytesIO(b), map_location="cpu", weights_only=False)
-        cls.T = {"ser_s": t1 - t0, "send_s": t2 - t1, "wait_s": t_wait, "wire_in_s": t_wire,
-                 "deser_s": time.perf_counter() - t3,
-                 "out_bytes": n_out, "in_bytes": len(b)}
-        return h, out
+                out = torch.load(io.BytesIO(b), map_location="cpu", weights_only=True)
+            cls.T = {"ser_s": t1 - t0, "send_s": t2 - t1, "wait_s": t_wait, "wire_in_s": t_wire,
+                     "deser_s": time.perf_counter() - t3,
+                     "out_bytes": n_out, "in_bytes": len(b)}
+            return h, out
 
 
 if hasattr(_H6_SHARED, "card_cls"):
     _Card = _H6_SHARED.card_cls
 else:
     _H6_SHARED.card_cls = _Card
+    atexit.register(_Card.reset)
 
 
 def _build_ref_meta(kinds, refs):
@@ -1104,8 +1159,12 @@ def _oc_install(dit):
             all_audio_rows[audio_update] = audio_rows
 
         text_states = context[0]
+        preproc_txt_key = None
         if text_states.shape[-1] != dit.hidden_size:
-            if callable(getattr(dit, "preprocess_text_embeds", None)):
+            fast_bf16_fn = getattr(dit, "_h6_preprocess_text_embeds_bf16", None)
+            if callable(fast_bf16_fn) and _Card.wire == "bf16":
+                text_states, preproc_txt_key = fast_bf16_fn(context)
+            elif callable(getattr(dit, "preprocess_text_embeds", None)):
                 text_states = dit.preprocess_text_embeds(context)[0]
             else:
                 text_states = dit.token_refiner(
@@ -1138,6 +1197,10 @@ def _oc_install(dit):
         cap["S"] = S
         cap["rope_hash"] = rope_hash
         cap["sigma_v"] = float(sigma_v)
+        if preproc_txt_key is not None:
+            cap["txt_key"] = preproc_txt_key
+        else:
+            cap.pop("txt_key", None)
         cap["make_rope"] = lambda: mod.rope_rotation_table(dit.rope_freqs(layout.position_ids, device), dtype)
         blk0(
             {
@@ -1233,15 +1296,28 @@ def _oc_install(dit):
     if callable(getattr(dit, "preprocess_text_embeds", None)) and os.environ.get("H3_CACHE_REFINER", "1").strip() != "0":
         orig_preproc = dit.preprocess_text_embeds
         preproc_lru = OrderedDict()
-        _H6_HOST_CACHES.append(preproc_lru)
+        preproc_ident_lru = OrderedDict()
+        _H6_HOST_CACHES.append(weakref.ref(preproc_lru))
+        _H6_HOST_CACHES.append(weakref.ref(preproc_ident_lru))
         preproc_max = 16
+        preproc_ident_max = _REFINER_LRU_MAX
         preproc_hash_bytes = 16
 
-        def _fast_preprocess_text_embeds(text_states):
+        def _preproc_ident_key(t):
+            st = t.untyped_storage()
+            ver = -1 if t.is_inference() else int(t._version)
+            return (st.data_ptr(), t.storage_offset(), tuple(t.shape), tuple(t.stride()), t.dtype, str(t.device), ver), st
+
+        def _fast_preprocess_text_embeds_core(text_states):
             if not torch.is_tensor(text_states) or text_states.shape[-1] == dit.hidden_size:
-                return text_states
+                return None, None
             if text_states.ndim == _Card.TEXT_STATES_BATCHED_NDIM and int(text_states.shape[0]) != 1:
-                return orig_preproc(text_states)
+                return None, None
+            ikey, st_ref = _preproc_ident_key(text_states)
+            ihit = preproc_ident_lru.get(ikey)
+            if ihit is not None:
+                preproc_ident_lru.move_to_end(ikey)
+                return ihit[1], ihit[2]
             x0 = text_states[0] if text_states.ndim == _Card.TEXT_STATES_BATCHED_NDIM else text_states
             x_bf = x0.detach().cpu().to(torch.bfloat16).contiguous()
             x_arr = x_bf.view(torch.uint8).numpy()
@@ -1254,29 +1330,55 @@ def _oc_install(dit):
             hit = preproc_lru.get(h_key)
             if hit is not None:
                 preproc_lru.move_to_end(h_key)
-                return hit.to(device=text_states.device, dtype=text_states.dtype)
-
-            out = None
-            sock_path = _OC.get("sock")
-            if sock_path and os.environ.get("H6_CARD_TOKEN_REFINER", "1").strip() != "0":
+                out_cpu, out_dig = hit
+            else:
+                out = None
+                sock_path = _OC.get("sock")
+                if sock_path and os.environ.get("H6_CARD_TOKEN_REFINER", "1").strip() != "0":
+                    try:
+                        _Card.connect(sock_path)
+                        if _Card.srv_token_refiner:
+                            _, resp = _Card.call(sock_path, "refine_text", {"x": x_bf})
+                            out = resp["x"].unsqueeze(0) if text_states.ndim == _Card.TEXT_STATES_BATCHED_NDIM else resp["x"]
+                    except Exception as exc:
+                        _check_comfy_interrupted()
+                        print(f"[h6] card refine_text fallback to CPU: {exc}", flush=True)
+                        out = None
+                if out is None:
+                    out = orig_preproc(text_states)
+                out_cpu = out.detach().cpu().to(torch.bfloat16).contiguous()
+                out_2d = out_cpu[0] if out_cpu.ndim == _Card.TEXT_STATES_BATCHED_NDIM else out_cpu
+                out_arr = out_2d.contiguous().view(torch.uint8).numpy()
+                out_mv = memoryview(out_arr)
                 try:
-                    _Card.connect(sock_path)
-                    if _Card.srv_token_refiner:
-                        _, resp = _Card.call(sock_path, "refine_text", {"x": x_bf})
-                        out = resp["x"].unsqueeze(0) if text_states.ndim == _Card.TEXT_STATES_BATCHED_NDIM else resp["x"]
-                except Exception as exc:
-                    _check_comfy_interrupted()
-                    print(f"[h6] card refine_text fallback to CPU: {exc}", flush=True)
-                    out = None
-            if out is None:
-                out = orig_preproc(text_states)
-            out_cpu = out.detach().cpu().to(torch.bfloat16).contiguous()
-            while len(preproc_lru) >= preproc_max:
-                preproc_lru.popitem(last=False)
-            preproc_lru[h_key] = out_cpu
+                    out_dig = hashlib.blake2b(out_mv, digest_size=_Card.ROPE_SIG_DIGEST_BYTES).hexdigest()
+                finally:
+                    out_mv.release()
+                while len(preproc_lru) >= preproc_max:
+                    preproc_lru.popitem(last=False)
+                preproc_lru[h_key] = (out_cpu, out_dig)
+            while len(preproc_ident_lru) >= preproc_ident_max:
+                preproc_ident_lru.popitem(last=False)
+            preproc_ident_lru[ikey] = (st_ref, out_cpu, out_dig)
+            return out_cpu, out_dig
+
+        def _fast_preprocess_text_embeds_bf16(text_states):
+            out_cpu, out_dig = _fast_preprocess_text_embeds_core(text_states)
+            if out_cpu is None:
+                res = orig_preproc(text_states)
+                return (res[0] if res.ndim == _Card.TEXT_STATES_BATCHED_NDIM else res), None
+            return (out_cpu[0] if out_cpu.ndim == _Card.TEXT_STATES_BATCHED_NDIM else out_cpu), out_dig
+
+        def _fast_preprocess_text_embeds(text_states):
+            out_cpu, _out_dig = _fast_preprocess_text_embeds_core(text_states)
+            if out_cpu is None:
+                if not torch.is_tensor(text_states) or text_states.shape[-1] == dit.hidden_size:
+                    return text_states
+                return orig_preproc(text_states)
             return out_cpu.to(device=text_states.device, dtype=text_states.dtype)
 
         dit.preprocess_text_embeds = _fast_preprocess_text_embeds
+        dit._h6_preprocess_text_embeds_bf16 = _fast_preprocess_text_embeds_bf16
         print("[h6] Card TP=2 TokenRefiner + 16-entry content-hashed preprocess_text_embeds LRU armed", flush=True)
 
     # Step-invariant 4-entry true LRU cache (100% bit-exact): avoids recomputing condition_proj,
@@ -1290,7 +1392,7 @@ def _oc_install(dit):
         def _wrap_tensor_lru(mod):
             orig = mod.forward
             cache = OrderedDict()
-            _H6_HOST_CACHES.append(cache)
+            _H6_HOST_CACHES.append(weakref.ref(cache))
 
             def wrapped(x, *a, **kw):
                 if not torch.is_tensor(x):
@@ -1315,7 +1417,7 @@ def _oc_install(dit):
         if callable(getattr(dit, "rope_freqs", None)):
             orig_rope = dit.rope_freqs
             rope_cache = OrderedDict()
-            _H6_HOST_CACHES.append(rope_cache)
+            _H6_HOST_CACHES.append(weakref.ref(rope_cache))
 
             def cached_rope(pos_ids, device, *a, **kw):
                 if not torch.is_tensor(pos_ids):
@@ -1875,8 +1977,14 @@ class MiniMaxH3TTCard:
                         if "v" not in cap or "a" not in cap or cap["kinds"][-1][1] != S:
                             raise RuntimeError("h6 oncard: mode both without the captured embedder rows")
                         T = cap["kinds"][0][1]
-                        txt_send = xc[:T].to(torch.bfloat16).contiguous() if _Card.wire == "bf16" else xc[:T]
-                        t_key = _Card.txt_sig(h, txt_send, T) if (_Card.srv_txt_key and _Card.wire == "bf16") else None
+                        txt_send = xc[:T].contiguous() if (_Card.wire == "bf16" and xc.dtype == torch.bfloat16) else (
+                            xc[:T].to(torch.bfloat16).contiguous() if _Card.wire == "bf16" else xc[:T]
+                        )
+                        cached_t_key = cap.get("txt_key")
+                        if _Card.srv_txt_key and _Card.wire == "bf16":
+                            t_key = cached_t_key if (cached_t_key is not None and int(txt_send.shape[0]) == T) else _Card.txt_sig(h, txt_send, T)
+                        else:
+                            t_key = None
                         t_entry = (S, T, t_key) if t_key is not None else None
                         omit_txt = t_entry is not None and t_entry in _Card.txt_key_lru
                         pay = {"v": cap["v"].contiguous(), "a": cap["a"].contiguous(), "t_emb": tc}
@@ -1946,7 +2054,7 @@ class MiniMaxH3TTCard:
             # 🔴 A host-side LoRA (or any ModelPatcher patch) that targets `blocks.*` would be
             #    applied to weights that are not there. `h18_lora_merge.py` merges into the
             #    checkpoint FILE and is unaffected; ComfyUI's own LoraLoader is not. Refuse.
-            pk = [str(k) for k in getattr(m, "patches", {}) or {} if str(k).startswith("blocks.")]
+            pk = [str(k) for k in getattr(m, "patches", {}) or {} if str(k).startswith(("blocks.", "diffusion_model.blocks."))]
             if pk:
                 raise RuntimeError(
                     f"H-2c REFUSES: {len(pk)} host-side patch(es) target blocks.* "
@@ -2029,6 +2137,7 @@ class MiniMaxH3VAETTCard:
         #    object instead of capturing it removes the question entirely — re-patching is no
         #    longer needed for correctness, so no guard can strand it again.
         dec._h6_sock = sock                     # 🔴 SET ON EVERY RUN, patched or not.
+        dec._h3_fast_sock = sock
         if getattr(dec, "_h6_patched", False):
             print(f"[h6] VAE decoder already routed; socket -> {sock}", flush=True)
             return (v,)

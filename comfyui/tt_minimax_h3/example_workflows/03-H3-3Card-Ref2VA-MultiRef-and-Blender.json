@@ -25,7 +25,7 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## MiniMax H3 4x P150 K4 — Multi-Ref (`<=9` Pics, `<=3` Vids, `<=3` Audios) & Blender Playblast\n\n- **Instant DMA hot-swap:** `TTMiniMaxH3StackLoader` (`mode=ref2va`, `auto_switch_ckpt=True`) hot-swaps the resident DiT weights in **`~0.62 s`** — zero restart, zero SSH required!\n- **Verified 4x P150 K4 speed (`1280x704x141f`):** 4-ref + 39f Blender + audio **`~65–72 s`** · Max-load B2 (9 pics + 3 vids + 3 audios) **`~112 s`** hot (on-card FP32 ViT + NVMe ref cache + prefix KV reuse).\n- **Fast 5-frame Look-Dev:** Change ONE dropdown (`duration` on Node 1) to `0.2s Look-Dev Still (5 frames)` to dial faces/styles/traits, then switch back to `141f` or `243f`.\n- **Hero `<Picture 1>` & Blender Rules:** Put your primary face in `<Picture 1>` (match its head angle to the key frontal beat, or pre-bake a composite portrait in MiniMax-H3-Image `:8199`). Export Blender playblasts at exact **`17k+5`** frames (`22, 39, 56, 73, 141`), press **`Ctrl+B`** on `LoadVideo`+`GetVideoComponents` to enable `<Video 1>`, and keep `blender_anti_clay=True` (`0%` clay leakage).\n- **Hero depth & precision:** Switch `profile` to **`pristine_hifi4`** (`0 B` instant switch, `HiFi4` FP32-acc dense SDPA) and stay at **`<=16` steps** (`10–16st`) for maximum foreground/background depth."
+        "## MiniMax H3 4x P150 K4 — Multi-Ref (`<=9` Pics, `<=3` Vids, `<=3` Audios) & Blender Playblast\n\n- **Instant DMA hot-swap:** `TTMiniMaxH3StackLoader` (`mode=ref2va`, `auto_switch_ckpt=True`) hot-swaps the resident DiT weights in **`~0.62 s`** — zero restart, zero SSH required!\n- **Verified 4x P150 K4 speed (`1280x704x141f`):** 4-ref + 39f Blender + audio **`~65–72 s`** · Max-load B2 (9 pics + 3 vids + 3 audios) **`~112 s`** hot (on-card FP32 ViT + NVMe ref cache + prefix KV reuse).\n- **Fast 5-frame Look-Dev:** Change ONE dropdown (`duration` on `1. H3 4-Card Stack`) to `0.2s Look-Dev Still (5 frames)` to dial faces/styles/traits, then switch back to `141f` or `243f`.\n- **Hero `<Picture 1>` & Blender Rules:** Put your primary face in `<Picture 1>` (match its head angle to the key frontal beat, or pre-bake a composite portrait in MiniMax-H3-Image `:8199`). Export Blender playblasts at exact **`17k+5`** frames (`22, 39, 56, 73, 141`), press **`Ctrl+B`** on `LoadVideo`+`GetVideoComponents` to enable `<Video 1>`, and keep `blender_anti_clay=True` (`0%` clay leakage).\n- **Hero depth & precision:** Switch `profile` to **`pristine_hifi4`** (`0 B` instant switch, `HiFi4` FP32-acc dense SDPA) and stay at **`<=16` steps** (`10–16st`) for maximum foreground/background depth."
       ],
       "title": "03 · H3 4-Card Ref2VA + Blender Guide"
     },
@@ -133,7 +133,8 @@
         256,
         "/tmp/tt_minimax_h3_h6.sock",
         "http://127.0.0.1:8198",
-        180
+        180,
+        ""
       ],
       "title": "1. H3 4-Card Stack (ref2va · Auto-Switch · bfp8_sparse v3)"
     },

@@ -58,6 +58,7 @@ WARMUP_START_DELAY_S = 1.0
 WARMUP_IMG_2MP_SIZE = "2048x1120"
 WARMUP_IMG_4MP_SIZE = "2048x2048"
 WARMUP_IMG_16MP_SIZE = "4096x4096"
+WARMUP_IMG_DEFAULT_MIN_AREA = 2048 * 2048
 WARMUP_IMG_SEED = 7919
 WARMUP_IMG_STEPS = 1
 WARMUP_IMG_1REF_704P_S = 2048
@@ -717,14 +718,22 @@ def _run_h3_background_warmup(
                     t0 = time.perf_counter()
                     stats_ref = getattr(img_eng, "_stats", None)
                     saved_stats = dict(stats_ref) if isinstance(stats_ref, dict) else None
+                    gen_kw: dict[str, Any] = {
+                        "size": size_str,
+                        "seed": WARMUP_IMG_SEED,
+                        "steps": WARMUP_IMG_STEPS,
+                        "is_warmup": True,
+                    }
+                    if "x" in size_str:
+                        try:
+                            ws, hs = size_str.lower().split("x", 1)
+                            area = int(ws) * int(hs)
+                            if area > 0:
+                                gen_kw["min_generation_area"] = min(WARMUP_IMG_DEFAULT_MIN_AREA, area)
+                        except (ValueError, TypeError):
+                            pass
                     try:
-                        img_eng.generate(
-                            prompt_text,
-                            size=size_str,
-                            seed=WARMUP_IMG_SEED,
-                            steps=WARMUP_IMG_STEPS,
-                            is_warmup=True,
-                        )
+                        img_eng.generate(prompt_text, **gen_kw)
                     finally:
                         if saved_stats is not None and isinstance(stats_ref, dict):
                             stats_ref.update(saved_stats)
@@ -1296,7 +1305,7 @@ def main() -> None:
                             ready_info["late_sigma"] = getattr(eng, "late_refine_sigma", 0.0)
                             ready_info["late_mode"] = getattr(eng, "late_refine_mode", "pristine")
                             ready_snap = dict(ready_info)
-                        _atomic_write_json(a.ready, ready_snap)
+                        _atomic_write_json(a.ready, ready_snap, preserve_mtime=True)
                         ack = {
                             "ok": True,
                             "previous": prev,
@@ -1509,7 +1518,7 @@ def main() -> None:
                         raw_v1 = h.get("raw") is not None
                         d = _raw_views(h["raw"], blob) if raw_v1 else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
                         t1 = time.perf_counter()
-                        with dev_lock.acquire(PRIO_MINIMAX):
+                        with dev_lock.acquire(PRIO_MINIMAX, release_traces_only=True):
                             t_acq = time.perf_counter()
                             out = vae.run(d["x"], d["rope"])
                         lock_wait_s = max(0.0, t_acq - t1)
@@ -1540,7 +1549,7 @@ def main() -> None:
                             d = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
                             tiles = list(zip(d["xs"], d["ropes"]))
                         t1 = time.perf_counter()
-                        with dev_lock.acquire(PRIO_MINIMAX):
+                        with dev_lock.acquire(PRIO_MINIMAX, keep_vae_trace=True, release_traces_only=True):
                             t_acq = time.perf_counter()
                             outs = vae.run_batch(tiles)
                         lock_wait_s = max(0.0, t_acq - t1)
@@ -1583,7 +1592,7 @@ def main() -> None:
                         t1 = time.perf_counter()
                         out_packed = None
                         try:
-                            with dev_lock.acquire(PRIO_MINIMAX, keep_vae_trace=True):
+                            with dev_lock.acquire(PRIO_MINIMAX, keep_vae_trace=True, release_traces_only=True):
                                 t_acq = time.perf_counter()
                                 out_packed = vae.run_batch_z(
                                     z_packed, r_shared, out_packed=shm_acq[1] if shm_acq is not None else None
@@ -1659,7 +1668,7 @@ def main() -> None:
                             n_t = len(tiles)
                             t_fr = int(tiles[0].shape[2]) if tiles else 0
                         t1 = time.perf_counter()
-                        with dev_lock.acquire(PRIO_MINIMAX):
+                        with dev_lock.acquire(PRIO_MINIMAX, release_traces_only=True):
                             t_acq = time.perf_counter()
                             moments = vae_enc.encode_tiles_batch(tiles)
                         lock_wait_s = max(0.0, t_acq - t1)
@@ -1717,7 +1726,7 @@ def main() -> None:
                                 ready_info["pristine_hifi4"] = _precision_telemetry(eng, vae, img_dit, img_vae)["pristine_hifi4"]
                                 ready_info["late_sigma"] = eng.late_refine_sigma
                                 ready_info["late_mode"] = eng.late_refine_mode
-                                _atomic_write_json(a.ready, dict(ready_info))
+                                _atomic_write_json(a.ready, dict(ready_info), preserve_mtime=True)
                             ack = {
                                 "ok": True,
                                 "previous": prev,
@@ -1743,7 +1752,7 @@ def main() -> None:
                             with ready_info_lock:
                                 ready_info["ckpt"] = eng.ckpt
                                 ready_info["dram_free_mib_per_card"] = dram_after_swap
-                                _atomic_write_json(a.ready, dict(ready_info))
+                                _atomic_write_json(a.ready, dict(ready_info), preserve_mtime=True)
                         except (ValueError, RuntimeError, FileNotFoundError) as exc:
                             ack = {"ok": False, "previous": prev_ckpt, "ckpt": eng.ckpt, "error": str(exc)}
                         print(f"[h6-fast] ckpt hot-swap (rpc): {json.dumps(ack)}", flush=True)

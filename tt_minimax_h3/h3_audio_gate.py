@@ -118,6 +118,9 @@ DEFAULT_MAX_AV_START_SKEW_S = 0.15
 
 
 LUFS_IR_PAD_S = 0.15
+LUFS_OLA_TRIGGER_SAMPLES = 262_144
+LUFS_OLA_BLOCK_LEN = 65_536
+LUFS_OLA_N_FFT = 131_072
 STFT_CHUNK_FRAMES = 512
 
 
@@ -151,19 +154,35 @@ def _kweight_biquads(sample_rate: int) -> tuple[tuple[float, float, float, float
 
 
 def _apply_kweight_fft(arr_2d: np.ndarray, sample_rate: int) -> np.ndarray:
-    """Apply cascaded ITU-R BS.1770-4 K-weighting via analytical FFT response (~2 ms, zero scipy dep)."""
+    """Apply cascaded ITU-R BS.1770-4 K-weighting via analytical FFT (overlap-add for long clips)."""
     n = int(arr_2d.shape[1])
     ir_pad = max(LUFS_IR_PAD_SAMPLES, int(math.ceil(LUFS_IR_PAD_S * float(sample_rate))))
-    n_fft = 1 << (n + ir_pad - 1).bit_length()
     (b0_1, b1_1, b2_1, a1_1, a2_1), (b0_2, b1_2, b2_2, a1_2, a2_2) = _kweight_biquads(sample_rate)
-    omega = 2.0 * np.pi * np.fft.rfftfreq(n_fft, d=1.0)
-    z1 = np.exp(-1j * omega)
-    z2 = z1 * z1
-    h1 = (b0_1 + b1_1 * z1 + b2_1 * z2) / (1.0 + a1_1 * z1 + a2_1 * z2)
-    h2 = (b0_2 + b1_2 * z1 + b2_2 * z2) / (1.0 + a1_2 * z1 + a2_2 * z2)
-    h_tot = h1 * h2
-    spec = np.fft.rfft(arr_2d, n=n_fft, axis=1)
-    return np.fft.irfft(spec * h_tot[None, :], n=n_fft, axis=1)[:, :n]
+
+    def _transfer(n_fft: int) -> np.ndarray:
+        omega = 2.0 * np.pi * np.fft.rfftfreq(n_fft, d=1.0)
+        z1 = np.exp(-1j * omega)
+        z2 = z1 * z1
+        h1 = (b0_1 + b1_1 * z1 + b2_1 * z2) / (1.0 + a1_1 * z1 + a2_1 * z2)
+        h2 = (b0_2 + b1_2 * z1 + b2_2 * z2) / (1.0 + a1_2 * z1 + a2_2 * z2)
+        return h1 * h2
+
+    if n <= LUFS_OLA_TRIGGER_SAMPLES:
+        n_fft = 1 << (n + ir_pad - 1).bit_length()
+        h_tot = _transfer(n_fft)
+        spec = np.fft.rfft(arr_2d, n=n_fft, axis=1)
+        return np.fft.irfft(spec * h_tot[None, :], n=n_fft, axis=1)[:, :n]
+
+    block_len = LUFS_OLA_BLOCK_LEN
+    n_fft = max(LUFS_OLA_N_FFT, 1 << (block_len + ir_pad - 1).bit_length())
+    h_tot = _transfer(n_fft)
+    out = np.zeros((arr_2d.shape[0], n), dtype=np.float64)
+    for pos in range(0, n, block_len):
+        blk = arr_2d[:, pos : min(pos + block_len, n)]
+        conv = np.fft.irfft(np.fft.rfft(blk, n=n_fft, axis=1) * h_tot[None, :], n=n_fft, axis=1)
+        valid = min(n - pos, n_fft)
+        out[:, pos : pos + valid] += conv[:, :valid]
+    return out
 
 
 def measure_integrated_lufs(waveform: np.ndarray, sample_rate: int = EXPECTED_SAMPLE_RATE) -> float:
@@ -802,22 +821,30 @@ def compare_waveforms(
         eb = np.sqrt(np.mean(bm[: n_env * step].reshape(n_env, step) ** 2, axis=1))
         eac = ea - ea.mean()
         ebc = eb - eb.mean()
-        env_pcc = float(np.dot(eac, ebc) / (np.linalg.norm(eac) * np.linalg.norm(ebc) + EPS))
-        max_lag = min(MAX_LAG_FRAMES, max(1, n_env // LAG_SEARCH_DIVISOR))
-        best_lag = 0
-        best_c = INIT_BEST_CORR
-        for lag in range(-max_lag, max_lag + 1):
-            if lag < 0:
-                x, y = eac[-lag:], ebc[: n_env + lag]
-            elif lag > 0:
-                x, y = eac[: n_env - lag], ebc[lag:]
-            else:
-                x, y = eac, ebc
-            corr = float(np.dot(x, y) / (np.linalg.norm(x) * np.linalg.norm(y) + EPS))
-            if corr > best_c:
-                best_c = corr
-                best_lag = lag
-        lag_ms = float(best_lag) * ENV_FRAME_MS
+        na = float(np.linalg.norm(eac))
+        nb = float(np.linalg.norm(ebc))
+        if na <= EPS or nb <= EPS:
+            env_pcc = 1.0 if (na <= EPS and nb <= EPS) else 0.0
+            lag_ms = 0.0
+        else:
+            env_pcc = float(np.dot(eac, ebc) / (na * nb))
+            max_lag = min(MAX_LAG_FRAMES, max(1, n_env // LAG_SEARCH_DIVISOR))
+            best_lag = 0
+            best_c = INIT_BEST_CORR
+            for lag in range(-max_lag, max_lag + 1):
+                if lag < 0:
+                    x, y = eac[-lag:], ebc[: n_env + lag]
+                elif lag > 0:
+                    x, y = eac[: n_env - lag], ebc[lag:]
+                else:
+                    x, y = eac, ebc
+                nx = float(np.linalg.norm(x))
+                ny = float(np.linalg.norm(y))
+                corr = 0.0 if (nx <= EPS or ny <= EPS) else float(np.dot(x, y) / (nx * ny))
+                if (corr > best_c + EPS) or (abs(corr - best_c) <= EPS and abs(lag) < abs(best_lag)):
+                    best_c = corr
+                    best_lag = lag
+            lag_ms = float(best_lag) * ENV_FRAME_MS
     else:
         env_pcc = 1.0
         lag_ms = 0.0

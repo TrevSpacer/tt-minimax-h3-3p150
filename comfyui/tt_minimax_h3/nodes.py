@@ -814,6 +814,13 @@ class TTMiniMaxH3StackLoader:
                     "INT",
                     {"default": DEFAULT_HTTP_TIMEOUT_S, "min": MIN_HTTP_TIMEOUT_S, "max": MAX_HTTP_TIMEOUT_S},
                 ),
+                "batch_id": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "tooltip": "Optional batch tag shared across videos and images for one-click Priority targeting.",
+                    },
+                ),
             },
         }
 
@@ -838,6 +845,7 @@ class TTMiniMaxH3StackLoader:
         h6_sock: str = DEFAULT_H6_SOCK,
         card2_url: str = DEFAULT_CARD2_URL,
         timeout_s: int = DEFAULT_HTTP_TIMEOUT_S,
+        batch_id: str = "",
     ):
         mode_key = resolve_mode_key(mode)
         profile_key = resolve_profile_key(profile)
@@ -929,10 +937,15 @@ class TTMiniMaxH3StackLoader:
         fast_video_vae = hooks.wrap_vae(_STACK_SHELL_CACHE["video_vae"], sock_clean, int(vae_tile_size))
         audio_vae = _STACK_SHELL_CACHE["audio_vae"]
         opts = getattr(model, "model_options", None)
+        batch_id_clean = batch_id.strip() if isinstance(batch_id, str) else ""
         if isinstance(opts, dict):
             topts = opts.setdefault("transformer_options", {})
             if isinstance(topts, dict):
                 topts["_h3_gate_vaes"] = (fast_video_vae, audio_vae)
+                if batch_id_clean:
+                    topts["_h3_batch_id"] = batch_id_clean
+                else:
+                    topts.pop("_h3_batch_id", None)
                 if abs(float(shift_video) - DEFAULT_SHIFT_VIDEO) > SHIFT_DIFF_EPS:
                     topts["_h3_explicit_shift_video"] = float(shift_video)
                 else:
@@ -950,9 +963,7 @@ class TTMiniMaxH3StackLoader:
         clip = hooks.load_clip(card2_url, int(timeout_s))
 
         dram_free = stat_info.get("dram_free_mib_per_card", "?")
-        hifi4_active = (profile_key in ("pristine_hifi4", "pristine_bf16_hifi4")) or bool(
-            stat_info.get("pristine_hifi4", False)
-        )
+        hifi4_active = profile_key in ("pristine_hifi4", "pristine_bf16_hifi4")
         img_prof = stat_info.get("image_profile") or "off"
         status_info = (
             f"MiniMax H3 4-Card P150 K4 Ready | mode={mode_key} | profile={profile_key} | "
@@ -1751,7 +1762,12 @@ def _std_http_call(
         with urllib.request.urlopen(req, timeout=int(timeout_s)) as resp:
             return int(resp.status), resp.read(), {k.lower(): v for k, v in resp.headers.items()}
     except urllib.error.HTTPError as exc:
-        return int(exc.code), exc.read(), {k.lower(): v for k, v in (exc.headers.items() if exc.headers else ())}
+        try:
+            body_err = exc.read()
+            hdrs_err = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else ())}
+        finally:
+            exc.close()
+        return int(exc.code), body_err, hdrs_err
 
 
 def _post_jobs_with_idempotency_retry(
@@ -1916,12 +1932,13 @@ def _remote_post_via_async_jobs(
                 last_step, last_max = step, max_steps
             if status == "done":
                 terminal = True
+                res_deadline = max(deadline, time.monotonic() + REMOTE_TRANSIENT_RETRY_DEADLINE_S)
                 rc, mp4_bytes, rhdrs = _poll_get_with_transient_retry(
                     call,
                     f"{base}/jobs/{job_id}/result?consume=1",
                     max(REMOTE_HTTP_OP_TIMEOUT_S, int(timeout_s)),
                     interrupt_check_fn=interrupt_check_fn,
-                    overall_deadline=deadline,
+                    overall_deadline=res_deadline,
                 )
                 if rc != HTTP_STATUS_OK:
                     raise RuntimeError(
@@ -1966,7 +1983,10 @@ def _sync_remote_post(
             metrics = resp.headers.get("X-H3-Metrics") or "{}"
             return mp4_bytes, metrics
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            body = exc.read().decode("utf-8", errors="replace")
+        finally:
+            exc.close()
         raise RuntimeError(f"MiniMax H3 Video API HTTP {exc.code} at {endpoint}: {body}") from exc
     except Exception as exc:
         raise RuntimeError(f"MiniMax H3 Video API request failed at {endpoint}: {exc}") from exc
@@ -2424,10 +2444,54 @@ def _sync_image_post(endpoint: str, payload: dict[str, Any], timeout_s: int) -> 
         with urllib.request.urlopen(req, timeout=int(timeout_s)) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            body = exc.read().decode("utf-8", errors="replace")
+        finally:
+            exc.close()
         raise RuntimeError(f"MiniMax-H3-Image HTTP {exc.code} at {endpoint}: {body}") from exc
     except Exception as exc:
         raise RuntimeError(f"MiniMax-H3-Image request failed at {endpoint}: {exc}") from exc
+
+
+IMAGE_SUBMIT_RETRY_HTTP_CODES = frozenset({503})
+
+
+def _post_image_jobs_with_transient_retry(
+    call: Callable[[str, str, bytes | None, int], tuple[int, bytes, dict[str, str]]],
+    url: str,
+    body_bytes: bytes,
+    timeout_s: int,
+    *,
+    interrupt_check_fn: Callable[[], None] | None = None,
+    overall_deadline: float,
+) -> tuple[int, bytes, dict[str, str]]:
+    """Retry ONLY pre-acceptance errors (HTTP 503 or ConnectionRefusedError) on POST /v1/images/jobs."""
+    retry_deadline = min(overall_deadline, time.monotonic() + REMOTE_TRANSIENT_RETRY_DEADLINE_S)
+    backoff = REMOTE_TRANSIENT_RETRY_BASE_S
+    last_exc: Exception | None = None
+    for attempt in range(REMOTE_TRANSIENT_RETRY_MAX):
+        if interrupt_check_fn is not None:
+            interrupt_check_fn()
+        try:
+            sc, sraw, sh = call("POST", url, body_bytes, timeout_s)
+            if sc not in IMAGE_SUBMIT_RETRY_HTTP_CODES or attempt + 1 >= REMOTE_TRANSIENT_RETRY_MAX:
+                return sc, sraw, sh
+            last_exc = RuntimeError(f"Transient HTTP {sc} submitting {url}")
+        except (ConnectionRefusedError, urllib.error.URLError) as exc:
+            if isinstance(exc, urllib.error.URLError) and not isinstance(getattr(exc, "reason", None), ConnectionRefusedError):
+                raise
+            last_exc = exc
+            if attempt + 1 >= REMOTE_TRANSIENT_RETRY_MAX:
+                raise
+        rem = retry_deadline - time.monotonic()
+        if rem <= 0.0:
+            if last_exc is not None:
+                raise last_exc
+            break
+        time.sleep(min(backoff, rem))
+        backoff = min(REMOTE_TRANSIENT_RETRY_MAX_S, backoff * 2.0)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _image_post_via_async_jobs(
@@ -2448,10 +2512,19 @@ def _image_post_via_async_jobs(
     call = http_fn if http_fn is not None else _std_http_call
     if interrupt_check_fn is not None:
         interrupt_check_fn()
-    code, raw, _hdrs = call("POST", f"{base}/v1/images/jobs", json.dumps(payload).encode("utf-8"), REMOTE_HTTP_OP_TIMEOUT_S)
+    t_sub0 = time.monotonic()
+    body_bytes = json.dumps(payload).encode("utf-8")
+    code, raw, _hdrs = _post_image_jobs_with_transient_retry(
+        call,
+        f"{base}/v1/images/jobs",
+        body_bytes,
+        REMOTE_HTTP_OP_TIMEOUT_S,
+        interrupt_check_fn=interrupt_check_fn,
+        overall_deadline=t_sub0 + float(timeout_s),
+    )
     if code == HTTP_STATUS_NOT_FOUND:
         if http_fn is not None:
-            sc, sraw, _sh = call("POST", endpoint, json.dumps(payload).encode("utf-8"), int(timeout_s))
+            sc, sraw, _sh = call("POST", endpoint, body_bytes, int(timeout_s))
             if sc != HTTP_STATUS_OK:
                 raise RuntimeError(f"MiniMax-H3-Image HTTP {sc} at {endpoint}: {sraw.decode('utf-8', errors='replace')}")
             return json.loads(sraw.decode("utf-8"))
@@ -2509,12 +2582,13 @@ def _image_post_via_async_jobs(
                 last_step, last_max = step, max_steps
             if status == "done":
                 terminal = True
+                res_deadline = max(deadline, time.monotonic() + REMOTE_TRANSIENT_RETRY_DEADLINE_S)
                 rc, rraw, _rh = _poll_get_with_transient_retry(
                     call,
                     f"{base}/v1/images/jobs/{job_id}/result",
                     max(REMOTE_HTTP_OP_TIMEOUT_S, int(timeout_s)),
                     interrupt_check_fn=interrupt_check_fn,
-                    overall_deadline=deadline,
+                    overall_deadline=res_deadline,
                 )
                 if rc != HTTP_STATUS_OK:
                     raise RuntimeError(
@@ -2577,7 +2651,12 @@ def _std_stack_http_call(
         with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
             return int(resp.status), resp.read(), {k.lower(): v for k, v in resp.headers.items()}
     except urllib.error.HTTPError as exc:
-        return int(exc.code), exc.read(), {k.lower(): v for k, v in (exc.headers.items() if exc.headers else ())}
+        try:
+            body_err = exc.read()
+            hdrs_err = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else ())}
+        finally:
+            exc.close()
+        return int(exc.code), body_err, hdrs_err
 
 
 def _is_local_8199_url(server_url: str) -> bool:
@@ -2654,15 +2733,18 @@ def _read_owner_token() -> str | None:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_OWNER_TOKEN_BYTES:
             os.close(fd)
+            fd = -1
             return None
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
             tok = fh.read(MAX_OWNER_TOKEN_BYTES + 1).strip()
         return tok or None
     except OSError:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         return None
 
 
@@ -2959,6 +3041,14 @@ class TTMiniMaxH3ImageGenerate:
 
         size_str = resolve_image_size(size_preset, custom_width, custom_height)
         min_area = IMAGE_MIN_AREA_LABEL_TO_VAL.get(min_generation_area, IMAGE_DEFAULT_MIN_AREA)
+        if size_str is not None and min_generation_area == DEFAULT_IMAGE_MIN_AREA_LABEL and "x" in size_str:
+            parts_sz = size_str.lower().split("x", 1)
+            try:
+                req_area = int(parts_sz[0]) * int(parts_sz[1])
+                if req_area > 0:
+                    min_area = min(min_area, req_area)
+            except ValueError:
+                pass
         payload: dict[str, Any] = {
             "prompt": prompt,
             "seed": int(seed),

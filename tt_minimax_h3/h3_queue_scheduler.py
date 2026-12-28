@@ -23,6 +23,7 @@ import threading
 import time
 from typing import Any, Callable, Sequence
 import uuid
+import weakref
 
 OPERATOR = "operator"
 DEFAULT_FRIEND = "friend"
@@ -905,6 +906,16 @@ def _percentile(sorted_vals: Sequence[float], pct: float) -> float | None:
     return round(val, ROUND_S_DIGITS)
 
 
+def _close_sqlite_conn_ref(conn_box: list[sqlite3.Connection | None]) -> None:
+    conn = conn_box[0]
+    conn_box[0] = None
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 class OptimizationArchive:
     """Durable WAL SQLite archive (never pruned by 2-day JSONL retention) for card utilization & thermal insights."""
 
@@ -918,10 +929,18 @@ class OptimizationArchive:
         self._wall_ms = wall_ms_fn if wall_ms_fn is not None else (lambda: int(time.time() * MS_PER_SEC))
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
+        self._conn_box: list[sqlite3.Connection | None] = [None]
+        self._finalizer = weakref.finalize(self, _close_sqlite_conn_ref, self._conn_box)
         self._schema_ready = False
         self._write_count = 0
         self._write_errors = 0
         self._init_schema()
+
+    def __enter__(self) -> "OptimizationArchive":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
 
     @staticmethod
     def _is_safe_file(p: Path) -> bool:
@@ -947,6 +966,7 @@ class OptimizationArchive:
     def _close_conn_locked(self) -> None:
         conn = self._conn
         self._conn = None
+        self._conn_box[0] = None
         if conn is not None:
             try:
                 conn.close()
@@ -987,6 +1007,7 @@ class OptimizationArchive:
                 check_same_thread=False,
             )
             self._conn = conn
+            self._conn_box[0] = conn
             conn.execute(f"PRAGMA busy_timeout={ARCHIVE_SQLITE_BUSY_MS}")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
@@ -1595,6 +1616,12 @@ class TelemetryLog:
         if self._archive is not None:
             self._archive.close()
 
+    def __enter__(self) -> "TelemetryLog":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
     @property
     def archive(self) -> OptimizationArchive | None:
         return self._archive
@@ -1791,6 +1818,15 @@ class FairQueueScheduler:
     @property
     def telemetry(self) -> TelemetryLog:
         return self._telemetry
+
+    def close(self) -> None:
+        self._telemetry.close()
+
+    def __enter__(self) -> "FairQueueScheduler":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
 
     def _emit_events(self, events: Sequence[dict[str, Any]]) -> None:
         for ev in events:
@@ -2266,11 +2302,12 @@ class FairQueueScheduler:
                     if grace_wake is not None:
                         wake_out = None if grace_wake == 0.0 else grace_wake
                     else:
+                        hold_blocks_non_priority = hold_rem > 0.0 and self._hold_mode == "non_priority"
                         if self._priority_stack:
                             top = self._priority_stack[-1]
                             matches = [w for w in pending if top.matches(w)]
                             if matches:
-                                if top.mode == "rush" and top.burst_used >= top.ratio:
+                                if top.mode == "rush" and top.burst_used >= top.ratio and not hold_blocks_non_priority:
                                     non_matches = [w for w in pending if not top.matches(w)]
                                     if non_matches:
                                         top.burst_used = 0
@@ -2307,7 +2344,7 @@ class FairQueueScheduler:
                                     pending_events.append(
                                         self._record_dispatch_locked(chosen, now, reason, len(pending))
                                     )
-                            elif top.mode == "rush" and top.burst_used >= top.ratio:
+                            elif top.mode == "rush" and top.burst_used >= top.ratio and not hold_blocks_non_priority:
                                 non_matches = [w for w in pending if not top.matches(w)]
                                 if non_matches:
                                     top.burst_used = 0
@@ -2651,6 +2688,16 @@ class FairQueueScheduler:
         next_seq = max((w.seq for w in pending), default=0) + 1
         next_prio = max((float(w.priority_num) for w in pending), default=0.0) + 1.0
         top_order = stack_snap[-1] if stack_snap else None
+        top_has_matches = (
+            top_order is not None
+            and (any(top_order.matches(w) for w in pending) or any(top_order.matches(r) for r in running))
+        )
+        top_grace_rem = 0.0
+        if top_order is not None and not top_has_matches:
+            if top_order.started_count == 0:
+                top_grace_rem = max(0.0, top_order.arm_grace_s - (now_mono - top_order.created_at))
+            elif top_order.cap is None or top_order.started_count < top_order.cap:
+                top_grace_rem = max(0.0, top_order.handoff_grace_s - (now_mono - top_order.last_activity_at))
         if_sent_now: dict[str, float | None] = {}
         for tn in tenants_set:
             synth = QueuedWork(
@@ -2664,6 +2711,8 @@ class FairQueueScheduler:
             if hold_rem > 0.0:
                 if hold_mode == "all" or (hold_mode == "non_priority" and (top_order is None or not top_order.matches(synth))):
                     extra_hold = hold_rem
+            if top_grace_rem > 0.0 and top_order is not None and not top_order.matches(synth):
+                extra_hold = max(extra_hold, top_grace_rem)
             if not running and not pending:
                 if_sent_now[tn] = round(extra_hold, ROUND_S_DIGITS)
                 continue
@@ -2955,6 +3004,11 @@ class ExternalTaskRegistry:
             action = "continue"
             reason = ""
             if t.state == "running":
+                if t.pause_requested and t.pause_origin == "priority" and not priority_active:
+                    t.pause_requested = False
+                    t.pause_requested_by = None
+                    t.pause_reason = ""
+                    t.pause_origin = ""
                 if t.resumable and (t.pause_requested or priority_active):
                     action = "pause"
                     reason = t.pause_reason or "priority_active"

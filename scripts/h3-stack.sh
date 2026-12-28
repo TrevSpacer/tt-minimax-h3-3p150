@@ -25,7 +25,7 @@ UNIT_H3IMG="h6-card-h3family.service"
 H3_DIR="${H3_DIR:-./tt_minimax_h3}"
 SHM_DIR="${H3_SHM_DIR:-/dev/shm}"
 COMFY_DIR="${H3_COMFY_DIR:-./comfy}"
-FRIEND_DIR="${H3_COMFYFRIEND_DIR:-./comfy_remote}"
+FRIEND_DIR="${H3_REMOTE_CLIENT_DIR:-./comfy_remote}"
 READY="${H3_READY_FILE:-${H3_DIR}/h6.ready}"
 SOCK="${H3_SOCK_FILE:-${H3_DIR}/h6.sock}"
 LOCK_FILE="${H3_STACK_LOCK_FILE:-${H3_DIR}/h3_stack.lock}"
@@ -65,7 +65,11 @@ acquire_stack_op_lock() {
     return 0
   fi
   mkdir -p "$(dirname "$STACK_OP_FLOCK")" 2>/dev/null || true
-  exec 9>"$STACK_OP_FLOCK"
+  if [ -L "$STACK_OP_FLOCK" ]; then
+    echo "ERROR: refusing symlink lock file: $STACK_OP_FLOCK" >&2
+    exit 4
+  fi
+  exec 9>>"$STACK_OP_FLOCK"
   if ! flock -w 30 9; then
     echo "ERROR: another h3-stack / h3-ckpt / tt-ensure-eth operation holds $STACK_OP_FLOCK" >&2
     exit 4
@@ -497,6 +501,8 @@ if deep:
                     return bytes(b)
                 hl = struct.unpack("<I", _rn(4))[0]
                 bl = struct.unpack("<Q", _rn(8))[0]
+                if hl > 1048576 or bl > 16777216:
+                    raise ValueError(f"oversized sock_stats frame (hl={hl}, bl={bl})")
                 sock_stats = json.loads(_rn(hl).decode("utf-8"))
                 if bl: _rn(bl)
             finally:
@@ -552,12 +558,13 @@ if "cards" in d:
             rpm = tel["fan_rpms"].get(str(c["dev_id"]))
             rpm_s = f"{rpm} RPM" if rpm is not None else "n/a"
             temp_s = f"{c['temp_c']}C" if c.get("temp_c") is not None else "n/a"
-            tag = "DEGRADED" if c["degraded"] else ("TRIP" if c.get("therm_trip_count", 0) > 0 else "OK")
+            tc = c.get("therm_trip_count")
+            tag = "DEGRADED" if c["degraded"] else ("UNREADABLE" if tc is None else ("TRIP" if int(tc) > 0 else "OK"))
             print(
                 f"  card {c['dev_id']} [{tag}] type={c.get('card_type') or 'n/a'} temp={temp_s} "
                 f"link={c['current_link_speed']} x{c['current_link_width']} (max={c['max_link_speed']}) "
                 f"aer_cor={c['aer_cor']} aer_nf={c['aer_nonfatal']} aer_f={c.get('aer_fatal', 0)} "
-                f"therm_trip={c.get('therm_trip_count', 0)} hb={c.get('heartbeat')} fan={rpm_s}"
+                f"therm_trip={tc if tc is not None else 'n/a'} hb={c.get('heartbeat')} fan={rpm_s}"
             )
         print(
             f"  pcie_summary degraded_links={tel['degraded_links']} edac_ue={cards['edac_ue']} edac_ce={cards['edac_ce']} "
@@ -847,8 +854,8 @@ if os.path.isdir(metal_dir) and not os.path.islink(metal_dir):
     try:
         if ready_file and os.path.isfile(ready_file):
             rmt = float(os.lstat(ready_file).st_mtime)
-            if rmt > protect_cutoff and rmt <= now_s:
-                protect_cutoff = rmt
+            if rmt <= now_s:
+                protect_cutoff = min(protect_cutoff, rmt - 600.0)
     except OSError:
         pass
     my_uid = os.getuid()
@@ -968,6 +975,7 @@ if os.path.isdir(comfy_in) and not os.path.islink(comfy_in):
         except OSError:
             pass
 
+rep["weight_dir_count"] = len(rep.get("active_weight_dirs") or ()) + len(rep.get("stale_weight_dirs") or ())
 rep["tt_metal_cache"] = {
     "root": metal_dir, "bytes": metal_bytes, "files": metal_files,
     "prunable_entries": metal_prunable_entries, "prunable_bytes": metal_prunable_bytes,
@@ -1056,6 +1064,12 @@ cmd_verify_deploy() {
   fi
   if [ -f "${H3_DIR}/tt_minimax_h3/nodes.py" ]; then
     _cmp_pair "${H3_DIR}/tt_minimax_h3/nodes.py" "${COMFY_DIR}/custom_nodes/tt_minimax_h3/nodes.py" "h3_dir/tt_minimax_h3/nodes.py"
+  fi
+  if [ -f "${H3_DIR}/tt_minimax_h3/__init__.py" ]; then
+    _cmp_pair "${H3_DIR}/tt_minimax_h3/__init__.py" "${COMFY_DIR}/custom_nodes/tt_minimax_h3/__init__.py" "h3_dir/tt_minimax_h3/__init__.py"
+  fi
+  if [ -f "${H3_DIR}/tt_minimax_h3/queue_gate.py" ]; then
+    _cmp_pair "${H3_DIR}/tt_minimax_h3/queue_gate.py" "${COMFY_DIR}/custom_nodes/tt_minimax_h3/queue_gate.py" "h3_dir/tt_minimax_h3/queue_gate.py"
   fi
   _cmp_pair "${COMFY_DIR}/custom_nodes/tt_minimax_h3/nodes.py" "${FRIEND_DIR}/custom_nodes/tt_minimax_h3/nodes.py" "tt_minimax_h3/nodes.py"
   _cmp_pair "${COMFY_DIR}/custom_nodes/tt_minimax_h3/__init__.py" "${FRIEND_DIR}/custom_nodes/tt_minimax_h3/__init__.py" "tt_minimax_h3/__init__.py"

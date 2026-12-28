@@ -25,7 +25,7 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## 08 MASTER PIPELINE — MiniMax-H3-Image (16-Ref 4-16 MP) -> MiniMax-H3-Video (24fps + Audio)\n\n- **Zero model switching (Mode A All-Resident, `h3-stack h3image`):** Both Image DiT (`54 dB` VAE) and Video DiT + Shared Qwen3-VL-32B stay resident simultaneously on 4x P150!\n- **Stage 1 (`~2.5–3.5 s`):** Generate or 16-ref-edit your locked 16:9 cinema keyframe with `TTMiniMaxH3ImageGenerate`.\n- **Stage 2 (`~46–48 s` `bfp8_sparse`):** Feeds straight into `MiniMaxH3ImageToVideo` (`first_frame`) -> 141f 24fps Cinema Video + Synced Audio! For hero depth shots, select `pristine_hifi4` (`0 B` instant switch, `<=16st`)."
+        "## 08 MASTER PIPELINE — MiniMax-H3-Image (16-Ref 4-16 MP) -> MiniMax-H3-Video (24fps + Audio)\n\n- **Zero model switching (Mode A All-Resident, auto-switches `flux3 -> h3image` via `:8197/stack` when idle):** Both Image DiT (`54 dB` VAE) and Video DiT + Shared Qwen3-VL-32B stay resident simultaneously on 4x P150!\n- **Stage 1 (`~2.5–3.5 s`):** Generate or 16-ref-edit your locked 16:9 cinema keyframe with `TTMiniMaxH3ImageGenerate`.\n- **Stage 2 (`~46–48 s` `bfp8_sparse`):** Feeds straight into `MiniMaxH3ImageToVideo` (`first_frame`) -> 141f 24fps Cinema Video + Synced Audio! Set a shared `batch_id` on both `TTMiniMaxH3ImageGenerate` and `TTMiniMaxH3StackLoader` for one-click Priority targeting, or select `pristine_hifi4` (`0 B` instant switch, `<=16st`) for hero depth shots."
       ],
       "title": "08 · MASTER H3-Image -> H3-Video (100% Co-Resident 4x P150)"
     },
@@ -131,7 +131,8 @@
         256,
         "/tmp/tt_minimax_h3_h6.sock",
         "http://127.0.0.1:8198",
-        180
+        180,
+        ""
       ],
       "title": "1. H3 4-Card Stack (fl2va · bfp8_sparse v3)"
     },

@@ -144,7 +144,8 @@
         256,
         "/tmp/tt_minimax_h3_h6.sock",
         "http://127.0.0.1:8198",
-        180
+        180,
+        ""
       ],
       "title": "1. H3 4-Card Stack (fl2va · bfp8_sparse v3)"
     },
@@ -963,6 +964,14 @@
           "link": 40
         },
         {
+          "name": "prompt",
+          "type": "STRING",
+          "link": 42,
+          "widget": {
+            "name": "prompt"
+          }
+        },
+        {
           "name": "width",
           "type": "INT",
           "link": 46,
@@ -985,27 +994,21 @@
           "widget": {
             "name": "length"
           }
-        },
-        {
-          "name": "prompt",
-          "type": "STRING",
-          "link": 42,
-          "widget": {
-            "name": "prompt"
-          }
         }
       ],
       "outputs": [
         {
-          "name": "conditioning",
+          "name": "positive",
           "type": "CONDITIONING",
+          "slot_index": 0,
           "links": [
             55
           ]
         },
         {
-          "name": "latent",
+          "name": "LATENT",
           "type": "LATENT",
+          "slot_index": 1,
           "links": [
             61
           ]
@@ -1053,6 +1056,14 @@
           "link": 41
         },
         {
+          "name": "prompt",
+          "type": "STRING",
+          "link": 43,
+          "widget": {
+            "name": "prompt"
+          }
+        },
+        {
           "name": "width",
           "type": "INT",
           "link": 51,
@@ -1075,27 +1086,21 @@
           "widget": {
             "name": "length"
           }
-        },
-        {
-          "name": "prompt",
-          "type": "STRING",
-          "link": 43,
-          "widget": {
-            "name": "prompt"
-          }
         }
       ],
       "outputs": [
         {
-          "name": "conditioning",
+          "name": "positive",
           "type": "CONDITIONING",
+          "slot_index": 0,
           "links": [
             56
           ]
         },
         {
-          "name": "latent",
+          "name": "LATENT",
           "type": "LATENT",
+          "slot_index": 1,
           "links": []
         }
       ],
@@ -1233,6 +1238,7 @@
         {
           "name": "output",
           "type": "LATENT",
+          "slot_index": 0,
           "links": [
             62
           ]
@@ -1240,12 +1246,14 @@
         {
           "name": "denoised_output",
           "type": "LATENT",
+          "slot_index": 1,
           "links": []
         }
       ],
       "properties": {
         "Node name for S&R": "SamplerCustomAdvanced"
       },
+      "widgets_values": [],
       "title": "Denoise DiT (SamplerCustomAdvanced)"
     },
     {
@@ -1743,7 +1751,7 @@
       21,
       0,
       22,
-      6,
+      3,
       "STRING"
     ],
     [
@@ -1751,7 +1759,7 @@
       21,
       1,
       23,
-      6,
+      3,
       "STRING"
     ],
     [
@@ -1775,7 +1783,7 @@
       2,
       4,
       22,
-      3,
+      4,
       "INT"
     ],
     [
@@ -1783,7 +1791,7 @@
       2,
       5,
       22,
-      4,
+      5,
       "INT"
     ],
     [
@@ -1791,7 +1799,7 @@
       2,
       6,
       22,
-      5,
+      6,
       "INT"
     ],
     [
@@ -1815,7 +1823,7 @@
       2,
       4,
       23,
-      3,
+      4,
       "INT"
     ],
     [
@@ -1823,7 +1831,7 @@
       2,
       5,
       23,
-      4,
+      5,
       "INT"
     ],
     [
@@ -1831,7 +1839,7 @@
       2,
       6,
       23,
-      5,
+      6,
       "INT"
     ],
     [

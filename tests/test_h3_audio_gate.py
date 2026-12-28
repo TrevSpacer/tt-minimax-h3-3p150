@@ -421,3 +421,34 @@ def test_floor17_audio_gate_batch_lufs_stft_chunk_and_validation(tmp_path: Path)
     found = ag.expand_audio_media_paths([tmp_path])
     assert vis in found and hid not in found
 
+
+def test_floor19_audio_gate_ola_kweight_and_constant_envelope_lag() -> None:
+    """Floor 19 #38/#39: OLA K-weighting matches direct FFT to <1e-5 dB on long clips; constant envelopes report lag_ms=0.0."""
+    sr = 32000
+    n_long = ag.LUFS_OLA_TRIGGER_SAMPLES + 40_000  # triggers OLA block FFT path
+    t = np.arange(n_long, dtype=np.float64) / float(sr)
+    sig = np.stack([
+        (0.25 * np.sin(2.0 * np.pi * 440.0 * t) + 0.08 * np.sin(2.0 * np.pi * 1760.0 * t)).astype(np.float32),
+        (0.20 * np.sin(2.0 * np.pi * 660.0 * t)).astype(np.float32),
+    ], axis=0)
+    kw_ola = ag._apply_kweight_fft(sig.astype(np.float64), sr)
+    # Compare against direct full-length FFT reference
+    ir_pad = max(ag.LUFS_IR_PAD_SAMPLES, int(np.ceil(ag.LUFS_IR_PAD_S * float(sr))))
+    n_fft_full = 1 << (n_long + ir_pad - 1).bit_length()
+    (b0_1, b1_1, b2_1, a1_1, a2_1), (b0_2, b1_2, b2_2, a1_2, a2_2) = ag._kweight_biquads(sr)
+    om = 2.0 * np.pi * np.fft.rfftfreq(n_fft_full, d=1.0)
+    z1 = np.exp(-1j * om)
+    z2 = z1 * z1
+    h_tot = ((b0_1 + b1_1 * z1 + b2_1 * z2) / (1.0 + a1_1 * z1 + a2_1 * z2)) * (
+        (b0_2 + b1_2 * z1 + b2_2 * z2) / (1.0 + a1_2 * z1 + a2_2 * z2)
+    )
+    kw_ref = np.fft.irfft(np.fft.rfft(sig.astype(np.float64), n=n_fft_full, axis=1) * h_tot[None, :], n=n_fft_full, axis=1)[:, :n_long]
+    assert float(np.max(np.abs(kw_ola - kw_ref))) < 1e-6
+
+    # Constant-envelope pure sine must yield env_lag_ms == 0.0 (not -max_lag*10ms)
+    t2 = np.arange(sr * 2, dtype=np.float32) / float(sr)
+    tone = np.stack([0.3 * np.sin(2.0 * np.pi * 500.0 * t2)] * 2, axis=0)
+    cmp_tone = ag.compare_waveforms(tone, tone, sample_rate=sr)
+    assert cmp_tone["env_lag_ms"] == 0.0 and cmp_tone["env_pcc"] == 1.0
+
+

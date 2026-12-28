@@ -23,6 +23,7 @@ from collections import OrderedDict
 import concurrent.futures
 import hashlib
 import json
+import math
 import mmap
 import os
 import struct
@@ -488,6 +489,9 @@ def oncard_pack(kinds: list[tuple[int, int, str]], v: torch.Tensor, a: torch.Ten
 ENV_SDPA_LOFI_RANGE = "H6_SDPA_LOFI_RANGE"
 
 
+SAFETENSORS_MAX_HEADER_BYTES = 100 * 1024 * 1024
+
+
 class SafetensorsMmap:
     def __init__(self, path: str) -> None:
         self.path = path
@@ -495,11 +499,17 @@ class SafetensorsMmap:
         self.mm = None
         try:
             self.f = open(path, "rb")
+            file_size = os.fstat(self.f.fileno()).st_size
             hdr_raw = self.f.read(ST_HDR_BYTES)
             if len(hdr_raw) != ST_HDR_BYTES:
                 raise ValueError(f"truncated safetensors header in {path}")
             n = struct.unpack("<Q", hdr_raw)[0]
-            self.h = json.loads(self.f.read(n))
+            if n == 0 or n > SAFETENSORS_MAX_HEADER_BYTES or (ST_HDR_BYTES + n) > file_size:
+                raise ValueError(f"invalid safetensors header size {n} (file_size={file_size}) in {path}")
+            hdr_bytes = self.f.read(n)
+            if len(hdr_bytes) != n:
+                raise ValueError(f"truncated safetensors header payload in {path}")
+            self.h = json.loads(hdr_bytes)
             self.d0 = ST_HDR_BYTES + n
             self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_COPY)
         except BaseException:
@@ -510,15 +520,19 @@ class SafetensorsMmap:
         e = self.h[key]
         a, b = int(e["data_offsets"][0]), int(e["data_offsets"][1])
         dt = _DTYPE_MAP[e["dtype"]]
+        shape = e["shape"]
+        if not isinstance(shape, (list, tuple)) or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape):
+            raise ValueError(f"Invalid safetensors shape {shape!r} for {key!r}")
         elem_size = torch.empty((), dtype=dt).element_size()
-        if a < 0 or b < a or (self.d0 + b) > len(self.mm) or ((b - a) % elem_size) != 0:
+        expected_bytes = math.prod(shape) * elem_size
+        if a < 0 or b < a or (self.d0 + b) > len(self.mm) or (b - a) != expected_bytes:
             raise ValueError(
-                f"Invalid safetensors slice [{a}:{b}] (d0={self.d0}, len={len(self.mm)}, elem={elem_size}) for {key!r}"
+                f"Invalid safetensors slice [{a}:{b}] (expected={expected_bytes}, d0={self.d0}, len={len(self.mm)}) for {key!r}"
             )
         if b == a:
-            return torch.empty(e["shape"], dtype=dt)
+            return torch.empty(shape, dtype=dt)
         numel = (b - a) // elem_size
-        return torch.frombuffer(self.mm, dtype=dt, count=numel, offset=self.d0 + a).reshape(e["shape"])
+        return torch.frombuffer(self.mm, dtype=dt, count=numel, offset=self.d0 + a).reshape(shape)
 
     def has(self, key: str) -> bool:
         return key in self.h
@@ -828,6 +842,49 @@ class H3FastStack:
         self.ffn_c = FFN // tp
 
         self.fabric_pkt_bytes = resolve_fabric_pkt_bytes(profile, fabric_pkt_bytes)
+        self._own_mesh = False
+        self.mesh = None
+        self.W = []
+        self.oc_dev = {}
+        self.tr_w = {}
+        self._host_swap_w = {}
+        self._ckpt_host_bundles = {}
+        self.st = None
+        self.bh_kernels = None
+        self.tmat_tt = None
+        self._mod_blk0_dev = None
+        self._d2h_pool = None
+        self._route_cache = {}
+        self._route_caches = OrderedDict()
+        self._ctx_cache = {}
+        self._ag_bufs = {}
+        self._rs_bufs = {}
+        self._mod_dev_cache = {}
+        try:
+            self._init_runtime(
+                ckpt=ckpt,
+                tp=tp,
+                l1_small_size=l1_small_size,
+                trace_region_size=trace_region_size,
+                mesh=mesh,
+                fabric_pkt_bytes=fabric_pkt_bytes,
+                allow_env_hifi4=allow_env_hifi4,
+            )
+        except BaseException:
+            self.close()
+            raise
+
+    def _init_runtime(
+        self,
+        *,
+        ckpt: str,
+        tp: int,
+        l1_small_size: int,
+        trace_region_size: int,
+        mesh: ttnn.MeshDevice | None,
+        fabric_pkt_bytes: int | None,
+        allow_env_hifi4: bool,
+    ) -> None:
         self._own_mesh = mesh is None
         if mesh is None:
             rc = ttnn.FabricRouterConfig()
@@ -1430,7 +1487,7 @@ class H3FastStack:
         sig, files = self._dit_weight_cache_spec(want_tr=want_tr)
         try:
             cdir = wc.resolve_cache_dir(wc.get_weight_cache_root(), self.ckpt, component="dit", sig=sig)
-            cdir.mkdir(parents=True, exist_ok=True)
+            wc.ensure_private_cache_dir(cdir)
             for i, blk in enumerate(self.W):
                 for k, t in blk.items():
                     ttnn.dump_tensor(str(wc.safe_tensor_path(cdir, f"b{i}_{k}.tensorbin")), t)
@@ -2012,10 +2069,39 @@ class H3FastStack:
 
         target = bundles[alt_real]
         # Pre-flight completeness check BEFORE touching live device memory (never silently skip a key!)
+        if len(target.get("W", [])) != len(self.W):
+            raise RuntimeError(f"Hot-swap bundle block count {len(target.get('W', []))} != {len(self.W)}")
         for i, blk_dev in enumerate(self.W):
             for k in blk_dev:
                 if k not in target["W"][i]:
                     raise RuntimeError(f"Hot-swap bundle missing block {i} key {k!r}")
+        if self.oc_level != "off" and self.oc_dev:
+            oc_h = target.get("oc_dev")
+            if not isinstance(oc_h, dict):
+                raise RuntimeError("Hot-swap bundle missing oc_dev weights")
+            for k, dev_v in self.oc_dev.items():
+                if k in ("vw_pdd", "vb_pdd"):
+                    if k not in oc_h or len(oc_h[k]) != len(dev_v):
+                        raise RuntimeError(f"Hot-swap bundle missing or mismatched oc_dev[{k!r}]")
+                elif k in ("vw", "vb") and "vw_pdd" in self.oc_dev:
+                    continue
+                elif k not in oc_h:
+                    raise RuntimeError(f"Hot-swap bundle missing oc_dev key {k!r}")
+        if self.tr_w:
+            tr_h = target.get("tr_w")
+            if not isinstance(tr_h, dict):
+                raise RuntimeError("Hot-swap bundle missing tr_w weights")
+            for k in ("cond_w", "cond_b", "final_n"):
+                if k in self.tr_w and k not in tr_h:
+                    raise RuntimeError(f"Hot-swap bundle missing tr_w key {k!r}")
+            dev_tr_blks = self.tr_w.get("blocks", [])
+            h_tr_blks = tr_h.get("blocks", [])
+            if len(h_tr_blks) != len(dev_tr_blks):
+                raise RuntimeError(f"Hot-swap bundle tr_w blocks {len(h_tr_blks)} != {len(dev_tr_blks)}")
+            for bi, tb_dev in enumerate(dev_tr_blks):
+                for k in tb_dev:
+                    if k not in h_tr_blks[bi]:
+                        raise RuntimeError(f"Hot-swap bundle missing tr_w block {bi} key {k!r}")
         t_sw0 = time.perf_counter()
         self.release_traces()
         ttnn.synchronize_device(self.mesh)
@@ -2033,18 +2119,17 @@ class H3FastStack:
                             ttnn.copy_host_to_device_tensor(oc_h[k][j], dev_t)
                     elif k in ("vw", "vb") and "vw_pdd" in self.oc_dev:
                         continue
-                    elif k in oc_h:
+                    else:
                         ttnn.copy_host_to_device_tensor(oc_h[k], dev_v)
-            if self.tr_w and bundle.get("tr_w"):
+            if self.tr_w:
                 tr_h = bundle["tr_w"]
                 for k in ("cond_w", "cond_b", "final_n"):
-                    if k in self.tr_w and k in tr_h:
+                    if k in self.tr_w:
                         ttnn.copy_host_to_device_tensor(tr_h[k], self.tr_w[k])
                 for bi, tb_dev in enumerate(self.tr_w.get("blocks", [])):
                     tb_h = tr_h["blocks"][bi]
                     for k, dev_t in tb_dev.items():
-                        if k in tb_h:
-                            ttnn.copy_host_to_device_tensor(tb_h[k], dev_t)
+                        ttnn.copy_host_to_device_tensor(tb_h[k], dev_t)
             ttnn.synchronize_device(self.mesh)
 
         # In-place host -> device DMA across all resident tensors (0 device allocations, 0 DRAM fragmentation).
@@ -2370,7 +2455,7 @@ class H3FastStack:
         tracked = {id(slot.get("routes")) for slot in getattr(self, "_route_caches", {}).values()}
         if id(self._route_cache) not in tracked:
             for t in self._route_cache.values():
-                if t is not None and hasattr(t, "is_allocated"):
+                if t is not None and hasattr(t, "is_allocated") and t.is_allocated():
                     ttnn.deallocate(t)
             self._route_cache.clear()
         self._route_cache = {}
@@ -2380,12 +2465,12 @@ class H3FastStack:
         rc = getattr(self, "_route_cache", None)
         if isinstance(rc, dict):
             for t in rc.values():
-                if t is not None and hasattr(t, "is_allocated"):
+                if t is not None and hasattr(t, "is_allocated") and t.is_allocated():
                     ttnn.deallocate(t)
             rc.clear()
         for slot in getattr(self, "_route_caches", {}).values():
             for t in slot.get("routes", {}).values():
-                if t is not None and hasattr(t, "is_allocated"):
+                if t is not None and hasattr(t, "is_allocated") and t.is_allocated():
                     ttnn.deallocate(t)
             slot.get("routes", {}).clear()
         if hasattr(self, "_route_caches"):
@@ -2975,7 +3060,8 @@ class H3FastStack:
         n_t = int(t_f.shape[0])
         n_avail = min(self.n_rows, n_t * MODALITY_NUM)
         if all_buf is None or all_buf.shape != (tot_rows, HID):
-            all_buf = torch.zeros(tot_rows, HID, dtype=torch.bfloat16)
+            with torch.inference_mode(False):
+                all_buf = torch.zeros(tot_rows, HID, dtype=torch.bfloat16)
             setattr(self, buf_attr, all_buf)
             setattr(self, prev_attr, 0)
         elif getattr(self, prev_attr, npad) > n_avail:
@@ -3047,7 +3133,8 @@ class H3FastStack:
         n_avail = min(self.n_rows, n_t * MODALITY_NUM)
         blk0_buf = getattr(self, "_mod_rm_blk0_buf", None)
         if blk0_buf is None or blk0_buf.shape != (MOD_CHUNKS * eff, HID):
-            blk0_buf = torch.zeros(MOD_CHUNKS * eff, HID, dtype=torch.bfloat16)
+            with torch.inference_mode(False):
+                blk0_buf = torch.zeros(MOD_CHUNKS * eff, HID, dtype=torch.bfloat16)
             self._mod_rm_blk0_buf = blk0_buf
         else:
             blk0_buf.zero_()
@@ -3393,7 +3480,7 @@ class H3FastStack:
                         if k in keep_keys:
                             continue
                         t = cache_d.pop(k, None)
-                        if t is not None and hasattr(t, "is_allocated"):
+                        if t is not None and hasattr(t, "is_allocated") and t.is_allocated():
                             ttnn.deallocate(t)
             ctx_cache = getattr(self, "_ctx_cache", None)
             if isinstance(ctx_cache, dict):
@@ -4738,7 +4825,8 @@ class H3FastStack:
                 k_pad = _align_up(int(d["v"].shape[1]) + ONCARD_IMAGE_BIAS_COLS, TILE)
             r_buf = getattr(self, "_r_full_buf", None)
             if r_buf is None or r_buf.shape != (1, 1, S_pad, k_pad):
-                r_buf = torch.zeros(1, 1, S_pad, k_pad, dtype=torch.float32)
+                with torch.inference_mode(False):
+                    r_buf = torch.zeros(1, 1, S_pad, k_pad, dtype=torch.float32)
                 self._r_full_buf = r_buf
             r_full = oncard_pack_into(self.oc_kinds, d["v"], a_in, r_buf, S_pad, audio_enabled=self.audio_enabled)
             r_dev = e_fp32 = e_bf16 = txt_tiny = None
@@ -5488,5 +5576,6 @@ class H3FastStack:
         if getattr(self, "_d2h_pool", None) is not None:
             self._d2h_pool.shutdown(wait=True)
             self._d2h_pool = None
-        if self._own_mesh:
+        if self._own_mesh and getattr(self, "mesh", None) is not None:
             ttnn.close_mesh_device(self.mesh)
+            self.mesh = None

@@ -8755,27 +8755,9 @@ class H3BlackholeKernels:
             [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.nx - 1, self.ny - 1))]
         )
         self.mesh_cols = int(mesh.shape[1])
-        self.sc_dev = ttnn.from_torch(
-            torch.full((1, 1, TILE_SIZE, TILE_SIZE), 1.0 / float(dim), dtype=torch.float32),
-            dtype=ttnn.float32,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-        )
-        self.eps_dev = ttnn.from_torch(
-            torch.full((1, 1, TILE_SIZE, TILE_SIZE), float(eps), dtype=torch.float32),
-            dtype=ttnn.float32,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-        )
-        self.sc_pool256_dev = ttnn.from_torch(
-            torch.full((1, 1, TILE_SIZE, TILE_SIZE), 1.0 / float(SPARSE_BLK_TOKS), dtype=torch.bfloat16),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-        )
+        self.sc_dev = None
+        self.eps_dev = None
+        self.sc_pool256_dev = None
         self._sc_head_devs: dict[int, ttnn.Tensor] = {}
         self._rt_tiles: OrderedDict[int, list] = OrderedDict()
         self._meta_cache: OrderedDict[tuple, tuple] = OrderedDict()
@@ -8783,6 +8765,31 @@ class H3BlackholeKernels:
         self._kd_cache: OrderedDict[tuple, tuple] = OrderedDict()
         self._mcast_rle_cache: OrderedDict[int, tuple[list, tuple[list, list] | None]] = OrderedDict()
         self._dev_ranges: list | None = None
+        try:
+            self.sc_dev = ttnn.from_torch(
+                torch.full((1, 1, TILE_SIZE, TILE_SIZE), 1.0 / float(dim), dtype=torch.float32),
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+            )
+            self.eps_dev = ttnn.from_torch(
+                torch.full((1, 1, TILE_SIZE, TILE_SIZE), float(eps), dtype=torch.float32),
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+            )
+            self.sc_pool256_dev = ttnn.from_torch(
+                torch.full((1, 1, TILE_SIZE, TILE_SIZE), 1.0 / float(SPARSE_BLK_TOKS), dtype=torch.bfloat16),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+            )
+        except BaseException:
+            self.close()
+            raise
 
     def _meta_get(self, key: tuple):
         val = self._meta_cache.get(key)
@@ -8995,62 +9002,66 @@ class H3BlackholeKernels:
             device=self.mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        key = ("v", w_t, hd_t)
-        cached = self._meta_get(key)
-        if cached is None:
-            r_ct = [V_CB_IN, hd_t, w_t, V_SPLIT_CHUNK] + ttnn.TensorAccessorArgs(v_4d).get_compile_time_args()
-            w_ct = [V_CB_OUT, hd_t, w_t, V_SPLIT_CHUNK] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-            c_ct = [V_CB_IN, V_CB_OUT, V_SPLIT_CHUNK]
-            c_cfg = ttnn.ComputeConfigDescriptor(
-                math_fidelity=ttnn.MathFidelity.LoFi,
-                math_approx_mode=False,
-                fp32_dest_acc_en=False,
-                dst_full_sync_en=False,
-            )
-            cbs = [
-                self._cb(V_CB_IN, ttnn.bfloat16, BF16_TILE_BYTES, V_SPLIT_CHUNK * DOUBLE_BUF),
-                self._cb(V_CB_OUT, ttnn.bfloat8_b, BFP8_TILE_BYTES, V_SPLIT_CHUNK * DOUBLE_BUF),
-            ]
-            prog_hash = _stable_prog_hash(("vsplit_v3", w_t, hd_t, V_SPLIT_CHUNK))
-            cached = (r_ct, w_ct, c_ct, c_cfg, cbs, prog_hash)
-            self._meta_put(key, cached)
-        r_ct, w_ct, c_ct, c_cfg, cbs, prog_hash = cached
-        comp = ttnn.KernelDescriptor(
-            kernel_source=self.paths["h3_v_compute.cpp"],
-            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=self.core_grid,
-            compile_time_args=c_ct,
-            runtime_args=rt,
-            common_runtime_args=[],
-            config=c_cfg,
-        )
-        v_addrs = _dev_addrs(v_4d)
-        o_addrs = _dev_addrs(out)
-        mpd = ttnn.MeshProgramDescriptor()
-        for d in range(self.mesh_cols):
-            reader_d = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_v_reader.cpp"],
+        try:
+            key = ("v", w_t, hd_t)
+            cached = self._meta_get(key)
+            if cached is None:
+                r_ct = [V_CB_IN, hd_t, w_t, V_SPLIT_CHUNK] + ttnn.TensorAccessorArgs(v_4d).get_compile_time_args()
+                w_ct = [V_CB_OUT, hd_t, w_t, V_SPLIT_CHUNK] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+                c_ct = [V_CB_IN, V_CB_OUT, V_SPLIT_CHUNK]
+                c_cfg = ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.LoFi,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=False,
+                    dst_full_sync_en=False,
+                )
+                cbs = [
+                    self._cb(V_CB_IN, ttnn.bfloat16, BF16_TILE_BYTES, V_SPLIT_CHUNK * DOUBLE_BUF),
+                    self._cb(V_CB_OUT, ttnn.bfloat8_b, BFP8_TILE_BYTES, V_SPLIT_CHUNK * DOUBLE_BUF),
+                ]
+                prog_hash = _stable_prog_hash(("vsplit_v3", w_t, hd_t, V_SPLIT_CHUNK))
+                cached = (r_ct, w_ct, c_ct, c_cfg, cbs, prog_hash)
+                self._meta_put(key, cached)
+            r_ct, w_ct, c_ct, c_cfg, cbs, prog_hash = cached
+            comp = ttnn.KernelDescriptor(
+                kernel_source=self.paths["h3_v_compute.cpp"],
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=self.core_grid,
-                compile_time_args=r_ct,
+                compile_time_args=c_ct,
                 runtime_args=rt,
-                common_runtime_args=[v_addrs[d]],
-                config=ttnn.ReaderConfigDescriptor(),
+                common_runtime_args=[],
+                config=c_cfg,
             )
-            writer_d = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_v_writer.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=w_ct,
-                runtime_args=rt,
-                common_runtime_args=[o_addrs[d], st],
-                config=ttnn.WriterConfigDescriptor(),
-            )
-            prog = ttnn.ProgramDescriptor(kernels=[reader_d, writer_d, comp], semaphores=[], cbs=cbs)
-            prog.custom_program_hash = prog_hash
-            coord = ttnn.MeshCoordinate(0, d)
-            mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
-        return ttnn.generic_op([v_4d, out], mpd)
+            v_addrs = _dev_addrs(v_4d)
+            o_addrs = _dev_addrs(out)
+            mpd = ttnn.MeshProgramDescriptor()
+            for d in range(self.mesh_cols):
+                reader_d = ttnn.KernelDescriptor(
+                    kernel_source=self.paths["h3_v_reader.cpp"],
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=self.core_grid,
+                    compile_time_args=r_ct,
+                    runtime_args=rt,
+                    common_runtime_args=[v_addrs[d]],
+                    config=ttnn.ReaderConfigDescriptor(),
+                )
+                writer_d = ttnn.KernelDescriptor(
+                    kernel_source=self.paths["h3_v_writer.cpp"],
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=self.core_grid,
+                    compile_time_args=w_ct,
+                    runtime_args=rt,
+                    common_runtime_args=[o_addrs[d], st],
+                    config=ttnn.WriterConfigDescriptor(),
+                )
+                prog = ttnn.ProgramDescriptor(kernels=[reader_d, writer_d, comp], semaphores=[], cbs=cbs)
+                prog.custom_program_hash = prog_hash
+                coord = ttnn.MeshCoordinate(0, d)
+                mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+            return ttnn.generic_op([v_4d, out], mpd)
+        except BaseException:
+            _dealloc_on_error(out)
+            raise
 
     def addcmul_tilerow(
         self,
@@ -9074,70 +9085,74 @@ class H3BlackholeKernels:
         pad_runs = (len(per_dev_rle[0][0][1]) - 3) // DOUBLE_BUF
 
         out = self._empty_like_or_new(x_sp, ttnn.bfloat16)
-        key = ("acm_1p_v2", pad_runs, w_t, p_bit, batch)
-        cached = self._meta_get(key)
-        if cached is None:
-            r_ct = (
-                [ACM_CB_X, ACM_CB_P, ACM_CB_G, w_t, batch]
-                + ttnn.TensorAccessorArgs(x_sp).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(p_sp).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(dg_tbl).get_compile_time_args()
-            )
-            w_ct = [ACM_CB_OUT, w_t, batch] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-            c_ct = [ACM_CB_X, ACM_CB_P, ACM_CB_G, ACM_CB_OUT, w_t, batch]
-            stream_pages = DOUBLE_BUF * batch
-            cbs = [
-                self._cb(ACM_CB_X, ttnn.bfloat16, BF16_TILE_BYTES, stream_pages),
-                self._cb(ACM_CB_P, p_dt, p_tb, stream_pages),
-                self._cb(ACM_CB_G, ttnn.bfloat16, BF16_TILE_BYTES, w_t),
-                self._cb(ACM_CB_OUT, ttnn.bfloat16, BF16_TILE_BYTES, stream_pages),
-            ]
-            prog_hash = _stable_prog_hash(key)
-            comp_cfg = ttnn.ComputeConfigDescriptor(
-                math_fidelity=ttnn.MathFidelity.HiFi4,
-                math_approx_mode=False,
-                fp32_dest_acc_en=False,
-                dst_full_sync_en=False,
-            )
-            cached = (r_ct, w_ct, c_ct, cbs, prog_hash, comp_cfg)
-            self._meta_put(key, cached)
-        r_ct, w_ct, c_ct, cbs, prog_hash, comp_cfg = cached
+        try:
+            key = ("acm_1p_v2", pad_runs, w_t, p_bit, batch)
+            cached = self._meta_get(key)
+            if cached is None:
+                r_ct = (
+                    [ACM_CB_X, ACM_CB_P, ACM_CB_G, w_t, batch]
+                    + ttnn.TensorAccessorArgs(x_sp).get_compile_time_args()
+                    + ttnn.TensorAccessorArgs(p_sp).get_compile_time_args()
+                    + ttnn.TensorAccessorArgs(dg_tbl).get_compile_time_args()
+                )
+                w_ct = [ACM_CB_OUT, w_t, batch] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+                c_ct = [ACM_CB_X, ACM_CB_P, ACM_CB_G, ACM_CB_OUT, w_t, batch]
+                stream_pages = DOUBLE_BUF * batch
+                cbs = [
+                    self._cb(ACM_CB_X, ttnn.bfloat16, BF16_TILE_BYTES, stream_pages),
+                    self._cb(ACM_CB_P, p_dt, p_tb, stream_pages),
+                    self._cb(ACM_CB_G, ttnn.bfloat16, BF16_TILE_BYTES, w_t),
+                    self._cb(ACM_CB_OUT, ttnn.bfloat16, BF16_TILE_BYTES, stream_pages),
+                ]
+                prog_hash = _stable_prog_hash(key)
+                comp_cfg = ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.HiFi4,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=False,
+                    dst_full_sync_en=False,
+                )
+                cached = (r_ct, w_ct, c_ct, cbs, prog_hash, comp_cfg)
+                self._meta_put(key, cached)
+            r_ct, w_ct, c_ct, cbs, prog_hash, comp_cfg = cached
 
-        x_addrs, p_addrs, g_addrs, o_addrs = _dev_addrs(x_sp), _dev_addrs(p_sp), _dev_addrs(dg_tbl), _dev_addrs(out)
-        dev_ranges = self._get_dev_ranges()
-        mpd = ttnn.MeshProgramDescriptor()
-        for d in range(self.mesh_cols):
-            reader = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_acm_reader.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=r_ct,
-                runtime_args=per_dev_rle[d],
-                common_runtime_args=[x_addrs[d], p_addrs[d], g_addrs[d], int(g_off)],
-                config=ttnn.ReaderConfigDescriptor(),
-            )
-            writer = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_acm_writer.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=w_ct,
-                runtime_args=per_dev_w[d],
-                common_runtime_args=[o_addrs[d]],
-                config=ttnn.WriterConfigDescriptor(),
-            )
-            comp = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_acm_compute.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=c_ct,
-                runtime_args=per_dev_rle[d],
-                common_runtime_args=[],
-                config=comp_cfg,
-            )
-            prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=[], cbs=cbs)
-            prog.custom_program_hash = prog_hash
-            mpd[dev_ranges[d]] = prog
-        return ttnn.generic_op([x_sp, p_sp, dg_tbl, out], mpd)
+            x_addrs, p_addrs, g_addrs, o_addrs = _dev_addrs(x_sp), _dev_addrs(p_sp), _dev_addrs(dg_tbl), _dev_addrs(out)
+            dev_ranges = self._get_dev_ranges()
+            mpd = ttnn.MeshProgramDescriptor()
+            for d in range(self.mesh_cols):
+                reader = ttnn.KernelDescriptor(
+                    kernel_source=self.paths["h3_acm_reader.cpp"],
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=self.core_grid,
+                    compile_time_args=r_ct,
+                    runtime_args=per_dev_rle[d],
+                    common_runtime_args=[x_addrs[d], p_addrs[d], g_addrs[d], int(g_off)],
+                    config=ttnn.ReaderConfigDescriptor(),
+                )
+                writer = ttnn.KernelDescriptor(
+                    kernel_source=self.paths["h3_acm_writer.cpp"],
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=self.core_grid,
+                    compile_time_args=w_ct,
+                    runtime_args=per_dev_w[d],
+                    common_runtime_args=[o_addrs[d]],
+                    config=ttnn.WriterConfigDescriptor(),
+                )
+                comp = ttnn.KernelDescriptor(
+                    kernel_source=self.paths["h3_acm_compute.cpp"],
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=self.core_grid,
+                    compile_time_args=c_ct,
+                    runtime_args=per_dev_rle[d],
+                    common_runtime_args=[],
+                    config=comp_cfg,
+                )
+                prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=[], cbs=cbs)
+                prog.custom_program_hash = prog_hash
+                mpd[dev_ranges[d]] = prog
+            return ttnn.generic_op([x_sp, p_sp, dg_tbl, out], mpd)
+        except BaseException:
+            _dealloc_on_error(out)
+            raise
 
     def addcmul_rmsnorm_tilerow(
         self,
@@ -9394,80 +9409,84 @@ class H3BlackholeKernels:
         p_bit = 1 if p_dt == ttnn.bfloat8_b else 0
         rm_bytes = dim * BF16_BYTES
         out = self._empty_like_or_new(x_sp, ttnn.bfloat16)
-        pad_runs = (len(per_dev_rle[0][0][1]) - RLE_HDR_ARGS) // DOUBLE_BUF
-        key = ("acm_rm_v2", pad_runs, st, w_t, p_bit)
-        cached = self._meta_get(key)
-        if cached is None:
-            r_ct = (
-                [ACM_CB_X, ACM_CB_P, ACM_CB_G, FUSED_CB_RM, FUSED_CB_MIX, w_t, ACM_BATCH]
-                + ttnn.TensorAccessorArgs(x_sp).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(p_sp).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(mod_rm_dev).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(mix_rows_tt).get_compile_time_args()
-            )
-            w_ct = [ACM_CB_OUT, w_t, ACM_BATCH] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-            c_ct = [ACM_CB_X, ACM_CB_P, ACM_CB_G, ACM_CB_TMP, ACM_CB_OUT, w_t, ACM_BATCH]
-            cbs = [
-                self._cb(ACM_CB_X, ttnn.bfloat16, BF16_TILE_BYTES, ACM_STREAM_PAGES),
-                self._cb(ACM_CB_P, p_dt, p_tb, ACM_STREAM_PAGES),
-                self._cb(ACM_CB_G, ttnn.bfloat16, BF16_TILE_BYTES, w_t),
-                self._cb(ACM_CB_TMP, ttnn.bfloat16, BF16_TILE_BYTES, ACM_STREAM_PAGES),
-                self._cb(ACM_CB_OUT, ttnn.bfloat16, BF16_TILE_BYTES, ACM_STREAM_PAGES),
-                self._cb(FUSED_CB_RM, ttnn.bfloat16, rm_bytes, FUSED_RM_SLOTS),
-                self._cb(FUSED_CB_MIX, ttnn.uint32, FUSED_RM_MIX_BYTES, 1),
-            ]
-            prog_hash = _stable_prog_hash(key)
-            comp_cfg = ttnn.ComputeConfigDescriptor(
-                math_fidelity=ttnn.MathFidelity.HiFi4,
-                math_approx_mode=False,
-                fp32_dest_acc_en=False,
-                dst_full_sync_en=False,
-            )
-            cached = (r_ct, w_ct, c_ct, cbs, prog_hash, comp_cfg)
-            self._meta_put(key, cached)
-        r_ct, w_ct, c_ct, cbs, prog_hash, comp_cfg = cached
+        try:
+            pad_runs = (len(per_dev_rle[0][0][1]) - RLE_HDR_ARGS) // DOUBLE_BUF
+            key = ("acm_rm_v2", pad_runs, st, w_t, p_bit)
+            cached = self._meta_get(key)
+            if cached is None:
+                r_ct = (
+                    [ACM_CB_X, ACM_CB_P, ACM_CB_G, FUSED_CB_RM, FUSED_CB_MIX, w_t, ACM_BATCH]
+                    + ttnn.TensorAccessorArgs(x_sp).get_compile_time_args()
+                    + ttnn.TensorAccessorArgs(p_sp).get_compile_time_args()
+                    + ttnn.TensorAccessorArgs(mod_rm_dev).get_compile_time_args()
+                    + ttnn.TensorAccessorArgs(mix_rows_tt).get_compile_time_args()
+                )
+                w_ct = [ACM_CB_OUT, w_t, ACM_BATCH] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+                c_ct = [ACM_CB_X, ACM_CB_P, ACM_CB_G, ACM_CB_TMP, ACM_CB_OUT, w_t, ACM_BATCH]
+                cbs = [
+                    self._cb(ACM_CB_X, ttnn.bfloat16, BF16_TILE_BYTES, ACM_STREAM_PAGES),
+                    self._cb(ACM_CB_P, p_dt, p_tb, ACM_STREAM_PAGES),
+                    self._cb(ACM_CB_G, ttnn.bfloat16, BF16_TILE_BYTES, w_t),
+                    self._cb(ACM_CB_TMP, ttnn.bfloat16, BF16_TILE_BYTES, ACM_STREAM_PAGES),
+                    self._cb(ACM_CB_OUT, ttnn.bfloat16, BF16_TILE_BYTES, ACM_STREAM_PAGES),
+                    self._cb(FUSED_CB_RM, ttnn.bfloat16, rm_bytes, FUSED_RM_SLOTS),
+                    self._cb(FUSED_CB_MIX, ttnn.uint32, FUSED_RM_MIX_BYTES, 1),
+                ]
+                prog_hash = _stable_prog_hash(key)
+                comp_cfg = ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.HiFi4,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=False,
+                    dst_full_sync_en=False,
+                )
+                cached = (r_ct, w_ct, c_ct, cbs, prog_hash, comp_cfg)
+                self._meta_put(key, cached)
+            r_ct, w_ct, c_ct, cbs, prog_hash, comp_cfg = cached
 
-        x_addrs, p_addrs = _dev_addrs(x_sp), _dev_addrs(p_sp)
-        m_addrs, mix_addrs = _dev_addrs(mod_rm_dev), _dev_addrs(mix_rows_tt)
-        o_addrs = _dev_addrs(out)
-        mpd = ttnn.MeshProgramDescriptor()
-        for d in range(self.mesh_cols):
-            reader = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_acm_rm_reader.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=r_ct,
-                runtime_args=per_dev_rle[d],
-                common_runtime_args=[
-                    x_addrs[d], p_addrs[d], m_addrs[d], mix_addrs[d],
-                    int(g_base), int(eff_rows), int(n_mixed),
-                ],
-                config=ttnn.ReaderConfigDescriptor(),
-            )
-            writer = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_acm_writer.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=w_ct,
-                runtime_args=per_dev_w[d],
-                common_runtime_args=[o_addrs[d]],
-                config=ttnn.WriterConfigDescriptor(),
-            )
-            comp = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_acm_rm_compute.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=c_ct,
-                runtime_args=per_dev_rle[d],
-                common_runtime_args=[int(eff_rows)],
-                config=comp_cfg,
-            )
-            prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=[], cbs=cbs)
-            prog.custom_program_hash = prog_hash
-            coord = ttnn.MeshCoordinate(0, d)
-            mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
-        ttnn.generic_op([x_sp, p_sp, mod_rm_dev, mix_rows_tt, out], mpd)
-        return out
+            x_addrs, p_addrs = _dev_addrs(x_sp), _dev_addrs(p_sp)
+            m_addrs, mix_addrs = _dev_addrs(mod_rm_dev), _dev_addrs(mix_rows_tt)
+            o_addrs = _dev_addrs(out)
+            mpd = ttnn.MeshProgramDescriptor()
+            for d in range(self.mesh_cols):
+                reader = ttnn.KernelDescriptor(
+                    kernel_source=self.paths["h3_acm_rm_reader.cpp"],
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=self.core_grid,
+                    compile_time_args=r_ct,
+                    runtime_args=per_dev_rle[d],
+                    common_runtime_args=[
+                        x_addrs[d], p_addrs[d], m_addrs[d], mix_addrs[d],
+                        int(g_base), int(eff_rows), int(n_mixed),
+                    ],
+                    config=ttnn.ReaderConfigDescriptor(),
+                )
+                writer = ttnn.KernelDescriptor(
+                    kernel_source=self.paths["h3_acm_writer.cpp"],
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=self.core_grid,
+                    compile_time_args=w_ct,
+                    runtime_args=per_dev_w[d],
+                    common_runtime_args=[o_addrs[d]],
+                    config=ttnn.WriterConfigDescriptor(),
+                )
+                comp = ttnn.KernelDescriptor(
+                    kernel_source=self.paths["h3_acm_rm_compute.cpp"],
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=self.core_grid,
+                    compile_time_args=c_ct,
+                    runtime_args=per_dev_rle[d],
+                    common_runtime_args=[int(eff_rows)],
+                    config=comp_cfg,
+                )
+                prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=[], cbs=cbs)
+                prog.custom_program_hash = prog_hash
+                coord = ttnn.MeshCoordinate(0, d)
+                mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+            ttnn.generic_op([x_sp, p_sp, mod_rm_dev, mix_rows_tt, out], mpd)
+            return out
+        except BaseException:
+            _dealloc_on_error(out)
+            raise
 
     def expand_mod_rows(
         self,
@@ -9687,67 +9706,71 @@ class H3BlackholeKernels:
             device=self.mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        key = ("pool256", b_sz, valid_st, nh, dh_t)
-        cached = self._meta_get(key)
-        if cached is None:
-            rt = self._tile_rt(b_sz * nh * n_blk)
-            r_ct = (
-                [POOL_CB_IN, POOL_CB_SC, valid_st, dh_t, SPARSE_BLK_TILES, n_blk]
-                + ttnn.TensorAccessorArgs(x_4d).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(self.sc_pool256_dev).get_compile_time_args()
-            )
-            c_ct = [POOL_CB_IN, POOL_CB_SC, POOL_CB_TMP, POOL_CB_OUT, dh_t, SPARSE_BLK_TILES]
-            w_ct = [POOL_CB_OUT, dh_t, dim * BF16_BYTES] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-            cbs = [
-                self._cb(POOL_CB_IN, ttnn.bfloat8_b, BFP8_TILE_BYTES, DOUBLE_BUF * SPARSE_BLK_TILES * dh_t),
-                self._cb(POOL_CB_SC, ttnn.bfloat16, BF16_TILE_BYTES, 1),
-                self._cb(POOL_CB_TMP, ttnn.bfloat16, BF16_TILE_BYTES, dh_t),
-                self._cb(POOL_CB_OUT, ttnn.bfloat16, BF16_TILE_BYTES, dh_t),
-            ]
-            comp = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_pool256_compute.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=c_ct,
-                runtime_args=rt,
-                common_runtime_args=[],
-                config=ttnn.ComputeConfigDescriptor(
-                    math_fidelity=ttnn.MathFidelity.HiFi4,
-                    math_approx_mode=False,
-                    fp32_dest_acc_en=True,
-                    dst_full_sync_en=False,
-                ),
-            )
-            prog_hash = _stable_prog_hash(("pool256_zchunk", b_sz, valid_st, nh, dh_t))
-            cached = (rt, r_ct, w_ct, cbs, comp, prog_hash)
-            self._meta_put(key, cached)
-        rt, r_ct, w_ct, cbs, comp, prog_hash = cached
-        in_a, sc_a, o_a = _dev_addrs(x_4d), _dev_addrs(self.sc_pool256_dev), _dev_addrs(out)
-        mpd = ttnn.MeshProgramDescriptor()
-        for d in range(self.mesh_cols):
-            reader = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_pool256_reader.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=r_ct,
-                runtime_args=rt,
-                common_runtime_args=[in_a[d], sc_a[d]],
-                config=ttnn.ReaderConfigDescriptor(),
-            )
-            writer = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_pool256_writer.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=w_ct,
-                runtime_args=rt,
-                common_runtime_args=[o_a[d]],
-                config=ttnn.WriterConfigDescriptor(),
-            )
-            prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=[], cbs=cbs)
-            prog.custom_program_hash = prog_hash
-            coord = ttnn.MeshCoordinate(0, d)
-            mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
-        return ttnn.generic_op([x_4d, self.sc_pool256_dev, out], mpd)
+        try:
+            key = ("pool256", b_sz, valid_st, nh, dh_t)
+            cached = self._meta_get(key)
+            if cached is None:
+                rt = self._tile_rt(b_sz * nh * n_blk)
+                r_ct = (
+                    [POOL_CB_IN, POOL_CB_SC, valid_st, dh_t, SPARSE_BLK_TILES, n_blk]
+                    + ttnn.TensorAccessorArgs(x_4d).get_compile_time_args()
+                    + ttnn.TensorAccessorArgs(self.sc_pool256_dev).get_compile_time_args()
+                )
+                c_ct = [POOL_CB_IN, POOL_CB_SC, POOL_CB_TMP, POOL_CB_OUT, dh_t, SPARSE_BLK_TILES]
+                w_ct = [POOL_CB_OUT, dh_t, dim * BF16_BYTES] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+                cbs = [
+                    self._cb(POOL_CB_IN, ttnn.bfloat8_b, BFP8_TILE_BYTES, DOUBLE_BUF * SPARSE_BLK_TILES * dh_t),
+                    self._cb(POOL_CB_SC, ttnn.bfloat16, BF16_TILE_BYTES, 1),
+                    self._cb(POOL_CB_TMP, ttnn.bfloat16, BF16_TILE_BYTES, dh_t),
+                    self._cb(POOL_CB_OUT, ttnn.bfloat16, BF16_TILE_BYTES, dh_t),
+                ]
+                comp = ttnn.KernelDescriptor(
+                    kernel_source=self.paths["h3_pool256_compute.cpp"],
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=self.core_grid,
+                    compile_time_args=c_ct,
+                    runtime_args=rt,
+                    common_runtime_args=[],
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.HiFi4,
+                        math_approx_mode=False,
+                        fp32_dest_acc_en=True,
+                        dst_full_sync_en=False,
+                    ),
+                )
+                prog_hash = _stable_prog_hash(("pool256_zchunk", b_sz, valid_st, nh, dh_t))
+                cached = (rt, r_ct, w_ct, cbs, comp, prog_hash)
+                self._meta_put(key, cached)
+            rt, r_ct, w_ct, cbs, comp, prog_hash = cached
+            in_a, sc_a, o_a = _dev_addrs(x_4d), _dev_addrs(self.sc_pool256_dev), _dev_addrs(out)
+            mpd = ttnn.MeshProgramDescriptor()
+            for d in range(self.mesh_cols):
+                reader = ttnn.KernelDescriptor(
+                    kernel_source=self.paths["h3_pool256_reader.cpp"],
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=self.core_grid,
+                    compile_time_args=r_ct,
+                    runtime_args=rt,
+                    common_runtime_args=[in_a[d], sc_a[d]],
+                    config=ttnn.ReaderConfigDescriptor(),
+                )
+                writer = ttnn.KernelDescriptor(
+                    kernel_source=self.paths["h3_pool256_writer.cpp"],
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=self.core_grid,
+                    compile_time_args=w_ct,
+                    runtime_args=rt,
+                    common_runtime_args=[o_a[d]],
+                    config=ttnn.WriterConfigDescriptor(),
+                )
+                prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=[], cbs=cbs)
+                prog.custom_program_hash = prog_hash
+                coord = ttnn.MeshCoordinate(0, d)
+                mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+            return ttnn.generic_op([x_4d, self.sc_pool256_dev, out], mpd)
+        except BaseException:
+            _dealloc_on_error(out)
+            raise
 
     def topk_route_u32(
         self,
@@ -9767,42 +9790,46 @@ class H3BlackholeKernels:
             device=self.mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        key = ("topk", b_sz, nh, n_q, n_q_pad, k_active, n_pref, f_lo, f_hi)
-        cached = self._meta_get(key)
-        if cached is None:
-            rt = self._tile_rt(b_sz * nh * n_q)
-            r_ct = (
-                [nh, n_q, n_q_pad, k_active, n_pref, f_lo, f_hi, TOPK_CB_SC, TOPK_CB_OUT]
-                + ttnn.TensorAccessorArgs(scores_rm).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-            )
-            s_page = ((n_q_pad * BF16_BYTES + CB_PAGE_ALIGN - 1) // CB_PAGE_ALIGN) * CB_PAGE_ALIGN
-            o_page = ((k_active * UINT32_BYTES + CB_PAGE_ALIGN - 1) // CB_PAGE_ALIGN) * CB_PAGE_ALIGN
-            cbs = [
-                self._cb(TOPK_CB_SC, ttnn.bfloat16, s_page, 1),
-                self._cb(TOPK_CB_OUT, ttnn.uint32, o_page, 1),
-            ]
-            prog_hash = _stable_prog_hash(key)
-            cached = (rt, r_ct, cbs, prog_hash)
-            self._meta_put(key, cached)
-        rt, r_ct, cbs, prog_hash = cached
-        s_a, o_a = _dev_addrs(scores_rm), _dev_addrs(out)
-        mpd = ttnn.MeshProgramDescriptor()
-        for d in range(self.mesh_cols):
-            reader = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_topk_router.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=r_ct,
-                runtime_args=rt,
-                common_runtime_args=[s_a[d], o_a[d]],
-                config=ttnn.ReaderConfigDescriptor(),
-            )
-            prog = ttnn.ProgramDescriptor(kernels=[reader], semaphores=[], cbs=cbs)
-            prog.custom_program_hash = prog_hash
-            coord = ttnn.MeshCoordinate(0, d)
-            mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
-        return ttnn.generic_op([scores_rm, out], mpd)
+        try:
+            key = ("topk", b_sz, nh, n_q, n_q_pad, k_active, n_pref, f_lo, f_hi)
+            cached = self._meta_get(key)
+            if cached is None:
+                rt = self._tile_rt(b_sz * nh * n_q)
+                r_ct = (
+                    [nh, n_q, n_q_pad, k_active, n_pref, f_lo, f_hi, TOPK_CB_SC, TOPK_CB_OUT]
+                    + ttnn.TensorAccessorArgs(scores_rm).get_compile_time_args()
+                    + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+                )
+                s_page = ((n_q_pad * BF16_BYTES + CB_PAGE_ALIGN - 1) // CB_PAGE_ALIGN) * CB_PAGE_ALIGN
+                o_page = ((k_active * UINT32_BYTES + CB_PAGE_ALIGN - 1) // CB_PAGE_ALIGN) * CB_PAGE_ALIGN
+                cbs = [
+                    self._cb(TOPK_CB_SC, ttnn.bfloat16, s_page, 1),
+                    self._cb(TOPK_CB_OUT, ttnn.uint32, o_page, 1),
+                ]
+                prog_hash = _stable_prog_hash(key)
+                cached = (rt, r_ct, cbs, prog_hash)
+                self._meta_put(key, cached)
+            rt, r_ct, cbs, prog_hash = cached
+            s_a, o_a = _dev_addrs(scores_rm), _dev_addrs(out)
+            mpd = ttnn.MeshProgramDescriptor()
+            for d in range(self.mesh_cols):
+                reader = ttnn.KernelDescriptor(
+                    kernel_source=self.paths["h3_topk_router.cpp"],
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=self.core_grid,
+                    compile_time_args=r_ct,
+                    runtime_args=rt,
+                    common_runtime_args=[s_a[d], o_a[d]],
+                    config=ttnn.ReaderConfigDescriptor(),
+                )
+                prog = ttnn.ProgramDescriptor(kernels=[reader], semaphores=[], cbs=cbs)
+                prog.custom_program_hash = prog_hash
+                coord = ttnn.MeshCoordinate(0, d)
+                mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+            return ttnn.generic_op([scores_rm, out], mpd)
+        except BaseException:
+            _dealloc_on_error(out)
+            raise
 
     def _get_sc_head_dev(self, head_dim: int) -> ttnn.Tensor:
         t = self._sc_head_devs.get(head_dim)
@@ -10091,13 +10118,6 @@ class H3BlackholeKernels:
         else:
             k_group = g_max if (g_max > 1 and (k_active % g_max) == 0) else 1
         out_cols = (k_active + 1) if use_adapt else k_active
-        out = ttnn.empty(
-            (b_sz, nh, q_num_chunks, out_cols),
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
         is_tiled = scores_rm.layout == ttnn.TILE_LAYOUT
         n_k_t = (n_k_pad + TILE_SIZE - 1) // TILE_SIZE
         if n_k > SPARSE_MAX_CHUNKS:
@@ -10109,44 +10129,148 @@ class H3BlackholeKernels:
                 f"topk_route_multiref_u32: TILE_LAYOUT scores with n_k_t={n_k_t} exceeds TOPK_TILED_MAX_NKT={TOPK_TILED_MAX_NKT}; "
                 "convert scores_rm to ROW_MAJOR_LAYOUT first"
             )
-        if is_tiled and n_k_t <= TOPK_TILED_MAX_NKT:
-            rt = self._tile_rt(b_sz * nh * q_num_chunks)
-            rt_r = []
-            rt_w = []
-            for coord, (start, cnt) in rt:
-                half = (cnt + 1) // 2
-                rt_r.append((coord, [start, half]))
-                rt_w.append((coord, [start + half, cnt - half]))
-            key = ("topk_mr_tiled_v2", b_sz, nh, q_per_group, k_active, use_adapt, k_group)
+        out = ttnn.empty(
+            (b_sz, nh, q_num_chunks, out_cols),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        try:
+            if is_tiled and n_k_t <= TOPK_TILED_MAX_NKT:
+                rt = self._tile_rt(b_sz * nh * q_num_chunks)
+                rt_r = []
+                rt_w = []
+                for coord, (start, cnt) in rt:
+                    half = (cnt + 1) // 2
+                    rt_r.append((coord, [start, half]))
+                    rt_w.append((coord, [start + half, cnt - half]))
+                key = ("topk_mr_tiled_v2", b_sz, nh, q_per_group, k_active, use_adapt, k_group)
+                cached = self._meta_get(key)
+                if cached is None:
+                    ta_args = (
+                        ttnn.TensorAccessorArgs(scores_rm).get_compile_time_args()
+                        + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+                    )
+                    r_ct = [nh, q_per_group, k_active, TOPK_CB_SC, TOPK_CB_OUT, use_adapt, k_group] + ta_args
+                    w_ct = [nh, q_per_group, k_active, TOPK_CB_SC_W, TOPK_CB_OUT_W, use_adapt, k_group] + ta_args
+                    o_page = ((out_cols * UINT32_BYTES + CB_PAGE_ALIGN - 1) // CB_PAGE_ALIGN) * CB_PAGE_ALIGN
+                    cbs = [
+                        self._cb(TOPK_CB_SC, ttnn.bfloat16, BF16_TILE_BYTES, TOPK_TILED_MAX_NKT),
+                        self._cb(TOPK_CB_OUT, ttnn.uint32, o_page, 1),
+                        self._cb(TOPK_CB_SC_W, ttnn.bfloat16, BF16_TILE_BYTES, TOPK_TILED_MAX_NKT),
+                        self._cb(TOPK_CB_OUT_W, ttnn.uint32, o_page, 1),
+                    ]
+                    prog_hash = _stable_prog_hash(key)
+                    cached = (r_ct, w_ct, cbs, prog_hash)
+                    self._meta_put(key, cached)
+                r_ct, w_ct, cbs, prog_hash = cached
+
+                k_min_val = int(adaptive_k_min) if use_adapt else int(k_active)
+                delta_bits = struct.unpack("<I", struct.pack("<f", float(adaptive_delta_raw)))[0] if use_adapt else 0
+                segs = plan["segs"][:SPARSE_MAX_ROUTE_SEGS]
+                seg_payload = [
+                    q_num_chunks,
+                    n_k,
+                    n_k_t,
+                    f_lo,
+                    f_hi,
+                    len(segs),
+                    int(plan["v_c0"]),
+                    int(plan["v_c1"]),
+                    int(plan["img_quota"]),
+                    int(plan["vid_win"]),
+                    int(plan["text_tail_force"]),
+                    k_min_val,
+                    delta_bits,
+                ]
+                for c0, c1, stype, aux in segs:
+                    seg_payload.extend([int(c0), int(c1), int(stype), int(aux)])
+                pad_slots = (SPARSE_MAX_ROUTE_SEGS - len(segs)) * SPARSE_ROUTE_SEG_STRIDE
+                if pad_slots > 0:
+                    seg_payload.extend([0] * pad_slots)
+
+                s_a, o_a = _dev_addrs(scores_rm), _dev_addrs(out)
+                kd_key = ("topk_tiled_kd", b_sz, key, q_num_chunks)
+                kd_pair = self._kd_get(kd_key)
+                if kd_pair is None:
+                    rks, wks = [], []
+                    for _d in range(self.mesh_cols):
+                        rks.append(
+                            ttnn.KernelDescriptor(
+                                kernel_source=self.paths["h3_topk_multiref_tiled_router.cpp"],
+                                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                                core_ranges=self.core_grid,
+                                compile_time_args=r_ct,
+                                runtime_args=rt_r,
+                                common_runtime_args=[],
+                                config=ttnn.ReaderConfigDescriptor(),
+                            )
+                        )
+                        wks.append(
+                            ttnn.KernelDescriptor(
+                                kernel_source=self.paths["h3_topk_multiref_tiled_router.cpp"],
+                                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                                core_ranges=self.core_grid,
+                                compile_time_args=w_ct,
+                                runtime_args=rt_w,
+                                common_runtime_args=[],
+                                config=ttnn.WriterConfigDescriptor(),
+                            )
+                        )
+                    kd_pair = (rks, wks)
+                    self._kd_put(kd_key, kd_pair)
+                rks, wks = kd_pair
+                rngs = self._get_dev_ranges()
+                mpd = ttnn.MeshProgramDescriptor()
+                for d in range(self.mesh_cols):
+                    c_args = [s_a[d], o_a[d]] + seg_payload
+                    rks[d].common_runtime_args = c_args
+                    wks[d].common_runtime_args = c_args
+                    prog = ttnn.ProgramDescriptor(kernels=[rks[d], wks[d]], semaphores=[], cbs=cbs)
+                    prog.custom_program_hash = prog_hash
+                    mpd[rngs[d]] = prog
+                return ttnn.generic_op([scores_rm, out], mpd)
+
+            key = ("topk_mr_v5_dual", b_sz, nh, q_num_chunks, q_per_group, n_k, n_k_pad, k_active, f_lo, f_hi, use_adapt, k_group)
             cached = self._meta_get(key)
             if cached is None:
+                rt = self._tile_rt(b_sz * nh * q_num_chunks)
+                rt_r = []
+                rt_w = []
+                for coord, (start, cnt) in rt:
+                    half = (cnt + 1) // 2
+                    rt_r.append((coord, [start, half]))
+                    rt_w.append((coord, [start + half, cnt - half]))
                 ta_args = (
                     ttnn.TensorAccessorArgs(scores_rm).get_compile_time_args()
                     + ttnn.TensorAccessorArgs(out).get_compile_time_args()
                 )
-                r_ct = [nh, q_per_group, k_active, TOPK_CB_SC, TOPK_CB_OUT, use_adapt, k_group] + ta_args
-                w_ct = [nh, q_per_group, k_active, TOPK_CB_SC_W, TOPK_CB_OUT_W, use_adapt, k_group] + ta_args
+                r_ct = (
+                    [nh, q_num_chunks, q_per_group, n_k, n_k_pad, k_active, f_lo, f_hi, TOPK_CB_SC, TOPK_CB_OUT, use_adapt, k_group]
+                    + ta_args
+                )
+                w_ct = (
+                    [nh, q_num_chunks, q_per_group, n_k, n_k_pad, k_active, f_lo, f_hi, TOPK_CB_SC_W, TOPK_CB_OUT_W, use_adapt, k_group]
+                    + ta_args
+                )
+                s_page = ((n_k_pad * BF16_BYTES + CB_PAGE_ALIGN - 1) // CB_PAGE_ALIGN) * CB_PAGE_ALIGN
                 o_page = ((out_cols * UINT32_BYTES + CB_PAGE_ALIGN - 1) // CB_PAGE_ALIGN) * CB_PAGE_ALIGN
                 cbs = [
-                    self._cb(TOPK_CB_SC, ttnn.bfloat16, BF16_TILE_BYTES, TOPK_TILED_MAX_NKT),
+                    self._cb(TOPK_CB_SC, ttnn.bfloat16, s_page, q_per_group),
                     self._cb(TOPK_CB_OUT, ttnn.uint32, o_page, 1),
-                    self._cb(TOPK_CB_SC_W, ttnn.bfloat16, BF16_TILE_BYTES, TOPK_TILED_MAX_NKT),
+                    self._cb(TOPK_CB_SC_W, ttnn.bfloat16, s_page, q_per_group),
                     self._cb(TOPK_CB_OUT_W, ttnn.uint32, o_page, 1),
                 ]
                 prog_hash = _stable_prog_hash(key)
-                cached = (r_ct, w_ct, cbs, prog_hash)
+                cached = (rt_r, rt_w, r_ct, w_ct, cbs, prog_hash)
                 self._meta_put(key, cached)
-            r_ct, w_ct, cbs, prog_hash = cached
+            rt_r, rt_w, r_ct, w_ct, cbs, prog_hash = cached
 
             k_min_val = int(adaptive_k_min) if use_adapt else int(k_active)
             delta_bits = struct.unpack("<I", struct.pack("<f", float(adaptive_delta_raw)))[0] if use_adapt else 0
             segs = plan["segs"][:SPARSE_MAX_ROUTE_SEGS]
             seg_payload = [
-                q_num_chunks,
-                n_k,
-                n_k_t,
-                f_lo,
-                f_hi,
                 len(segs),
                 int(plan["v_c0"]),
                 int(plan["v_c1"]),
@@ -10163,14 +10287,14 @@ class H3BlackholeKernels:
                 seg_payload.extend([0] * pad_slots)
 
             s_a, o_a = _dev_addrs(scores_rm), _dev_addrs(out)
-            kd_key = ("topk_tiled_kd", b_sz, key, q_num_chunks)
+            kd_key = ("topk_kd", key)
             kd_pair = self._kd_get(kd_key)
             if kd_pair is None:
                 rks, wks = [], []
                 for _d in range(self.mesh_cols):
                     rks.append(
                         ttnn.KernelDescriptor(
-                            kernel_source=self.paths["h3_topk_multiref_tiled_router.cpp"],
+                            kernel_source=self.paths["h3_topk_multiref_router.cpp"],
                             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                             core_ranges=self.core_grid,
                             compile_time_args=r_ct,
@@ -10181,7 +10305,7 @@ class H3BlackholeKernels:
                     )
                     wks.append(
                         ttnn.KernelDescriptor(
-                            kernel_source=self.paths["h3_topk_multiref_tiled_router.cpp"],
+                            kernel_source=self.paths["h3_topk_multiref_router.cpp"],
                             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                             core_ranges=self.core_grid,
                             compile_time_args=w_ct,
@@ -10203,102 +10327,9 @@ class H3BlackholeKernels:
                 prog.custom_program_hash = prog_hash
                 mpd[rngs[d]] = prog
             return ttnn.generic_op([scores_rm, out], mpd)
-
-        key = ("topk_mr_v5_dual", b_sz, nh, q_num_chunks, q_per_group, n_k, n_k_pad, k_active, f_lo, f_hi, use_adapt, k_group)
-        cached = self._meta_get(key)
-        if cached is None:
-            rt = self._tile_rt(b_sz * nh * q_num_chunks)
-            rt_r = []
-            rt_w = []
-            for coord, (start, cnt) in rt:
-                half = (cnt + 1) // 2
-                rt_r.append((coord, [start, half]))
-                rt_w.append((coord, [start + half, cnt - half]))
-            ta_args = (
-                ttnn.TensorAccessorArgs(scores_rm).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-            )
-            r_ct = (
-                [nh, q_num_chunks, q_per_group, n_k, n_k_pad, k_active, f_lo, f_hi, TOPK_CB_SC, TOPK_CB_OUT, use_adapt, k_group]
-                + ta_args
-            )
-            w_ct = (
-                [nh, q_num_chunks, q_per_group, n_k, n_k_pad, k_active, f_lo, f_hi, TOPK_CB_SC_W, TOPK_CB_OUT_W, use_adapt, k_group]
-                + ta_args
-            )
-            s_page = ((n_k_pad * BF16_BYTES + CB_PAGE_ALIGN - 1) // CB_PAGE_ALIGN) * CB_PAGE_ALIGN
-            o_page = ((out_cols * UINT32_BYTES + CB_PAGE_ALIGN - 1) // CB_PAGE_ALIGN) * CB_PAGE_ALIGN
-            cbs = [
-                self._cb(TOPK_CB_SC, ttnn.bfloat16, s_page, q_per_group),
-                self._cb(TOPK_CB_OUT, ttnn.uint32, o_page, 1),
-                self._cb(TOPK_CB_SC_W, ttnn.bfloat16, s_page, q_per_group),
-                self._cb(TOPK_CB_OUT_W, ttnn.uint32, o_page, 1),
-            ]
-            prog_hash = _stable_prog_hash(key)
-            cached = (rt_r, rt_w, r_ct, w_ct, cbs, prog_hash)
-            self._meta_put(key, cached)
-        rt_r, rt_w, r_ct, w_ct, cbs, prog_hash = cached
-
-        k_min_val = int(adaptive_k_min) if use_adapt else int(k_active)
-        delta_bits = struct.unpack("<I", struct.pack("<f", float(adaptive_delta_raw)))[0] if use_adapt else 0
-        segs = plan["segs"][:SPARSE_MAX_ROUTE_SEGS]
-        seg_payload = [
-            len(segs),
-            int(plan["v_c0"]),
-            int(plan["v_c1"]),
-            int(plan["img_quota"]),
-            int(plan["vid_win"]),
-            int(plan["text_tail_force"]),
-            k_min_val,
-            delta_bits,
-        ]
-        for c0, c1, stype, aux in segs:
-            seg_payload.extend([int(c0), int(c1), int(stype), int(aux)])
-        pad_slots = (SPARSE_MAX_ROUTE_SEGS - len(segs)) * SPARSE_ROUTE_SEG_STRIDE
-        if pad_slots > 0:
-            seg_payload.extend([0] * pad_slots)
-
-        s_a, o_a = _dev_addrs(scores_rm), _dev_addrs(out)
-        kd_key = ("topk_kd", key)
-        kd_pair = self._kd_get(kd_key)
-        if kd_pair is None:
-            rks, wks = [], []
-            for _d in range(self.mesh_cols):
-                rks.append(
-                    ttnn.KernelDescriptor(
-                        kernel_source=self.paths["h3_topk_multiref_router.cpp"],
-                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                        core_ranges=self.core_grid,
-                        compile_time_args=r_ct,
-                        runtime_args=rt_r,
-                        common_runtime_args=[],
-                        config=ttnn.ReaderConfigDescriptor(),
-                    )
-                )
-                wks.append(
-                    ttnn.KernelDescriptor(
-                        kernel_source=self.paths["h3_topk_multiref_router.cpp"],
-                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                        core_ranges=self.core_grid,
-                        compile_time_args=w_ct,
-                        runtime_args=rt_w,
-                        common_runtime_args=[],
-                        config=ttnn.WriterConfigDescriptor(),
-                    )
-                )
-            kd_pair = (rks, wks)
-            self._kd_put(kd_key, kd_pair)
-        rks, wks = kd_pair
-        rngs = self._get_dev_ranges()
-        mpd = ttnn.MeshProgramDescriptor()
-        for d in range(self.mesh_cols):
-            c_args = [s_a[d], o_a[d]] + seg_payload
-            rks[d].common_runtime_args = c_args
-            wks[d].common_runtime_args = c_args
-            prog = ttnn.ProgramDescriptor(kernels=[rks[d], wks[d]], semaphores=[], cbs=cbs)
-            prog.custom_program_hash = prog_hash
-            mpd[rngs[d]] = prog
-        return ttnn.generic_op([scores_rm, out], mpd)
+        except BaseException:
+            _dealloc_on_error(out)
+            raise
 
     def sparse_sdpa_hifi2(
         self,
@@ -10416,13 +10447,6 @@ class H3BlackholeKernels:
         pad_tasks = sparse_mcast_pad_tasks(max_tasks) if use_mcast_row else 0
         use_legacy_writer = (not use_mcast_row) and (not use_adapt)
 
-        out = ttnn.empty(
-            (b_sz, 1, s_tensor, nqh * dim),
-            dtype=ttnn.bfloat8_b,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
         rt_cache = getattr(self, "_sparse_rt_cache", None)
         if rt_cache is None:
             rt_cache = OrderedDict()
@@ -10510,194 +10534,205 @@ class H3BlackholeKernels:
             mm_lofi_bit,
             (tensor_st, q_num_chunks) if use_legacy_writer else None,
         )
-        cached = self._meta_get(key)
-        if cached is None:
-            idx_page = ((idx_stick_bytes + CB_PAGE_ALIGN - 1) // CB_PAGE_ALIGN) * CB_PAGE_ALIGN
-            if use_mcast_row:
-                r_ct = (
-                    [
-                        b_sz, nqh, dh_t, dh_t, sq_chunk_t,
-                        SPARSE_BLK_TILES, group, k_num_super, idx_stick_bytes, idx_page,
-                        SPARSE_CB_Q, SPARSE_CB_K, SPARSE_CB_V, SPARSE_CB_IDX,
-                        use_adapt, SPARSE_CB_KRANGE, SPARSE_CB_IDX_ALL, SPARSE_CB_PLAN, SPARSE_CB_SCR,
-                        self.ncores,
-                    ]
-                    + ttnn.TensorAccessorArgs(q).get_compile_time_args()
-                    + ttnn.TensorAccessorArgs(k).get_compile_time_args()
-                    + ttnn.TensorAccessorArgs(v).get_compile_time_args()
-                    + ttnn.TensorAccessorArgs(idx_tbl).get_compile_time_args()
-                )
-            else:
-                r_ct = (
-                    [
-                        b_sz, nqh, dh_t, dh_t, sq_chunk_t,
-                        SPARSE_BLK_TILES, group, k_num_super, idx_stick_bytes,
-                        SPARSE_CB_Q, SPARSE_CB_K, SPARSE_CB_V, SPARSE_CB_IDX,
-                        use_adapt, SPARSE_CB_KRANGE, self.ncores,
-                    ]
-                    + ttnn.TensorAccessorArgs(q).get_compile_time_args()
-                    + ttnn.TensorAccessorArgs(k).get_compile_time_args()
-                    + ttnn.TensorAccessorArgs(v).get_compile_time_args()
-                    + ttnn.TensorAccessorArgs(idx_tbl).get_compile_time_args()
-                )
-            c_ct = [
-                comp_skt_eff, dh_t, dh_t, sq_chunk_t, 1, sk_chunk_t, comp_k_num_super,
-                dh_t, SPARSE_QK_SB_W, SPARSE_QK_SB_H,
-                sq_chunk_t // SPARSE_QK_SB_H, sk_chunk_t // SPARSE_QK_SB_W,
-                sk_chunk_t, SPARSE_OUT_SB_W, SPARSE_OUT_SB_H,
-                sq_chunk_t // SPARSE_OUT_SB_H, dh_t // SPARSE_OUT_SB_W,
-                0, 0, use_padded_mask, 0, scale_bits, 0, 0, 1, comp_valid_skt_eff, k_partial_col, 0, use_adapt,
-                SPARSE_CB_Q, SPARSE_CB_K, SPARSE_CB_V, SPARSE_CB_MASK, 0,
-                SPARSE_CB_ID_SCALE, SPARSE_CB_COL_ID, 0, SPARSE_CB_RECIP, SPARSE_CB_OUT,
-                SPARSE_CB_QK_IM, SPARSE_CB_OUT_A, SPARSE_CB_OUT_B,
-                SPARSE_CB_MAX_A, SPARSE_CB_MAX_B, SPARSE_CB_SUM_A, SPARSE_CB_SUM_B,
-                SPARSE_CB_EXP_DIFF, SPARSE_CB_KRANGE if use_adapt else 0,
-            ]
-            out_ta = ttnn.TensorAccessorArgs(out).get_compile_time_args()
-            if not use_legacy_writer:
-                w_ct = (
-                    [
-                        b_sz, nqh, dh_t, sq_chunk_t,
-                        IDENTITY_BF16_PACKED, self.ncores,
-                        use_lw_mask, SPARSE_OUT_SB_H, k_partial_col,
-                        SPARSE_CB_MASK, SPARSE_CB_ID_SCALE, SPARSE_CB_COL_ID, SPARSE_CB_OUT,
-                    ]
-                    + out_ta
-                )
-            else:
-                w_ct = (
-                    [
-                        b_sz, nqh, tensor_st, unpadded_sk_eff, dh_t, sq_chunk_t, q_num_chunks,
-                        sk_chunk_t, k_num_super, IDENTITY_BF16_PACKED, self.ncores,
-                        0, 0, use_padded_mask, 0, 0, use_lw_mask, 1, SPARSE_OUT_SB_H, k_partial_col,
-                        0, 0, 1, 0, 0, 0, 0, 0,
-                    ]
-                    + out_ta + out_ta + out_ta
-                    + [SPARSE_CB_MASK, SPARSE_CB_ID_SCALE, SPARSE_CB_COL_ID, 0, SPARSE_CB_OUT, 0, 0, 0]
-                )
-            cbs = [
-                self._cb(SPARSE_CB_Q, ttnn.bfloat8_b, BFP8_TILE_BYTES, sq_chunk_t * dh_t),
-                self._cb(SPARSE_CB_K, ttnn.bfloat8_b, BFP8_TILE_BYTES, DOUBLE_BUF * sk_chunk_t * dh_t),
-                self._cb(SPARSE_CB_V, ttnn.bfloat8_b, BFP8_TILE_BYTES, DOUBLE_BUF * sk_chunk_t * dh_t),
-                self._cb(SPARSE_CB_MASK, ttnn.bfloat16, BF16_TILE_BYTES, SPARSE_MASK_TILES),
-                self._cb(SPARSE_CB_ID_SCALE, ttnn.bfloat16, BF16_TILE_BYTES, 1),
-                self._cb(SPARSE_CB_COL_ID, ttnn.bfloat16, BF16_TILE_BYTES, 1),
-                self._cb(SPARSE_CB_IDX, ttnn.uint32, idx_page, 1),
-                self._cb(SPARSE_CB_RECIP, ttnn.bfloat16, BF16_TILE_BYTES, 1),
-                self._cb(SPARSE_CB_OUT, ttnn.bfloat8_b, BFP8_TILE_BYTES, DOUBLE_BUF * SPARSE_OUT_SB_H * dh_t),
-                self._cb(SPARSE_CB_QK_IM, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t * sk_chunk_t),
-                self._cb(SPARSE_CB_OUT_A, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t * dh_t),
-                self._cb(SPARSE_CB_OUT_B, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t * dh_t),
-                self._cb(SPARSE_CB_MAX_A, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
-                self._cb(SPARSE_CB_MAX_B, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
-                self._cb(SPARSE_CB_SUM_A, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
-                self._cb(SPARSE_CB_SUM_B, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
-                self._cb(SPARSE_CB_EXP_DIFF, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
-            ]
-            if use_adapt:
-                cbs.append(self._cb(SPARSE_CB_KRANGE, ttnn.uint32, CB_PAGE_ALIGN, DOUBLE_BUF))
-            if use_mcast_row:
-                cbs.extend([
-                    self._cb(SPARSE_CB_IDX_ALL, ttnn.uint32, idx_page, max(SPARSE_MCAST_IDX_ALL_MIN_PAGES, mc_sub_w + 1)),
-                    self._cb(SPARSE_CB_PLAN, ttnn.uint32, SPARSE_MCAST_PLAN_BYTES, 1),
-                    self._cb(SPARSE_CB_SCR, ttnn.uint32, SPARSE_MCAST_SCR_BYTES, 1),
-                ])
-            comp_defs = [("EXP_APPROX_MODE", "0")]
-            if mm_lofi_bit:
-                comp_defs.append(("SDPA_MATMUL_FIDELITY", "0"))
-            comp_cfg = ttnn.ComputeConfigDescriptor(
-                math_fidelity=ttnn.MathFidelity.HiFi2,
-                math_approx_mode=False,
-                fp32_dest_acc_en=False,
-                dst_full_sync_en=False,
-            )
-            prog_hash = _stable_prog_hash(key)
-            cached = (r_ct, c_ct, w_ct, cbs, comp_defs, comp_cfg, prog_hash)
-            self._meta_put(key, cached)
-        r_ct, c_ct, w_ct, cbs, comp_defs, comp_cfg, prog_hash = cached
-        r_src = self.paths["h3_sparse_sdpa_mcast_reader.cpp"] if use_mcast_row else self.paths["h3_sparse_sdpa_reader.cpp"]
-        if use_mcast_row:
-            w_src = self.paths["h3_sparse_sdpa_mcast_writer.cpp"]
-        else:
-            w_src = self.paths["h3_sparse_sdpa_writer.cpp"] if use_adapt else SDPA_WRITER_PATH
-        kd_key = ("sp_sdpa_kd", key, id(rt_reader), id(rt_comp))
-        kd_hit = self._kd_get(kd_key)
-        if kd_hit is not None and kd_hit[0] is rt_reader and kd_hit[1] is rt_comp:
-            rks, wks, comp, sems = kd_hit[2]
-        else:
-            comp = ttnn.KernelDescriptor(
-                kernel_source=SDPA_COMPUTE_PATH,
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=c_ct,
-                runtime_args=rt_comp,
-                common_runtime_args=[],
-                defines=comp_defs,
-                config=comp_cfg,
-            )
-            sems = (
-                [
-                    ttnn.SemaphoreDescriptor(id=sid, core_ranges=self.core_grid, initial_value=0)
-                    for sid in range(SPARSE_MCAST_SEM_COUNT)
+        out = ttnn.empty(
+            (b_sz, 1, s_tensor, nqh * dim),
+            dtype=ttnn.bfloat8_b,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        try:
+            cached = self._meta_get(key)
+            if cached is None:
+                idx_page = ((idx_stick_bytes + CB_PAGE_ALIGN - 1) // CB_PAGE_ALIGN) * CB_PAGE_ALIGN
+                if use_mcast_row:
+                    r_ct = (
+                        [
+                            b_sz, nqh, dh_t, dh_t, sq_chunk_t,
+                            SPARSE_BLK_TILES, group, k_num_super, idx_stick_bytes, idx_page,
+                            SPARSE_CB_Q, SPARSE_CB_K, SPARSE_CB_V, SPARSE_CB_IDX,
+                            use_adapt, SPARSE_CB_KRANGE, SPARSE_CB_IDX_ALL, SPARSE_CB_PLAN, SPARSE_CB_SCR,
+                            self.ncores,
+                        ]
+                        + ttnn.TensorAccessorArgs(q).get_compile_time_args()
+                        + ttnn.TensorAccessorArgs(k).get_compile_time_args()
+                        + ttnn.TensorAccessorArgs(v).get_compile_time_args()
+                        + ttnn.TensorAccessorArgs(idx_tbl).get_compile_time_args()
+                    )
+                else:
+                    r_ct = (
+                        [
+                            b_sz, nqh, dh_t, dh_t, sq_chunk_t,
+                            SPARSE_BLK_TILES, group, k_num_super, idx_stick_bytes,
+                            SPARSE_CB_Q, SPARSE_CB_K, SPARSE_CB_V, SPARSE_CB_IDX,
+                            use_adapt, SPARSE_CB_KRANGE, self.ncores,
+                        ]
+                        + ttnn.TensorAccessorArgs(q).get_compile_time_args()
+                        + ttnn.TensorAccessorArgs(k).get_compile_time_args()
+                        + ttnn.TensorAccessorArgs(v).get_compile_time_args()
+                        + ttnn.TensorAccessorArgs(idx_tbl).get_compile_time_args()
+                    )
+                c_ct = [
+                    comp_skt_eff, dh_t, dh_t, sq_chunk_t, 1, sk_chunk_t, comp_k_num_super,
+                    dh_t, SPARSE_QK_SB_W, SPARSE_QK_SB_H,
+                    sq_chunk_t // SPARSE_QK_SB_H, sk_chunk_t // SPARSE_QK_SB_W,
+                    sk_chunk_t, SPARSE_OUT_SB_W, SPARSE_OUT_SB_H,
+                    sq_chunk_t // SPARSE_OUT_SB_H, dh_t // SPARSE_OUT_SB_W,
+                    0, 0, use_padded_mask, 0, scale_bits, 0, 0, 1, comp_valid_skt_eff, k_partial_col, 0, use_adapt,
+                    SPARSE_CB_Q, SPARSE_CB_K, SPARSE_CB_V, SPARSE_CB_MASK, 0,
+                    SPARSE_CB_ID_SCALE, SPARSE_CB_COL_ID, 0, SPARSE_CB_RECIP, SPARSE_CB_OUT,
+                    SPARSE_CB_QK_IM, SPARSE_CB_OUT_A, SPARSE_CB_OUT_B,
+                    SPARSE_CB_MAX_A, SPARSE_CB_MAX_B, SPARSE_CB_SUM_A, SPARSE_CB_SUM_B,
+                    SPARSE_CB_EXP_DIFF, SPARSE_CB_KRANGE if use_adapt else 0,
                 ]
-                if use_mcast_row
-                else []
-            )
-            rks = [
-                ttnn.KernelDescriptor(
-                    kernel_source=r_src,
+                out_ta = ttnn.TensorAccessorArgs(out).get_compile_time_args()
+                if not use_legacy_writer:
+                    w_ct = (
+                        [
+                            b_sz, nqh, dh_t, sq_chunk_t,
+                            IDENTITY_BF16_PACKED, self.ncores,
+                            use_lw_mask, SPARSE_OUT_SB_H, k_partial_col,
+                            SPARSE_CB_MASK, SPARSE_CB_ID_SCALE, SPARSE_CB_COL_ID, SPARSE_CB_OUT,
+                        ]
+                        + out_ta
+                    )
+                else:
+                    w_ct = (
+                        [
+                            b_sz, nqh, tensor_st, unpadded_sk_eff, dh_t, sq_chunk_t, q_num_chunks,
+                            sk_chunk_t, k_num_super, IDENTITY_BF16_PACKED, self.ncores,
+                            0, 0, use_padded_mask, 0, 0, use_lw_mask, 1, SPARSE_OUT_SB_H, k_partial_col,
+                            0, 0, 1, 0, 0, 0, 0, 0,
+                        ]
+                        + out_ta + out_ta + out_ta
+                        + [SPARSE_CB_MASK, SPARSE_CB_ID_SCALE, SPARSE_CB_COL_ID, 0, SPARSE_CB_OUT, 0, 0, 0]
+                    )
+                cbs = [
+                    self._cb(SPARSE_CB_Q, ttnn.bfloat8_b, BFP8_TILE_BYTES, sq_chunk_t * dh_t),
+                    self._cb(SPARSE_CB_K, ttnn.bfloat8_b, BFP8_TILE_BYTES, DOUBLE_BUF * sk_chunk_t * dh_t),
+                    self._cb(SPARSE_CB_V, ttnn.bfloat8_b, BFP8_TILE_BYTES, DOUBLE_BUF * sk_chunk_t * dh_t),
+                    self._cb(SPARSE_CB_MASK, ttnn.bfloat16, BF16_TILE_BYTES, SPARSE_MASK_TILES),
+                    self._cb(SPARSE_CB_ID_SCALE, ttnn.bfloat16, BF16_TILE_BYTES, 1),
+                    self._cb(SPARSE_CB_COL_ID, ttnn.bfloat16, BF16_TILE_BYTES, 1),
+                    self._cb(SPARSE_CB_IDX, ttnn.uint32, idx_page, 1),
+                    self._cb(SPARSE_CB_RECIP, ttnn.bfloat16, BF16_TILE_BYTES, 1),
+                    self._cb(SPARSE_CB_OUT, ttnn.bfloat8_b, BFP8_TILE_BYTES, DOUBLE_BUF * SPARSE_OUT_SB_H * dh_t),
+                    self._cb(SPARSE_CB_QK_IM, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t * sk_chunk_t),
+                    self._cb(SPARSE_CB_OUT_A, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t * dh_t),
+                    self._cb(SPARSE_CB_OUT_B, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t * dh_t),
+                    self._cb(SPARSE_CB_MAX_A, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
+                    self._cb(SPARSE_CB_MAX_B, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
+                    self._cb(SPARSE_CB_SUM_A, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
+                    self._cb(SPARSE_CB_SUM_B, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
+                    self._cb(SPARSE_CB_EXP_DIFF, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
+                ]
+                if use_adapt:
+                    cbs.append(self._cb(SPARSE_CB_KRANGE, ttnn.uint32, CB_PAGE_ALIGN, DOUBLE_BUF))
+                if use_mcast_row:
+                    cbs.extend([
+                        self._cb(SPARSE_CB_IDX_ALL, ttnn.uint32, idx_page, max(SPARSE_MCAST_IDX_ALL_MIN_PAGES, mc_sub_w + 1)),
+                        self._cb(SPARSE_CB_PLAN, ttnn.uint32, SPARSE_MCAST_PLAN_BYTES, 1),
+                        self._cb(SPARSE_CB_SCR, ttnn.uint32, SPARSE_MCAST_SCR_BYTES, 1),
+                    ])
+                comp_defs = [("EXP_APPROX_MODE", "0")]
+                if mm_lofi_bit:
+                    comp_defs.append(("SDPA_MATMUL_FIDELITY", "0"))
+                comp_cfg = ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.HiFi2,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=False,
+                    dst_full_sync_en=False,
+                )
+                prog_hash = _stable_prog_hash(key)
+                cached = (r_ct, c_ct, w_ct, cbs, comp_defs, comp_cfg, prog_hash)
+                self._meta_put(key, cached)
+            r_ct, c_ct, w_ct, cbs, comp_defs, comp_cfg, prog_hash = cached
+            r_src = self.paths["h3_sparse_sdpa_mcast_reader.cpp"] if use_mcast_row else self.paths["h3_sparse_sdpa_reader.cpp"]
+            if use_mcast_row:
+                w_src = self.paths["h3_sparse_sdpa_mcast_writer.cpp"]
+            else:
+                w_src = self.paths["h3_sparse_sdpa_writer.cpp"] if use_adapt else SDPA_WRITER_PATH
+            kd_key = ("sp_sdpa_kd", key, id(rt_reader), id(rt_comp))
+            kd_hit = self._kd_get(kd_key)
+            if kd_hit is not None and kd_hit[0] is rt_reader and kd_hit[1] is rt_comp:
+                rks, wks, comp, sems = kd_hit[2]
+            else:
+                comp = ttnn.KernelDescriptor(
+                    kernel_source=SDPA_COMPUTE_PATH,
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=self.core_grid,
-                    compile_time_args=r_ct,
-                    runtime_args=rt_reader,
+                    compile_time_args=c_ct,
+                    runtime_args=rt_comp,
                     common_runtime_args=[],
-                    config=ttnn.ReaderConfigDescriptor(),
+                    defines=comp_defs,
+                    config=comp_cfg,
                 )
-                for _d in range(self.mesh_cols)
-            ]
-            wks = (
-                None
-                if use_legacy_writer
-                else [
+                sems = (
+                    [
+                        ttnn.SemaphoreDescriptor(id=sid, core_ranges=self.core_grid, initial_value=0)
+                        for sid in range(SPARSE_MCAST_SEM_COUNT)
+                    ]
+                    if use_mcast_row
+                    else []
+                )
+                rks = [
                     ttnn.KernelDescriptor(
+                        kernel_source=r_src,
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=r_ct,
+                        runtime_args=rt_reader,
+                        common_runtime_args=[],
+                        config=ttnn.ReaderConfigDescriptor(),
+                    )
+                    for _d in range(self.mesh_cols)
+                ]
+                wks = (
+                    None
+                    if use_legacy_writer
+                    else [
+                        ttnn.KernelDescriptor(
+                            kernel_source=w_src,
+                            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                            core_ranges=self.core_grid,
+                            compile_time_args=w_ct,
+                            runtime_args=rt_w_meta,
+                            common_runtime_args=[],
+                            config=ttnn.WriterConfigDescriptor(),
+                        )
+                        for _d in range(self.mesh_cols)
+                    ]
+                )
+                self._kd_put(kd_key, (rt_reader, rt_comp, (rks, wks, comp, sems)))
+            q_a, k_a, v_a, i_a, o_a = _dev_addrs(q), _dev_addrs(k), _dev_addrs(v), _dev_addrs(idx_tbl), _dev_addrs(out)
+            rngs = self._get_dev_ranges()
+            mpd = ttnn.MeshProgramDescriptor()
+            for d in range(self.mesh_cols):
+                rks[d].common_runtime_args = [
+                    q_a[d], k_a[d], v_a[d], i_a[d], tensor_st, valid_st_logical, q_num_chunks,
+                    comp_k_num_super, dq0, dq1,
+                ]
+                if wks is not None:
+                    wks[d].common_runtime_args = [tensor_st, q_num_chunks, o_a[d]]
+                    writer = wks[d]
+                else:
+                    rt_w = [(coord, [o_a[d], 1, 0, 0, 0, 0, 0, start, cnt, 0, 0]) for coord, (start, cnt) in rt_w_meta]
+                    writer = ttnn.KernelDescriptor(
                         kernel_source=w_src,
                         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                         core_ranges=self.core_grid,
                         compile_time_args=w_ct,
-                        runtime_args=rt_w_meta,
+                        runtime_args=rt_w,
                         common_runtime_args=[],
                         config=ttnn.WriterConfigDescriptor(),
                     )
-                    for _d in range(self.mesh_cols)
-                ]
-            )
-            self._kd_put(kd_key, (rt_reader, rt_comp, (rks, wks, comp, sems)))
-        q_a, k_a, v_a, i_a, o_a = _dev_addrs(q), _dev_addrs(k), _dev_addrs(v), _dev_addrs(idx_tbl), _dev_addrs(out)
-        rngs = self._get_dev_ranges()
-        mpd = ttnn.MeshProgramDescriptor()
-        for d in range(self.mesh_cols):
-            rks[d].common_runtime_args = [
-                q_a[d], k_a[d], v_a[d], i_a[d], tensor_st, valid_st_logical, q_num_chunks,
-                comp_k_num_super, dq0, dq1,
-            ]
-            if wks is not None:
-                wks[d].common_runtime_args = [tensor_st, q_num_chunks, o_a[d]]
-                writer = wks[d]
-            else:
-                rt_w = [(coord, [o_a[d], 1, 0, 0, 0, 0, 0, start, cnt, 0, 0]) for coord, (start, cnt) in rt_w_meta]
-                writer = ttnn.KernelDescriptor(
-                    kernel_source=w_src,
-                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                    core_ranges=self.core_grid,
-                    compile_time_args=w_ct,
-                    runtime_args=rt_w,
-                    common_runtime_args=[],
-                    config=ttnn.WriterConfigDescriptor(),
-                )
-            prog = ttnn.ProgramDescriptor(kernels=[rks[d], writer, comp], semaphores=sems, cbs=cbs)
-            prog.custom_program_hash = prog_hash
-            mpd[rngs[d]] = prog
-        return ttnn.generic_op([q, k, v, idx_tbl, out], mpd)
+                prog = ttnn.ProgramDescriptor(kernels=[rks[d], writer, comp], semaphores=sems, cbs=cbs)
+                prog.custom_program_hash = prog_hash
+                mpd[rngs[d]] = prog
+            return ttnn.generic_op([q, k, v, idx_tbl, out], mpd)
+        except BaseException:
+            _dealloc_on_error(out)
+            raise
 
     def dense_sdpa_masked(
         self,
@@ -10723,6 +10758,14 @@ class H3BlackholeKernels:
         valid_skt = (int(s_logical) + TILE_SIZE - 1) // TILE_SIZE
         sq_chunk_t = int(q_chunk) // TILE_SIZE
         sk_chunk_t = int(k_chunk) // TILE_SIZE
+        if sq_chunk_t <= 0 or (sq_chunk_t % SPARSE_QK_SB_H) != 0:
+            raise ValueError(
+                f"dense_sdpa_masked requires q_chunk divisible by {SPARSE_QK_SB_H * TILE_SIZE}, got q_chunk={q_chunk}"
+            )
+        if sk_chunk_t <= 0 or (sk_chunk_t % SPARSE_QK_SB_W) != 0:
+            raise ValueError(
+                f"dense_sdpa_masked requires k_chunk divisible by {SPARSE_QK_SB_W * TILE_SIZE}, got k_chunk={k_chunk}"
+            )
         q_num_chunks = (tensor_st + sq_chunk_t - 1) // sq_chunk_t
         k_num_chunks = (valid_skt + sk_chunk_t - 1) // sk_chunk_t
         skt_eff = k_num_chunks * sk_chunk_t
@@ -10746,119 +10789,123 @@ class H3BlackholeKernels:
             device=self.mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        key = (
-            "dense_sdpa_masked_v1",
-            b_sz, nqh, tensor_st, valid_skt, dh_t, sq_chunk_t, sk_chunk_t,
-            k_partial_col, q_tb, k_tb, v_tb, o_tb, mf_key, xa_bit,
-        )
-        cached = self._meta_get(key)
-        if cached is None:
-            rt_reader = self._tile_rt(b_sz * nqh * q_num_chunks)
-            rt_comp = [(coord, [1, 0, 0, 0, start, cnt]) for coord, (start, cnt) in rt_reader]
-            r_ct = (
-                [
-                    b_sz, nqh, tensor_st, valid_skt, dh_t, dh_t, sq_chunk_t, q_num_chunks,
-                    sk_chunk_t, k_num_chunks, SPARSE_CB_Q, SPARSE_CB_K, SPARSE_CB_V,
+        try:
+            key = (
+                "dense_sdpa_masked_v1",
+                b_sz, nqh, tensor_st, valid_skt, dh_t, sq_chunk_t, sk_chunk_t,
+                k_partial_col, q_tb, k_tb, v_tb, o_tb, mf_key, xa_bit,
+            )
+            cached = self._meta_get(key)
+            if cached is None:
+                rt_reader = self._tile_rt(b_sz * nqh * q_num_chunks)
+                rt_comp = [(coord, [1, 0, 0, 0, start, cnt]) for coord, (start, cnt) in rt_reader]
+                r_ct = (
+                    [
+                        b_sz, nqh, tensor_st, valid_skt, dh_t, dh_t, sq_chunk_t, q_num_chunks,
+                        sk_chunk_t, k_num_chunks, SPARSE_CB_Q, SPARSE_CB_K, SPARSE_CB_V,
+                    ]
+                    + ttnn.TensorAccessorArgs(q).get_compile_time_args()
+                    + ttnn.TensorAccessorArgs(k).get_compile_time_args()
+                    + ttnn.TensorAccessorArgs(v).get_compile_time_args()
+                )
+                c_ct = [
+                    skt_eff, dh_t, dh_t, sq_chunk_t, q_num_chunks, sk_chunk_t, k_num_chunks,
+                    dh_t, SPARSE_QK_SB_W, SPARSE_QK_SB_H,
+                    sq_chunk_t // SPARSE_QK_SB_H, sk_chunk_t // SPARSE_QK_SB_W,
+                    sk_chunk_t, SPARSE_OUT_SB_W, SPARSE_OUT_SB_H,
+                    sq_chunk_t // SPARSE_OUT_SB_H, dh_t // SPARSE_OUT_SB_W,
+                    0, 0, use_padded_mask, 0, scale_bits, 0, 0, 1, valid_skt, k_partial_col, 0, 0,
+                    SPARSE_CB_Q, SPARSE_CB_K, SPARSE_CB_V, SPARSE_CB_MASK, 0,
+                    SPARSE_CB_ID_SCALE, SPARSE_CB_COL_ID, 0, SPARSE_CB_RECIP, SPARSE_CB_OUT,
+                    SPARSE_CB_QK_IM, SPARSE_CB_OUT_A, SPARSE_CB_OUT_B,
+                    SPARSE_CB_MAX_A, SPARSE_CB_MAX_B, SPARSE_CB_SUM_A, SPARSE_CB_SUM_B,
+                    SPARSE_CB_EXP_DIFF, 0,
                 ]
-                + ttnn.TensorAccessorArgs(q).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(k).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(v).get_compile_time_args()
-            )
-            c_ct = [
-                skt_eff, dh_t, dh_t, sq_chunk_t, q_num_chunks, sk_chunk_t, k_num_chunks,
-                dh_t, SPARSE_QK_SB_W, SPARSE_QK_SB_H,
-                sq_chunk_t // SPARSE_QK_SB_H, sk_chunk_t // SPARSE_QK_SB_W,
-                sk_chunk_t, SPARSE_OUT_SB_W, SPARSE_OUT_SB_H,
-                sq_chunk_t // SPARSE_OUT_SB_H, dh_t // SPARSE_OUT_SB_W,
-                0, 0, use_padded_mask, 0, scale_bits, 0, 0, 1, valid_skt, k_partial_col, 0, 0,
-                SPARSE_CB_Q, SPARSE_CB_K, SPARSE_CB_V, SPARSE_CB_MASK, 0,
-                SPARSE_CB_ID_SCALE, SPARSE_CB_COL_ID, 0, SPARSE_CB_RECIP, SPARSE_CB_OUT,
-                SPARSE_CB_QK_IM, SPARSE_CB_OUT_A, SPARSE_CB_OUT_B,
-                SPARSE_CB_MAX_A, SPARSE_CB_MAX_B, SPARSE_CB_SUM_A, SPARSE_CB_SUM_B,
-                SPARSE_CB_EXP_DIFF, 0,
-            ]
-            out_ta = ttnn.TensorAccessorArgs(out).get_compile_time_args()
-            w_ct = (
-                [
-                    b_sz, nqh, tensor_st, int(s_logical), dh_t, sq_chunk_t, q_num_chunks,
-                    sk_chunk_t, k_num_chunks, IDENTITY_BF16_PACKED, self.ncores,
-                    0, 0, use_padded_mask, 0, 0, use_lw_mask, 1, SPARSE_OUT_SB_H, k_partial_col,
-                    0, 0, 1, 0, 0, 0, 0, 0,
+                out_ta = ttnn.TensorAccessorArgs(out).get_compile_time_args()
+                w_ct = (
+                    [
+                        b_sz, nqh, tensor_st, int(s_logical), dh_t, sq_chunk_t, q_num_chunks,
+                        sk_chunk_t, k_num_chunks, IDENTITY_BF16_PACKED, self.ncores,
+                        0, 0, use_padded_mask, 0, 0, use_lw_mask, 1, SPARSE_OUT_SB_H, k_partial_col,
+                        0, 0, 1, 0, 0, 0, 0, 0,
+                    ]
+                    + out_ta + out_ta + out_ta
+                    + [SPARSE_CB_MASK, SPARSE_CB_ID_SCALE, SPARSE_CB_COL_ID, 0, SPARSE_CB_OUT, 0, 0, 0]
+                )
+                cbs = [
+                    self._cb(SPARSE_CB_Q, q_dt, q_tb, sq_chunk_t * dh_t),
+                    self._cb(SPARSE_CB_K, k_dt, k_tb, DOUBLE_BUF * sk_chunk_t * dh_t),
+                    self._cb(SPARSE_CB_V, v_dt, v_tb, DOUBLE_BUF * sk_chunk_t * dh_t),
+                    self._cb(SPARSE_CB_MASK, ttnn.bfloat16, BF16_TILE_BYTES, SPARSE_MASK_TILES),
+                    self._cb(SPARSE_CB_ID_SCALE, ttnn.bfloat16, BF16_TILE_BYTES, 1),
+                    self._cb(SPARSE_CB_COL_ID, ttnn.bfloat16, BF16_TILE_BYTES, 1),
+                    self._cb(SPARSE_CB_RECIP, ttnn.bfloat16, BF16_TILE_BYTES, 1),
+                    self._cb(
+                        SPARSE_CB_OUT,
+                        out_dtype,
+                        o_tb,
+                        max(DOUBLE_BUF * SPARSE_OUT_SB_H * dh_t, sq_chunk_t * dh_t)
+                        if k_num_chunks == 1
+                        else DOUBLE_BUF * SPARSE_OUT_SB_H * dh_t,
+                    ),
+                    self._cb(SPARSE_CB_QK_IM, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t * sk_chunk_t),
+                    self._cb(SPARSE_CB_OUT_A, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t * dh_t),
+                    self._cb(SPARSE_CB_OUT_B, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t * dh_t),
+                    self._cb(SPARSE_CB_MAX_A, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
+                    self._cb(SPARSE_CB_MAX_B, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
+                    self._cb(SPARSE_CB_SUM_A, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
+                    self._cb(SPARSE_CB_SUM_B, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
+                    self._cb(SPARSE_CB_EXP_DIFF, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
                 ]
-                + out_ta + out_ta + out_ta
-                + [SPARSE_CB_MASK, SPARSE_CB_ID_SCALE, SPARSE_CB_COL_ID, 0, SPARSE_CB_OUT, 0, 0, 0]
-            )
-            cbs = [
-                self._cb(SPARSE_CB_Q, q_dt, q_tb, sq_chunk_t * dh_t),
-                self._cb(SPARSE_CB_K, k_dt, k_tb, DOUBLE_BUF * sk_chunk_t * dh_t),
-                self._cb(SPARSE_CB_V, v_dt, v_tb, DOUBLE_BUF * sk_chunk_t * dh_t),
-                self._cb(SPARSE_CB_MASK, ttnn.bfloat16, BF16_TILE_BYTES, SPARSE_MASK_TILES),
-                self._cb(SPARSE_CB_ID_SCALE, ttnn.bfloat16, BF16_TILE_BYTES, 1),
-                self._cb(SPARSE_CB_COL_ID, ttnn.bfloat16, BF16_TILE_BYTES, 1),
-                self._cb(SPARSE_CB_RECIP, ttnn.bfloat16, BF16_TILE_BYTES, 1),
-                self._cb(
-                    SPARSE_CB_OUT,
-                    out_dtype,
-                    o_tb,
-                    max(DOUBLE_BUF * SPARSE_OUT_SB_H * dh_t, sq_chunk_t * dh_t)
-                    if k_num_chunks == 1
-                    else DOUBLE_BUF * SPARSE_OUT_SB_H * dh_t,
-                ),
-                self._cb(SPARSE_CB_QK_IM, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t * sk_chunk_t),
-                self._cb(SPARSE_CB_OUT_A, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t * dh_t),
-                self._cb(SPARSE_CB_OUT_B, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t * dh_t),
-                self._cb(SPARSE_CB_MAX_A, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
-                self._cb(SPARSE_CB_MAX_B, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
-                self._cb(SPARSE_CB_SUM_A, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
-                self._cb(SPARSE_CB_SUM_B, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
-                self._cb(SPARSE_CB_EXP_DIFF, ttnn.bfloat16, BF16_TILE_BYTES, sq_chunk_t),
-            ]
-            comp = ttnn.KernelDescriptor(
-                kernel_source=SDPA_COMPUTE_PATH,
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=c_ct,
-                runtime_args=rt_comp,
-                common_runtime_args=[],
-                defines=[("EXP_APPROX_MODE", "1" if exp_approx else "0")],
-                config=ttnn.ComputeConfigDescriptor(
-                    math_fidelity=math_fidelity,
-                    math_approx_mode=exp_approx,
-                    fp32_dest_acc_en=False,
-                    dst_full_sync_en=False,
-                ),
-            )
-            prog_hash = _stable_prog_hash(key)
-            cached = (rt_reader, r_ct, w_ct, cbs, comp, prog_hash)
-            self._meta_put(key, cached)
-        rt_reader, r_ct, w_ct, cbs, comp, prog_hash = cached
-        q_a, k_a, v_a, o_a = _dev_addrs(q), _dev_addrs(k), _dev_addrs(v), _dev_addrs(out)
-        mpd = ttnn.MeshProgramDescriptor()
-        for d in range(self.mesh_cols):
-            rt_w = [(coord, [o_a[d], 1, 0, 0, 0, 0, 0, start, cnt, 0, 0]) for coord, (start, cnt) in rt_reader]
-            reader = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_dense_sdpa_masked_reader.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=r_ct,
-                runtime_args=rt_reader,
-                common_runtime_args=[q_a[d], k_a[d], v_a[d]],
-                config=ttnn.ReaderConfigDescriptor(),
-            )
-            writer = ttnn.KernelDescriptor(
-                kernel_source=SDPA_WRITER_PATH,
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=w_ct,
-                runtime_args=rt_w,
-                common_runtime_args=[],
-                config=ttnn.WriterConfigDescriptor(),
-            )
-            prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=[], cbs=cbs)
-            prog.custom_program_hash = prog_hash
-            coord = ttnn.MeshCoordinate(0, d)
-            mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
-        return ttnn.generic_op([q, k, v, out], mpd)
+                comp = ttnn.KernelDescriptor(
+                    kernel_source=SDPA_COMPUTE_PATH,
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=self.core_grid,
+                    compile_time_args=c_ct,
+                    runtime_args=rt_comp,
+                    common_runtime_args=[],
+                    defines=[("EXP_APPROX_MODE", "1" if exp_approx else "0")],
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=math_fidelity,
+                        math_approx_mode=exp_approx,
+                        fp32_dest_acc_en=False,
+                        dst_full_sync_en=False,
+                    ),
+                )
+                prog_hash = _stable_prog_hash(key)
+                cached = (rt_reader, r_ct, w_ct, cbs, comp, prog_hash)
+                self._meta_put(key, cached)
+            rt_reader, r_ct, w_ct, cbs, comp, prog_hash = cached
+            q_a, k_a, v_a, o_a = _dev_addrs(q), _dev_addrs(k), _dev_addrs(v), _dev_addrs(out)
+            mpd = ttnn.MeshProgramDescriptor()
+            for d in range(self.mesh_cols):
+                rt_w = [(coord, [o_a[d], 1, 0, 0, 0, 0, 0, start, cnt, 0, 0]) for coord, (start, cnt) in rt_reader]
+                reader = ttnn.KernelDescriptor(
+                    kernel_source=self.paths["h3_dense_sdpa_masked_reader.cpp"],
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=self.core_grid,
+                    compile_time_args=r_ct,
+                    runtime_args=rt_reader,
+                    common_runtime_args=[q_a[d], k_a[d], v_a[d]],
+                    config=ttnn.ReaderConfigDescriptor(),
+                )
+                writer = ttnn.KernelDescriptor(
+                    kernel_source=SDPA_WRITER_PATH,
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=self.core_grid,
+                    compile_time_args=w_ct,
+                    runtime_args=rt_w,
+                    common_runtime_args=[],
+                    config=ttnn.WriterConfigDescriptor(),
+                )
+                prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=[], cbs=cbs)
+                prog.custom_program_hash = prog_hash
+                coord = ttnn.MeshCoordinate(0, d)
+                mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+            return ttnn.generic_op([q, k, v, out], mpd)
+        except BaseException:
+            _dealloc_on_error(out)
+            raise
 
     def _sparse_mcast_group_cfg(
         self,
@@ -11917,97 +11964,105 @@ class H3BlackholeKernels:
         s0, s1, s2, s3 = [int(v) for v in x_f32.shape]
         n_tiles = s0 * s1 * ((s2 + TILE_SIZE - 1) // TILE_SIZE) * ((s3 + TILE_SIZE - 1) // TILE_SIZE)
         out_p = 1 if out_pair else 0
-        if out_pair:
-            out = self._empty_like_or_new(x_f32, ttnn.bfloat16)
-            ol = self._empty_like_or_new(x_f32, ttnn.bfloat16)
-            out_dt = ttnn.bfloat16
-            out_tb = BF16_TILE_BYTES
-        else:
-            out = self._empty_like_or_new(x_f32, ttnn.float32)
-            ol = out
-            out_dt = ttnn.float32
-            out_tb = FP32_TILE_BYTES
-        key = ("vit_tanh_gelu_fp32_v4", out_p)
-        cached = self._meta_get(key)
-        if cached is None:
-            r_ct = [VIT_GELU_CB_IN, VIT_GELU_CHUNK] + ttnn.TensorAccessorArgs(x_f32).get_compile_time_args()
+        out = ol = None
+        try:
             if out_pair:
-                w_ct = (
-                    [VIT_GELU_CB_OUT, VIT_GELU_CB_OL, VIT_GELU_CHUNK]
-                    + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-                    + ttnn.TensorAccessorArgs(ol).get_compile_time_args()
-                )
+                out = self._empty_like_or_new(x_f32, ttnn.bfloat16)
+                ol = self._empty_like_or_new(x_f32, ttnn.bfloat16)
+                out_dt = ttnn.bfloat16
+                out_tb = BF16_TILE_BYTES
             else:
-                w_ct = [VIT_GELU_CB_OUT, VIT_GELU_CHUNK] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-            c_ct = [
-                VIT_GELU_CB_IN, VIT_GELU_CB_OUT, VIT_GELU_CHUNK, out_p,
-                VIT_GELU_CB_F32_TMP, VIT_GELU_CB_AH_TMP, VIT_GELU_CB_OL,
-            ]
-            cbs = [
-                self._cb(VIT_GELU_CB_IN, ttnn.float32, FP32_TILE_BYTES, VIT_GELU_CHUNK * DOUBLE_BUF),
-                self._cb(VIT_GELU_CB_F32_TMP, ttnn.float32, FP32_TILE_BYTES, VIT_GELU_CHUNK),
-                self._cb(VIT_GELU_CB_AH_TMP, ttnn.bfloat16, BF16_TILE_BYTES, VIT_GELU_CHUNK),
-                self._cb(VIT_GELU_CB_OUT, out_dt, out_tb, VIT_GELU_CHUNK * DOUBLE_BUF),
-                self._cb(VIT_GELU_CB_OL, out_dt, out_tb, VIT_GELU_CHUNK * DOUBLE_BUF if out_pair else 1),
-            ]
-            c_cfg = self._unpack_fp32_cfg((VIT_GELU_CB_IN, VIT_GELU_CB_F32_TMP))
-            prog_hash = _stable_prog_hash(key)
-            cached = (r_ct, w_ct, c_ct, cbs, c_cfg, prog_hash)
-            self._meta_put(key, cached)
-        r_ct, w_ct, c_ct, cbs, c_cfg, prog_hash = cached
-        kd_key = ("vit_gelu_kd", key, n_tiles)
-        kd_tup = self._kd_get(kd_key)
-        if kd_tup is None:
-            rt = self._tile_rt(n_tiles)
-            w_src = self.paths["h3_vit_split_writer.cpp"] if out_pair else self.paths["h3_gelu_tanh_writer.cpp"]
-            comp = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_vit_tanh_gelu_compute.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=c_ct,
-                runtime_args=rt,
-                config=c_cfg,
-            )
-            rks = [
-                ttnn.KernelDescriptor(
-                    kernel_source=self.paths["h3_gelu_tanh_reader.cpp"],
+                out = self._empty_like_or_new(x_f32, ttnn.float32)
+                ol = out
+                out_dt = ttnn.float32
+                out_tb = FP32_TILE_BYTES
+            key = ("vit_tanh_gelu_fp32_v4", out_p)
+            cached = self._meta_get(key)
+            if cached is None:
+                r_ct = [VIT_GELU_CB_IN, VIT_GELU_CHUNK] + ttnn.TensorAccessorArgs(x_f32).get_compile_time_args()
+                if out_pair:
+                    w_ct = (
+                        [VIT_GELU_CB_OUT, VIT_GELU_CB_OL, VIT_GELU_CHUNK]
+                        + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+                        + ttnn.TensorAccessorArgs(ol).get_compile_time_args()
+                    )
+                else:
+                    w_ct = [VIT_GELU_CB_OUT, VIT_GELU_CHUNK] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+                c_ct = [
+                    VIT_GELU_CB_IN, VIT_GELU_CB_OUT, VIT_GELU_CHUNK, out_p,
+                    VIT_GELU_CB_F32_TMP, VIT_GELU_CB_AH_TMP, VIT_GELU_CB_OL,
+                ]
+                cbs = [
+                    self._cb(VIT_GELU_CB_IN, ttnn.float32, FP32_TILE_BYTES, VIT_GELU_CHUNK * DOUBLE_BUF),
+                    self._cb(VIT_GELU_CB_F32_TMP, ttnn.float32, FP32_TILE_BYTES, VIT_GELU_CHUNK),
+                    self._cb(VIT_GELU_CB_AH_TMP, ttnn.bfloat16, BF16_TILE_BYTES, VIT_GELU_CHUNK),
+                    self._cb(VIT_GELU_CB_OUT, out_dt, out_tb, VIT_GELU_CHUNK * DOUBLE_BUF),
+                    self._cb(VIT_GELU_CB_OL, out_dt, out_tb, VIT_GELU_CHUNK * DOUBLE_BUF if out_pair else 1),
+                ]
+                c_cfg = self._unpack_fp32_cfg((VIT_GELU_CB_IN, VIT_GELU_CB_F32_TMP))
+                prog_hash = _stable_prog_hash(key)
+                cached = (r_ct, w_ct, c_ct, cbs, c_cfg, prog_hash)
+                self._meta_put(key, cached)
+            r_ct, w_ct, c_ct, cbs, c_cfg, prog_hash = cached
+            kd_key = ("vit_gelu_kd", key, n_tiles)
+            kd_tup = self._kd_get(kd_key)
+            if kd_tup is None:
+                rt = self._tile_rt(n_tiles)
+                w_src = self.paths["h3_vit_split_writer.cpp"] if out_pair else self.paths["h3_gelu_tanh_writer.cpp"]
+                comp = ttnn.KernelDescriptor(
+                    kernel_source=self.paths["h3_vit_tanh_gelu_compute.cpp"],
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=self.core_grid,
-                    compile_time_args=r_ct,
+                    compile_time_args=c_ct,
                     runtime_args=rt,
-                    common_runtime_args=[],
-                    config=ttnn.ReaderConfigDescriptor(),
+                    config=c_cfg,
                 )
-                for _ in range(self.mesh_cols)
-            ]
-            wks = [
-                ttnn.KernelDescriptor(
-                    kernel_source=w_src,
-                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                    core_ranges=self.core_grid,
-                    compile_time_args=w_ct,
-                    runtime_args=rt,
-                    common_runtime_args=[],
-                    config=ttnn.WriterConfigDescriptor(),
-                )
-                for _ in range(self.mesh_cols)
-            ]
-            kd_tup = (rks, wks, comp)
-            self._kd_put(kd_key, kd_tup)
-        rks, wks, comp = kd_tup
-        xa, oa, ola = _dev_addrs(x_f32), _dev_addrs(out), _dev_addrs(ol)
-        dev_ranges = self._get_dev_ranges()
-        mpd = ttnn.MeshProgramDescriptor()
-        for d in range(self.mesh_cols):
-            rks[d].common_runtime_args = [xa[d]]
-            wks[d].common_runtime_args = [oa[d], ola[d]] if out_pair else [oa[d]]
-            prog = ttnn.ProgramDescriptor(kernels=[rks[d], wks[d], comp], semaphores=[], cbs=cbs)
-            prog.custom_program_hash = prog_hash
-            mpd[dev_ranges[d]] = prog
-        if out_pair:
-            ttnn.generic_op([x_f32, out, ol], mpd)
-            return out, ol
-        return ttnn.generic_op([x_f32, out], mpd)
+                rks = [
+                    ttnn.KernelDescriptor(
+                        kernel_source=self.paths["h3_gelu_tanh_reader.cpp"],
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=r_ct,
+                        runtime_args=rt,
+                        common_runtime_args=[],
+                        config=ttnn.ReaderConfigDescriptor(),
+                    )
+                    for _ in range(self.mesh_cols)
+                ]
+                wks = [
+                    ttnn.KernelDescriptor(
+                        kernel_source=w_src,
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=w_ct,
+                        runtime_args=rt,
+                        common_runtime_args=[],
+                        config=ttnn.WriterConfigDescriptor(),
+                    )
+                    for _ in range(self.mesh_cols)
+                ]
+                kd_tup = (rks, wks, comp)
+                self._kd_put(kd_key, kd_tup)
+            rks, wks, comp = kd_tup
+            xa, oa, ola = _dev_addrs(x_f32), _dev_addrs(out), _dev_addrs(ol)
+            dev_ranges = self._get_dev_ranges()
+            mpd = ttnn.MeshProgramDescriptor()
+            for d in range(self.mesh_cols):
+                rks[d].common_runtime_args = [xa[d]]
+                wks[d].common_runtime_args = [oa[d], ola[d]] if out_pair else [oa[d]]
+                prog = ttnn.ProgramDescriptor(kernels=[rks[d], wks[d], comp], semaphores=[], cbs=cbs)
+                prog.custom_program_hash = prog_hash
+                mpd[dev_ranges[d]] = prog
+            if out_pair:
+                ttnn.generic_op([x_f32, out, ol], mpd)
+                return out, ol
+            return ttnn.generic_op([x_f32, out], mpd)
+        except BaseException:
+            if ol is not None and ol is not out:
+                _dealloc_on_error(out, ol)
+            else:
+                _dealloc_on_error(out)
+            raise
 
     def vit_sum4_bias_res_fp32(
         self,
@@ -12034,83 +12089,87 @@ class H3BlackholeKernels:
             device=self.mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        key = ("vit_sum4_f32_v6", w_t, has_b, has_r, pre_bcast)
-        cached = self._meta_get(key)
-        if cached is None:
-            r_ct = (
-                [VIT_SUM4_CB_G, VIT_SUM4_CB_B, VIT_SUM4_CB_R, w_t, has_b, has_r, pre_bcast]
-                + ttnn.TensorAccessorArgs(g_4shard_f32).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(b_ref).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(r_ref).get_compile_time_args()
-            )
-            w_ct = [VIT_SUM4_CB_OUT, VIT_SUM4_SHARDS] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-            c_ct = [VIT_SUM4_CB_G, VIT_SUM4_CB_B, VIT_SUM4_CB_R, VIT_SUM4_CB_T4, VIT_SUM4_CB_OUT, w_t, has_b, has_r]
-            cbs = [
-                self._cb(VIT_SUM4_CB_G, ttnn.float32, FP32_TILE_BYTES, VIT_SUM4_SHARDS * DOUBLE_BUF),
-                self._cb(VIT_SUM4_CB_B, ttnn.float32, FP32_TILE_BYTES, w_t if has_b else 1),
-                self._cb(VIT_SUM4_CB_R, ttnn.float32, FP32_TILE_BYTES, DOUBLE_BUF if has_r else 1),
-                self._cb(VIT_SUM4_CB_T4, ttnn.float32, FP32_TILE_BYTES, 1),
-                self._cb(VIT_SUM4_CB_OUT, ttnn.float32, FP32_TILE_BYTES, VIT_SUM4_SHARDS * DOUBLE_BUF),
-            ]
-            c_cfg = self._unpack_fp32_cfg((VIT_SUM4_CB_G, VIT_SUM4_CB_B, VIT_SUM4_CB_R, VIT_SUM4_CB_T4))
-            prog_hash = _stable_prog_hash(key)
-            cached = (r_ct, w_ct, c_ct, cbs, c_cfg, prog_hash)
-            self._meta_put(key, cached)
-        r_ct, w_ct, c_ct, cbs, c_cfg, prog_hash = cached
-        kd_key = ("vit_sum4_kd", key, shard_tiles)
-        kd_tup = self._kd_get(kd_key)
-        if kd_tup is None:
-            rt = self._tile_rt(shard_tiles)
-            comp = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_vit_sum4_compute.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=c_ct,
-                runtime_args=rt,
-                config=c_cfg,
-            )
-            rks = [
-                ttnn.KernelDescriptor(
-                    kernel_source=self.paths["h3_vit_sum4_reader.cpp"],
+        try:
+            key = ("vit_sum4_f32_v6", w_t, has_b, has_r, pre_bcast)
+            cached = self._meta_get(key)
+            if cached is None:
+                r_ct = (
+                    [VIT_SUM4_CB_G, VIT_SUM4_CB_B, VIT_SUM4_CB_R, w_t, has_b, has_r, pre_bcast]
+                    + ttnn.TensorAccessorArgs(g_4shard_f32).get_compile_time_args()
+                    + ttnn.TensorAccessorArgs(b_ref).get_compile_time_args()
+                    + ttnn.TensorAccessorArgs(r_ref).get_compile_time_args()
+                )
+                w_ct = [VIT_SUM4_CB_OUT, VIT_SUM4_SHARDS] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+                c_ct = [VIT_SUM4_CB_G, VIT_SUM4_CB_B, VIT_SUM4_CB_R, VIT_SUM4_CB_T4, VIT_SUM4_CB_OUT, w_t, has_b, has_r]
+                cbs = [
+                    self._cb(VIT_SUM4_CB_G, ttnn.float32, FP32_TILE_BYTES, VIT_SUM4_SHARDS * DOUBLE_BUF),
+                    self._cb(VIT_SUM4_CB_B, ttnn.float32, FP32_TILE_BYTES, w_t if has_b else 1),
+                    self._cb(VIT_SUM4_CB_R, ttnn.float32, FP32_TILE_BYTES, DOUBLE_BUF if has_r else 1),
+                    self._cb(VIT_SUM4_CB_T4, ttnn.float32, FP32_TILE_BYTES, 1),
+                    self._cb(VIT_SUM4_CB_OUT, ttnn.float32, FP32_TILE_BYTES, VIT_SUM4_SHARDS * DOUBLE_BUF),
+                ]
+                c_cfg = self._unpack_fp32_cfg((VIT_SUM4_CB_G, VIT_SUM4_CB_B, VIT_SUM4_CB_R, VIT_SUM4_CB_T4))
+                prog_hash = _stable_prog_hash(key)
+                cached = (r_ct, w_ct, c_ct, cbs, c_cfg, prog_hash)
+                self._meta_put(key, cached)
+            r_ct, w_ct, c_ct, cbs, c_cfg, prog_hash = cached
+            kd_key = ("vit_sum4_kd", key, shard_tiles)
+            kd_tup = self._kd_get(kd_key)
+            if kd_tup is None:
+                rt = self._tile_rt(shard_tiles)
+                comp = ttnn.KernelDescriptor(
+                    kernel_source=self.paths["h3_vit_sum4_compute.cpp"],
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=self.core_grid,
-                    compile_time_args=r_ct,
+                    compile_time_args=c_ct,
                     runtime_args=rt,
-                    common_runtime_args=[],
-                    config=ttnn.ReaderConfigDescriptor(),
+                    config=c_cfg,
                 )
-                for _ in range(self.mesh_cols)
-            ]
-            wks = [
-                ttnn.KernelDescriptor(
-                    kernel_source=self.paths["h3_gelu_tanh_writer.cpp"],
-                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                    core_ranges=self.core_grid,
-                    compile_time_args=w_ct,
-                    runtime_args=rt,
-                    common_runtime_args=[],
-                    config=ttnn.WriterConfigDescriptor(),
-                )
-                for _ in range(self.mesh_cols)
-            ]
-            kd_tup = (rks, wks, comp)
-            self._kd_put(kd_key, kd_tup)
-        rks, wks, comp = kd_tup
-        ga, ba, ra, oa = _dev_addrs(g_4shard_f32), _dev_addrs(b_ref), _dev_addrs(r_ref), _dev_addrs(out)
-        dev_ranges = self._get_dev_ranges()
-        mpd = ttnn.MeshProgramDescriptor()
-        for d in range(self.mesh_cols):
-            rks[d].common_runtime_args = [ga[d], ba[d], ra[d], shard_tiles]
-            wks[d].common_runtime_args = [oa[d]]
-            prog = ttnn.ProgramDescriptor(kernels=[rks[d], wks[d], comp], semaphores=[], cbs=cbs)
-            prog.custom_program_hash = prog_hash
-            mpd[dev_ranges[d]] = prog
-        io_ts = [g_4shard_f32, out]
-        if bias_f32 is not None:
-            io_ts.insert(-1, bias_f32)
-        if res_f32 is not None:
-            io_ts.insert(-1, res_f32)
-        return ttnn.generic_op(io_ts, mpd)
+                rks = [
+                    ttnn.KernelDescriptor(
+                        kernel_source=self.paths["h3_vit_sum4_reader.cpp"],
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=r_ct,
+                        runtime_args=rt,
+                        common_runtime_args=[],
+                        config=ttnn.ReaderConfigDescriptor(),
+                    )
+                    for _ in range(self.mesh_cols)
+                ]
+                wks = [
+                    ttnn.KernelDescriptor(
+                        kernel_source=self.paths["h3_gelu_tanh_writer.cpp"],
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=w_ct,
+                        runtime_args=rt,
+                        common_runtime_args=[],
+                        config=ttnn.WriterConfigDescriptor(),
+                    )
+                    for _ in range(self.mesh_cols)
+                ]
+                kd_tup = (rks, wks, comp)
+                self._kd_put(kd_key, kd_tup)
+            rks, wks, comp = kd_tup
+            ga, ba, ra, oa = _dev_addrs(g_4shard_f32), _dev_addrs(b_ref), _dev_addrs(r_ref), _dev_addrs(out)
+            dev_ranges = self._get_dev_ranges()
+            mpd = ttnn.MeshProgramDescriptor()
+            for d in range(self.mesh_cols):
+                rks[d].common_runtime_args = [ga[d], ba[d], ra[d], shard_tiles]
+                wks[d].common_runtime_args = [oa[d]]
+                prog = ttnn.ProgramDescriptor(kernels=[rks[d], wks[d], comp], semaphores=[], cbs=cbs)
+                prog.custom_program_hash = prog_hash
+                mpd[dev_ranges[d]] = prog
+            io_ts = [g_4shard_f32, out]
+            if bias_f32 is not None:
+                io_ts.insert(-1, bias_f32)
+            if res_f32 is not None:
+                io_ts.insert(-1, res_f32)
+            return ttnn.generic_op(io_ts, mpd)
+        except BaseException:
+            _dealloc_on_error(out)
+            raise
 
     def vit_exact_ln_fp32_v2(
         self,
@@ -12130,115 +12189,120 @@ class H3BlackholeKernels:
         inv_d_bits = struct.unpack("<I", struct.pack("<f", 1.0 / float(s3)))[0]
         eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
 
-        if out_pair:
-            oh = self._empty_like_or_new(x_f32, ttnn.bfloat16)
-            ol = self._empty_like_or_new(x_f32, ttnn.bfloat16)
-            out_dt = ttnn.bfloat16
-            out_tb = BF16_TILE_BYTES
-        else:
-            oh = self._empty_like_or_new(x_f32, ttnn.float32)
-            ol = oh
-            out_dt = ttnn.float32
-            out_tb = FP32_TILE_BYTES
+        oh = ol = None
+        try:
+            if out_pair:
+                oh = self._empty_like_or_new(x_f32, ttnn.bfloat16)
+                ol = self._empty_like_or_new(x_f32, ttnn.bfloat16)
+                out_dt = ttnn.bfloat16
+                out_tb = BF16_TILE_BYTES
+            else:
+                oh = self._empty_like_or_new(x_f32, ttnn.float32)
+                ol = oh
+                out_dt = ttnn.float32
+                out_tb = FP32_TILE_BYTES
 
-        key = ("vit_exact_ln_v5", w_t, pin_x, out_p, pre_bcast, inv_d_bits, eps_bits)
-        cached = self._meta_get(key)
-        if cached is None:
-            r_ct = (
-                [VIT_LN_CB_X, VIT_LN_CB_W, VIT_LN_CB_B, w_t, pin_x, pre_bcast]
-                + ttnn.TensorAccessorArgs(x_f32).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(w_f32).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(b_f32).get_compile_time_args()
-            )
-            w_ct = (
-                [VIT_LN_CB_TO_PERM, VIT_LN_CB_FROM_PERM, VIT_LN_CB_OH, VIT_LN_CB_OL, w_t, out_p]
-                + ttnn.TensorAccessorArgs(oh).get_compile_time_args()
-                + ttnn.TensorAccessorArgs(ol).get_compile_time_args()
-            )
-            c_ct = [
-                VIT_LN_CB_X, VIT_LN_CB_W, VIT_LN_CB_B, VIT_LN_CB_HOLD,
-                VIT_LN_CB_TO_PERM, VIT_LN_CB_FROM_PERM, VIT_LN_CB_MEAN, VIT_LN_CB_RSTD,
-                VIT_LN_CB_AH_TMP, VIT_LN_CB_F32_TMP, VIT_LN_CB_OH, VIT_LN_CB_OL,
-                w_t, pin_x, out_p, inv_d_bits, eps_bits,
-            ]
-            xwb_tiles = w_t if pin_x else VIT_LN_STREAM_CHUNK
-            out_buf_tiles = DOUBLE_BUF * DOUBLE_BUF
-            cbs = [
-                self._cb(VIT_LN_CB_X, ttnn.float32, FP32_TILE_BYTES, xwb_tiles),
-                self._cb(VIT_LN_CB_W, ttnn.float32, FP32_TILE_BYTES, xwb_tiles),
-                self._cb(VIT_LN_CB_B, ttnn.float32, FP32_TILE_BYTES, xwb_tiles),
-                self._cb(VIT_LN_CB_HOLD, ttnn.float32, FP32_TILE_BYTES, DOUBLE_BUF),
-                self._cb(VIT_LN_CB_TO_PERM, ttnn.float32, FP32_TILE_BYTES, DOUBLE_BUF),
-                self._cb(VIT_LN_CB_FROM_PERM, ttnn.float32, FP32_TILE_BYTES, DOUBLE_BUF),
-                self._cb(VIT_LN_CB_MEAN, ttnn.float32, FP32_TILE_BYTES, 1),
-                self._cb(VIT_LN_CB_RSTD, ttnn.float32, FP32_TILE_BYTES, 1),
-                self._cb(VIT_LN_CB_AH_TMP, ttnn.bfloat16, BF16_TILE_BYTES, DOUBLE_BUF),
-                self._cb(VIT_LN_CB_F32_TMP, ttnn.float32, FP32_TILE_BYTES, DOUBLE_BUF),
-                self._cb(VIT_LN_CB_OH, out_dt, out_tb, out_buf_tiles),
-                self._cb(VIT_LN_CB_OL, out_dt, out_tb, out_buf_tiles if out_pair else 1),
-            ]
-            fp32_cbs = (
-                VIT_LN_CB_X, VIT_LN_CB_W, VIT_LN_CB_B, VIT_LN_CB_HOLD,
-                VIT_LN_CB_TO_PERM, VIT_LN_CB_FROM_PERM, VIT_LN_CB_MEAN,
-                VIT_LN_CB_RSTD, VIT_LN_CB_F32_TMP,
-            )
-            c_cfg = self._unpack_fp32_cfg(fp32_cbs)
-            prog_hash = _stable_prog_hash(key)
-            cached = (r_ct, w_ct, c_ct, cbs, c_cfg, prog_hash)
-            self._meta_put(key, cached)
-        r_ct, w_ct, c_ct, cbs, c_cfg, prog_hash = cached
-        kd_key = ("vit_ln_v2_kd", key, n_tr)
-        kd_tup = self._kd_get(kd_key)
-        if kd_tup is None:
-            rt = self._tile_rt(n_tr)
-            comp = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_vit_ln_v2_compute.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=c_ct,
-                runtime_args=rt,
-                config=c_cfg,
-            )
-            rks = [
-                ttnn.KernelDescriptor(
-                    kernel_source=self.paths["h3_vit_ln_v2_reader.cpp"],
+            key = ("vit_exact_ln_v5", w_t, pin_x, out_p, pre_bcast, inv_d_bits, eps_bits)
+            cached = self._meta_get(key)
+            if cached is None:
+                r_ct = (
+                    [VIT_LN_CB_X, VIT_LN_CB_W, VIT_LN_CB_B, w_t, pin_x, pre_bcast]
+                    + ttnn.TensorAccessorArgs(x_f32).get_compile_time_args()
+                    + ttnn.TensorAccessorArgs(w_f32).get_compile_time_args()
+                    + ttnn.TensorAccessorArgs(b_f32).get_compile_time_args()
+                )
+                w_ct = (
+                    [VIT_LN_CB_TO_PERM, VIT_LN_CB_FROM_PERM, VIT_LN_CB_OH, VIT_LN_CB_OL, w_t, out_p]
+                    + ttnn.TensorAccessorArgs(oh).get_compile_time_args()
+                    + ttnn.TensorAccessorArgs(ol).get_compile_time_args()
+                )
+                c_ct = [
+                    VIT_LN_CB_X, VIT_LN_CB_W, VIT_LN_CB_B, VIT_LN_CB_HOLD,
+                    VIT_LN_CB_TO_PERM, VIT_LN_CB_FROM_PERM, VIT_LN_CB_MEAN, VIT_LN_CB_RSTD,
+                    VIT_LN_CB_AH_TMP, VIT_LN_CB_F32_TMP, VIT_LN_CB_OH, VIT_LN_CB_OL,
+                    w_t, pin_x, out_p, inv_d_bits, eps_bits,
+                ]
+                xwb_tiles = w_t if pin_x else VIT_LN_STREAM_CHUNK
+                out_buf_tiles = DOUBLE_BUF * DOUBLE_BUF
+                cbs = [
+                    self._cb(VIT_LN_CB_X, ttnn.float32, FP32_TILE_BYTES, xwb_tiles),
+                    self._cb(VIT_LN_CB_W, ttnn.float32, FP32_TILE_BYTES, xwb_tiles),
+                    self._cb(VIT_LN_CB_B, ttnn.float32, FP32_TILE_BYTES, xwb_tiles),
+                    self._cb(VIT_LN_CB_HOLD, ttnn.float32, FP32_TILE_BYTES, DOUBLE_BUF),
+                    self._cb(VIT_LN_CB_TO_PERM, ttnn.float32, FP32_TILE_BYTES, DOUBLE_BUF),
+                    self._cb(VIT_LN_CB_FROM_PERM, ttnn.float32, FP32_TILE_BYTES, DOUBLE_BUF),
+                    self._cb(VIT_LN_CB_MEAN, ttnn.float32, FP32_TILE_BYTES, 1),
+                    self._cb(VIT_LN_CB_RSTD, ttnn.float32, FP32_TILE_BYTES, 1),
+                    self._cb(VIT_LN_CB_AH_TMP, ttnn.bfloat16, BF16_TILE_BYTES, DOUBLE_BUF),
+                    self._cb(VIT_LN_CB_F32_TMP, ttnn.float32, FP32_TILE_BYTES, DOUBLE_BUF),
+                    self._cb(VIT_LN_CB_OH, out_dt, out_tb, out_buf_tiles),
+                    self._cb(VIT_LN_CB_OL, out_dt, out_tb, out_buf_tiles if out_pair else 1),
+                ]
+                fp32_cbs = (
+                    VIT_LN_CB_X, VIT_LN_CB_W, VIT_LN_CB_B, VIT_LN_CB_HOLD,
+                    VIT_LN_CB_TO_PERM, VIT_LN_CB_FROM_PERM, VIT_LN_CB_MEAN,
+                    VIT_LN_CB_RSTD, VIT_LN_CB_F32_TMP,
+                )
+                c_cfg = self._unpack_fp32_cfg(fp32_cbs)
+                prog_hash = _stable_prog_hash(key)
+                cached = (r_ct, w_ct, c_ct, cbs, c_cfg, prog_hash)
+                self._meta_put(key, cached)
+            r_ct, w_ct, c_ct, cbs, c_cfg, prog_hash = cached
+            kd_key = ("vit_ln_v2_kd", key, n_tr)
+            kd_tup = self._kd_get(kd_key)
+            if kd_tup is None:
+                rt = self._tile_rt(n_tr)
+                comp = ttnn.KernelDescriptor(
+                    kernel_source=self.paths["h3_vit_ln_v2_compute.cpp"],
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=self.core_grid,
-                    compile_time_args=r_ct,
+                    compile_time_args=c_ct,
                     runtime_args=rt,
-                    common_runtime_args=[],
-                    config=ttnn.ReaderConfigDescriptor(),
+                    config=c_cfg,
                 )
-                for _ in range(self.mesh_cols)
-            ]
-            wks = [
-                ttnn.KernelDescriptor(
-                    kernel_source=self.paths["h3_vit_ln_v2_writer.cpp"],
-                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                    core_ranges=self.core_grid,
-                    compile_time_args=w_ct,
-                    runtime_args=rt,
-                    common_runtime_args=[],
-                    config=ttnn.WriterConfigDescriptor(),
-                )
-                for _ in range(self.mesh_cols)
-            ]
-            kd_tup = (rks, wks, comp)
-            self._kd_put(kd_key, kd_tup)
-        rks, wks, comp = kd_tup
-        xa, wa, ba = _dev_addrs(x_f32), _dev_addrs(w_f32), _dev_addrs(b_f32)
-        oha, ola = _dev_addrs(oh), _dev_addrs(ol)
-        dev_ranges = self._get_dev_ranges()
-        mpd = ttnn.MeshProgramDescriptor()
-        for d in range(self.mesh_cols):
-            rks[d].common_runtime_args = [xa[d], wa[d], ba[d]]
-            wks[d].common_runtime_args = [oha[d], ola[d]]
-            prog = ttnn.ProgramDescriptor(kernels=[rks[d], wks[d], comp], semaphores=[], cbs=cbs)
-            prog.custom_program_hash = prog_hash
-            mpd[dev_ranges[d]] = prog
-        io_ts = [x_f32, w_f32, b_f32, oh, ol] if out_pair else [x_f32, w_f32, b_f32, oh]
-        ttnn.generic_op(io_ts, mpd)
-        return (oh, ol) if out_pair else oh
+                rks = [
+                    ttnn.KernelDescriptor(
+                        kernel_source=self.paths["h3_vit_ln_v2_reader.cpp"],
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=r_ct,
+                        runtime_args=rt,
+                        common_runtime_args=[],
+                        config=ttnn.ReaderConfigDescriptor(),
+                    )
+                    for _ in range(self.mesh_cols)
+                ]
+                wks = [
+                    ttnn.KernelDescriptor(
+                        kernel_source=self.paths["h3_vit_ln_v2_writer.cpp"],
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=w_ct,
+                        runtime_args=rt,
+                        common_runtime_args=[],
+                        config=ttnn.WriterConfigDescriptor(),
+                    )
+                    for _ in range(self.mesh_cols)
+                ]
+                kd_tup = (rks, wks, comp)
+                self._kd_put(kd_key, kd_tup)
+            rks, wks, comp = kd_tup
+            xa, wa, ba = _dev_addrs(x_f32), _dev_addrs(w_f32), _dev_addrs(b_f32)
+            oha, ola = _dev_addrs(oh), _dev_addrs(ol)
+            dev_ranges = self._get_dev_ranges()
+            mpd = ttnn.MeshProgramDescriptor()
+            for d in range(self.mesh_cols):
+                rks[d].common_runtime_args = [xa[d], wa[d], ba[d]]
+                wks[d].common_runtime_args = [oha[d], ola[d]]
+                prog = ttnn.ProgramDescriptor(kernels=[rks[d], wks[d], comp], semaphores=[], cbs=cbs)
+                prog.custom_program_hash = prog_hash
+                mpd[dev_ranges[d]] = prog
+            io_ts = [x_f32, w_f32, b_f32, oh, ol] if out_pair else [x_f32, w_f32, b_f32, oh]
+            ttnn.generic_op(io_ts, mpd)
+            return (oh, ol) if out_pair else oh
+        except BaseException:
+            _dealloc_on_error(oh, ol if ol is not oh else None)
+            raise
 
     def vit_qkv_rope_split_fp32(
         self,
@@ -12563,76 +12627,80 @@ class H3BlackholeKernels:
             device=self.mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        key = ("qwen_swiglu_tp_v2", str(dt))
-        cached = self._meta_get(key)
-        if cached is None:
-            r_ct = [QWEN_SWIGLU_CB_G, QWEN_SWIGLU_CB_U, QWEN_SWIGLU_CHUNK] + ttnn.TensorAccessorArgs(
-                gu_4d
-            ).get_compile_time_args()
-            c_ct = [QWEN_SWIGLU_CB_G, QWEN_SWIGLU_CB_U, QWEN_SWIGLU_CB_OUT, QWEN_SWIGLU_CHUNK]
-            w_ct = [QWEN_SWIGLU_CB_OUT, QWEN_SWIGLU_CHUNK] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-            buf_pages = DOUBLE_BUF * QWEN_SWIGLU_CHUNK
-            cbs = [
-                self._cb(QWEN_SWIGLU_CB_G, dt, tb, buf_pages),
-                self._cb(QWEN_SWIGLU_CB_U, dt, tb, buf_pages),
-                self._cb(QWEN_SWIGLU_CB_OUT, dt, tb, buf_pages),
-            ]
-            c_cfg = ttnn.ComputeConfigDescriptor(
-                math_fidelity=ttnn.MathFidelity.HiFi4,
-                math_approx_mode=False,
-                fp32_dest_acc_en=True,
-                dst_full_sync_en=False,
-            )
-            prog_hash = _stable_prog_hash(key)
-            cached = (r_ct, w_ct, c_ct, cbs, c_cfg, prog_hash)
-            self._meta_put(key, cached)
-        r_ct, w_ct, c_ct, cbs, c_cfg, prog_hash = cached
-        kd_key = ("qwen_swiglu_kd", key, n_tiles)
-        kd_tup = self._kd_get(kd_key)
-        if kd_tup is None:
-            rt = self._tile_rt(n_tiles)
-            comp = ttnn.KernelDescriptor(
-                kernel_source=self.paths["h3_qwen_swiglu_compute.cpp"],
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.core_grid,
-                compile_time_args=c_ct,
-                runtime_args=rt,
-                config=c_cfg,
-            )
-            rks = [
-                ttnn.KernelDescriptor(
-                    kernel_source=self.paths["h3_qwen_swiglu_reader.cpp"],
+        try:
+            key = ("qwen_swiglu_tp_v2", str(dt))
+            cached = self._meta_get(key)
+            if cached is None:
+                r_ct = [QWEN_SWIGLU_CB_G, QWEN_SWIGLU_CB_U, QWEN_SWIGLU_CHUNK] + ttnn.TensorAccessorArgs(
+                    gu_4d
+                ).get_compile_time_args()
+                c_ct = [QWEN_SWIGLU_CB_G, QWEN_SWIGLU_CB_U, QWEN_SWIGLU_CB_OUT, QWEN_SWIGLU_CHUNK]
+                w_ct = [QWEN_SWIGLU_CB_OUT, QWEN_SWIGLU_CHUNK] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+                buf_pages = DOUBLE_BUF * QWEN_SWIGLU_CHUNK
+                cbs = [
+                    self._cb(QWEN_SWIGLU_CB_G, dt, tb, buf_pages),
+                    self._cb(QWEN_SWIGLU_CB_U, dt, tb, buf_pages),
+                    self._cb(QWEN_SWIGLU_CB_OUT, dt, tb, buf_pages),
+                ]
+                c_cfg = ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.HiFi4,
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=True,
+                    dst_full_sync_en=False,
+                )
+                prog_hash = _stable_prog_hash(key)
+                cached = (r_ct, w_ct, c_ct, cbs, c_cfg, prog_hash)
+                self._meta_put(key, cached)
+            r_ct, w_ct, c_ct, cbs, c_cfg, prog_hash = cached
+            kd_key = ("qwen_swiglu_kd", key, n_tiles)
+            kd_tup = self._kd_get(kd_key)
+            if kd_tup is None:
+                rt = self._tile_rt(n_tiles)
+                comp = ttnn.KernelDescriptor(
+                    kernel_source=self.paths["h3_qwen_swiglu_compute.cpp"],
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=self.core_grid,
-                    compile_time_args=r_ct,
+                    compile_time_args=c_ct,
                     runtime_args=rt,
-                    common_runtime_args=[],
-                    config=ttnn.ReaderConfigDescriptor(),
+                    config=c_cfg,
                 )
-                for _ in range(self.mesh_cols)
-            ]
-            wks = [
-                ttnn.KernelDescriptor(
-                    kernel_source=self.paths["h3_qwen_swiglu_writer.cpp"],
-                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                    core_ranges=self.core_grid,
-                    compile_time_args=w_ct,
-                    runtime_args=rt,
-                    common_runtime_args=[],
-                    config=ttnn.WriterConfigDescriptor(),
-                )
-                for _ in range(self.mesh_cols)
-            ]
-            kd_tup = (rks, wks, comp)
-            self._kd_put(kd_key, kd_tup)
-        rks, wks, comp = kd_tup
-        ia, oa = _dev_addrs(gu_4d), _dev_addrs(out)
-        dev_ranges = self._get_dev_ranges()
-        mpd = ttnn.MeshProgramDescriptor()
-        for d in range(self.mesh_cols):
-            rks[d].common_runtime_args = [ia[d]]
-            wks[d].common_runtime_args = [oa[d]]
-            prog = ttnn.ProgramDescriptor(kernels=[rks[d], wks[d], comp], semaphores=[], cbs=cbs)
-            prog.custom_program_hash = prog_hash
-            mpd[dev_ranges[d]] = prog
-        return ttnn.generic_op([gu_4d, out], mpd)
+                rks = [
+                    ttnn.KernelDescriptor(
+                        kernel_source=self.paths["h3_qwen_swiglu_reader.cpp"],
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=r_ct,
+                        runtime_args=rt,
+                        common_runtime_args=[],
+                        config=ttnn.ReaderConfigDescriptor(),
+                    )
+                    for _ in range(self.mesh_cols)
+                ]
+                wks = [
+                    ttnn.KernelDescriptor(
+                        kernel_source=self.paths["h3_qwen_swiglu_writer.cpp"],
+                        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                        core_ranges=self.core_grid,
+                        compile_time_args=w_ct,
+                        runtime_args=rt,
+                        common_runtime_args=[],
+                        config=ttnn.WriterConfigDescriptor(),
+                    )
+                    for _ in range(self.mesh_cols)
+                ]
+                kd_tup = (rks, wks, comp)
+                self._kd_put(kd_key, kd_tup)
+            rks, wks, comp = kd_tup
+            ia, oa = _dev_addrs(gu_4d), _dev_addrs(out)
+            dev_ranges = self._get_dev_ranges()
+            mpd = ttnn.MeshProgramDescriptor()
+            for d in range(self.mesh_cols):
+                rks[d].common_runtime_args = [ia[d]]
+                wks[d].common_runtime_args = [oa[d]]
+                prog = ttnn.ProgramDescriptor(kernels=[rks[d], wks[d], comp], semaphores=[], cbs=cbs)
+                prog.custom_program_hash = prog_hash
+                mpd[dev_ranges[d]] = prog
+            return ttnn.generic_op([gu_4d, out], mpd)
+        except BaseException:
+            _dealloc_on_error(out)
+            raise

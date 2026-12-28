@@ -670,30 +670,77 @@ def shard_qwen3vl_vit_merger_weights(
     }
 
 
+SAFETENSORS_MAX_HEADER_BYTES = 100 * 1024 * 1024
+
+
 class MmapSafetensors:
     """Zero-copy mmap safetensors reader — keeps host RAM low during 48 GB checkpoint streaming."""
 
     def __init__(self, path: str):
         self.path = path
-        self._f = open(path, "rb")
-        header_len = struct.unpack("<Q", self._f.read(SAFETENSORS_HEADER_LEN_BYTES))[0]
-        self.header = json.loads(self._f.read(header_len))
-        self._data_offset = SAFETENSORS_HEADER_LEN_BYTES + header_len
-        self._mm = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_READ)
+        self._f = None
+        self._mm = None
+        try:
+            self._f = open(path, "rb")
+            file_size = os.fstat(self._f.fileno()).st_size
+            hdr_raw = self._f.read(SAFETENSORS_HEADER_LEN_BYTES)
+            if len(hdr_raw) != SAFETENSORS_HEADER_LEN_BYTES:
+                raise ValueError(f"truncated safetensors header in {path}")
+            header_len = struct.unpack("<Q", hdr_raw)[0]
+            if (
+                header_len == 0
+                or header_len > SAFETENSORS_MAX_HEADER_BYTES
+                or (SAFETENSORS_HEADER_LEN_BYTES + header_len) > file_size
+            ):
+                raise ValueError(f"invalid safetensors header size {header_len} (file_size={file_size}) in {path}")
+            hdr_bytes = self._f.read(header_len)
+            if len(hdr_bytes) != header_len:
+                raise ValueError(f"truncated safetensors header payload in {path}")
+            self.header = json.loads(hdr_bytes)
+            self._data_offset = SAFETENSORS_HEADER_LEN_BYTES + header_len
+            self._mm = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_COPY)
+        except BaseException:
+            self.close()
+            raise
 
     def get(self, key: str) -> torch.Tensor:
         meta = self.header[key]
-        start, end = meta["data_offsets"]
-        raw = memoryview(self._mm)[self._data_offset + start : self._data_offset + end]
-        return torch.frombuffer(bytearray(raw), dtype=_SAFETENSOR_DTYPES[meta["dtype"]]).reshape(meta["shape"])
+        start, end = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+        dt = _SAFETENSOR_DTYPES[meta["dtype"]]
+        shape = meta["shape"]
+        if not isinstance(shape, (list, tuple)) or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape):
+            raise ValueError(f"Invalid safetensors shape {shape!r} for {key!r}")
+        elem_size = torch.empty((), dtype=dt).element_size()
+        expected_bytes = math.prod(shape) * elem_size
+        if (
+            start < 0
+            or end < start
+            or (self._data_offset + end) > len(self._mm)
+            or (end - start) != expected_bytes
+        ):
+            raise ValueError(
+                f"Invalid safetensors slice [{start}:{end}] (expected={expected_bytes}, d0={self._data_offset}, len={len(self._mm)}) for {key!r}"
+            )
+        if end == start:
+            return torch.empty(shape, dtype=dt)
+        mv = memoryview(self._mm)[self._data_offset + start : self._data_offset + end]
+        try:
+            return torch.frombuffer(mv, dtype=dt).reshape(shape).clone()
+        finally:
+            mv.release()
 
     def close(self) -> None:
-        if self._mm is not None:
-            self._mm.close()
+        mm = getattr(self, "_mm", None)
+        if mm is not None:
             self._mm = None
-        if self._f is not None:
-            self._f.close()
+            mm.close()
+        fh = getattr(self, "_f", None)
+        if fh is not None:
             self._f = None
+            try:
+                fh.close()
+            except OSError:
+                pass
 
 
 # ---- Pure PyTorch preprocessing & RoPE math (matches ComfyUI minimax.py / qwen3vl.py / qwen35.py / llama.py) ----
@@ -1388,7 +1435,11 @@ class OnCardMiniMaxQwen3VL:
         self._prefix_kv_cache: dict[str, Any] | None = None
         self._prefix_kv_hits = 0
 
-        self._load()
+        try:
+            self._load()
+        except BaseException:
+            self.close()
+            raise
 
     def _put(self, t: torch.Tensor, dtype=ttnn.bfloat16):
         if self.tp == 1:
@@ -1999,7 +2050,7 @@ class OnCardMiniMaxQwen3VL:
 
         t_s0 = time.perf_counter()
         try:
-            cache_dir.mkdir(parents=True, exist_ok=True)
+            wc.ensure_private_cache_dir(cache_dir)
             if self.vit_device != "cpu":
                 ttnn.dump_tensor(str(wc.safe_tensor_path(cache_dir, "vit_patch_w.tensorbin")), self.vit_patch_w)
                 ttnn.dump_tensor(str(wc.safe_tensor_path(cache_dir, "vit_patch_b.tensorbin")), self.vit_patch_b)
@@ -2256,8 +2307,14 @@ class OnCardMiniMaxQwen3VL:
 
     def _merger_dev_to_host(self, dev_pack: tuple[Any, int, int, int]) -> list[torch.Tensor]:
         h2_bf16, bsz, n_merged, n_merged_pad = dev_pack
-        out_all = ttnn.to_torch(ttnn.get_device_tensors(h2_bf16)[0] if self.tp > 1 else h2_bf16)
-        ttnn.deallocate(h2_bf16)
+        try:
+            out_all = ttnn.to_torch(ttnn.get_device_tensors(h2_bf16)[0] if self.tp > 1 else h2_bf16)
+        finally:
+            try:
+                if h2_bf16 is not None and (not hasattr(h2_bf16, "is_allocated") or h2_bf16.is_allocated()):
+                    ttnn.deallocate(h2_bf16)
+            except Exception:
+                pass
         out_all = out_all.reshape(bsz, n_merged_pad, LM_DIM)[:, :n_merged, :].to(torch.bfloat16).contiguous()
         return [out_all[b].contiguous() for b in range(bsz)]
 
@@ -2481,129 +2538,156 @@ class OnCardMiniMaxQwen3VL:
                             pass
                 raise
 
-        x_in = self._put(fp_batch, vdt)
-        x_pe = self._vit_mm(x_in, self.vit_patch_w, self.vit_patch_b)
-        ttnn.deallocate(x_in)
-        x = ttnn.add(x_pe, pos_dev)
-        ttnn.deallocate(x_pe)
+        x_in = x_pe = x = attn_mask_d = mask_1d_f32 = merged_dev_pack = None
+        ds_dev_packs: list[Any] = []
+        try:
+            x_in = self._put(fp_batch, vdt)
+            x_pe = self._vit_mm(x_in, self.vit_patch_w, self.vit_patch_b)
+            ttnn.deallocate(x_in)
+            x_in = None
+            x = ttnn.add(x_pe, pos_dev)
+            ttnn.deallocate(x_pe)
+            x_pe = None
 
-        attn_mask_d = None
-        mask_1d_f32 = None
-        if n_pad > n_real:
-            if self.vit_fp32:
-                mh_f32 = torch.zeros((1, 1, 1, n_pad), dtype=torch.float32)
-                mh_f32[0, 0, 0, n_real:] = VIT_ATTN_MASK_NEG_INF_F32
-                mask_1d_f32 = self._put(mh_f32, ttnn.float32)
+            if n_pad > n_real:
+                if self.vit_fp32:
+                    mh_f32 = torch.zeros((1, 1, 1, n_pad), dtype=torch.float32)
+                    mh_f32[0, 0, 0, n_real:] = VIT_ATTN_MASK_NEG_INF_F32
+                    mask_1d_f32 = self._put(mh_f32, ttnn.float32)
+                else:
+                    mask_h = torch.zeros((1, 1, n_pad, n_pad), dtype=torch.bfloat16)
+                    mask_h[:, :, :, n_real:] = SDPA_MASK_NEG_INF
+                    attn_mask_d = self._put(mask_h, ttnn.bfloat16)
+                q_chunk = min(SDPA_VIT_MASKED_Q_CHUNK, n_pad)
+                k_chunk = min(SDPA_VIT_MASKED_K_CHUNK, n_pad)
             else:
-                mask_h = torch.zeros((1, 1, n_pad, n_pad), dtype=torch.bfloat16)
-                mask_h[:, :, :, n_real:] = SDPA_MASK_NEG_INF
-                attn_mask_d = self._put(mask_h, ttnn.bfloat16)
-            q_chunk = min(SDPA_VIT_MASKED_Q_CHUNK, n_pad)
-            k_chunk = min(SDPA_VIT_MASKED_K_CHUNK, n_pad)
-        else:
-            q_chunk = min(SDPA_VIT_Q_CHUNK, n_pad)
-            k_chunk = min(SDPA_VIT_K_CHUNK, n_pad)
+                q_chunk = min(SDPA_VIT_Q_CHUNK, n_pad)
+                k_chunk = min(SDPA_VIT_K_CHUNK, n_pad)
 
-        sdpa_pc = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=self.grid,
-            q_chunk_size=q_chunk,
-            k_chunk_size=k_chunk,
-            exp_approx_mode=False,
-        )
-        vit_scale = VIT_HEAD_DIM ** -0.5
-
-        ds_dev_packs = []
-        ds_index_map = {layer_idx: ds_i for ds_i, layer_idx in enumerate(VIT_DEEPSTACK_LAYERS)}
-
-        for i, blk in enumerate(self.vit_blocks):
-            h = self._vit_exact_ln(x, blk["n1_w"], blk["n1_b"], VIT_DIM)
-            qkv = self._vit_mm(h, blk["qkv_w"], blk["qkv_b"], all_reduce=False)
-            ttnn.deallocate(h)
-
-            qkv_b = ttnn.reshape(qkv, (bsz, 1, n_pad, int(qkv.shape[-1]))) if bsz > 1 else qkv
-            q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-                qkv_b,
-                num_heads=self.vit_heads_local,
-                num_kv_heads=self.vit_heads_local,
-                transpose_k_heads=False,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            sdpa_pc = ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=self.grid,
+                q_chunk_size=q_chunk,
+                k_chunk_size=k_chunk,
+                exp_approx_mode=False,
             )
-            ttnn.deallocate(qkv)
+            vit_scale = VIT_HEAD_DIM ** -0.5
 
-            qj = self._vit_split_mm(q, self.vit_jrot) if self.vit_fp32 else ttnn.matmul(q, self.vit_jrot, compute_kernel_config=self.kc_exact)
-            qa = ttnn.mul(q, cos_d)
-            qb = ttnn.mul(qj, sin_d)
-            ttnn.deallocate(q)
-            ttnn.deallocate(qj)
-            qr = ttnn.add(qa, qb)
-            ttnn.deallocate(qa)
-            ttnn.deallocate(qb)
+            ds_index_map = {layer_idx: ds_i for ds_i, layer_idx in enumerate(VIT_DEEPSTACK_LAYERS)}
 
-            kj = self._vit_split_mm(k, self.vit_jrot) if self.vit_fp32 else ttnn.matmul(k, self.vit_jrot, compute_kernel_config=self.kc_exact)
-            ka = ttnn.mul(k, cos_d)
-            kb = ttnn.mul(kj, sin_d)
-            ttnn.deallocate(k)
-            ttnn.deallocate(kj)
-            kr = ttnn.add(ka, kb)
-            ttnn.deallocate(ka)
-            ttnn.deallocate(kb)
+            for i, blk in enumerate(self.vit_blocks):
+                h = self._vit_exact_ln(x, blk["n1_w"], blk["n1_b"], VIT_DIM)
+                qkv = self._vit_mm(h, blk["qkv_w"], blk["qkv_b"], all_reduce=False)
+                ttnn.deallocate(h)
 
-            if self.vit_fp32:
-                attn_flat = self._vit_fp32_attention(qr, kr, v, mask_1d_f32, vit_scale)
-            elif attn_mask_d is not None:
-                attn_flat = ttnn.transformer.scaled_dot_product_attention(
-                    qr, kr, v,
-                    attn_mask=attn_mask_d,
-                    is_causal=False,
-                    scale=vit_scale,
-                    program_config=sdpa_pc,
-                    compute_kernel_config=self.kc_vit_sdpa,
-                    output_concat_heads=True,
+                qkv_b = ttnn.reshape(qkv, (bsz, 1, n_pad, int(qkv.shape[-1]))) if bsz > 1 else qkv
+                q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+                    qkv_b,
+                    num_heads=self.vit_heads_local,
+                    num_kv_heads=self.vit_heads_local,
+                    transpose_k_heads=False,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
-            else:
-                attn_flat = ttnn.transformer.scaled_dot_product_attention(
-                    qr, kr, v,
-                    is_causal=False,
-                    scale=vit_scale,
-                    program_config=sdpa_pc,
-                    compute_kernel_config=self.kc_vit_sdpa,
-                    output_concat_heads=True,
-                )
-            ttnn.deallocate(qr)
-            ttnn.deallocate(kr)
-            ttnn.deallocate(v)
+                ttnn.deallocate(qkv)
 
-            attn_1b = ttnn.reshape(attn_flat, (1, bsz, n_pad, int(attn_flat.shape[-1]))) if bsz > 1 else attn_flat
-            x2 = self._vit_mm(attn_1b, blk["proj_w"], blk["proj_b"], all_reduce=(self.tp > 1), res=x)
-            ttnn.deallocate(attn_flat)
+                qj = self._vit_split_mm(q, self.vit_jrot) if self.vit_fp32 else ttnn.matmul(q, self.vit_jrot, compute_kernel_config=self.kc_exact)
+                qa = ttnn.mul(q, cos_d)
+                qb = ttnn.mul(qj, sin_d)
+                ttnn.deallocate(q)
+                ttnn.deallocate(qj)
+                qr = ttnn.add(qa, qb)
+                ttnn.deallocate(qa)
+                ttnn.deallocate(qb)
+
+                kj = self._vit_split_mm(k, self.vit_jrot) if self.vit_fp32 else ttnn.matmul(k, self.vit_jrot, compute_kernel_config=self.kc_exact)
+                ka = ttnn.mul(k, cos_d)
+                kb = ttnn.mul(kj, sin_d)
+                ttnn.deallocate(k)
+                ttnn.deallocate(kj)
+                kr = ttnn.add(ka, kb)
+                ttnn.deallocate(ka)
+                ttnn.deallocate(kb)
+
+                if self.vit_fp32:
+                    attn_flat = self._vit_fp32_attention(qr, kr, v, mask_1d_f32, vit_scale)
+                elif attn_mask_d is not None:
+                    attn_flat = ttnn.transformer.scaled_dot_product_attention(
+                        qr, kr, v,
+                        attn_mask=attn_mask_d,
+                        is_causal=False,
+                        scale=vit_scale,
+                        program_config=sdpa_pc,
+                        compute_kernel_config=self.kc_vit_sdpa,
+                        output_concat_heads=True,
+                    )
+                else:
+                    attn_flat = ttnn.transformer.scaled_dot_product_attention(
+                        qr, kr, v,
+                        is_causal=False,
+                        scale=vit_scale,
+                        program_config=sdpa_pc,
+                        compute_kernel_config=self.kc_vit_sdpa,
+                        output_concat_heads=True,
+                    )
+                ttnn.deallocate(qr)
+                ttnn.deallocate(kr)
+                ttnn.deallocate(v)
+
+                attn_1b = ttnn.reshape(attn_flat, (1, bsz, n_pad, int(attn_flat.shape[-1]))) if bsz > 1 else attn_flat
+                x2 = self._vit_mm(attn_1b, blk["proj_w"], blk["proj_b"], all_reduce=(self.tp > 1), res=x)
+                ttnn.deallocate(attn_flat)
+                ttnn.deallocate(x)
+                x = x2
+
+                h2 = self._vit_exact_ln(x, blk["n2_w"], blk["n2_b"], VIT_DIM)
+                fc1 = self._vit_mm(h2, blk["fc1_w"], blk["fc1_b"], all_reduce=False)
+                ttnn.deallocate(h2)
+                fc1a = self._vit_gelu_tanh(fc1)
+                ttnn.deallocate(fc1)
+                x_next = self._vit_mm(fc1a, blk["fc2_w"], blk["fc2_b"], all_reduce=(self.tp > 1), res=x)
+                ttnn.deallocate(fc1a)
+                ttnn.deallocate(x)
+                x = x_next
+
+                if i in ds_index_map:
+                    ds_dev_packs.append(self._run_merger_device(x, n_real, self.vit_deepstack[ds_index_map[i]], pre_shuffle_norm=False))
+
+            merged_dev_pack = self._run_merger_device(x, n_real, self.vit_merger, pre_shuffle_norm=True)
             ttnn.deallocate(x)
+            x = None
+            if attn_mask_d is not None:
+                ttnn.deallocate(attn_mask_d)
+                attn_mask_d = None
+            if mask_1d_f32 is not None:
+                ttnn.deallocate(mask_1d_f32)
+                mask_1d_f32 = None
 
-            h2 = self._vit_exact_ln(x2, blk["n2_w"], blk["n2_b"], VIT_DIM)
-            fc1 = self._vit_mm(h2, blk["fc1_w"], blk["fc1_b"], all_reduce=False)
-            ttnn.deallocate(h2)
-            fc1a = self._vit_gelu_tanh(fc1)
-            ttnn.deallocate(fc1)
-            x = self._vit_mm(fc1a, blk["fc2_w"], blk["fc2_b"], all_reduce=(self.tp > 1), res=x2)
-            ttnn.deallocate(fc1a)
-            ttnn.deallocate(x2)
-
-            if i in ds_index_map:
-                ds_dev_packs.append(self._run_merger_device(x, n_real, self.vit_deepstack[ds_index_map[i]], pre_shuffle_norm=False))
-
-        merged_dev_pack = self._run_merger_device(x, n_real, self.vit_merger, pre_shuffle_norm=True)
-        ttnn.deallocate(x)
-        if attn_mask_d is not None:
-            ttnn.deallocate(attn_mask_d)
-        if mask_1d_f32 is not None:
-            ttnn.deallocate(mask_1d_f32)
-
-        ds_per_item = [[] for _ in range(bsz)]
-        for dp in ds_dev_packs:
-            ds_batch = self._merger_dev_to_host(dp)
-            for b in range(bsz):
-                ds_per_item[b].append(ds_batch[b])
-        merged_batch = self._merger_dev_to_host(merged_dev_pack)
-        return [(merged_batch[b], ds_per_item[b]) for b in range(bsz)]
+            ds_per_item = [[] for _ in range(bsz)]
+            while ds_dev_packs:
+                dp = ds_dev_packs.pop(0)
+                ds_batch = self._merger_dev_to_host(dp)
+                for b in range(bsz):
+                    ds_per_item[b].append(ds_batch[b])
+            mp = merged_dev_pack
+            merged_dev_pack = None
+            merged_batch = self._merger_dev_to_host(mp)
+            return [(merged_batch[b], ds_per_item[b]) for b in range(bsz)]
+        except BaseException:
+            for _t in (x_in, x_pe, x, attn_mask_d, mask_1d_f32):
+                if _t is not None:
+                    try:
+                        if not hasattr(_t, "is_allocated") or _t.is_allocated():
+                            ttnn.deallocate(_t)
+                    except Exception:
+                        pass
+            for _dp in ([merged_dev_pack] if merged_dev_pack is not None else []) + list(ds_dev_packs):
+                _t = _dp[0] if isinstance(_dp, tuple) and _dp else None
+                if _t is not None:
+                    try:
+                        if not hasattr(_t, "is_allocated") or _t.is_allocated():
+                            ttnn.deallocate(_t)
+                    except Exception:
+                        pass
+            raise
 
     def _to_host_replicated(self, t: torch.Tensor, dt):
         """Build host-side tile tensor ready for ttnn.copy_host_to_device_tensor on TP=1 or TP=4."""
@@ -3903,7 +3987,7 @@ class OnCardMiniMaxQwen3VL:
                 ds_sig = tuple(ds_entries) if (has_ds and all(ck is not None for ck, _, _ in ds_entries)) else None
                 if tc is None or tc["key"] != tkey:
                     self.release_traces(drop_large_kv=False)
-                    h_in = cos_in = sin_in = mask_in = h_w_out = h_out = tid = None
+                    h_in = cos_in = sin_in = mask_in = h_w = h_w_out = h_c = h_out = tid = None
                     ds_in: list[Any] | None = None
                     try:
                         h_in = self._put(h_4d, ttnn.bfloat16)
@@ -3920,6 +4004,7 @@ class OnCardMiniMaxQwen3VL:
                             sdpa_pc=sdpa_pc, ds_devs=ds_in, save_prefix=False, save_p=0,
                             new_k_list=[], new_v_list=[], dealloc_ds=False,
                         )
+                        h_w = None
                         h_read = ttnn.get_device_tensors(h_w_out)[0] if self.tp > 1 else h_w_out
                         out_run = ttnn.to_torch(h_read).reshape(-1, LM_DIM)[:run_len].to(torch.bfloat16)
                         ttnn.deallocate(h_w_out)
@@ -3934,6 +4019,7 @@ class OnCardMiniMaxQwen3VL:
                                 sdpa_pc=sdpa_pc, ds_devs=ds_in, save_prefix=False, save_p=0,
                                 new_k_list=[], new_v_list=[], dealloc_ds=False,
                             )
+                            h_c = None
                         finally:
                             ttnn.end_trace_capture(self.device, tid, cq_id=0)
                         tc = {
@@ -3949,22 +4035,24 @@ class OnCardMiniMaxQwen3VL:
                             "last_ds_sig": ds_sig,
                         }
                         self._neg_trace_cache = tc
-                    except Exception:
+                    except BaseException:
                         if tid is not None:
                             try:
                                 ttnn.release_trace(self.device, tid)
                             except Exception:
                                 pass
-                        for _t in (h_w_out, h_out, h_in, cos_in, sin_in, mask_in):
+                        for _t in (h_w, h_w_out, h_c, h_out, h_in, cos_in, sin_in, mask_in):
                             if _t is not None:
                                 try:
-                                    ttnn.deallocate(_t)
+                                    if not hasattr(_t, "is_allocated") or _t.is_allocated():
+                                        ttnn.deallocate(_t)
                                 except Exception:
                                     pass
                         for _t in (ds_in or ()):
                             if _t is not None:
                                 try:
-                                    ttnn.deallocate(_t)
+                                    if not hasattr(_t, "is_allocated") or _t.is_allocated():
+                                        ttnn.deallocate(_t)
                                 except Exception:
                                     pass
                         raise
@@ -4110,11 +4198,13 @@ class OnCardMiniMaxQwen3VL:
 
         self.clear_prefix_kv_cache()
         self._clear_sp_bufs()
-        for old_ts in self._vit_grid_dev_cache.values():
-            for t in old_ts:
-                _safe_free(t)
-        self._vit_grid_dev_cache.clear()
-        if self.bh_kernels is not None:
+        vit_grid = getattr(self, "_vit_grid_dev_cache", None)
+        if isinstance(vit_grid, dict):
+            for old_ts in vit_grid.values():
+                for t in old_ts:
+                    _safe_free(t)
+            vit_grid.clear()
+        if getattr(self, "bh_kernels", None) is not None:
             self.bh_kernels.close()
             self.bh_kernels = None
         for attr in ("lm_jrot", "vit_jrot", "vit_patch_w", "vit_patch_b"):
@@ -4122,22 +4212,30 @@ class OnCardMiniMaxQwen3VL:
             if t is not None:
                 _safe_free(t)
                 setattr(self, attr, None)
-        for blk in self.vit_blocks:
-            for t in blk.values():
+        vit_blocks = getattr(self, "vit_blocks", None)
+        if isinstance(vit_blocks, list):
+            for blk in vit_blocks:
+                for t in blk.values():
+                    _safe_free(t)
+            vit_blocks.clear()
+        vit_merger = getattr(self, "vit_merger", None)
+        if isinstance(vit_merger, dict):
+            for t in vit_merger.values():
                 _safe_free(t)
-        self.vit_blocks.clear()
-        for t in self.vit_merger.values():
-            _safe_free(t)
-        self.vit_merger.clear()
-        for m in self.vit_deepstack:
-            for t in m.values():
-                _safe_free(t)
-        self.vit_deepstack.clear()
-        for ly in self.lm_layers:
-            for k, v in ly.items():
-                if k not in ("kc", "kc_mlp", "cfg", "is_exact") and v is not None:
-                    _safe_free(v)
-        self.lm_layers.clear()
+            vit_merger.clear()
+        vit_ds = getattr(self, "vit_deepstack", None)
+        if isinstance(vit_ds, list):
+            for m in vit_ds:
+                for t in m.values():
+                    _safe_free(t)
+            vit_ds.clear()
+        lm_layers = getattr(self, "lm_layers", None)
+        if isinstance(lm_layers, list):
+            for ly in lm_layers:
+                for k, v in ly.items():
+                    if k not in ("kc", "kc_mlp", "cfg", "is_exact") and v is not None:
+                        _safe_free(v)
+            lm_layers.clear()
 
 
 # ---- Persistent HTTP Daemon (t2va / fl2va / ref2va incl. Blender videos) ----
@@ -4170,6 +4268,8 @@ def _build_qwen_http_server(
     stats = {"requests": 0, "last_s": 0.0, "boot_ts": time.time()}
 
     def _dev_ctx():
+        if getattr(device_lock, "supports_release_traces_only", False):
+            return device_lock.acquire(prio, keep_qwen_trace=True, release_traces_only=True)
         if getattr(device_lock, "is_priority_lock", False):
             return device_lock.acquire(prio, keep_qwen_trace=True)
         return device_lock
@@ -4325,6 +4425,8 @@ def _build_qwen_http_server(
                     ) as exc:
                         self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid request payload: {exc}"})
                         return
+                    finally:
+                        body = b""
                 finally:
                     body_sem.release()
 
@@ -4373,26 +4475,72 @@ def _build_qwen_http_server(
                                     {"ok": False, "error": f"ref_items[{r_idx}].data must be a tensor"},
                                 )
                                 return
-                if images is not None and not isinstance(images, list):
-                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "images must be a list"})
-                    return
+                            if r_mk is not None and not (
+                                (isinstance(r_mk, bytes) and len(r_mk) > 0)
+                                or (isinstance(r_mk, str) and bool(r_mk.strip()))
+                            ):
+                                self._send_json(
+                                    HTTP_BAD_REQUEST,
+                                    {"ok": False, "error": f"ref_items[{r_idx}].media_key must be non-empty bytes or str"},
+                                )
+                                return
+                if images is not None:
+                    if not isinstance(images, list):
+                        self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "images must be a list"})
+                        return
+                    for img_idx, it in enumerate(images):
+                        if torch.is_tensor(it):
+                            continue
+                        if isinstance(it, str):
+                            if not it.strip():
+                                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"images[{img_idx}] path is empty"})
+                                return
+                            continue
+                        if isinstance(it, dict):
+                            has_valid = False
+                            if "path" in it and it["path"] is not None:
+                                if not isinstance(it["path"], str) or not it["path"].strip():
+                                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"images[{img_idx}].path must be a non-empty string"})
+                                    return
+                                has_valid = True
+                            if "media_key" in it and it["media_key"] is not None:
+                                mk_val = it["media_key"]
+                                if not (
+                                    (isinstance(mk_val, bytes) and len(mk_val) > 0)
+                                    or (isinstance(mk_val, str) and bool(mk_val.strip()))
+                                ):
+                                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"images[{img_idx}].media_key must be non-empty bytes or str"})
+                                    return
+                                has_valid = True
+                            if "data" in it and it["data"] is not None:
+                                if not torch.is_tensor(it["data"]):
+                                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"images[{img_idx}].data must be a tensor"})
+                                    return
+                                has_valid = True
+                            if has_valid:
+                                continue
+                        self._send_json(
+                            HTTP_BAD_REQUEST,
+                            {"ok": False, "error": f"invalid images[{img_idx}] element"},
+                        )
+                        return
 
                 if images and isinstance(images, list) and any(
-                    isinstance(it, str) or (isinstance(it, dict) and "path" in it) for it in images
+                    isinstance(it, str) or (isinstance(it, dict) and isinstance(it.get("path"), str)) for it in images
                 ):
                     try:
                         loaded_imgs = []
                         for it in images:
                             if isinstance(it, str):
                                 loaded_imgs.append(load_image_tensor(it))
-                            elif isinstance(it, dict) and "path" in it:
+                            elif isinstance(it, dict) and isinstance(it.get("path"), str):
                                 loaded_imgs.append(
                                     load_image_tensor(it["path"], it.get("width"), it.get("height"), it.get("crop", "disabled"))
                                 )
                             else:
                                 loaded_imgs.append(it)
                         images = loaded_imgs
-                    except (ValueError, OSError, Image.DecompressionBombError) as exc:
+                    except (ValueError, TypeError, OSError, Image.DecompressionBombError) as exc:
                         self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid image input: {exc}"})
                         return
 
@@ -4563,7 +4711,8 @@ def run_oracle_gate(args) -> int:
             },
         }
         for name, prompt_path, img_path, w, h, bank_path in cases:
-            raw_prompt = open(prompt_path, "r", encoding="utf-8").read()
+            with open(prompt_path, "r", encoding="utf-8") as _pf:
+                raw_prompt = _pf.read()
             prompt = raw_prompt.strip()
             img = load_image_tensor(img_path, width=w, height=h, crop="disabled")
             bank = torch.load(bank_path, map_location="cpu", weights_only=False)
@@ -4614,7 +4763,8 @@ def run_oracle_gate(args) -> int:
             )
 
         # T2V pure-text benchmark (256 tokens)
-        t2v_prompt = open("$HOME/bakeoff_multi/in/h3/anime_action_duel.txt", "r", encoding="utf-8").read().strip()
+        with open("$HOME/bakeoff_multi/in/h3/anime_action_duel.txt", "r", encoding="utf-8") as _tf:
+            t2v_prompt = _tf.read().strip()
         t2v_cold = enc.encode(t2v_prompt)
         t2v_hot = enc.encode(t2v_prompt)
         print(

@@ -19,6 +19,7 @@ from collections import OrderedDict
 import concurrent.futures
 import hashlib
 import json
+import math
 import mmap
 import os
 import struct
@@ -198,17 +199,26 @@ VAE_WEIGHT_CACHE_TOP_KEYS = ("no_w", "no_b", "po_w", "po_b", "z_ext_w_f32")
 _DTYPE_MAP = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32}
 
 
+SAFETENSORS_MAX_HEADER_BYTES = 100 * 1024 * 1024
+
+
 class _STReader:
     def __init__(self, path: str) -> None:
         self.f = None
         self.mm = None
         try:
             self.f = open(path, "rb")
+            file_size = os.fstat(self.f.fileno()).st_size
             hdr_raw = self.f.read(ST_HDR_BYTES)
             if len(hdr_raw) != ST_HDR_BYTES:
                 raise ValueError(f"truncated safetensors header in {path}")
             n = struct.unpack("<Q", hdr_raw)[0]
-            self.h = json.loads(self.f.read(n))
+            if n == 0 or n > SAFETENSORS_MAX_HEADER_BYTES or (ST_HDR_BYTES + n) > file_size:
+                raise ValueError(f"invalid safetensors header size {n} (file_size={file_size}) in {path}")
+            hdr_bytes = self.f.read(n)
+            if len(hdr_bytes) != n:
+                raise ValueError(f"truncated safetensors header payload in {path}")
+            self.h = json.loads(hdr_bytes)
             self.d0 = ST_HDR_BYTES + n
             self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_COPY)
         except BaseException:
@@ -217,10 +227,22 @@ class _STReader:
 
     def get(self, key: str) -> torch.Tensor:
         e = self.h[key]
-        a, b = e["data_offsets"]
+        a, b = int(e["data_offsets"][0]), int(e["data_offsets"][1])
+        dt = _DTYPE_MAP[e["dtype"]]
+        shape = e["shape"]
+        if not isinstance(shape, (list, tuple)) or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape):
+            raise ValueError(f"Invalid safetensors shape {shape!r} for {key!r}")
+        elem_size = torch.empty((), dtype=dt).element_size()
+        expected_bytes = math.prod(shape) * elem_size
+        if a < 0 or b < a or (self.d0 + b) > len(self.mm) or (b - a) != expected_bytes:
+            raise ValueError(
+                f"Invalid safetensors slice [{a}:{b}] (expected={expected_bytes}, d0={self.d0}, len={len(self.mm)}) for {key!r}"
+            )
+        if b == a:
+            return torch.empty(shape, dtype=dt)
         mv = memoryview(self.mm)[self.d0 + a : self.d0 + b]
         try:
-            return torch.frombuffer(mv, dtype=_DTYPE_MAP[e["dtype"]]).reshape(e["shape"]).clone()
+            return torch.frombuffer(mv, dtype=dt).reshape(shape).clone()
         finally:
             mv.release()
 
@@ -486,7 +508,7 @@ class H3FastVAEDecoder:
         import h3_weight_cache as wc
 
         try:
-            cache_dir.mkdir(parents=True, exist_ok=True)
+            wc.ensure_private_cache_dir(cache_dir)
             for k in VAE_WEIGHT_CACHE_TOP_KEYS:
                 ttnn.dump_tensor(str(wc.safe_tensor_path(cache_dir, f"{k}.tensorbin")), getattr(self, k))
             for i, blk in enumerate(self.W):
@@ -715,20 +737,30 @@ class H3FastVAEDecoder:
         cached = self._batch_ctx.get(key)
         if cached is not None:
             return cached
-        cos_b = ttnn.repeat(self.cos_tt, (1, 1, b_card, 1))
-        sin_b = ttnn.repeat(self.sin_tt, (1, 1, b_card, 1))
-        seqlens = [0]
-        for bi in range(b_card):
-            seqlens.append(bi * self.S_pad + self.S)
-            if self.S_pad > self.S:
-                seqlens.append((bi + 1) * self.S_pad)
-        cu = ttnn.from_torch(
-            torch.tensor(seqlens, dtype=torch.int32),
-            dtype=ttnn.int32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.mesh,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-        )
+        cos_b = sin_b = cu = None
+        try:
+            cos_b = ttnn.repeat(self.cos_tt, (1, 1, b_card, 1))
+            sin_b = ttnn.repeat(self.sin_tt, (1, 1, b_card, 1))
+            seqlens = [0]
+            for bi in range(b_card):
+                seqlens.append(bi * self.S_pad + self.S)
+                if self.S_pad > self.S:
+                    seqlens.append((bi + 1) * self.S_pad)
+            cu = ttnn.from_torch(
+                torch.tensor(seqlens, dtype=torch.int32),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
+        except BaseException:
+            for t in (cu, sin_b, cos_b):
+                if t is not None:
+                    try:
+                        ttnn.deallocate(t)
+                    except Exception:
+                        pass
+            raise
         self._batch_ctx[key] = (cos_b, sin_b, cu)
         return cos_b, sin_b, cu
 
@@ -1257,7 +1289,10 @@ class H3FastVAEDecoder:
             old_k, _ = bufs.popitem(last=False)
             backings.pop(old_k, None)
         mapper = getattr(self, "_shard_mapper", None) or ttnn.ShardTensorToMesh(self.mesh, dim=0)
-        backing = torch.empty((self.tp, 1, int(b_card) * int(self.S_pad), int(self.out_dim)), dtype=torch.bfloat16)
+        with torch.inference_mode(False):
+            backing = torch.empty(
+                (self.tp, 1, int(b_card) * int(self.S_pad), int(self.out_dim)), dtype=torch.bfloat16
+            )
         hb = ttnn.from_torch(
             backing,
             dtype=ttnn.bfloat16,
@@ -1503,11 +1538,20 @@ class H3FastVAEDecoder:
                 z1[0, 0, :n_patch, VAE_Z_CHANNELS] = 1.0
                 for r in range(VAE_NUM_SUFFIX_TOKENS):
                     z1[0, 0, n_patch + r, VAE_Z_CHANNELS + 1 + r] = 1.0
-                z_tt = self._rep(z1, ttnn.float32)
-                xf = ttnn.linear(z_tt, self.z_ext_w_f32, compute_kernel_config=self.ck_hifi4)
-                ttnn.deallocate(z_tt)
-                x_tt = ttnn.typecast(xf, ttnn.bfloat16)
-                ttnn.deallocate(xf)
+                z_tt = xf = None
+                try:
+                    z_tt = self._rep(z1, ttnn.float32)
+                    xf = ttnn.linear(z_tt, self.z_ext_w_f32, compute_kernel_config=self.ck_hifi4)
+                    ttnn.deallocate(z_tt)
+                    z_tt = None
+                    x_tt = ttnn.typecast(xf, ttnn.bfloat16)
+                finally:
+                    for t in (xf, z_tt):
+                        if t is not None:
+                            try:
+                                ttnn.deallocate(t)
+                            except Exception:
+                                pass
             else:
                 x_pad = torch.zeros(1, 1, self.S_pad, dim, dtype=torch.bfloat16)
                 x_pad[0, 0, :n_patch] = h_all[pos]

@@ -627,7 +627,10 @@ def test_video_api_unified_queue_priority_telemetry_and_external_tasks(tmp_path:
             with urllib.request.urlopen(req, timeout=5) as r:
                 return r.status, json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            return e.code, json.loads(e.read().decode("utf-8"))
+            try:
+                return e.code, json.loads(e.read().decode("utf-8"))
+            finally:
+                e.close()
 
     try:
         # 1. Unified GET /queue merges video + image batch counts (1 video + 2 images for scene-4)
@@ -1406,3 +1409,60 @@ def test_floor18_scheduler_hardening_and_archive_bounds(tmp_path: Path) -> None:
     ext2.request_pause("t-op", actor="operator", reason="manual")
     with pytest.raises(sched.SchedulerError, match="Only the operator"):
         ext2.resume_task("t-op", actor="friend")
+
+
+def test_floor19_scheduler_rush_hold_grace_eta_heartbeat_and_sqlite_gc(tmp_path: Path) -> None:
+    """Floor 19 #29/#30: rush_yield_rr obeys non_priority hold, view() includes arm/handoff grace, heartbeat clears stale priority pause, GC closes SQLite cleanly."""
+    import gc
+
+    clk = _FakeClock()
+
+    # 1. OptimizationArchive GC finalizer & context manager leave zero ResourceWarning
+    db_p = tmp_path / "gc_test.sqlite"
+    with sched.OptimizationArchive(db_p, wall_ms_fn=clk.wall_ms) as arch:
+        arch.record_event({
+            "ts_ms": clk.wall_ms(),
+            "type": "finish",
+            "actor": "operator",
+            "target": {"kind": "video", "work_id": "v1"},
+            "metrics": {"status": "success", "render_s": 12.0},
+        })
+    # Also create an archive without explicit close() and force GC -> finalizer must close cleanly
+    arch2 = sched.OptimizationArchive(tmp_path / "gc_auto.sqlite", wall_ms_fn=clk.wall_ms)
+    arch2.insights(days=1, now_ms=clk.wall_ms())
+    del arch2
+    gc.collect()
+
+    # 2. rush_yield_rr MUST NOT dispatch non-priority work while hold_mode='non_priority' is active (both branches)
+    with sched.FairQueueScheduler(kind="video", clock=clk, wall_ms_fn=clk.wall_ms, arm_grace_s=30.0, handoff_grace_s=15.0) as s:
+        s.push_priority("operator", target_tenant="operator", mode="rush", ratio=1)
+        w_op1 = sched.QueuedWork(work_id="op1", kind="video", tenant="operator", seq=1)
+        w_op2 = sched.QueuedWork(work_id="op2", kind="video", tenant="operator", seq=2)
+        w_fr1 = sched.QueuedWork(work_id="fr1", kind="video", tenant="friend", seq=3)
+        c1, _ = s.pick_next([w_op1, w_op2, w_fr1], ())
+        assert c1 is not None and c1.work_id == "op1"  # burst_used == 1 == ratio
+        s.set_external_hold(10.0, mode="non_priority", reason="image_yield", actor="system")
+        # Branch 1 (matches exist): must dispatch op2 instead of yielding to fr1 under non_priority hold
+        c2, _ = s.pick_next([w_op2, w_fr1], ())
+        assert c2 is not None and c2.work_id == "op2"
+        # Branch 2 (no matches, handoff grace elapsed): must hold fr1 instead of rush_yield_rr
+        clk.advance(2.0)  # hold still has 8s left; handoff grace still has 13s left
+        c3, wake3 = s.pick_next([w_fr1], ())
+        assert c3 is None and wake3 is not None and wake3 > 0.0
+
+        # 3. view().if_sent_now includes active arm/handoff grace for non-matching tenant
+        vw = s.view([], [], {}, clk.wall_ms(), known_tenants=("operator", "friend"))
+        assert vw["if_sent_now"]["friend"] is not None and vw["if_sent_now"]["friend"] >= 12.0
+
+    # 4. ExternalTaskRegistry.heartbeat clears stale pause_origin='priority' when priority clears, preserves 'manual'
+    ext = sched.ExternalTaskRegistry(clock=clk, wall_ms_fn=clk.wall_ms)
+    ext.register("t-prio", name="TrainA", tenant="operator", resumable=True)
+    ext.on_priority_pushed(actor="operator", reason="priority_active")
+    hb_clr = ext.heartbeat("t-prio", priority_active=False)
+    assert hb_clr["action"] == "continue" and hb_clr["task"]["pause_requested"] is False
+
+    ext.register("t-man", name="TrainB", tenant="operator", resumable=True)
+    ext.request_pause("t-man", actor="operator", reason="user_click")
+    hb_man = ext.heartbeat("t-man", priority_active=False)
+    assert hb_man["action"] == "pause" and hb_man["task"]["pause_origin"] == "manual"
+

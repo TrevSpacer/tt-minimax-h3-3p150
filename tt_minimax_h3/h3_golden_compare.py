@@ -529,20 +529,23 @@ def run_offline_compare(
         if fname in c_walls:
             c_sum["wall_s"] = c_walls[fname]
         if ag_mod is not None and gold_map[fname].suffix.lower() == ".mp4":
+            gold_has_audio = False
             try:
                 ga_rep, _ = ag_mod.evaluate_media_file(gold_map[fname])
                 g_sum["audio_passed"] = bool(ga_rep.passed)
                 g_sum["audio_failures"] = list(ga_rep.failures)
                 g_sum["audio_rms_db"] = ga_rep.rms_db
-            except Exception:
-                pass
+                gold_has_audio = True
+            except Exception as gexc:
+                g_sum["audio_passed"] = None
+                g_sum["audio_failures"] = [f"no_audio:{gexc}"]
             try:
                 ca_rep, _ = ag_mod.evaluate_media_file(cand_map[fname])
                 c_sum["audio_passed"] = bool(ca_rep.passed)
                 c_sum["audio_failures"] = list(ca_rep.failures)
                 c_sum["audio_rms_db"] = ca_rep.rms_db
             except Exception as exc:
-                c_sum["audio_passed"] = False
+                c_sum["audio_passed"] = False if gold_has_audio else None
                 c_sum["audio_failures"] = [f"probe_error:{exc}"]
         cmp = compare_against_golden(c_sum, g_sum)
         any_regressed = any_regressed or bool(cmp["regressed"])
@@ -677,6 +680,10 @@ def run_live_suite(
                 break
             time.sleep(POLL_SLEEP_S)
         if entry is None:
+            try:
+                api._cancel_comfy_prompt(base, str(pid))
+            except Exception:
+                pass
             raise TimeoutError(f"Live golden render timed out after {job_timeout_s:.0f}s for {sc_name} (pid={pid})")
         wall = time.perf_counter() - t0
         if entry.get("status", {}).get("status_str") != "success":
@@ -816,6 +823,7 @@ def evaluate_hw_safety(
     aer_fat = int(pcie_info.get("aer_fatal_total", 0) or 0)
     therm_trips = int(pcie_info.get("therm_trip_total", 0) or 0)
     failures: list[str] = []
+    warnings: list[str] = []
     if float(temp_c) > float(max_temp_c):
         failures.append(f"temp_c={float(temp_c):.1f}>{float(max_temp_c):.1f}")
     if int(ue) > 0:
@@ -845,6 +853,9 @@ def evaluate_hw_safety(
             aer_baseline=aer_baseline,
             expected_cards=int(expected_cards),
         )
+        for cw in card_v.get("warnings") or ():
+            if cw not in warnings:
+                warnings.append(cw)
         for cf in card_v.get("faults") or ():
             if cf not in failures and not (
                 ("therm_trip_count=" in cf and therm_trips > 0)
@@ -867,6 +878,7 @@ def evaluate_hw_safety(
         "therm_trip_total": therm_trips,
         "fan_rpms": pcie_info.get("fan_rpms", {}),
         "pcie_links": pcie_info.get("pcie_links", []),
+        "warnings": warnings,
         "failures": failures,
     }
 
@@ -924,6 +936,10 @@ def _default_family_gate_hooks(
                 break
             time.sleep(POLL_SLEEP_S)
         if entry is None:
+            try:
+                api._cancel_comfy_prompt(base, str(pid))
+            except Exception:
+                pass
             raise TimeoutError(f"Family gate ComfyUI render timed out ({scene_tag}, pid={pid})")
         wall = time.perf_counter() - t0
         if entry.get("status", {}).get("status_str") != "success":
@@ -1277,7 +1293,7 @@ def _default_family_gate_hooks(
             headers={"Content-Type": "application/json"},
         )
         jid = str(_http_read_json(sub, timeout_s=HTTP_TIMEOUT_S)["job_id"])
-        deadline = time.perf_counter() + DEFAULT_JOB_TIMEOUT_S
+        deadline = time.perf_counter() + float(job_timeout_s)
         st = ""
         while time.perf_counter() < deadline:
             cur = _http_read_json(f"{base}/v1/images/jobs/{jid}", timeout_s=HTTP_TIMEOUT_S)
@@ -1286,7 +1302,18 @@ def _default_family_gate_hooks(
                 break
             time.sleep(POLL_SLEEP_S)
         if st != "done":
-            return {"passed": False, "wall_s": round(time.perf_counter() - t0, ROUND_DIGITS), "failures": [f"image_batch2_status={st}"]}
+            if st not in ("failed", "cancelled"):
+                try:
+                    c_req = urllib.request.Request(
+                        f"{base}/v1/images/jobs/{jid}/cancel",
+                        data=b"{}",
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    _http_read_bytes(c_req, timeout_s=HTTP_TIMEOUT_S)
+                except Exception:
+                    pass
+            return {"passed": False, "wall_s": round(time.perf_counter() - t0, ROUND_DIGITS), "failures": [f"image_batch2_status={st or 'timeout'}"]}
         resp = _http_read_json(f"{base}/v1/images/jobs/{jid}/result", timeout_s=HTTP_TIMEOUT_S)
         wall = time.perf_counter() - t0
         items = resp.get("data") or []

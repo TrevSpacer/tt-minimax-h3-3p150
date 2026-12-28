@@ -2657,8 +2657,8 @@ def test_h6_server_partial_timeout_drops_and_profile_file_updates_ready():
         pf_end = src.index("return False", pf_start)
         pf_body = src[pf_start:pf_end]
         assert 'ready_info["profile"] = eng.profile' in pf_body and (
-            "_atomic_write_json(a.ready, ready_info)" in pf_body
-            or "_atomic_write_json(a.ready, ready_snap)" in pf_body
+            "_atomic_write_json(a.ready, ready_info" in pf_body
+            or "_atomic_write_json(a.ready, ready_snap" in pf_body
         )
     finally:
         for k, v in saved.items():
@@ -6506,7 +6506,8 @@ def test_floor12_h3_switch_ckpt_rpc_fast_path(tmp_path: Path) -> None:
 
     script_p = Path(TOOLS_DIR) / "h3_switch_ckpt.sh"
     if not script_p.is_file():
-        return
+        script_p = Path(TOOLS_DIR).parent / "scripts" / "h3-ckpt.sh"
+    assert script_p.is_file(), f"missing h3_switch_ckpt.sh / scripts/h3-ckpt.sh near {TOOLS_DIR}"
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     systemctl_log = tmp_path / "systemctl.log"
@@ -7191,11 +7192,15 @@ def test_floor15_core_engine_cache_kernels_singleton_and_audit(tmp_path: Path, m
         hits = psa.scan_repo_private_hits(demo_repo)
         assert hits and any(fake_ip in str(h) for h in hits)
     h3_stack_p = tools_root / "h3-stack"
+    if not h3_stack_p.is_file():
+        h3_stack_p = tools_root.parent / "scripts" / "h3-stack.sh"
     h3_ckpt_p = tools_root / "h3_switch_ckpt.sh"
+    if not h3_ckpt_p.is_file():
+        h3_ckpt_p = tools_root.parent / "scripts" / "h3-ckpt.sh"
     sh_targets = [str(p) for p in (h3_stack_p, h3_ckpt_p) if p.is_file()]
-    if sh_targets:
-        rc_sh = subprocess.run(["bash", "-n", *sh_targets], check=False)
-        assert rc_sh.returncode == 0
+    assert len(sh_targets) == 2, f"expected both h3-stack and h3-ckpt scripts, got {sh_targets}"
+    rc_sh = subprocess.run(["bash", "-n", *sh_targets], check=False)
+    assert rc_sh.returncode == 0
 
 
 
@@ -7822,7 +7827,8 @@ def test_floor18_hifi4_tuning_warmup_and_h3_stack_sync(tmp_path: Path, monkeypat
     # #36/#38/#39: h3-stack sync-remote-client (dry-run & --apply), status --json precision_dropin, cache prunable_entries
     h3_stack_p = Path(TOOLS_DIR) / "h3-stack"
     if not h3_stack_p.is_file():
-        return
+        h3_stack_p = Path(TOOLS_DIR).parent / "scripts" / "h3-stack.sh"
+    assert h3_stack_p.is_file(), f"missing h3-stack / scripts/h3-stack.sh near {TOOLS_DIR}"
     comfy = tmp_path / "comfy"
     friend = tmp_path / "friend"
     h3dir = tmp_path / "h3"
@@ -7847,7 +7853,7 @@ def test_floor18_hifi4_tuning_warmup_and_h3_stack_sync(tmp_path: Path, monkeypat
     env.update({
         "H3_DIR": str(h3dir),
         "H3_COMFY_DIR": str(comfy),
-        "H3_COMFYFRIEND_DIR": str(friend),
+        "H3_REMOTE_CLIENT_DIR": str(friend),
         "H3_PRECISION_DROPIN_FILE": str(dropin),
         "H3_QWEN_HEALTH_URL": "http://127.0.0.1:1",
         "H3_IMAGE_HEALTH_URL": "http://127.0.0.1:1",
@@ -7881,5 +7887,261 @@ def test_floor18_hifi4_tuning_warmup_and_h3_stack_sync(tmp_path: Path, monkeypat
     r_evil = subprocess.run([str(h3_stack_p), "sync-remote-client", "--apply", "--json"], env=env, capture_output=True, text=True, timeout=15)
     assert r_evil.returncode != 0
     assert evil_target.read_text(encoding="utf-8") == "do-not-overwrite\n"
+
+
+def test_floor19_silicon_cache_nodes_api_and_ops_hardening(tmp_path: Path) -> None:
+    """Floor 19 Waves 1-4 (#1-#46): private cache dir, bool size reject, streaming disk get, LoRA guard, strict _lean_mm_load_sd, API precision/shutdown, h3-stack & h3-ckpt fixes."""
+    import json
+    import os
+    from pathlib import Path
+    import subprocess
+    import threading
+    import time
+    import h3_weight_cache as wc
+    import h3_3card_nodes as c3
+    import h3_video_api as vapi
+
+    # 1. #8/#12 ensure_private_cache_dir enforces 0o700 and rejects symlinks; validate_cache_dir rejects bool size
+    priv_d = wc.ensure_private_cache_dir(tmp_path / "priv_cache")
+    assert (priv_d.stat().st_mode & 0o777) == 0o700
+    sym_d = tmp_path / "sym_cache"
+    sym_d.symlink_to(priv_d)
+    with pytest.raises(ValueError, match="symlink"):
+        wc.ensure_private_cache_dir(sym_d)
+
+    cdir = tmp_path / "bad_bool_cache"
+    cdir.mkdir()
+    src_ckpt = tmp_path / "fake.safetensors"
+    src_ckpt.write_bytes(b"ckpt")
+    real_s, sz_s, mt_s = wc._source_stat(src_ckpt)
+    (cdir / "t.tensorbin").write_bytes(b"1")
+    (cdir / wc.MANIFEST_FILENAME).write_text(
+        json.dumps({
+            "schema_version": wc.CACHE_SCHEMA_VERSION,
+            "complete": True,
+            "source_real": real_s,
+            "source_size": sz_s,
+            "source_mtime_ns": mt_s,
+            "sig": {"k": "v"},
+            "files": {"t.tensorbin": True},
+        }),
+        encoding="utf-8",
+    )
+    assert wc.validate_cache_dir(cdir, src_ckpt, expected_files=["t.tensorbin"], sig={"k": "v"}) is False
+
+    # Streaming NvmeTensorDiskCache.get() single-pass integrity & corruption detection
+    dc = wc.NvmeTensorDiskCache(tmp_path / "nvme_ref", namespace="f19", max_total_bytes=10 * 1024 * 1024)
+    t_in = torch.arange(64, dtype=torch.float32).reshape(8, 8)
+    k_hex = "a" * 32
+    bin_f = dc.put(k_hex, {"x": t_in})
+    assert bin_f.is_file()
+    got = dc.get(k_hex)
+    assert got is not None and torch.equal(got[0]["x"], t_in)
+    # Flip a byte in the stored file -> streaming blake2b must reject and return None
+    raw_b = bytearray(bin_f.read_bytes())
+    raw_b[-1] ^= 0xFF
+    bin_f.write_bytes(bytes(raw_b))
+    assert dc.get(k_hex) is None
+
+    # 2. #17/#20/#22/#25 _BoundedLRU.pop, _lean_mm_load_sd strict=True, H-2c diffusion_model.blocks. LoRA guard
+    lru = c3._BoundedLRU(4)
+    lru.put("a", 1)
+    assert lru.pop("a") == 1 and lru.pop("a", "miss") == "miss"
+
+    c3_src = (Path(TOOLS_DIR) / "h3_3card_nodes.py").read_text(encoding="utf-8")
+    assert "if strict and (missing or unexpected):" in c3_src and "raise RuntimeError(" in c3_src
+
+    dm_src = (Path(TOOLS_DIR) / "h6_nodes.py").read_text(encoding="utf-8")
+    assert '"diffusion_model.blocks."' in dm_src
+
+    # 3. #32 h3_video_api health/metrics expose 6 Floor 18 precision fields + _AsyncJobStore rejects submit on shutdown
+    ready_f = tmp_path / "h6.ready"
+    ready_f.write_text(
+        json.dumps({
+            "ckpt": "minimax_h3_fl2va_pruned_bf16.safetensors",
+            "profile": "pristine_hifi4",
+            "pristine_hifi4": True,
+            "image_profile": "pristine",
+            "video_vae_hi_prec": True,
+            "image_vae_hi_prec": True,
+            "image_vae_bf16_act": True,
+            "image_vae_hifi4": True,
+        }),
+        encoding="utf-8",
+    )
+    cfg = vapi.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url="http://127.0.0.1:1",
+        comfy_input_dir=tmp_path / "in",
+        comfy_output_dir=tmp_path / "out",
+        ready_file=ready_f,
+    )
+    (tmp_path / "in").mkdir()
+    (tmp_path / "out").mkdir()
+    h_info = vapi.get_health_info(cfg)
+    for k in ("pristine_hifi4", "image_profile", "video_vae_hi_prec", "image_vae_hi_prec", "image_vae_bf16_act", "image_vae_hifi4"):
+        assert k in h_info
+    assert h_info["pristine_hifi4"] is True and h_info["image_vae_hifi4"] is True
+
+    jstore = vapi._AsyncJobStore(cfg)
+    jstore.close()
+    req_g = vapi.validate_generate_payload({"mode": "t2va", "positive_prompt": "hello"})
+    with pytest.raises(vapi._ServiceShuttingDownError):
+        jstore.submit(req_g)
+    # /saudit VULN-1: read-only list_jobs() & status() stay callable during shutdown drain
+    assert jstore.list_jobs() == []
+    assert jstore.status("abcdef012345") is None
+
+    # /saudit VULN-2 & VULN-3: MmapSafetensors.get() clones safely (zero BufferError on close) & rejects 0-len non-zero shape
+    import struct as _st
+    import h3_qwen3vl_card2 as q2
+
+    def _write_st(p: Path, hdr: dict, body: bytes) -> None:
+        hb = json.dumps(hdr).encode("utf-8")
+        p.write_bytes(_st.pack("<Q", len(hb)) + hb + body)
+
+    ok_st = tmp_path / "ok.safetensors"
+    bf16_raw = torch.ones(4, dtype=torch.bfloat16).view(torch.uint8).numpy().tobytes()
+    _write_st(ok_st, {"w": {"dtype": "BF16", "shape": [4], "data_offsets": [0, len(bf16_raw)]}}, bf16_raw)
+    st_r = q2.MmapSafetensors(str(ok_st))
+    w_t = st_r.get("w")
+    st_r.close()  # MUST NOT raise BufferError even while w_t is still alive
+    assert w_t.shape == (4,) and float(w_t[0].item()) == 1.0
+
+    bad_st = tmp_path / "bad_zero.safetensors"
+    _write_st(bad_st, {"x": {"dtype": "BF16", "shape": [64, 64], "data_offsets": [0, 0]}}, b"")
+    st_bad = q2.MmapSafetensors(str(bad_st))
+    try:
+        with pytest.raises(ValueError, match="Invalid safetensors slice"):
+            st_bad.get("x")
+    finally:
+        st_bad.close()
+
+    # 4. #28 h3_image_engine _AsyncImageJobStore serializes sync run behind active async run & vice versa
+    import h3_image_engine as hie
+
+    class _FakeEng:
+        pdd_sigmas = [1.0, 0.0]
+        _stats = {"last_s": 1.0}
+
+    istore = hie._AsyncImageJobStore(_FakeEng(), threading.Lock)
+    try:
+        events: list[str] = []
+        with istore.track_sync_run({"prompt": "s1", "steps": 1, "batch_n": 1}, tenant="operator"):
+            events.append("sync_enter")
+            done_t = threading.Event()
+
+            def _second():
+                with istore.track_sync_run({"prompt": "s2", "steps": 1, "batch_n": 1}, tenant="operator"):
+                    events.append("sync2_enter")
+                done_t.set()
+
+            th2 = threading.Thread(target=_second, daemon=True)
+            th2.start()
+            time.sleep(0.05)
+            assert events == ["sync_enter"]  # second sync run MUST wait until first exits
+            events.append("sync_exit")
+        assert done_t.wait(timeout=2.0)
+        assert events == ["sync_enter", "sync_exit", "sync2_enter"]
+    finally:
+        istore.close()
+
+    # 5. #45/#46 h3_switch_ckpt.sh rejects symlink flock; h3-stack verify-deploy checks h3_dir/tt_minimax_h3/queue_gate.py
+    ckpt_p = Path(TOOLS_DIR) / "h3_switch_ckpt.sh"
+    if not ckpt_p.is_file():
+        ckpt_p = Path(TOOLS_DIR).parent / "scripts" / "h3-ckpt.sh"
+    sym_flock = tmp_path / "sym.flock"
+    real_flock = tmp_path / "real.flock"
+    real_flock.write_text("", encoding="utf-8")
+    sym_flock.symlink_to(real_flock)
+    fake_ckpt = tmp_path / "minimax_h3_fl2va_pruned_bf16.safetensors"
+    fake_ckpt.write_bytes(b"0")
+    env_ck = dict(os.environ)
+    env_ck.update({
+        "H3_MODEL_DIR": str(tmp_path),
+        "H3_STACK_OP_FLOCK": str(sym_flock),
+        "H3_READY_FILE": str(ready_f),
+        "H3_DIR": str(tmp_path),
+    })
+    r_sym = subprocess.run([str(ckpt_p), "fl2va", "--json"], env=env_ck, capture_output=True, text=True, timeout=15)
+    assert r_sym.returncode == 4 and "symlink" in (r_sym.stdout + r_sym.stderr).lower()
+
+    h3_stack_p = Path(TOOLS_DIR) / "h3-stack"
+    if not h3_stack_p.is_file():
+        h3_stack_p = Path(TOOLS_DIR).parent / "scripts" / "h3-stack.sh"
+    st_src = h3_stack_p.read_text(encoding="utf-8")
+    assert 'h3_dir/tt_minimax_h3/queue_gate.py' in st_src
+    assert 'protect_cutoff = min(protect_cutoff, rmt - 600.0)' in st_src
+    assert '"UNREADABLE" if tc is None' in st_src
+
+    # 6. VULN-7 live-gate regression: /encode accepts bytes (16B BLAKE2b wire key) & str media_key, rejects empty/non-str-bytes
+    import urllib.error
+    import urllib.request
+
+    class _FakeQwenEnc:
+        device = None
+        vit_device = "device"
+        tp = 4
+        _vit_host_cache = {}
+        _vit_media_cache = {}
+
+        def prepare_sequence_host(self, prompt, images=None, ref_items=None, picture_label=None):
+            return {"prompt": prompt, "images": images, "ref_items": ref_items}
+
+        def encode(self, prompt, images=None, ref_items=None, **_kw):
+            return {
+                "cond": torch.zeros((1, 4, 8), dtype=torch.bfloat16),
+                "minimax_token_tags": torch.zeros((4,), dtype=torch.long),
+                "seq_len": 4,
+                "total_s": 0.001,
+            }
+
+    orig_dram_mib = q2.dram_mib
+    q2.dram_mib = lambda _dev: {"free_mib": 9000.0}
+    qsrv = q2._build_qwen_http_server(_FakeQwenEnc(), "127.0.0.1", 0, threading.Lock())
+    qth = threading.Thread(target=qsrv.serve_forever, daemon=True)
+    qth.start()
+    try:
+        qport = qsrv.server_address[1]
+
+        def _post_enc(payload_obj: dict) -> int:
+            buf = io.BytesIO()
+            torch.save(payload_obj, buf)
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{qport}/encode",
+                data=buf.getvalue(),
+                headers={"Content-Type": "application/octet-stream"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    r.read()
+                    return r.status
+            except urllib.error.HTTPError as e:
+                try:
+                    e.read()
+                    return e.code
+                finally:
+                    e.close()
+
+        t_img = torch.zeros((1, 8, 8, 3), dtype=torch.uint8)
+        assert _post_enc({"prompt": "hi", "images": [{"data": t_img, "media_key": b"\x01" * 16}]}) == 200
+        assert _post_enc({"prompt": "hi", "images": [{"media_key": b"\x02" * 16}]}) == 200
+        assert _post_enc({"prompt": "hi", "images": [{"media_key": "valid_str_key"}]}) == 200
+        assert _post_enc({"prompt": "hi", "images": [{"media_key": b""}]}) == 400
+        assert _post_enc({"prompt": "hi", "images": [{"media_key": "   "}]}) == 400
+        assert _post_enc({"prompt": "hi", "images": [{"media_key": 123}]}) == 400
+        assert _post_enc({"prompt": "hi", "images": [{"data": "not_a_tensor"}]}) == 400
+        assert _post_enc({"prompt": "hi", "ref_items": [{"type": "image", "media_key": b"\x03" * 16}]}) == 200
+        assert _post_enc({"prompt": "hi", "ref_items": [{"type": "image", "media_key": b""}]}) == 400
+        assert _post_enc({"prompt": "hi", "ref_items": [{"type": "image", "media_key": 999}]}) == 400
+    finally:
+        qsrv.shutdown()
+        qsrv.server_close()
+        qth.join(timeout=3)
+        q2.dram_mib = orig_dram_mib
+
+
 
 

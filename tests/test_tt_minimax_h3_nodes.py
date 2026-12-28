@@ -875,7 +875,7 @@ def test_quality_gate_node_evaluates_optional_audio_and_cleans_streams(monkeypat
 def test_all_workflows_match_comfyui_050_widget_counts_autogrow_and_quality_gate() -> None:
     """Track 3 red-first: every example & remote workflow matches live ComfyUI 0.50 schemas, 0-based Autogrow, and QualityGate."""
     expected_wlen = {
-        "TTMiniMaxH3StackLoader": 14,
+        "TTMiniMaxH3StackLoader": 15,
         "TTMiniMaxH3PromptBuilder": 10,
         "TTMiniMaxH3CinemaSampler": 10,
         "TTMiniMaxH3DecodeAV": 2,
@@ -1811,7 +1811,7 @@ def test_stack_switch_client_timeout_margin_and_remote_client_template_verify_de
         b"\x89PNG\r\n\x1a\n" + _st.pack(">I4sII", 13, b"IHDR", 1280, 704)
     )
 
-    env = dict(os.environ, H3_DIR=str(h3_dir), H3_COMFY_DIR=str(comfy_dir), H3_COMFYFRIEND_DIR=str(friend_dir))
+    env = dict(os.environ, H3_DIR=str(h3_dir), H3_COMFY_DIR=str(comfy_dir), H3_REMOTE_CLIENT_DIR=str(friend_dir))
     ok_res = subprocess.run([str(h3_stack_bin), "verify-deploy"], env=env, capture_output=True, text=True, timeout=15)
     assert ok_res.returncode == 0, f"Expected verify-deploy PASS:\n{ok_res.stdout}\n{ok_res.stderr}"
 
@@ -2066,7 +2066,7 @@ def test_floor16_prompt_guard_position_workflows_and_verify_deploy_json(tmp_path
     (comfy_dir / "custom_nodes" / "tt_minimax_h3" / "remote_workflows" / "04-Remote.json").write_text(rwf, encoding="utf-8")
     (friend_dir / "custom_nodes" / "tt_minimax_h3" / "example_workflows" / "04-Remote.json").write_text(rwf, encoding="utf-8")
     (friend_dir / "user" / "__manager" / "config.ini").write_text("[default]\nnetwork_mode = public\ndb_mode = remote\n", encoding="utf-8")
-    env = dict(os.environ, H3_DIR=str(h3_dir), H3_COMFY_DIR=str(comfy_dir), H3_COMFYFRIEND_DIR=str(friend_dir))
+    env = dict(os.environ, H3_DIR=str(h3_dir), H3_COMFY_DIR=str(comfy_dir), H3_REMOTE_CLIENT_DIR=str(friend_dir))
 
     # Fails on both 0 anchors and public network_mode
     r_bad = subprocess.run([str(h3_stack_bin), "verify-deploy", "--json"], env=env, capture_output=True, text=True, timeout=15)
@@ -2298,4 +2298,160 @@ def test_floor18_nodes_4card_labels_2mp_preset_and_workflows() -> None:
                     assert len(n["widgets_values"]) == 15 and n["widgets_values"][-1] == ""
                 elif n.get("type") == "TTMiniMaxH3GenerateRemote":
                     assert len(n["widgets_values"]) == 25 and n["widgets_values"][-1] == ""
+
+
+def test_floor19_nodes_2mp_cap_batch_id_hifi4_retry_queue_gate_and_wf09(tmp_path: Path, monkeypatch) -> None:
+    """Floor 19 #26/#33/#34/#35: 2048x1120 area cap, StackLoader batch_id & accurate hifi4, async submit retry + result grace, queue_gate wake & task_done order, wf09 Shot 2 slots."""
+    import threading
+    import types
+    import tt_minimax_h3.queue_gate as qg
+
+    nmod = h3_pack
+    # 1. #34 StackLoader trailing batch_id (index 14) + accurate hifi4_active when switching off pristine_hifi4
+    opt_keys = list(nmod.TTMiniMaxH3StackLoader.INPUT_TYPES()["optional"].keys())
+    assert opt_keys[-1] == "batch_id" and len(opt_keys) == 10
+
+    dummy_model = types.SimpleNamespace(model_options={"transformer_options": {}}, model=types.SimpleNamespace())
+    hooks = nmod._StackHooks(
+        arm_fast_paths=lambda: None,
+        server_stat=lambda _s: {"mode": "fl2va", "profile": "pristine_hifi4", "pristine_hifi4": True, "dram_free_mib_per_card": 9000},
+        switch_ckpt=lambda _m, _p: None,
+        reset_sock_pool=lambda _s: None,
+        load_unet=lambda _c: dummy_model,
+        load_vae=lambda _v: object(),
+        wrap_dit=lambda m, _s: m,
+        switch_profile=lambda m, _s, _p: m,
+        sigma_shift=lambda m, _sv, _sa: m,
+        wrap_vae=lambda v, _s, _t: v,
+        load_clip=lambda _u, _t: object(),
+        hot_swap_ckpt=None,
+    )
+    monkeypatch.setattr(nmod, "_RUNTIME_HOOKS", hooks)
+    res = nmod.TTMiniMaxH3StackLoader().load(
+        mode=nmod.DEFAULT_MODE_LABEL,
+        profile=nmod.DEFAULT_PROFILE_LABEL,  # bfp8_sparse
+        canvas=nmod.DEFAULT_CANVAS_LABEL,
+        duration=nmod.DEFAULT_DURATION_LABEL,
+        h6_sock=str(tmp_path / "h6.sock"),
+        batch_id="scene-07",
+    )
+    assert "hifi4=False" in res[7]
+    assert res[0].model_options["transformer_options"]["_h3_batch_id"] == "scene-07"
+
+    # 2. #26 TTMiniMaxH3ImageGenerate caps default min_generation_area to requested 2048x1120 area
+    captured: list[dict] = []
+    if "torch" not in sys.modules:
+        import importlib.util
+        if importlib.util.find_spec("torch") is None:
+            monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cat=lambda xs, dim=0: xs[0]))
+    monkeypatch.setattr(
+        nmod,
+        "_IMAGE_POST_FN",
+        lambda _ep, payload, _to: (captured.append(dict(payload)), {"data": [{"b64_json": "AA=="}], "timing": {}})[1],
+    )
+    monkeypatch.setattr(nmod, "_png_b64_to_comfy_image", lambda _b64: "img_ok")
+    lbl_2k = next(lbl for val, lbl in nmod.IMAGE_SIZE_TABLE if val == "2048x1120")
+    nmod.TTMiniMaxH3ImageGenerate().generate(
+        prompt="test",
+        size_preset=lbl_2k,
+        seed=1,
+        steps=6,
+        min_generation_area=nmod.DEFAULT_IMAGE_MIN_AREA_LABEL,
+    )
+    assert captured and captured[-1]["min_generation_area"] == 2048 * 1120
+
+    # 3. #33 _image_post_via_async_jobs retries transient 503 on submit AND fetches /result even after tight deadline
+    seq = [
+        (503, b'{"ok":false}', {}),
+        (202, b'{"ok":true,"job_id":"abcdef012345"}', {}),
+        (200, b'{"ok":true,"status":"done","step":6,"max_steps":6,"stage":"Complete"}', {}),
+        (200, b'{"data":[{"b64_json":""}],"timing":{}}', {}),
+    ]
+    idx_call = [0]
+
+    def _fake_http(_m, _u, _b, _to):
+        i = idx_call[0]
+        idx_call[0] += 1
+        return seq[i]
+
+    out_j = nmod._image_post_via_async_jobs(
+        "http://127.0.0.1:8199/v1/images/generations",
+        {"prompt": "hi"},
+        timeout_s=5,
+        http_fn=_fake_http,
+        poll_interval_s=0.0,
+    )
+    assert "data" in out_j and idx_call[0] == 4
+
+    # 4. #33 ComfyQueueGate._schedule_wake does NOT clobber an earlier deadline; _wrapped_task_done reads post-done history
+    class _StubPQ:
+        def __init__(self):
+            self.mutex = threading.RLock()
+            self.not_empty = threading.Condition(self.mutex)
+            self.queue = []
+            self.currently_running = {0: (0, "p1", {}, {})}
+            self.task_counter = 1
+            self.history = {}
+
+        def put(self, item):
+            self.queue.append(item)
+
+        def get(self, timeout=None):
+            return None
+
+        def task_done(self, item_id, _res, _st, process_item=None):
+            self.currently_running.pop(item_id, None)
+            self.history["p1"] = {
+                "status": {"status_str": "success", "messages": [["execution_start", {"timestamp": 1000}], ["execution_success", {"timestamp": 11000}]]},
+                "prompt": [0, "p1", {}],
+            }
+
+    pq = _StubPQ()
+    gate = qg.install_on_queue(pq)
+    assert gate is not None
+    gate._schedule_wake(0.2)
+    early_at = gate._pending_wake_at
+    t_early = gate._pending_timer
+    assert early_at is not None and t_early is not None
+    gate._schedule_wake(5.0)
+    assert gate._pending_wake_at == early_at  # later deadline must NOT overwrite earlier wake
+    # /saudit VULN-6: early wake_worker() cancels the armed timer cleanly so it cannot clobber a later wake
+    gate.wake_worker()
+    assert gate._pending_wake_at is None and t_early.finished.is_set()
+
+    # /saudit VULN-11: _post_image_jobs_with_transient_retry must NOT blind-retry TimeoutError on non-idempotent POST
+    t_calls = [0]
+
+    def _timeout_http(_m, _u, _b, _to):
+        t_calls[0] += 1
+        raise TimeoutError("server already accepted")
+
+    with pytest.raises(TimeoutError):
+        nmod._image_post_via_async_jobs(
+            "http://127.0.0.1:8199/v1/images/generations",
+            {"prompt": "hi"},
+            timeout_s=5,
+            http_fn=_timeout_http,
+            poll_interval_s=0.0,
+        )
+    assert t_calls[0] == 1
+
+    est_seen: list[float | None] = []
+    orig_nf = gate.scheduler.note_finished
+    gate.scheduler.note_finished = lambda pid, *, status="success", est_s=None: (est_seen.append(est_s), orig_nf(pid, status=status, est_s=est_s))[1]
+    pq.task_done(0, {}, {"status_str": "success"})
+    assert est_seen == [10.0]
+
+    # 5. #35 Workflow 09 Shot 2 Nodes 22/23 canonical input order (prompt, width, height, length) + links + Node 25 widgets_values
+    wf09 = json.loads((TOOLS_DIR / "tt_minimax_h3" / "example_workflows" / "09-H3-Storyboard-Continuity-2Shot.json").read_text(encoding="utf-8"))
+    by_id = {n["id"]: n for n in wf09["nodes"]}
+    for nid in (22, 23):
+        in_names = [i["name"] for i in by_id[nid]["inputs"]]
+        assert in_names == ["clip", "vae", "first_frame", "prompt", "width", "height", "length"]
+        assert [o["name"] for o in by_id[nid]["outputs"]] == ["positive", "LATENT"]
+    assert by_id[25].get("widgets_values") == []
+    lk_by_id = {lk[0]: lk for lk in wf09["links"]}
+    assert lk_by_id[42][3:5] == [22, 3] and lk_by_id[46][3:5] == [22, 4] and lk_by_id[48][3:5] == [22, 6]
+    assert lk_by_id[43][3:5] == [23, 3] and lk_by_id[51][3:5] == [23, 4] and lk_by_id[53][3:5] == [23, 6]
+
 

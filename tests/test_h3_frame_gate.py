@@ -130,8 +130,8 @@ def test_export_worst_5_frames_preserves_native_1_to_1_resolution(tmp_path: Path
     assert len(saved) == 5
     for p in saved:
         assert p.is_file()
-        im = Image.open(p)
-        assert im.size == (144, 112)
+        with Image.open(p) as im:
+            assert im.size == (144, 112)
 
 
 def test_auto_retry_up_to_3_new_seeds_and_never_marks_failed_as_good(tmp_path: Path):
@@ -294,7 +294,8 @@ def test_floor16_single_frame_collapse_flat_anchor_and_float_scale(tmp_path: Pat
     rep_fl = fg.evaluate_frames(f_arr)
     out_fl = fg.export_worst_frames(f_arr, rep_fl, tmp_path / "worst_float", prefix="hdr")
     assert out_fl
-    arr_saved = np.asarray(Image.open(out_fl[0]), dtype=np.uint8)
+    with Image.open(out_fl[0]) as im_fl:
+        arr_saved = np.asarray(im_fl, dtype=np.uint8)
     assert int(arr_saved[32, 32, 0]) in (127, 128)
 
     # 4. export_worst_frames rejects traversal characters in prefix
@@ -323,7 +324,9 @@ def test_floor17_frame_gate_small_uint16_nan_3d_and_hidden_dirs(tmp_path: Path) 
     single_3d = np.full((64, 64, 3), 120, dtype=np.uint8)
     rep_3d = fg.evaluate_frames(single_3d)
     exported = fg.export_worst_frames(single_3d, rep_3d, tmp_path / "exp3d", prefix="ok3d")
-    assert len(exported) == 1 and Image.open(exported[0]).size == (64, 64)
+    assert len(exported) == 1
+    with Image.open(exported[0]) as im_3d:
+        assert im_3d.size == (64, 64)
 
     vis = tmp_path / "ok.png"
     hid_d = tmp_path / ".secret"
@@ -351,5 +354,63 @@ def test_floor19_frame_gate_scratch_buffers_and_ffmpeg_flags() -> None:
 
     src = Path(fg.__file__).read_text(encoding="utf-8")
     assert '"-noautorotate"' in src and '"-map", "0:v:0"' in src
+
+
+def test_wave4_f20_frame_gate_resolve_ffmpeg_fallback_and_skip_percentile_after_255(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Wave 4 (#61): ffmpeg fallback resolves path; evaluate_frames skips np.percentile once p99_max > UNIT_FLOAT_MAX while checking isfinite."""
+    import builtins
+    import json
+
+    # 1. Float32 [0..255] clip calls np.percentile only until p99_max > UNIT_FLOAT_MAX (1 call, not N!), yet still catches NaN on final frame
+    rng = np.random.default_rng(61)
+    fr = rng.uniform(20.0, 230.0, size=(8, 32, 32, 3)).astype(np.float32)
+    orig_pctl = fg.np.percentile
+    pctl_calls = [0]
+
+    def _spy_pctl(*a, **kw):
+        pctl_calls[0] += 1
+        return orig_pctl(*a, **kw)
+
+    monkeypatch.setattr(fg.np, "percentile", _spy_pctl)
+    rep_ok = fg.evaluate_frames(fr)
+    assert rep_ok.num_frames == 8 and pctl_calls[0] == 1, f"#61: expected 1 percentile call, got {pctl_calls[0]}"
+
+    fr_nan = fr.copy()
+    fr_nan[-1, 5, 5, 1] = np.nan
+    pctl_calls[0] = 0
+    rep_nan = fg.evaluate_frames(fr_nan)
+    assert rep_nan.passed is False and any("non_finite" in f for f in rep_nan.failures)
+    assert pctl_calls[0] == 1
+    monkeypatch.setattr(fg.np, "percentile", orig_pctl)
+
+    # 2. load_media_frames_rgb ffmpeg fallback resolves Path(path).resolve() before passing to ffprobe/ffmpeg
+    monkeypatch.chdir(tmp_path)
+    dash_mp4 = tmp_path / "-clip.mp4"
+    dash_mp4.write_bytes(b"fake")
+    orig_import = builtins.__import__
+
+    def _no_av(name, *a, **kw):
+        if name == "av":
+            raise ImportError("no av")
+        return orig_import(name, *a, **kw)
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_check_output(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        if cmd[0] == "ffprobe":
+            return json.dumps({"streams": [{"width": 4, "height": 4}]})
+        return b"\x80" * (4 * 4 * 3)
+
+    monkeypatch.setattr(builtins, "__import__", _no_av)
+    monkeypatch.setattr(fg.subprocess, "check_output", _fake_check_output)
+    arr = fg.load_media_frames_rgb("-clip.mp4")
+    assert arr.shape == (1, 4, 4, 3)
+    assert len(seen_cmds) == 2
+    assert seen_cmds[0][-1] == str(dash_mp4.resolve())
+    assert seen_cmds[1][seen_cmds[1].index("-i") + 1] == str(dash_mp4.resolve())
+
 
 

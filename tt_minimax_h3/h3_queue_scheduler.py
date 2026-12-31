@@ -8,7 +8,7 @@ from collections import deque
 from datetime import datetime, timezone
 import hmac
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import math
 import os
@@ -18,10 +18,14 @@ import socket
 import stat
 import statistics
 import struct
+import subprocess
 import tempfile
 import threading
 import time
 from typing import Any, Callable, Sequence
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 import weakref
 
@@ -61,6 +65,57 @@ ARCHIVE_MAX_ROWS = 250_000
 ARCHIVE_PRUNE_EVERY_WRITES = 256
 ARCHIVE_WAL_SUFFIXES = ("", "-wal", "-shm")
 DEFAULT_TT_SYSFS_ROOT = Path("/sys/class/tenstorrent")
+DEFAULT_EDAC_ROOT = Path("/sys/devices/system/edac/mc")
+DEFAULT_READY_FILE_PATH = Path.home() / "h3_3card" / "h6.ready"
+DEFAULT_H6_STATS_FILE_PATH = Path.home() / "h3_3card" / "h6_server_stats.json"
+MAX_ERROR_SUMMARY_CHARS = 240
+INSIGHTS_MAX_RECENT_FAILS = 15
+STAGE_KEYS = ("qwen_s", "dit_s", "vae_s", "io_s")
+STAGE_SHORT_NAMES = {"qwen_s": "qwen", "dit_s": "dit", "vae_s": "vae", "io_s": "io"}
+ERROR_CLASS_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("oom", ("out of memory", "oom", "bad_alloc", "memoryerror", "allocat", "dram full", "enomem")),
+    ("timeout", ("timed out", "timeout", "deadline exceeded")),
+    ("heartbeat_expired", ("heartbeat expired", "expired")),
+    ("stack_locked", ("stack lock", "h3-stack lock", "h3_stack.lock", "locked by", "card busy")),
+    ("hardware", ("edac", "pcie", "arc message", "tenstorrent", "eth link", "device hang", "noc ", "silicon")),
+    ("invalid_input", ("valueerror", "keyerror", "typeerror", "invalid ", "missing required", "bad request", "shape mismatch", "corrupt", "truncated")),
+    ("cancelled", ("cancel", "interrupt", "abort")),
+)
+JOB_RUNS_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
+    ("created_ms", "INTEGER"),
+    ("work_id", "TEXT"),
+    ("source", "TEXT"),
+    ("batch_id", "TEXT"),
+    ("wait_s", "REAL"),
+    ("est_s", "REAL"),
+    ("est_err_s", "REAL"),
+    ("idle_gap_s", "REAL"),
+    ("model", "TEXT"),
+    ("mode", "TEXT"),
+    ("width", "INTEGER"),
+    ("height", "INTEGER"),
+    ("frames", "INTEGER"),
+    ("steps", "INTEGER"),
+    ("refs", "INTEGER"),
+    ("batch_n", "INTEGER"),
+    ("peak_temp_c", "REAL"),
+    ("peak_power_w", "REAL"),
+    ("hot_warn", "INTEGER NOT NULL DEFAULT 0"),
+    ("hot_crit", "INTEGER NOT NULL DEFAULT 0"),
+    ("hottest_card", "TEXT"),
+    ("summary", "TEXT"),
+    ("error_category", "TEXT"),
+    ("error_summary", "TEXT"),
+    ("stage_qwen_s", "REAL"),
+    ("stage_dit_s", "REAL"),
+    ("stage_vae_s", "REAL"),
+    ("stage_io_s", "REAL"),
+    ("temp_spread_c", "REAL"),
+    ("card_temps_json", "TEXT"),
+    ("dram_free_mib", "REAL"),
+    ("edac_ce_delta", "INTEGER"),
+    ("edac_ue_delta", "INTEGER"),
+)
 SAME_SETTINGS_RUNS = 5
 SECONDS_PER_DAY = 86400.0
 DEFAULT_TELEMETRY_RETENTION_DAYS = 2.0
@@ -81,6 +136,7 @@ MAX_PROMPT_PREVIEW_CHARS = 120
 RECENT_TASKS_LIMIT = 500
 DEFAULT_SCHEDULER_STATE_DIR = Path.home() / ".local" / "state" / "h3-scheduler"
 DEFAULT_TASK_HEARTBEAT_TTL_S = 120.0
+PASSIVE_RELEASE_GRACE_S = 15.0
 MIN_TASK_HEARTBEAT_TTL_S = 10.0
 MAX_TASK_HEARTBEAT_TTL_S = 3600.0
 LOG_FILE_MODE = 0o600
@@ -110,8 +166,58 @@ H3_SOURCE_HEADER = "X-H3-Source"
 TASK_EVENT_TYPES = frozenset({"finish", "external_task_done", "external_task_expired"})
 
 SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+VALID_MODEL_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
 CANVAS_DIM_RE = re.compile(r"\((\d+)x(\d+)\)")
+LEADING_DIM_RE = re.compile(r"^(\d+)x(\d+)\b")
 DURATION_FRAMES_RE = re.compile(r"\((\d+)\s+frames")
+TIER_STEPS_RE = re.compile(r"\((\d+)\s*st\b")
+LOCAL_FLUX3_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
+LOCAL_IMAGE_PORT = 8199
+MAX_RECIPE_ETA_KEYS = 256
+REF_TIER_SMALL_MAX = 4
+ETA_VIDEO_FIXED_OVERHEAD_S = 12.0
+ARCHIVE_RECIPE_SEED_LIMIT = 200
+SWITCH_DEDUP_WINDOW_S = 30.0
+SCHEDULER_CLIENT_TIMEOUT_S = 5.0
+TT_REFCNT_PATH = Path("/sys/module/tenstorrent/refcnt")
+DEFAULT_REFCNT_TIMEOUT_S = 30.0
+DEFAULT_REFCNT_POLL_S = 0.5
+DEFAULT_STACK_LOCK_PATH = Path.home() / "h3_3card" / "h3_stack.lock"
+STACK_LOCK_FILE_MODE = 0o644
+LOCK_TMP_HEX_CHARS = 8
+LORA_NONE_LABELS = frozenset({"", "none", "none (main model)"})
+STACK_SERVICE_UNITS: dict[str, str] = {
+    "h3image": "h6-card-h3family.service",
+    "flux3": "h6-card-fast.service",
+}
+INSIGHTS_MAX_RECIPES = 15
+SUMMARY_REFS_RE = re.compile(r"\b(\d+)ref\b")
+SUMMARY_BATCH_RE = re.compile(r"\bx(\d+)\b")
+@dataclass(frozen=True)
+class GraphNodeSpec:
+    model: str
+    priority: int
+    delegates_to: str | None = None
+    mode_default: str | None = None
+
+
+GRAPH_NODE_SPECS: dict[str, GraphNodeSpec] = {
+    "TTMiniMaxH3VideoUltimateUpscale": GraphNodeSpec(model="tt_usdu_video", priority=90, delegates_to=None, mode_default="video_usdu"),
+    "TTMiniMaxH3SeedVR2Upscale": GraphNodeSpec(model="seedvr2_7b", priority=90, delegates_to="external:seedvr2", mode_default="seedvr2_7b"),
+    "TTMiniMaxH3SeedVR2BatchUpscale": GraphNodeSpec(model="seedvr2_7b", priority=90, delegates_to="dynamic:batch_backend"),
+    "TTMiniMaxH3UltimateUpscale": GraphNodeSpec(model="tt_usdu_stills", priority=85, delegates_to="image:8199", mode_default="tt_usdu_stills"),
+    "TTMiniMaxH3StackLoader": GraphNodeSpec(model="minimax_h3", priority=60, delegates_to=None),
+    "TTMiniMaxH3GenerateRemote": GraphNodeSpec(model="minimax_h3", priority=60, delegates_to=None),
+    "TTMiniMaxH3ImageGenerate": GraphNodeSpec(model="h3image", priority=50, delegates_to="image:8199"),
+    "TTFlux3Generate": GraphNodeSpec(model="flux3", priority=50, delegates_to="dynamic:flux3_url"),
+    "TTFlux3UpsamplePrompt": GraphNodeSpec(model="flux3_pup", priority=45, delegates_to="dynamic:flux3_url"),
+    "TTMiniMaxH3Qwen3VLCard2": GraphNodeSpec(model="minimax_h3", priority=30, delegates_to=None),
+    "TTMiniMaxH3FastVAE": GraphNodeSpec(model="minimax_h3", priority=30, delegates_to=None),
+    "MiniMaxH3TTCard": GraphNodeSpec(model="minimax_h3", priority=30, delegates_to=None),
+    "MiniMaxH3VAETTCard": GraphNodeSpec(model="minimax_h3", priority=30, delegates_to=None),
+    "TTMiniMaxH3StackSwitch": GraphNodeSpec(model="stack_switch", priority=10, delegates_to="switch_events"),
+}
+GRAPH_NODE_MODEL_NAMES: dict[str, str] = {k: v.model for k, v in GRAPH_NODE_SPECS.items()}
 
 IGNORED_INPUTS = frozenset(
     {
@@ -256,12 +362,77 @@ def clean_text(raw: Any, max_chars: int = MAX_SUMMARY_CHARS) -> str | None:
     return cleaned
 
 
+def parse_trusted_ips(raw: str | None) -> frozenset[str]:
+    """Parse comma-separated trusted operator LAN IP addresses from an env string."""
+    if not isinstance(raw, str) or not raw.strip():
+        return frozenset()
+    out: set[str] = set()
+    for part in raw.split(","):
+        ip = part.strip()
+        if ip:
+            out.add(ip)
+    return frozenset(out)
+
+
+def detect_tt_device_holder(
+    *,
+    my_uid: int | None = None,
+    proc_root: Path = Path("/proc"),
+) -> tuple[int, str, int] | None:
+    """Passively identify a same-user process holding /dev/tenstorrent* via /proc/<pid>/fd (zero card probe)."""
+    uid_target = os.getuid() if my_uid is None else int(my_uid)
+    my_pid = os.getpid()
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return None
+    for pdir in entries:
+        if not pdir.name.isdigit():
+            continue
+        pid = int(pdir.name)
+        if pid == my_pid:
+            continue
+        try:
+            st = pdir.stat()
+            if st.st_uid != uid_target:
+                continue
+            fd_dir = pdir / "fd"
+            holds_tt = False
+            for fd_entry in fd_dir.iterdir():
+                try:
+                    target = os.readlink(str(fd_entry))
+                except OSError:
+                    continue
+                if target.startswith("/dev/tenstorrent"):
+                    holds_tt = True
+                    break
+            if not holds_tt:
+                continue
+            raw_cmd = (pdir / "cmdline").read_bytes()
+            parts = [tok.decode("utf-8", errors="replace") for tok in raw_cmd.split(b"\x00") if tok]
+            label = ""
+            for tok in parts:
+                base = Path(tok).name
+                if base.startswith("python") or tok.startswith("-"):
+                    continue
+                label = base
+                break
+            if not label and parts:
+                label = Path(parts[0]).name
+            return pid, clean_text(label or f"pid-{pid}", MAX_TASK_NAME_CHARS) or f"pid-{pid}", int(st.st_uid)
+        except OSError:
+            continue
+    return None
+
+
 def resolve_caller_attribution(
     *,
     uid: int | None,
     my_uid: int,
     tenant_uids: dict[int, str],
     owner_token_valid: bool = False,
+    client_ip: str | None = None,
+    trusted_ips: frozenset[str] = frozenset(),
     hdr_tenant: str | None = None,
     hdr_source: str | None = None,
     default_local_source: str = "video-api",
@@ -269,7 +440,8 @@ def resolve_caller_attribution(
 ) -> tuple[str, str]:
     """Resolve (tenant, source) safely; untrusted callers cannot spoof another tenant or inherit OPERATOR."""
     base_tenant = resolve_tenant(uid, my_uid=my_uid, tenant_uids=tenant_uids)
-    trusted = (uid is not None and uid == my_uid) or bool(owner_token_valid)
+    trusted_lan = bool(client_ip and str(client_ip).strip() in trusted_ips)
+    trusted = (uid is not None and uid == my_uid) or bool(owner_token_valid) or trusted_lan
     if base_tenant is not None:
         tenant = base_tenant
     elif trusted:
@@ -289,7 +461,7 @@ def resolve_caller_attribution(
             source = cand_s
     if source is None:
         if uid is None:
-            source = default_remote_source
+            source = "studio-lan" if trusted_lan else default_remote_source
         elif uid != my_uid and base_tenant is not None:
             source = f"{base_tenant}-ui"
         else:
@@ -304,7 +476,7 @@ def _pos_int(val: Any) -> int | None:
 
 
 def _extract_graph_dims_frames(inputs: dict[str, Any]) -> tuple[int | None, int | None, int | None]:
-    """Extract (width, height, frames) from a ComfyUI node input dict, honoring Custom canvas/duration."""
+    """Extract (width, height, frames) from a ComfyUI node input dict, honoring Custom/Auto/size_preset."""
     frames: int | None = None
     dur = inputs.get("duration")
     if isinstance(dur, str) and dur.strip().lower().startswith("custom"):
@@ -320,55 +492,208 @@ def _extract_graph_dims_frames(inputs: dict[str, Any]) -> tuple[int | None, int 
 
     w: int | None = None
     h: int | None = None
-    canv = inputs.get("canvas") or inputs.get("size")
-    if isinstance(canv, str) and canv.strip().lower().startswith("custom"):
-        cw, ch = _pos_int(inputs.get("custom_width")), _pos_int(inputs.get("custom_height"))
-        if cw is not None and ch is not None:
-            w, h = cw, ch
-    if w is None and isinstance(canv, str):
-        m_d = CANVAS_DIM_RE.search(canv)
-        if m_d:
-            w, h = int(m_d.group(1)), int(m_d.group(2))
-        elif re.match(r"^\d+x\d+$", canv.strip()):
-            w_s, h_s = canv.strip().split("x", 1)
-            w, h = int(w_s), int(h_s)
-    if w is None:
+    preset_is_auto = False
+    canv = inputs.get("canvas") or inputs.get("size_preset") or inputs.get("resolution_preset") or inputs.get("size")
+    if isinstance(canv, str):
+        canv_s = canv.strip()
+        canv_lo = canv_s.lower()
+        if canv_lo.startswith("auto"):
+            preset_is_auto = True
+        elif canv_lo.startswith("custom"):
+            cw = _pos_int(inputs.get("custom_width")) or _pos_int(inputs.get("width"))
+            ch = _pos_int(inputs.get("custom_height")) or _pos_int(inputs.get("height"))
+            if cw is not None and ch is not None:
+                w, h = cw, ch
+        else:
+            m_d = CANVAS_DIM_RE.search(canv_s) or LEADING_DIM_RE.match(canv_s)
+            if m_d:
+                w, h = int(m_d.group(1)), int(m_d.group(2))
+            elif re.match(r"^\d+x\d+$", canv_s):
+                w_s, h_s = canv_s.split("x", 1)
+                w, h = int(w_s), int(h_s)
+    if w is None and not preset_is_auto:
         iw, ih = _pos_int(inputs.get("width")), _pos_int(inputs.get("height"))
         if iw is not None and ih is not None:
             w, h = iw, ih
     return w, h, frames
 
 
+def _is_local_flux3_url(raw_url: Any) -> bool:
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return True
+    try:
+        parsed = urllib.parse.urlparse(raw_url.strip())
+        host = (parsed.hostname or "").strip().lower()
+        port = parsed.port
+    except ValueError:
+        return True
+    if not host:
+        return True
+    local_env = os.environ.get("H3_LOCAL_IMAGE_HOST", "").strip().lower()
+    if host in LOCAL_FLUX3_HOSTS or (local_env and host == local_env):
+        return port in (None, LOCAL_IMAGE_PORT)
+    return False
+
+
+def _resolve_graph_node(cls: str, inputs: dict[str, Any]) -> tuple[str, int, bool, str | None] | None:
+    spec = GRAPH_NODE_SPECS.get(cls)
+    if spec is None:
+        return None
+    model = spec.model
+    mode_def = spec.mode_default
+    delegated = spec.delegates_to is not None
+    if spec.delegates_to == "dynamic:batch_backend":
+        raw_b = inputs.get("backend")
+        tokens = str(raw_b or "").strip().split()
+        tok0 = tokens[0].lower().replace("-", "_") if tokens else ""
+        if tok0 == "tt_usdu_video":
+            model = "tt_usdu_video"
+            mode_def = "video_usdu"
+            delegated = False
+        else:
+            model = "seedvr2_7b"
+            mode_def = "seedvr2_7b"
+            delegated = True
+    elif spec.delegates_to == "dynamic:flux3_url":
+        if _is_local_flux3_url(inputs.get("server_url")):
+            delegated = True
+        else:
+            model = f"{model}_remote"
+            delegated = False
+    return model, spec.priority, delegated, mode_def
+
+
+@dataclass(frozen=True)
+class _MatchedGraphNode:
+    priority: int
+    neg_order: int
+    cls: str
+    model: str
+    inputs: dict[str, Any]
+    delegated: bool
+    mode_default: str | None
+
+
+def classify_graph(graph: Any) -> dict[str, Any]:
+    """Classify a ComfyUI prompt graph using GRAPH_NODE_SPECS into canonical model, primary node & delegation flag."""
+    if not isinstance(graph, dict):
+        return {"model": None, "primary_cls": None, "primary_inputs": {}, "mode_default": None, "delegated": False, "models": []}
+    matched: list[_MatchedGraphNode] = []
+    for idx, node in enumerate(graph.values()):
+        if not isinstance(node, dict):
+            continue
+        cls = str(node.get("class_type") or "")
+        inputs = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
+        res = _resolve_graph_node(cls, inputs)
+        if res is not None:
+            model, prio, deleg, mode_def = res
+            matched.append(_MatchedGraphNode(prio, -idx, cls, model, inputs, deleg, mode_def))
+    if not matched:
+        return {"model": None, "primary_cls": None, "primary_inputs": {}, "mode_default": None, "delegated": False, "models": []}
+    non_deleg = [m for m in matched if not m.delegated]
+    all_delegated = len(non_deleg) == 0
+    # When a graph mixes delegating + local execution nodes (e.g. MASTER H3-Image -> H3 Video),
+    # attribute the :8188 prompt to the highest-priority local execution node so :8199 tracks the image side.
+    pool = matched if all_delegated else non_deleg
+    best = max(pool, key=lambda item: (item.priority, item.neg_order))
+    models_seen = list(dict.fromkeys(m.model for m in sorted(matched, key=lambda item: (-item.priority, -item.neg_order))))
+    return {
+        "model": best.model,
+        "primary_cls": best.cls,
+        "primary_inputs": best.inputs,
+        "mode_default": best.mode_default,
+        "delegated": all_delegated,
+        "models": models_seen,
+    }
+
+
+def validate_model_name(raw: Any, *, required: bool = False) -> str | None:
+    """Strictly validate an optional canonical model tag (lowercase [a-z0-9._-], 1..48 chars)."""
+    if raw is None:
+        if required:
+            raise BadSchedulerInputError("model is required")
+        return None
+    if not isinstance(raw, str):
+        raise BadSchedulerInputError(f"Invalid model: expected string, got {type(raw).__name__}")
+    s = raw.strip()
+    if not s:
+        if required:
+            raise BadSchedulerInputError("model is required")
+        return None
+    norm = normalize_model_name(s) or s
+    low = norm.lower()
+    if not VALID_MODEL_TAG_RE.fullmatch(low):
+        raise BadSchedulerInputError(f"Invalid model tag: {raw!r}")
+    return low
+
+
+def _active_lora_tag(inputs: dict[str, Any]) -> str | None:
+    """Return stripped LoRA identifier when a real LoRA is active, else None for empty/none/Main Model."""
+    raw = inputs.get("lora_name")
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if cleaned.lower() in LORA_NONE_LABELS:
+        return None
+    return clean_text(cleaned, MAX_RECIPE_TAG_CHARS)
+
+
 def extract_graph_task_info(graph: Any) -> tuple[str | None, str | None]:
     """Extract (safe_summary, prompt_preview) from a ComfyUI prompt graph."""
     if not isinstance(graph, dict):
         return None, None
-    primary_cls: str | None = None
+    cls_info = classify_graph(graph)
+    primary_cls: str | None = cls_info["primary_cls"]
+    primary_model: str | None = cls_info["model"]
+    primary_inputs: dict[str, Any] = cls_info["primary_inputs"]
     summary_parts: list[str] = []
     prompt_preview: str | None = None
+
+    if primary_cls is not None:
+        mode = primary_inputs.get("mode")
+        if isinstance(mode, str) and mode.strip():
+            summary_parts.append(mode.split()[0].strip())
+        elif cls_info.get("mode_default"):
+            summary_parts.append(str(cls_info["mode_default"]))
+        elif primary_model:
+            summary_parts.append(primary_model)
+        w, h, frames = _extract_graph_dims_frames(primary_inputs)
+        lora_tag = _active_lora_tag(primary_inputs)
+        if frames is None or lora_tag is None:
+            for node in graph.values():
+                if isinstance(node, dict) and str(node.get("class_type") or "") == "TTMiniMaxH3StackLoader":
+                    s_in = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
+                    if frames is None:
+                        _, _, sf = _extract_graph_dims_frames(s_in)
+                        if sf is not None:
+                            frames = sf
+                    if lora_tag is None:
+                        lora_tag = _active_lora_tag(s_in)
+                    if frames is not None and lora_tag is not None:
+                        break
+        if frames is not None:
+            summary_parts.append(f"{frames}f")
+        if w is not None and h is not None:
+            summary_parts.append(f"{w}x{h}")
+        if lora_tag is not None:
+            summary_parts.append(f"lora:{lora_tag}")
+
     for node in graph.values():
         if not isinstance(node, dict):
             continue
         cls = str(node.get("class_type") or "")
         inputs = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
-        if cls in ("TTMiniMaxH3StackLoader", "TTMiniMaxH3GenerateRemote", "TTMiniMaxH3ImageGenerate", "TTFlux3Generate"):
-            primary_cls = cls
-            mode = inputs.get("mode")
-            if isinstance(mode, str) and mode.strip():
-                summary_parts.append(mode.split()[0].strip())
-            w, h, frames = _extract_graph_dims_frames(inputs)
-            if frames is not None:
-                summary_parts.append(f"{frames}f")
-            if w is not None and h is not None:
-                summary_parts.append(f"{w}x{h}")
         if prompt_preview is None and "negative" not in cls.lower():
             for pkey in ("positive_prompt", "prompt", "text"):
                 val = inputs.get(pkey)
                 if isinstance(val, str) and val.strip():
                     prompt_preview = clean_text(val, MAX_PROMPT_PREVIEW_CHARS)
                     break
+
     if summary_parts:
         summary = clean_text(" ".join(dict.fromkeys(summary_parts)), MAX_SUMMARY_CHARS)
+    elif primary_model:
+        summary = clean_text(primary_model, MAX_SUMMARY_CHARS)
     elif primary_cls:
         summary = clean_text(primary_cls, MAX_SUMMARY_CHARS)
     else:
@@ -377,32 +702,80 @@ def extract_graph_task_info(graph: Any) -> tuple[str | None, str | None]:
     return summary, prompt_preview
 
 
+def normalize_model_name(raw: Any) -> str | None:
+    """Normalize raw ComfyUI node class names into clean model labels for Insights & ETA keys."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    return GRAPH_NODE_MODEL_NAMES.get(s, s)
+
+
+def recipe_eta_keys(recipe: dict[str, Any] | None) -> tuple[str, str] | None:
+    """Return (exact_key, coarse_refs_tier_key) for recipe-based duration lookup."""
+    if not isinstance(recipe, dict) or not recipe:
+        return None
+    model = normalize_model_name(recipe.get("model")) or "unknown"
+    mode = str(recipe.get("mode") or "").strip().lower()
+    w, h = _pos_int(recipe.get("width")), _pos_int(recipe.get("height"))
+    dim = f"{w}x{h}" if (w is not None and h is not None) else "auto"
+    frames = _pos_int(recipe.get("frames"))
+    fr_s = f"{frames}f" if frames is not None else ""
+    steps = _pos_int(recipe.get("steps"))
+    st_s = f"{steps}st" if steps is not None else "any"
+    raw_refs = recipe.get("refs")
+    refs = int(raw_refs) if isinstance(raw_refs, int) and not isinstance(raw_refs, bool) and raw_refs >= 0 else 0
+    batch_n = _pos_int(recipe.get("batch_n")) or 1
+    refs_tier = "0" if refs == 0 else ("small" if refs <= REF_TIER_SMALL_MAX else "many")
+    exact_k = f"exact|{model}|{mode}|{dim}|{fr_s}|{st_s}|r{refs}|x{batch_n}"
+    coarse_k = f"tier|{model}|{mode}|{dim}|{fr_s}|{st_s}|rt_{refs_tier}|x{batch_n}"
+    return exact_k, coarse_k
+
+
 def extract_graph_recipe(graph: Any) -> dict[str, Any]:
     """Extract compact workload recipe (model, mode, width, height, frames, steps) from a ComfyUI graph."""
     if not isinstance(graph, dict):
         return {}
+    cls_info = classify_graph(graph)
     recipe: dict[str, Any] = {}
+    if cls_info["model"] is not None:
+        recipe["model"] = cls_info["model"]
+        p_in = cls_info["primary_inputs"]
+        mode = p_in.get("mode")
+        if isinstance(mode, str) and mode.strip():
+            recipe["mode"] = clean_text(mode.split()[0], MAX_RECIPE_TAG_CHARS)
+        elif cls_info.get("mode_default"):
+            recipe["mode"] = clean_text(str(cls_info["mode_default"]), MAX_RECIPE_TAG_CHARS)
+        w, h, frames = _extract_graph_dims_frames(p_in)
+        if frames is not None:
+            recipe["frames"] = frames
+        if w is not None and h is not None:
+            recipe["width"] = w
+            recipe["height"] = h
+        for sk in ("steps", "steps_override", "num_inference_steps"):
+            sv = _pos_int(p_in.get(sk))
+            if sv is not None:
+                recipe["steps"] = sv
+                break
+        p_lora = _active_lora_tag(p_in)
+        if p_lora is not None:
+            recipe["lora"] = p_lora
+
     for node in graph.values():
         if not isinstance(node, dict):
             continue
         cls = str(node.get("class_type") or "")
         inputs = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
-        if cls in ("TTMiniMaxH3StackLoader", "TTMiniMaxH3GenerateRemote", "TTMiniMaxH3ImageGenerate", "TTFlux3Generate"):
-            recipe["model"] = cls
-            mode = inputs.get("mode")
-            if isinstance(mode, str) and mode.strip():
-                recipe["mode"] = clean_text(mode.split()[0], 48)
-            w, h, frames = _extract_graph_dims_frames(inputs)
-            if frames is not None:
-                recipe["frames"] = frames
-            if w is not None and h is not None:
-                recipe["width"] = w
-                recipe["height"] = h
-            for sk in ("steps", "steps_override", "num_inference_steps"):
-                sv = _pos_int(inputs.get(sk))
-                if sv is not None:
-                    recipe["steps"] = sv
-                    break
+        if cls == "TTMiniMaxH3StackLoader":
+            if "frames" not in recipe:
+                _, _, sf = _extract_graph_dims_frames(inputs)
+                if sf is not None:
+                    recipe["frames"] = sf
+            if "lora" not in recipe:
+                s_lora = _active_lora_tag(inputs)
+                if s_lora is not None:
+                    recipe["lora"] = s_lora
         elif cls == "TTMiniMaxH3CinemaSampler":
             if "steps" not in recipe:
                 for sk in ("steps_override", "steps"):
@@ -411,8 +784,13 @@ def extract_graph_recipe(graph: Any) -> dict[str, Any]:
                         recipe["steps"] = sv
                         break
             tier = inputs.get("tier")
-            if isinstance(tier, str) and tier.strip() and "tier" not in recipe:
-                recipe["tier"] = clean_text(tier.split()[0], MAX_RECIPE_TAG_CHARS)
+            if isinstance(tier, str) and tier.strip():
+                if "tier" not in recipe:
+                    recipe["tier"] = clean_text(tier.split()[0], MAX_RECIPE_TAG_CHARS)
+                if "steps" not in recipe:
+                    m_st = TIER_STEPS_RE.search(tier)
+                    if m_st:
+                        recipe["steps"] = int(m_st.group(1))
     return recipe
 
 
@@ -495,14 +873,122 @@ def sample_tt_cards_passive(sysfs_root: Path = DEFAULT_TT_SYSFS_ROOT) -> dict[st
     temps = [(c["temp_c"], c["dev"]) for c in cards if c["temp_c"] is not None]
     powers = [c["power_w"] for c in cards if c["power_w"] is not None]
     max_temp_c, hottest_card = max(temps, key=lambda x: x[0]) if temps else (None, None)
+    min_temp_c = min((t for t, _ in temps), default=None)
+    temp_spread_c = round(max_temp_c - min_temp_c, 1) if (max_temp_c is not None and min_temp_c is not None) else None
+    card_temps = {c["dev"]: c["temp_c"] for c in cards if c["temp_c"] is not None}
     return {
         "cards": cards,
         "max_temp_c": max_temp_c,
+        "min_temp_c": min_temp_c,
+        "temp_spread_c": temp_spread_c,
+        "card_temps": card_temps,
         "hottest_card": hottest_card,
         "total_power_w": round(sum(powers), 1) if powers else None,
         "over_warn_cards": [c["dev"] for c in cards if c["temp_c"] is not None and c["temp_c"] >= CARD_TEMP_WARN_C],
         "over_crit_cards": [c["dev"] for c in cards if c["temp_c"] is not None and c["temp_c"] >= CARD_TEMP_CRIT_C],
     }
+
+
+def classify_error(status: str | None, detail: str | None = None) -> str:
+    """Classify a non-success job status + error detail into a compact operational failure category."""
+    st = str(status or "").strip().lower()
+    txt = f"{st} {str(detail or '').strip().lower()}"
+    if st == "expired":
+        return "heartbeat_expired"
+    if "cancel" in st or "interrupt" in st:
+        return "cancelled"
+    for cat, needles in ERROR_CLASS_RULES:
+        if any(nd in txt for nd in needles):
+            return cat
+    return "runtime_error"
+
+
+def sanitize_stages(raw: Any) -> dict[str, float] | None:
+    """Extract finite non-negative stage timings (qwen_s, dit_s, vae_s, io_s) rounded to 0.1s."""
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, float] = {}
+    for k in STAGE_KEYS:
+        v = raw.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and float(v) >= 0.0:
+            out[k] = round(float(v), ROUND_S_DIGITS)
+    return out or None
+
+
+def read_edac_counts(edac_root: Path = DEFAULT_EDAC_ROOT) -> tuple[int, int] | None:
+    """Passively sum Linux EDAC corrected/uncorrected counts across memory controllers."""
+    root = Path(edac_root)
+    if not root.is_dir():
+        return None
+    ce_sum = 0
+    ue_sum = 0
+    found = False
+    try:
+        mcs = sorted(root.glob("mc*"))
+    except OSError:
+        return None
+    for mc in mcs:
+        ce = _read_sysfs_int(mc / "ce_count")
+        ue = _read_sysfs_int(mc / "ue_count")
+        if ce is not None:
+            ce_sum += max(0, ce)
+            found = True
+        if ue is not None:
+            ue_sum += max(0, ue)
+            found = True
+    return (ce_sum, ue_sum) if found else None
+
+
+def read_ready_dram_free_mib(ready_file: Path | None = None) -> float | None:
+    """Passively read per-card free DRAM MiB from h6.ready JSON without touching silicon."""
+    rp = ready_file if ready_file is not None else Path(os.environ.get("H3_READY_FILE", str(DEFAULT_READY_FILE_PATH)))
+    try:
+        obj = json.loads(Path(rp).read_text(encoding="utf-8"))
+        val = obj.get("dram_free_mib_per_card") if isinstance(obj, dict) else None
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) >= 0.0:
+            return round(float(val), 1)
+    except (OSError, json.JSONDecodeError):
+        pass
+    return None
+
+
+def read_h6_stage_counters(stats_file: Path | None = None) -> dict[str, float] | None:
+    """Passively read cumulative DiT/VAE stage counters from h6_server_stats.json."""
+    sp = stats_file if stats_file is not None else Path(os.environ.get("H3_STATS_FILE", str(DEFAULT_H6_STATS_FILE_PATH)))
+    try:
+        obj = json.loads(Path(sp).read_text(encoding="utf-8"))
+        if not isinstance(obj, dict):
+            return None
+        out: dict[str, float] = {}
+        for k in ("uptime_s", "total_dit_s", "vae_total_s", "vae_enc_total_s"):
+            v = obj.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and float(v) >= 0.0:
+                out[k] = float(v)
+        return out if "total_dit_s" in out else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _summarize_stage_buckets(sums: dict[str, float], counts: dict[str, int]) -> dict[str, Any] | None:
+    """Build average stage seconds + % share + bottleneck label from accumulated sums/counts."""
+    avgs: dict[str, float] = {}
+    max_n = 0
+    for k in STAGE_KEYS:
+        n = counts.get(k, 0)
+        if n > 0:
+            avgs[k] = round(sums.get(k, 0.0) / n, ROUND_S_DIGITS)
+            max_n = max(max_n, n)
+    if not avgs:
+        return None
+    tot = sum(avgs.values())
+    out: dict[str, Any] = dict(avgs)
+    if tot > 0.0:
+        for k, v in avgs.items():
+            out[f"{STAGE_SHORT_NAMES[k]}_pct"] = round((v / tot) * 100.0, 1)
+    top_k = max(avgs.items(), key=lambda kv: kv[1])[0]
+    out["bottleneck"] = STAGE_SHORT_NAMES[top_k]
+    out["samples"] = max_n
+    return out
 
 
 def merge_telemetry_summaries(base: dict[str, Any], *others: dict[str, Any] | None) -> dict[str, Any]:
@@ -698,6 +1184,8 @@ def _normalize_stack_loader_inputs(inputs: dict[str, Any]) -> list[tuple[str, An
         frames = int(m_fr.group(1))
     items: list[tuple[str, Any]] = []
     skip = IGNORED_INPUTS | {"canvas", "duration", "custom_width", "custom_height", "custom_frames"}
+    if _active_lora_tag(inputs) is None:
+        skip = skip | {"lora_name", "lora_scale"}
     for k, v in inputs.items():
         if k in skip or isinstance(v, list):
             continue
@@ -861,6 +1349,7 @@ class ExternalTask:
     resumable: bool
     batch_id: str | None = None
     source: str | None = None
+    model: str | None = None
     state: str = "running"
     progress: str = ""
     pause_requested: bool = False
@@ -871,6 +1360,72 @@ class ExternalTask:
     registered_ms: int = 0
     last_heartbeat_mono: float = 0.0
     last_heartbeat_ms: int = 0
+    paused_since_ms: int | None = None
+    total_paused_ms: int = 0
+    observed_card_hold: bool = False
+    observed_lock_reason: str | None = None
+    card_release_mono: float | None = None
+    card_release_ms: int | None = None
+    peak_temp_c: float | None = None
+    peak_power_w: float | None = None
+    hottest_card: str | None = None
+    hot_warn: bool = False
+    hot_crit: bool = False
+    max_temp_spread_c: float | None = None
+    card_temps: dict[str, float] = field(default_factory=dict)
+    start_edac: tuple[int, int] | None = None
+
+    def merge_hw_sample(self, hw: dict[str, Any] | None) -> None:
+        if not isinstance(hw, dict):
+            return
+        mt = hw.get("max_temp_c")
+        if isinstance(mt, (int, float)) and not isinstance(mt, bool) and math.isfinite(float(mt)):
+            mt_f = float(mt)
+            if self.peak_temp_c is None or mt_f > self.peak_temp_c:
+                self.peak_temp_c = mt_f
+                if hw.get("hottest_card"):
+                    self.hottest_card = str(hw["hottest_card"])
+            if mt_f >= CARD_TEMP_WARN_C:
+                self.hot_warn = True
+            if mt_f >= CARD_TEMP_CRIT_C:
+                self.hot_crit = True
+        pw = hw.get("total_power_w")
+        if isinstance(pw, (int, float)) and not isinstance(pw, bool) and math.isfinite(float(pw)):
+            pw_f = float(pw)
+            if self.peak_power_w is None or pw_f > self.peak_power_w:
+                self.peak_power_w = pw_f
+        sp = hw.get("temp_spread_c")
+        if isinstance(sp, (int, float)) and not isinstance(sp, bool) and math.isfinite(float(sp)):
+            sp_f = float(sp)
+            if self.max_temp_spread_c is None or sp_f > self.max_temp_spread_c:
+                self.max_temp_spread_c = sp_f
+        cm = hw.get("card_temps")
+        if isinstance(cm, dict):
+            for cdev, cv in cm.items():
+                if isinstance(cv, (int, float)) and not isinstance(cv, bool) and math.isfinite(float(cv)):
+                    cvf = round(float(cv), ROUND_S_DIGITS)
+                    k = str(cdev)
+                    if k not in self.card_temps or cvf > self.card_temps[k]:
+                        self.card_temps[k] = cvf
+
+    def build_hw_metrics(self, end_edac: tuple[int, int] | None) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.peak_temp_c is not None:
+            out["peak_temp_c"] = round(self.peak_temp_c, ROUND_S_DIGITS)
+            out["hot_warn"] = bool(self.hot_warn)
+            out["hot_crit"] = bool(self.hot_crit)
+        if self.peak_power_w is not None:
+            out["peak_power_w"] = round(self.peak_power_w, ROUND_S_DIGITS)
+        if self.hottest_card:
+            out["hottest_card"] = self.hottest_card
+        if self.max_temp_spread_c is not None:
+            out["temp_spread_c"] = round(self.max_temp_spread_c, ROUND_S_DIGITS)
+        if self.card_temps:
+            out["card_temps"] = dict(self.card_temps)
+        if self.start_edac is not None and end_edac is not None:
+            out["edac_ce_delta"] = max(0, int(end_edac[0]) - int(self.start_edac[0]))
+            out["edac_ue_delta"] = max(0, int(end_edac[1]) - int(self.start_edac[1]))
+        return out
 
     def to_dict(self, now_mono: float) -> dict[str, Any]:
         return {
@@ -879,6 +1434,7 @@ class ExternalTask:
             "tenant": self.tenant,
             "batch_id": self.batch_id,
             "source": self.source or "external-ai",
+            "model": self.model,
             "resumable": bool(self.resumable),
             "state": self.state,
             "progress": self.progress,
@@ -932,6 +1488,7 @@ class OptimizationArchive:
         self._conn_box: list[sqlite3.Connection | None] = [None]
         self._finalizer = weakref.finalize(self, _close_sqlite_conn_ref, self._conn_box)
         self._schema_ready = False
+        self._closed = False
         self._write_count = 0
         self._write_errors = 0
         self._init_schema()
@@ -973,11 +1530,19 @@ class OptimizationArchive:
             except Exception:
                 pass
 
+    @property
+    def write_errors(self) -> int:
+        with self._lock:
+            return int(self._write_errors)
+
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             self._close_conn_locked()
 
     def _ensure_conn_locked(self, *, init: bool = False) -> sqlite3.Connection | None:
+        if self._closed:
+            return None
         if not self._is_safe_path(self._path):
             self._close_conn_locked()
             return None
@@ -1043,6 +1608,8 @@ class OptimizationArchive:
                 height INTEGER,
                 frames INTEGER,
                 steps INTEGER,
+                refs INTEGER,
+                batch_n INTEGER,
                 peak_temp_c REAL,
                 peak_power_w REAL,
                 hot_warn INTEGER NOT NULL DEFAULT 0,
@@ -1062,6 +1629,10 @@ class OptimizationArchive:
             CREATE INDEX IF NOT EXISTS idx_switch_events_ts ON switch_events(ts_ms);
             """
         )
+        existing_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(job_runs)").fetchall()}
+        for col_name, col_type in JOB_RUNS_MIGRATION_COLS:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE job_runs ADD COLUMN {col_name} {col_type}")
         conn.commit()
         self._schema_ready = True
 
@@ -1126,14 +1697,33 @@ class OptimizationArchive:
                     kind = str(tgt.get("kind") or ("external" if ev_type.startswith("external_") else "video"))
                     tenant = str(tgt.get("tenant") or ev.get("actor") or OPERATOR)
                     work_id = str(tgt.get("work_id") or tgt.get("task_id") or "")
+                    st_low = status.lower()
+                    is_ok_st = st_low in ("success", "done")
+                    if bool(tgt.get("delegated")) and is_ok_st:
+                        return
+                    err_sum = clean_text(met.get("error_summary") or tgt.get("error_summary") or (ev.get("detail") if not is_ok_st else None), MAX_ERROR_SUMMARY_CHARS)
+                    err_cat = None if is_ok_st else (clean_text(met.get("error_category") or tgt.get("error_category"), 40) or classify_error(status, err_sum))
+                    stages_d = sanitize_stages(met.get("stages")) or {}
+                    ct_raw = met.get("card_temps")
+                    ct_json = json.dumps(ct_raw, separators=(",", ":"), sort_keys=True) if isinstance(ct_raw, dict) and ct_raw else None
+                    ce_raw = met.get("edac_ce_delta")
+                    ue_raw = met.get("edac_ue_delta")
+                    ce_d = int(ce_raw) if isinstance(ce_raw, int) and not isinstance(ce_raw, bool) and ce_raw >= 0 else None
+                    ue_d = int(ue_raw) if isinstance(ue_raw, int) and not isinstance(ue_raw, bool) and ue_raw >= 0 else None
+                    eff_model = rec.get("model") or tgt.get("model")
+                    if not eff_model and kind == "external" and tgt.get("source"):
+                        eff_model = f"external:{str(tgt.get('source')).strip()}"
                     conn.execute(
                         """
                         INSERT INTO job_runs (
                             ts_ms, created_ms, work_id, kind, tenant, source, batch_id, status,
                             wait_s, render_s, est_s, est_err_s, idle_gap_s,
-                            model, mode, width, height, frames, steps,
-                            peak_temp_c, peak_power_w, hot_warn, hot_crit, hottest_card, summary
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            model, mode, width, height, frames, steps, refs, batch_n,
+                            peak_temp_c, peak_power_w, hot_warn, hot_crit, hottest_card, summary,
+                            error_category, error_summary,
+                            stage_qwen_s, stage_dit_s, stage_vae_s, stage_io_s,
+                            temp_spread_c, card_temps_json, dram_free_mib, edac_ce_delta, edac_ue_delta
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             ts_ms,
@@ -1149,18 +1739,31 @@ class OptimizationArchive:
                             self._finite_float(met.get("est_s"), nonneg=True),
                             self._finite_float(met.get("est_err_s")),
                             self._finite_float(met.get("idle_gap_s"), nonneg=True),
-                            rec.get("model"),
-                            rec.get("mode"),
+                            eff_model,
+                            clean_text(rec.get("mode"), MAX_RECIPE_TAG_CHARS),
                             rec.get("width"),
                             rec.get("height"),
                             rec.get("frames"),
                             rec.get("steps"),
+                            rec.get("refs"),
+                            rec.get("batch_n"),
                             self._finite_float(met.get("peak_temp_c")),
                             self._finite_float(met.get("peak_power_w"), nonneg=True),
                             1 if met.get("hot_warn") else 0,
                             1 if met.get("hot_crit") else 0,
                             met.get("hottest_card"),
-                            tgt.get("summary"),
+                            tgt.get("summary") or (ev.get("detail") if kind == "external" else None),
+                            err_cat,
+                            err_sum,
+                            self._finite_float(stages_d.get("qwen_s"), nonneg=True),
+                            self._finite_float(stages_d.get("dit_s"), nonneg=True),
+                            self._finite_float(stages_d.get("vae_s"), nonneg=True),
+                            self._finite_float(stages_d.get("io_s"), nonneg=True),
+                            self._finite_float(met.get("temp_spread_c"), nonneg=True),
+                            ct_json,
+                            self._finite_float(met.get("dram_free_mib"), nonneg=True),
+                            ce_d,
+                            ue_d,
                         ),
                     )
                 conn.commit()
@@ -1168,6 +1771,85 @@ class OptimizationArchive:
             except sqlite3.Error:
                 self._write_errors += 1
                 self._close_conn_locked()
+
+    def recent_recipe_durations(
+        self,
+        kind: str,
+        *,
+        limit_rows: int = ARCHIVE_RECIPE_SEED_LIMIT,
+    ) -> list[tuple[dict[str, Any], float]]:
+        """Return recent successful (recipe, render_s) pairs oldest-first for warm-starting ETA buckets."""
+        lim = max(1, int(limit_rows))
+        rows: list[tuple[Any, ...]] = []
+        with self._lock:
+            conn = self._ensure_conn_locked(init=not self._schema_ready)
+            if conn is None:
+                return []
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT model, mode, width, height, frames, steps, refs, batch_n, summary, render_s
+                    FROM job_runs
+                    WHERE kind = ? AND lower(status) IN ('success', 'done') AND render_s > 0 AND model IS NOT NULL
+                    ORDER BY ts_ms DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (str(kind), lim),
+                ).fetchall()
+            except sqlite3.Error:
+                self._close_conn_locked()
+                return []
+        out: list[tuple[dict[str, Any], float]] = []
+        for model, mode, w, h, fr, st, refs, bn, summ, r_s in reversed(rows):
+            rf = self._finite_float(r_s, nonneg=True)
+            if rf is None or rf <= 0.0:
+                continue
+            rec: dict[str, Any] = {"model": normalize_model_name(model) or str(model)}
+            if isinstance(mode, str) and mode.strip():
+                rec["mode"] = mode.strip()
+            if isinstance(w, int) and w > 0 and isinstance(h, int) and h > 0:
+                rec["width"], rec["height"] = w, h
+            if isinstance(fr, int) and fr > 0:
+                rec["frames"] = fr
+            if isinstance(st, int) and st > 0:
+                rec["steps"] = st
+            if isinstance(refs, int) and refs >= 0:
+                rec["refs"] = refs
+            elif isinstance(summ, str):
+                m_r = SUMMARY_REFS_RE.search(summ)
+                if m_r:
+                    rec["refs"] = int(m_r.group(1))
+            if isinstance(bn, int) and bn > 0:
+                rec["batch_n"] = bn
+            elif isinstance(summ, str):
+                m_b = SUMMARY_BATCH_RE.search(summ)
+                if m_b:
+                    rec["batch_n"] = int(m_b.group(1))
+            out.append((rec, rf))
+        return out
+
+    def has_recent_switch(
+        self,
+        *,
+        within_s: float = SWITCH_DEDUP_WINDOW_S,
+        now_ms: int | None = None,
+    ) -> bool:
+        """Return True if a stack_switch row was recorded within the last within_s seconds."""
+        cur_ms = int(self._wall_ms() if now_ms is None else now_ms)
+        cutoff_ms = cur_ms - int(max(0.0, float(within_s)) * MS_PER_SEC)
+        with self._lock:
+            conn = self._ensure_conn_locked(init=not self._schema_ready)
+            if conn is None:
+                return False
+            try:
+                row = conn.execute(
+                    "SELECT 1 FROM switch_events WHERE ts_ms >= ? LIMIT 1",
+                    (cutoff_ms,),
+                ).fetchone()
+                return row is not None
+            except sqlite3.Error:
+                self._close_conn_locked()
+                return False
 
     def insights(self, *, days: int = DEFAULT_INSIGHTS_DAYS, now_ms: int | None = None) -> dict[str, Any]:
         win_days = max(1, min(MAX_INSIGHTS_DAYS, int(days)))
@@ -1180,12 +1862,24 @@ class OptimizationArchive:
         busy_s = 0.0
         waits: list[float] = []
         est_abs: list[float] = []
+        est_abs_video: list[float] = []
+        est_abs_image: list[float] = []
         intervals: list[tuple[float, float]] = []
         by_tenant_raw: dict[str, dict[str, Any]] = {}
         by_model_raw: dict[str, dict[str, Any]] = {}
+        by_recipe_raw: dict[str, dict[str, Any]] = {}
+        stage_by_kind_sums: dict[str, dict[str, float]] = {}
+        stage_by_kind_cnts: dict[str, dict[str, int]] = {}
+        error_by_cat: dict[str, int] = {}
+        recent_fails: list[dict[str, Any]] = []
         daily_raw: dict[str, dict[str, Any]] = {}
         max_temp_c: float | None = None
         hottest_card: str | None = None
+        per_card_max_temp: dict[str, float] = {}
+        spreads: list[float] = []
+        min_dram_free_mib: float | None = None
+        edac_ce_delta_total = 0
+        edac_ue_delta_total = 0
         powers: list[float] = []
         jobs_over_86 = 0
         jobs_over_90 = 0
@@ -1201,8 +1895,12 @@ class OptimizationArchive:
                 try:
                     cur = conn.execute(
                         """
-                        SELECT ts_ms, kind, tenant, status, wait_s, render_s, est_err_s, idle_gap_s,
-                               model, peak_temp_c, peak_power_w, hot_warn, hot_crit, hottest_card
+                        SELECT ts_ms, kind, tenant, source, status, wait_s, render_s, est_err_s, idle_gap_s,
+                               model, mode, width, height, frames, steps, refs, batch_n, summary,
+                               peak_temp_c, peak_power_w, hot_warn, hot_crit, hottest_card,
+                               error_category, error_summary,
+                               stage_qwen_s, stage_dit_s, stage_vae_s, stage_io_s,
+                               temp_spread_c, card_temps_json, dram_free_mib, edac_ce_delta, edac_ue_delta
                         FROM job_runs
                         WHERE ts_ms >= ?
                         ORDER BY ts_ms ASC
@@ -1213,19 +1911,40 @@ class OptimizationArchive:
                         ts_ms,
                         kind,
                         tenant,
+                        source,
                         status,
                         wait_s,
                         render_s,
                         est_err_s,
                         _idle_gap_s,
                         model,
+                        mode,
+                        width,
+                        height,
+                        frames,
+                        steps,
+                        refs,
+                        batch_n,
+                        summary,
                         temp_c,
                         power_w,
                         hw_warn,
                         hw_crit,
                         hcard,
+                        err_cat,
+                        err_sum,
+                        st_qwen,
+                        st_dit,
+                        st_vae,
+                        st_io,
+                        t_spread,
+                        ct_json,
+                        dram_mib,
+                        ce_d,
+                        ue_d,
                     ) in cur:
                         total_jobs += 1
+                        k_low = str(kind or "video").lower()
                         st_low = str(status or "").lower()
                         is_ok = st_low in ("success", "done")
                         is_cancel = "cancel" in st_low or "interrupt" in st_low
@@ -1235,6 +1954,19 @@ class OptimizationArchive:
                             cancelled_jobs += 1
                         else:
                             failed_jobs += 1
+                            cat_key = str(err_cat or classify_error(status, err_sum or summary))
+                            error_by_cat[cat_key] = error_by_cat.get(cat_key, 0) + 1
+                            recent_fails.append({
+                                "ts_ms": int(ts_ms or 0),
+                                "kind": k_low,
+                                "owner": str(tenant or OPERATOR),
+                                "source": source,
+                                "status": str(status or "failed"),
+                                "error_category": cat_key,
+                                "error_summary": err_sum or summary or status,
+                                "summary": summary,
+                                "render_s": round(float(render_s), ROUND_S_DIGITS) if isinstance(render_s, (int, float)) else None,
+                            })
 
                         r_s = self._finite_float(render_s, nonneg=True) or 0.0
                         busy_s += r_s
@@ -1245,8 +1977,13 @@ class OptimizationArchive:
                         if w_f is not None:
                             waits.append(w_f)
                         ee_f = self._finite_float(est_err_s)
-                        if ee_f is not None:
-                            est_abs.append(abs(ee_f))
+                        if is_ok and ee_f is not None:
+                            abs_ee = abs(ee_f)
+                            est_abs.append(abs_ee)
+                            if k_low == "image":
+                                est_abs_image.append(abs_ee)
+                            elif k_low == "video":
+                                est_abs_video.append(abs_ee)
 
                         tn = str(tenant or OPERATOR)
                         tb = by_tenant_raw.setdefault(tn, {"jobs": 0, "busy_s": 0.0, "waits": [], "fails": 0})
@@ -1257,10 +1994,81 @@ class OptimizationArchive:
                         if not is_ok and not is_cancel:
                             tb["fails"] += 1
 
-                        m_key = str(model or kind or "unknown")
-                        mb = by_model_raw.setdefault(m_key, {"jobs": 0, "busy_s": 0.0, "max_temp_c": None})
+                        if k_low == "external":
+                            norm_m = normalize_model_name(model)
+                            if norm_m and not norm_m.startswith("external:"):
+                                m_key = norm_m
+                            else:
+                                src_clean = str(source).strip() if isinstance(source, str) and source.strip() else ""
+                                m_key = f"external:{src_clean}" if src_clean else (norm_m or "external")
+                        else:
+                            m_key = normalize_model_name(model) or str(kind or "unknown")
+                        mb = by_model_raw.setdefault(
+                            m_key,
+                            {"jobs": 0, "ok_jobs": 0, "ok_busy_s": 0.0, "busy_s": 0.0, "max_temp_c": None, "st_sums": {}, "st_cnts": {}},
+                        )
                         mb["jobs"] += 1
                         mb["busy_s"] += r_s
+                        if is_ok and r_s > 0.0:
+                            mb["ok_jobs"] += 1
+                            mb["ok_busy_s"] += r_s
+
+                        if k_low == "external":
+                            sum_head = ""
+                            if isinstance(summary, str) and summary.strip():
+                                head = summary.split("(", 1)[0].strip()
+                                if head and not head.lower().startswith("heartbeat expired"):
+                                    sum_head = head[:36]
+                            rec_lbl = f"{m_key} {sum_head}".strip() if sum_head else m_key
+                        else:
+                            r_parts = [m_key]
+                            if isinstance(mode, str) and mode.strip():
+                                r_parts.append(mode.strip())
+                            if isinstance(width, int) and width > 0 and isinstance(height, int) and height > 0:
+                                r_parts.append(f"{width}x{height}")
+                            if isinstance(frames, int) and frames > 0:
+                                r_parts.append(f"{frames}f")
+                            if isinstance(steps, int) and steps > 0:
+                                r_parts.append(f"{steps}st")
+                            eff_refs = refs if isinstance(refs, int) and refs >= 0 else None
+                            if eff_refs is None and isinstance(summary, str):
+                                m_rf = SUMMARY_REFS_RE.search(summary)
+                                if m_rf:
+                                    eff_refs = int(m_rf.group(1))
+                            if eff_refs is not None and eff_refs > 0:
+                                r_parts.append(f"{eff_refs}ref")
+                            eff_bn = batch_n if isinstance(batch_n, int) and batch_n > 1 else None
+                            if eff_bn is None and isinstance(summary, str):
+                                m_bn = SUMMARY_BATCH_RE.search(summary)
+                                if m_bn and int(m_bn.group(1)) > 1:
+                                    eff_bn = int(m_bn.group(1))
+                            if eff_bn is not None:
+                                r_parts.append(f"x{eff_bn}")
+                            rec_lbl = " ".join(r_parts)
+                        rb = by_recipe_raw.setdefault(
+                            rec_lbl,
+                            {"jobs": 0, "ok_jobs": 0, "ok_busy_s": 0.0, "busy_s": 0.0, "est_abs": [], "max_temp_c": None, "st_sums": {}, "st_cnts": {}},
+                        )
+                        rb["jobs"] += 1
+                        rb["busy_s"] += r_s
+                        if is_ok and r_s > 0.0:
+                            rb["ok_jobs"] += 1
+                            rb["ok_busy_s"] += r_s
+                        if is_ok and ee_f is not None:
+                            rb["est_abs"].append(abs(ee_f))
+
+                        if is_ok:
+                            ks = stage_by_kind_sums.setdefault(k_low, {})
+                            kc = stage_by_kind_cnts.setdefault(k_low, {})
+                            for sk, sv in zip(STAGE_KEYS, (st_qwen, st_dit, st_vae, st_io)):
+                                sf = self._finite_float(sv, nonneg=True)
+                                if sf is not None:
+                                    ks[sk] = ks.get(sk, 0.0) + sf
+                                    kc[sk] = kc.get(sk, 0) + 1
+                                    mb["st_sums"][sk] = mb["st_sums"].get(sk, 0.0) + sf
+                                    mb["st_cnts"][sk] = mb["st_cnts"].get(sk, 0) + 1
+                                    rb["st_sums"][sk] = rb["st_sums"].get(sk, 0.0) + sf
+                                    rb["st_cnts"][sk] = rb["st_cnts"].get(sk, 0) + 1
 
                         tc = self._finite_float(temp_c)
                         if tc is not None:
@@ -1269,6 +2077,30 @@ class OptimizationArchive:
                                 hottest_card = str(hcard) if hcard else hottest_card
                             if mb["max_temp_c"] is None or tc > mb["max_temp_c"]:
                                 mb["max_temp_c"] = round(tc, 1)
+                            if rb["max_temp_c"] is None or tc > rb["max_temp_c"]:
+                                rb["max_temp_c"] = round(tc, 1)
+                        sp_f = self._finite_float(t_spread, nonneg=True)
+                        if sp_f is not None:
+                            spreads.append(sp_f)
+                        if isinstance(ct_json, str) and ct_json:
+                            try:
+                                ct_map = json.loads(ct_json)
+                                if isinstance(ct_map, dict):
+                                    for cdev, ct_v in ct_map.items():
+                                        ctf = self._finite_float(ct_v)
+                                        if ctf is not None:
+                                            prev_c = per_card_max_temp.get(str(cdev))
+                                            if prev_c is None or ctf > prev_c:
+                                                per_card_max_temp[str(cdev)] = round(ctf, 1)
+                            except json.JSONDecodeError:
+                                pass
+                        dr_f = self._finite_float(dram_mib, nonneg=True)
+                        if dr_f is not None and (min_dram_free_mib is None or dr_f < min_dram_free_mib):
+                            min_dram_free_mib = round(dr_f, 1)
+                        if isinstance(ce_d, int) and ce_d > 0:
+                            edac_ce_delta_total += ce_d
+                        if isinstance(ue_d, int) and ue_d > 0:
+                            edac_ue_delta_total += ue_d
                         pw = self._finite_float(power_w, nonneg=True)
                         if pw is not None:
                             powers.append(pw)
@@ -1308,8 +2140,9 @@ class OptimizationArchive:
             except OSError:
                 pass
 
-        # Cross-process merged busy intervals prevent double-counting idle gaps across video + image daemons
+        # Cross-process merged busy intervals prevent double-counting idle gaps & >100% util across video + image daemons
         idle_s = 0.0
+        merged_busy_s = 0.0
         if intervals:
             intervals.sort(key=lambda iv: iv[0])
             merged: list[tuple[float, float]] = [intervals[0]]
@@ -1319,13 +2152,15 @@ class OptimizationArchive:
                     merged[-1] = (p_st, max(p_en, en_s))
                 else:
                     merged.append((st_s, en_s))
+            merged_busy_s = sum(max(0.0, en_s - st_s) for st_s, en_s in merged)
             for (_, prev_end), (cur_start, _) in zip(merged, merged[1:]):
                 gap = cur_start - prev_end
                 if gap > 0.0:
                     idle_s += min(gap, SESSION_IDLE_CAP_S)
 
-        denom_util = busy_s + switch_s + idle_s
-        denom_sw = busy_s + switch_s
+        util_busy = merged_busy_s if merged_busy_s > 0.0 else busy_s
+        denom_util = util_busy + switch_s + idle_s
+        denom_sw = util_busy + switch_s
         waits_sorted = sorted(waits)
         est_sorted = sorted(est_abs)
 
@@ -1342,12 +2177,26 @@ class OptimizationArchive:
 
         by_model: dict[str, dict[str, Any]] = {}
         for mk, mb in sorted(by_model_raw.items(), key=lambda kv: (-kv[1]["busy_s"], kv[0])):
-            by_model[mk] = {
+            m_avg = (mb["ok_busy_s"] / mb["ok_jobs"]) if mb["ok_jobs"] > 0 else (mb["busy_s"] / mb["jobs"] if mb["jobs"] > 0 else 0.0)
+            m_entry: dict[str, Any] = {
                 "jobs": int(mb["jobs"]),
                 "card_hours": round(mb["busy_s"] / 3600.0, 2),
-                "avg_render_s": round(mb["busy_s"] / mb["jobs"], ROUND_S_DIGITS) if mb["jobs"] > 0 else 0.0,
+                "avg_render_s": round(m_avg, ROUND_S_DIGITS),
                 "max_temp_c": mb["max_temp_c"],
             }
+            m_st = _summarize_stage_buckets(mb["st_sums"], mb["st_cnts"])
+            if m_st is not None:
+                m_entry["stages"] = m_st
+            by_model[mk] = m_entry
+
+        stage_breakdown: dict[str, dict[str, Any]] = {}
+        for kk in sorted(stage_by_kind_sums.keys()):
+            sb = _summarize_stage_buckets(stage_by_kind_sums[kk], stage_by_kind_cnts[kk])
+            if sb is not None:
+                stage_breakdown[kk] = sb
+
+        recent_fails.sort(key=lambda r: int(r.get("ts_ms") or 0), reverse=True)
+        by_error_cat = dict(sorted(error_by_cat.items(), key=lambda kv: (-kv[1], kv[0])))
 
         daily = []
         for dk in sorted(daily_raw.keys(), reverse=True):
@@ -1361,6 +2210,22 @@ class OptimizationArchive:
                 "max_temp_c": db["max_temp_c"],
             })
 
+        by_recipe_list: list[dict[str, Any]] = []
+        for rk, rb in sorted(by_recipe_raw.items(), key=lambda kv: (-kv[1]["busy_s"], kv[0]))[:INSIGHTS_MAX_RECIPES]:
+            r_avg = (rb["ok_busy_s"] / rb["ok_jobs"]) if rb["ok_jobs"] > 0 else (rb["busy_s"] / rb["jobs"] if rb["jobs"] > 0 else 0.0)
+            r_item: dict[str, Any] = {
+                "recipe": rk,
+                "jobs": int(rb["jobs"]),
+                "card_hours": round(rb["busy_s"] / 3600.0, 2),
+                "avg_render_s": round(r_avg, ROUND_S_DIGITS),
+                "est_err_s": _percentile(sorted(rb["est_abs"]), 50.0),
+                "max_temp_c": rb["max_temp_c"],
+            }
+            r_st = _summarize_stage_buckets(rb["st_sums"], rb["st_cnts"])
+            if r_st is not None:
+                r_item["stages"] = r_st
+            by_recipe_list.append(r_item)
+
         return {
             "ok": True,
             "window_days": win_days,
@@ -1373,20 +2238,34 @@ class OptimizationArchive:
             "idle_s": round(idle_s, ROUND_S_DIGITS),
             "switch_s": round(switch_s, ROUND_S_DIGITS),
             "card_hours": round(busy_s / 3600.0, 2),
-            "utilization_pct": round((busy_s / denom_util) * 100.0, 1) if denom_util > 0 else None,
+            "utilization_pct": round((util_busy / denom_util) * 100.0, 1) if denom_util > 0 else None,
             "switch_overhead_pct": round((switch_s / denom_sw) * 100.0, 1) if denom_sw > 0 else 0.0,
             "wait_p50_s": _percentile(waits_sorted, 50.0),
             "wait_p95_s": _percentile(waits_sorted, 95.0),
             "wait_max_s": round(waits_sorted[-1], ROUND_S_DIGITS) if waits_sorted else None,
             "est_median_abs_err_s": _percentile(est_sorted, 50.0),
+            "est_median_abs_err_video_s": _percentile(sorted(est_abs_video), 50.0),
+            "est_median_abs_err_image_s": _percentile(sorted(est_abs_image), 50.0),
             "by_tenant": by_tenant,
             "by_model": by_model,
+            "by_recipe": by_recipe_list,
+            "stage_breakdown": stage_breakdown,
+            "errors": {
+                "by_category": by_error_cat,
+                "recent": recent_fails[:INSIGHTS_MAX_RECENT_FAILS],
+            },
             "thermal": {
                 "max_temp_c": max_temp_c,
                 "avg_peak_power_w": round(sum(powers) / len(powers), 1) if powers else None,
                 "jobs_over_86c": jobs_over_86,
                 "jobs_over_90c": jobs_over_90,
                 "hottest_card": hottest_card,
+                "max_spread_c": round(max(spreads), 1) if spreads else None,
+                "avg_spread_c": round(sum(spreads) / len(spreads), 1) if spreads else None,
+                "per_card_max_temp_c": dict(sorted(per_card_max_temp.items())),
+                "min_dram_free_mib": min_dram_free_mib,
+                "edac_ce_delta_total": edac_ce_delta_total,
+                "edac_ue_delta_total": edac_ue_delta_total,
             },
             "stack_switches": {
                 "count": sw_count,
@@ -1397,6 +2276,70 @@ class OptimizationArchive:
             "archive_bytes": archive_bytes,
             "write_errors": write_errors,
         }
+
+    def recent_tasks(
+        self,
+        limit: int = RECENT_TASKS_LIMIT,
+        *,
+        since_ms: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return recent completed video, image & external card jobs from durable archive.sqlite."""
+        cap = max(1, min(RECENT_TASKS_LIMIT, int(limit)))
+        rows_out: list[dict[str, Any]] = []
+        with self._lock:
+            conn = self._ensure_conn_locked(init=not self._schema_ready)
+            if conn is None:
+                return []
+            try:
+                cols_sql = (
+                    "SELECT ts_ms, created_ms, work_id, kind, tenant, source, batch_id, status, wait_s, render_s, summary, model, "
+                    "error_category, error_summary, stage_qwen_s, stage_dit_s, stage_vae_s, stage_io_s, "
+                    "peak_temp_c, temp_spread_c, dram_free_mib, edac_ce_delta, edac_ue_delta FROM job_runs"
+                )
+                if since_ms is not None:
+                    cur = conn.execute(f"{cols_sql} WHERE ts_ms >= ? ORDER BY ts_ms DESC LIMIT ?", (int(since_ms), cap))
+                else:
+                    cur = conn.execute(f"{cols_sql} ORDER BY ts_ms DESC LIMIT ?", (cap,))
+                for (
+                    ts_ms, created_ms, work_id, kind, tenant, source, batch_id, status, wait_s, render_s, summary, model,
+                    err_cat, err_sum, st_qwen, st_dit, st_vae, st_io, peak_t, t_spread, dram_mib, ce_d, ue_d,
+                ) in cur:
+                    stages_d = sanitize_stages({"qwen_s": st_qwen, "dit_s": st_dit, "vae_s": st_vae, "io_s": st_io})
+                    row_d: dict[str, Any] = {
+                        "ts_ms": int(ts_ms or 0),
+                        "created_ms": int(created_ms) if created_ms is not None else None,
+                        "work_id": work_id,
+                        "kind": str(kind or "video"),
+                        "owner": str(tenant or OPERATOR),
+                        "source": source,
+                        "model": normalize_model_name(model),
+                        "summary": summary,
+                        "prompt_preview": None,
+                        "batch_id": batch_id,
+                        "wait_s": round(float(wait_s), ROUND_S_DIGITS) if wait_s is not None else None,
+                        "render_s": round(float(render_s), ROUND_S_DIGITS) if render_s is not None else None,
+                        "status": str(status or "done"),
+                    }
+                    if err_cat:
+                        row_d["error_category"] = err_cat
+                    if err_sum:
+                        row_d["error_summary"] = err_sum
+                    if stages_d:
+                        row_d["stages"] = stages_d
+                    if peak_t is not None:
+                        row_d["peak_temp_c"] = round(float(peak_t), 1)
+                    if t_spread is not None:
+                        row_d["temp_spread_c"] = round(float(t_spread), 1)
+                    if dram_mib is not None:
+                        row_d["dram_free_mib"] = round(float(dram_mib), 1)
+                    if ce_d is not None:
+                        row_d["edac_ce_delta"] = int(ce_d)
+                    if ue_d is not None:
+                        row_d["edac_ue_delta"] = int(ue_d)
+                    rows_out.append(row_d)
+            except sqlite3.Error:
+                self._close_conn_locked()
+        return rows_out
 
 
 class TelemetryLog:
@@ -1418,6 +2361,7 @@ class TelemetryLog:
         )
         self._retention_s = max(60.0, float(retention_s))
         self._max_bytes = max(4096, int(max_bytes))
+        self._closed = False
         self._wall_ms = wall_ms_fn if wall_ms_fn is not None else (lambda: int(time.time() * MS_PER_SEC))
         self._lock = threading.Lock()
         self._events: deque[dict[str, Any]] = deque(maxlen=MAX_INMEM_EVENTS)
@@ -1572,6 +2516,8 @@ class TelemetryLog:
             ev["metrics"] = dict(metrics)
         line_b = (json.dumps(ev, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
         with self._lock:
+            if self._closed:
+                return ev
             self._events.append(ev)
             if ev["type"] in PRESS_EVENT_TYPES:
                 self._press_events.append(ev)
@@ -1613,6 +2559,8 @@ class TelemetryLog:
         return ev
 
     def close(self) -> None:
+        with self._lock:
+            self._closed = True
         if self._archive is not None:
             self._archive.close()
 
@@ -1726,22 +2674,37 @@ class TelemetryLog:
         for ev in evs:
             t = ev.get("target") if isinstance(ev.get("target"), dict) else {}
             m = ev.get("metrics") if isinstance(ev.get("metrics"), dict) else {}
-            out.append(
-                {
-                    "ts_ms": int(ev.get("ts_ms") or 0),
-                    "created_ms": t.get("created_ms"),
-                    "work_id": t.get("work_id") or t.get("task_id"),
-                    "kind": str(t.get("kind") or ("external" if str(ev.get("type", "")).startswith("external_") else "video")),
-                    "owner": str(t.get("tenant") or ev.get("actor") or OPERATOR),
-                    "source": t.get("source"),
-                    "summary": t.get("summary") or ev.get("detail") or None,
-                    "prompt_preview": t.get("prompt_preview"),
-                    "batch_id": t.get("batch_id"),
-                    "wait_s": m.get("queue_wait_s"),
-                    "render_s": m.get("render_s"),
-                    "status": str(m.get("status") or t.get("status") or ("expired" if ev.get("type") == "external_task_expired" else "done")),
-                }
-            )
+            st_val = str(m.get("status") or t.get("status") or ("expired" if ev.get("type") == "external_task_expired" else "done"))
+            if bool(t.get("delegated")) and st_val.lower() in ("success", "done"):
+                continue
+            rec_t = t.get("recipe") if isinstance(t.get("recipe"), dict) else {}
+            row_model = normalize_model_name(rec_t.get("model") or t.get("model"))
+            row_tl: dict[str, Any] = {
+                "ts_ms": int(ev.get("ts_ms") or 0),
+                "created_ms": t.get("created_ms"),
+                "work_id": t.get("work_id") or t.get("task_id"),
+                "kind": str(t.get("kind") or ("external" if str(ev.get("type", "")).startswith("external_") else "video")),
+                "owner": str(t.get("tenant") or ev.get("actor") or OPERATOR),
+                "source": t.get("source"),
+                "model": row_model,
+                "summary": t.get("summary") or ev.get("detail") or None,
+                "prompt_preview": t.get("prompt_preview"),
+                "batch_id": t.get("batch_id"),
+                "wait_s": m.get("queue_wait_s"),
+                "render_s": m.get("render_s"),
+                "status": st_val,
+            }
+            if m.get("error_category") or t.get("error_category"):
+                row_tl["error_category"] = m.get("error_category") or t.get("error_category")
+            if m.get("error_summary") or t.get("error_summary"):
+                row_tl["error_summary"] = m.get("error_summary") or t.get("error_summary")
+            st_d = sanitize_stages(m.get("stages"))
+            if st_d:
+                row_tl["stages"] = st_d
+            for fk in ("peak_temp_c", "temp_spread_c", "dram_free_mib", "edac_ce_delta", "edac_ue_delta"):
+                if m.get(fk) is not None:
+                    row_tl[fk] = m.get(fk)
+            out.append(row_tl)
         return out
 
     def summary(self, now_ms: int | None = None) -> dict[str, Any]:
@@ -1790,6 +2753,8 @@ class FairQueueScheduler:
         arm_grace_s: float = DEFAULT_ARM_GRACE_S,
         handoff_grace_s: float = DEFAULT_HANDOFF_GRACE_S,
         hw_sampler: Callable[[], dict[str, Any] | None] | None = sample_tt_cards_passive,
+        edac_sampler: Callable[[], tuple[int, int] | None] | None = read_edac_counts,
+        state_path: Path | None = None,
     ) -> None:
         self._kind = str(kind)
         self._clock = clock
@@ -1798,6 +2763,7 @@ class FairQueueScheduler:
         self._default_arm_grace_s = max(0.0, float(arm_grace_s))
         self._default_handoff_grace_s = max(0.0, float(handoff_grace_s))
         self._hw_sampler = hw_sampler
+        self._edac_sampler = edac_sampler
         self._lock = threading.RLock()
         self._seq_counter = 0
         self._work_seq: dict[str, int] = {}
@@ -1805,7 +2771,9 @@ class FairQueueScheduler:
         self._work_started_at: dict[str, float] = {}
         self._work_meta: dict[str, QueuedWork] = {}
         self._work_recipe: dict[str, dict[str, Any]] = {}
+        self._recipe_durations: dict[str, deque[float]] = {}
         self._work_start_hw: dict[str, dict[str, Any]] = {}
+        self._work_start_edac: dict[str, tuple[int, int]] = {}
         self._last_finished_mono: float | None = None
         self._rr_order: deque[str] = deque()
         self._last_dispatched_tenant: str | None = None
@@ -1814,6 +2782,98 @@ class FairQueueScheduler:
         self._hold_until: float = 0.0
         self._hold_mode: str = "non_priority"
         self._hold_reason: str = ""
+        self._state_path: Path | None = Path(state_path) if state_path is not None else None
+        self._seed_recipe_durations_from_archive()
+        self._load_priority_state_locked()
+
+    def _save_priority_state_locked(self) -> None:
+        sp = self._state_path
+        if sp is None:
+            return
+        try:
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            data = [
+                {
+                    "order_id": o.order_id,
+                    "requested_by": o.requested_by,
+                    "target_tenant": o.target_tenant,
+                    "target_batch": o.target_batch,
+                    "mode": o.mode,
+                    "cap": o.cap,
+                    "started_count": o.started_count,
+                    "arm_grace_s": o.arm_grace_s,
+                    "handoff_grace_s": o.handoff_grace_s,
+                    "created_ms": o.created_ms,
+                    "ratio": o.ratio,
+                    "burst_used": o.burst_used,
+                }
+                for o in self._priority_stack
+            ]
+            tmp = sp.parent / f".{sp.name}.tmp_{os.getpid()}"
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), LOG_FILE_MODE)
+            try:
+                os.write(fd, json.dumps(data, separators=(",", ":")).encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.replace(tmp, sp)
+        except OSError:
+            pass
+
+    def _load_priority_state_locked(self) -> None:
+        sp = self._state_path
+        if sp is None or not sp.is_file() or sp.is_symlink():
+            return
+        try:
+            raw = json.loads(sp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(raw, list):
+            return
+        now = self._clock()
+        restored: list[PriorityOrder] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            mode_s = str(item.get("mode") or "cap")
+            if mode_s not in VALID_PRIORITY_MODES:
+                continue
+            try:
+                restored.append(
+                    PriorityOrder(
+                        order_id=str(item.get("order_id") or uuid.uuid4().hex[:10]),
+                        requested_by=str(item.get("requested_by") or OPERATOR),
+                        target_tenant=item.get("target_tenant"),
+                        target_batch=item.get("target_batch"),
+                        mode=mode_s,
+                        cap=item.get("cap"),
+                        started_count=int(item.get("started_count") or 0),
+                        created_at=now,
+                        last_activity_at=now,
+                        arm_grace_s=float(item.get("arm_grace_s", self._default_arm_grace_s)),
+                        handoff_grace_s=float(item.get("handoff_grace_s", self._default_handoff_grace_s)),
+                        created_ms=int(item.get("created_ms") or self._wall_ms()),
+                        ratio=int(item.get("ratio") or DEFAULT_RUSH_RATIO),
+                        burst_used=int(item.get("burst_used") or 0),
+                    )
+                )
+            except (TypeError, ValueError):
+                continue
+        if restored:
+            self._priority_stack = restored
+
+    def _seed_recipe_durations_from_archive(self) -> None:
+        arch = getattr(self._telemetry, "archive", None)
+        if arch is None:
+            return
+        try:
+            samples = arch.recent_recipe_durations(self._kind, limit_rows=ARCHIVE_RECIPE_SEED_LIMIT)
+        except Exception:
+            return
+        if not samples:
+            return
+        with self._lock:
+            for rec, dur_s in samples:
+                self._record_recipe_duration_locked(rec, dur_s)
 
     @property
     def telemetry(self) -> TelemetryLog:
@@ -1842,10 +2902,142 @@ class FairQueueScheduler:
                 self._work_started_at,
                 self._work_recipe,
                 self._work_start_hw,
+                self._work_start_edac,
             ):
                 for wid in list(d.keys()):
                     if wid not in live_ids:
                         d.pop(wid, None)
+
+    def _record_recipe_duration_locked(self, recipe: dict[str, Any], render_s: float) -> None:
+        if not math.isfinite(render_s) or render_s <= 0.0:
+            return
+        keys = recipe_eta_keys(recipe)
+        if keys is None:
+            return
+        for k in keys:
+            dq = self._recipe_durations.get(k)
+            if dq is None:
+                if len(self._recipe_durations) >= MAX_RECIPE_ETA_KEYS:
+                    self._recipe_durations.pop(next(iter(self._recipe_durations)))
+                dq = deque(maxlen=SAME_SETTINGS_RUNS)
+                self._recipe_durations[k] = dq
+            dq.append(float(render_s))
+
+    @staticmethod
+    def _estimate_from_recipe_snap(
+        recipe: dict[str, Any] | None,
+        dur_snap: dict[str, tuple[float, ...]],
+    ) -> float | None:
+        keys = recipe_eta_keys(recipe)
+        if keys is None:
+            return None
+        for k in keys:
+            vals = dur_snap.get(k)
+            if vals:
+                return round(float(statistics.median(vals)), ROUND_S_DIGITS)
+        # Hierarchical fallback on cache miss:
+        #   1) Same (model, mode, dim, frames, batch_n) ignoring steps (prefer matching refs_tier, then 'any' steps, then step-scaled)
+        #   2) Frame-scaled same (model, mode, dim) (e.g. 73f cached -> estimate cold 243f)
+        #   3) Same (model, *, dim, frames) any-mode, then frame-scaled any-mode
+        if not isinstance(recipe, dict):
+            return None
+        model = normalize_model_name(recipe.get("model")) or "unknown"
+        mode = str(recipe.get("mode") or "").strip().lower()
+        w, h = _pos_int(recipe.get("width")), _pos_int(recipe.get("height"))
+        dim = f"{w}x{h}" if (w is not None and h is not None) else "auto"
+        target_frames = _pos_int(recipe.get("frames"))
+        target_fr_tok = f"{target_frames}f" if (target_frames is not None and target_frames > 0) else ""
+        target_steps = _pos_int(recipe.get("steps"))
+        st_s = f"{target_steps}st" if target_steps is not None else "any"
+        raw_refs = recipe.get("refs")
+        refs = int(raw_refs) if isinstance(raw_refs, int) and not isinstance(raw_refs, bool) and raw_refs >= 0 else 0
+        refs_tier_tok = "rt_" + ("0" if refs == 0 else ("small" if refs <= REF_TIER_SMALL_MAX else "many"))
+        batch_tok = f"x{_pos_int(recipe.get('batch_n')) or 1}"
+
+        def _parse_steps(tok: str) -> int | None:
+            return int(tok[:-2]) if tok.endswith("st") and tok[:-2].isdigit() else None
+
+        def _scale_est(ref_med: float, *, ref_f: int | None = None, ref_st: int | None = None) -> float:
+            overhead = min(ETA_VIDEO_FIXED_OVERHEAD_S, ref_med * 0.5)
+            compute = max(0.0, ref_med - overhead)
+            ratio = 1.0
+            if target_frames is not None and target_frames > 0 and ref_f is not None and ref_f > 0 and ref_f != target_frames:
+                ratio *= float(target_frames) / float(ref_f)
+            if target_steps is not None and ref_st is not None and ref_st > 0 and ref_st != target_steps:
+                ratio *= float(target_steps) / float(ref_st)
+            return round(max(1.0, overhead + compute * ratio), ROUND_S_DIGITS)
+
+        best_same_frame_mode: tuple[tuple[int, int, int], float, int | None] | None = None
+        best_same_frame_any: tuple[tuple[int, int, int], float, int | None] | None = None
+        best_scaled_mode: tuple[tuple[int, int], int, float, int | None] | None = None
+        best_scaled_any: tuple[tuple[int, int], int, float, int | None] | None = None
+
+        for dk, vals in dur_snap.items():
+            if not vals or not dk.startswith("tier|"):
+                continue
+            parts = dk.split("|")
+            if len(parts) < 6 or parts[1] != model or parts[3] != dim:
+                continue
+            if len(parts) >= 8 and parts[7] != batch_tok:
+                continue
+            dk_mode, fr_tok, dk_st_tok = parts[2], parts[4], parts[5]
+            dk_rt = parts[6] if len(parts) >= 7 else ""
+            ref_st = _parse_steps(dk_st_tok)
+            med_s = float(statistics.median(vals))
+
+            if fr_tok == target_fr_tok:
+                rt_pen = 0 if dk_rt == refs_tier_tok else 1
+                if dk_st_tok == st_s:
+                    st_pen, st_dist = 0, 0
+                elif dk_st_tok == "any" or target_steps is None:
+                    st_pen, st_dist = 1, 0
+                else:
+                    st_pen = 2
+                    st_dist = abs((ref_st or 0) - target_steps)
+                rank = (rt_pen, st_pen, st_dist)
+                if dk_mode == mode:
+                    if best_same_frame_mode is None or rank < best_same_frame_mode[0]:
+                        best_same_frame_mode = (rank, med_s, ref_st)
+                else:
+                    if best_same_frame_any is None or rank < best_same_frame_any[0]:
+                        best_same_frame_any = (rank, med_s, ref_st)
+                continue
+
+            if target_frames is None or target_frames <= 0:
+                continue
+            if not fr_tok.endswith("f") or not fr_tok[:-1].isdigit():
+                continue
+            ref_f = int(fr_tok[:-1])
+            if ref_f <= 0:
+                continue
+            st_mismatch = 0 if (st_s == "any" or dk_st_tok == st_s or dk_st_tok == "any") else 1
+            f_rank = (st_mismatch, abs(ref_f - target_frames))
+            if dk_mode == mode:
+                if best_scaled_mode is None or f_rank < best_scaled_mode[0]:
+                    best_scaled_mode = (f_rank, ref_f, med_s, ref_st)
+            else:
+                if best_scaled_any is None or f_rank < best_scaled_any[0]:
+                    best_scaled_any = (f_rank, ref_f, med_s, ref_st)
+
+        if best_same_frame_mode is not None:
+            _, ref_med, ref_st = best_same_frame_mode
+            return _scale_est(ref_med, ref_st=ref_st)
+        if best_scaled_mode is not None:
+            _, ref_f, ref_med, ref_st = best_scaled_mode
+            return _scale_est(ref_med, ref_f=ref_f, ref_st=ref_st)
+        if best_same_frame_any is not None:
+            _, ref_med, ref_st = best_same_frame_any
+            return _scale_est(ref_med, ref_st=ref_st)
+        if best_scaled_any is not None:
+            _, ref_f, ref_med, ref_st = best_scaled_any
+            return _scale_est(ref_med, ref_f=ref_f, ref_st=ref_st)
+        return None
+
+    def estimate_for_recipe(self, recipe: dict[str, Any] | None) -> float | None:
+        """Estimate duration in seconds for a workload recipe (exact -> tier -> frame-scaled cold video)."""
+        with self._lock:
+            snap = {k: tuple(dq) for k, dq in self._recipe_durations.items() if dq}
+        return self._estimate_from_recipe_snap(recipe, snap)
 
     def seq_for(self, work_id: str) -> int:
         with self._lock:
@@ -1929,6 +3121,17 @@ class FairQueueScheduler:
         except Exception:
             return None
 
+    def _sample_edac_safe(self) -> tuple[int, int] | None:
+        if self._edac_sampler is None:
+            return None
+        try:
+            res = self._edac_sampler()
+            if isinstance(res, tuple) and len(res) == 2:
+                return int(res[0]), int(res[1])
+            return None
+        except Exception:
+            return None
+
     def note_finished(
         self,
         work_id: str,
@@ -1937,8 +3140,13 @@ class FairQueueScheduler:
         est_s: float | None = None,
         render_s: float | None = None,
         recipe: dict[str, Any] | None = None,
+        error: str | None = None,
+        stages: dict[str, float] | None = None,
+        dram_free_mib: float | None = None,
+        delegated: bool = False,
     ) -> None:
         end_hw = self._sample_hw_safe()
+        end_edac = self._sample_edac_safe()
         with self._lock:
             now = self._clock()
             meta = self._work_meta.pop(work_id, None)
@@ -1948,6 +3156,7 @@ class FairQueueScheduler:
             if isinstance(recipe, dict) and recipe:
                 rec = {**rec, **recipe}
             start_hw = self._work_start_hw.pop(work_id, None)
+            start_edac = self._work_start_edac.pop(work_id, None)
             self._work_seq.pop(work_id, None)
             if meta is not None:
                 for order in self._priority_stack:
@@ -1960,6 +3169,10 @@ class FairQueueScheduler:
                 idle_gap_s = st_at - self._last_finished_mono
             if st_at is not None:
                 self._last_finished_mono = now
+            st_low = str(status).lower()
+            is_ok = st_low in ("success", "done")
+            if is_ok and actual_render_s is not None and actual_render_s > 0.0 and rec:
+                self._record_recipe_duration_locked(rec, float(actual_render_s))
             metrics: dict[str, Any] = {"status": str(status)}
             if actual_render_s is not None:
                 metrics["render_s"] = round(max(0.0, float(actual_render_s)), ROUND_S_DIGITS)
@@ -1971,10 +3184,34 @@ class FairQueueScheduler:
                     metrics["est_err_s"] = round(float(actual_render_s) - float(est_s), ROUND_S_DIGITS)
             if idle_gap_s is not None:
                 metrics["idle_gap_s"] = round(max(0.0, float(idle_gap_s)), ROUND_S_DIGITS)
+            if not is_ok:
+                err_sum = clean_text(error, MAX_ERROR_SUMMARY_CHARS)
+                if err_sum:
+                    metrics["error_summary"] = err_sum
+                metrics["error_category"] = classify_error(status, err_sum)
+            st_clean = sanitize_stages(stages)
+            if st_clean is not None:
+                if "io_s" not in st_clean and actual_render_s is not None and self._kind == "video":
+                    rem_io = float(actual_render_s) - sum(st_clean.values())
+                    if rem_io > 0.0:
+                        st_clean["io_s"] = round(rem_io, ROUND_S_DIGITS)
+                metrics["stages"] = st_clean
+            if isinstance(dram_free_mib, (int, float)) and not isinstance(dram_free_mib, bool) and math.isfinite(float(dram_free_mib)) and float(dram_free_mib) >= 0.0:
+                metrics["dram_free_mib"] = round(float(dram_free_mib), 1)
             hw_samples = [h for h in (start_hw, end_hw) if isinstance(h, dict)]
             if hw_samples:
                 t_cands = [(float(h["max_temp_c"]), h.get("hottest_card")) for h in hw_samples if isinstance(h.get("max_temp_c"), (int, float))]
                 p_cands = [float(h["total_power_w"]) for h in hw_samples if isinstance(h.get("total_power_w"), (int, float))]
+                sp_cands = [float(h["temp_spread_c"]) for h in hw_samples if isinstance(h.get("temp_spread_c"), (int, float))]
+                card_peaks: dict[str, float] = {}
+                for h in hw_samples:
+                    cm = h.get("card_temps")
+                    if isinstance(cm, dict):
+                        for cdev, cv in cm.items():
+                            if isinstance(cv, (int, float)) and not isinstance(cv, bool):
+                                cvf = round(float(cv), 1)
+                                if str(cdev) not in card_peaks or cvf > card_peaks[str(cdev)]:
+                                    card_peaks[str(cdev)] = cvf
                 if t_cands:
                     peak_t, hot_c = max(t_cands, key=lambda x: x[0])
                     metrics["peak_temp_c"] = round(peak_t, 1)
@@ -1984,6 +3221,15 @@ class FairQueueScheduler:
                     metrics["hot_crit"] = peak_t >= CARD_TEMP_CRIT_C
                 if p_cands:
                     metrics["peak_power_w"] = round(max(p_cands), 1)
+                if sp_cands:
+                    metrics["temp_spread_c"] = round(max(sp_cands), 1)
+                elif len(card_peaks) >= 2:
+                    metrics["temp_spread_c"] = round(max(card_peaks.values()) - min(card_peaks.values()), 1)
+                if card_peaks:
+                    metrics["card_temps"] = card_peaks
+            if start_edac is not None and end_edac is not None:
+                metrics["edac_ce_delta"] = max(0, int(end_edac[0]) - int(start_edac[0]))
+                metrics["edac_ue_delta"] = max(0, int(end_edac[1]) - int(start_edac[1]))
             tgt: dict[str, Any] = {
                 "work_id": work_id,
                 "kind": self._kind,
@@ -1996,6 +3242,8 @@ class FairQueueScheduler:
             }
             if rec:
                 tgt["recipe"] = rec
+            if delegated:
+                tgt["delegated"] = True
             fin_ev = {
                 "event_type": "finish",
                 "actor": meta.tenant if meta is not None else OPERATOR,
@@ -2109,6 +3357,7 @@ class FairQueueScheduler:
                 burst_used=0,
             )
             self._priority_stack.append(order)
+            self._save_priority_state_locked()
             target_desc = f"batch={t_batch}" if t_batch else f"tenant={t_tenant}"
             mode_desc = "full" if mode_s == "full" else (f"rush {ratio_val}:1" if mode_s == "rush" else f"cap={cap_val}")
             ev_kw = {
@@ -2140,6 +3389,8 @@ class FairQueueScheduler:
             else:
                 self._priority_stack = [o for o in self._priority_stack if o.order_id != oid]
             removed = before - len(self._priority_stack)
+            if removed:
+                self._save_priority_state_locked()
             ev_kw = {
                 "event_type": "priority_clear",
                 "actor": actor,
@@ -2209,7 +3460,7 @@ class FairQueueScheduler:
             if has_running:
                 top.last_activity_at = now
                 return 0.0  # wait for running priority item to finish (task_done wakes)
-            if top.mode == "rush" and top.burst_used >= top.ratio and any(not top.matches(w) for w in pending):
+            if top.mode == "rush" and any(not top.matches(w) for w in pending):
                 return None
             if top.started_count == 0:
                 rem = top.arm_grace_s - (now - top.created_at)
@@ -2262,6 +3513,8 @@ class FairQueueScheduler:
                     self._work_started_at,
                     self._work_recipe,
                     self._work_start_hw,
+                    self._work_start_edac,
+                self._work_start_edac,
                 ):
                     for wid in list(d.keys()):
                         if wid not in live_ids:
@@ -2379,10 +3632,14 @@ class FairQueueScheduler:
 
         if chosen is not None:
             start_hw = self._sample_hw_safe()
-            if start_hw is not None:
+            start_edac = self._sample_edac_safe()
+            if start_hw is not None or start_edac is not None:
                 with self._lock:
                     if chosen.work_id in self._work_started_at:
-                        self._work_start_hw[chosen.work_id] = start_hw
+                        if start_hw is not None:
+                            self._work_start_hw[chosen.work_id] = start_hw
+                        if start_edac is not None:
+                            self._work_start_edac[chosen.work_id] = start_edac
         self._emit_events(pending_events)
         return chosen, wake_out
 
@@ -2393,10 +3650,14 @@ class FairQueueScheduler:
                 self._work_enqueued_at[item.work_id] = now
             ev = self._record_dispatch_locked(item, now, reason, 1)
         start_hw = self._sample_hw_safe()
-        if start_hw is not None:
+        start_edac = self._sample_edac_safe()
+        if start_hw is not None or start_edac is not None:
             with self._lock:
                 if item.work_id in self._work_started_at:
-                    self._work_start_hw[item.work_id] = start_hw
+                    if start_hw is not None:
+                        self._work_start_hw[item.work_id] = start_hw
+                    if start_edac is not None:
+                        self._work_start_edac[item.work_id] = start_edac
         self._telemetry.record(**ev)
 
     def _record_dispatch_locked(
@@ -2589,6 +3850,8 @@ class FairQueueScheduler:
                 for o in self._priority_stack
             ]
             r0_started_mono = self._work_started_at.get(running[0].work_id) if running else None
+            recipes_snap = {wid: dict(r) for wid, r in self._work_recipe.items()}
+            recipe_dur_snap = {k: tuple(dq) for k, dq in self._recipe_durations.items() if dq}
 
         def _est(wid: str) -> float | None:
             g = graphs.get(wid)
@@ -2596,7 +3859,19 @@ class FairQueueScheduler:
                 k = settings_key(g)
                 if k in by_key:
                     return by_key[k]
+            r_est = self._estimate_from_recipe_snap(recipes_snap.get(wid), recipe_dur_snap)
+            if r_est is not None:
+                return r_est
             return overall_s
+
+        def _model_for(wid: str) -> str | None:
+            rec_m = recipes_snap.get(wid)
+            if isinstance(rec_m, dict) and rec_m.get("model"):
+                return normalize_model_name(rec_m.get("model"))
+            g = graphs.get(wid)
+            if g is not None:
+                return classify_graph(g).get("model")
+            return None
 
         now_info: dict[str, Any] | None = None
         acc_s: float | None = 0.0
@@ -2625,6 +3900,7 @@ class FairQueueScheduler:
                 "kind": r0.kind,
                 "owner": r0.tenant,
                 "source": r0.source,
+                "model": _model_for(r0.work_id),
                 "summary": r0.summary,
                 "prompt_preview": r0.prompt_preview,
                 "batch_id": r0.batch_id,
@@ -2661,15 +3937,35 @@ class FairQueueScheduler:
                 else:
                     b["waiting"] += 1
 
+        top_order = stack_snap[-1] if stack_snap else None
+        top_has_matches = (
+            top_order is not None
+            and (any(top_order.matches(w) for w in pending) or any(top_order.matches(r) for r in running))
+        )
+        top_grace_rem = 0.0
+        if top_order is not None and not top_has_matches and top_order.mode != "rush":
+            if top_order.started_count == 0:
+                top_grace_rem = max(0.0, top_order.arm_grace_s - (now_mono - top_order.created_at))
+            elif top_order.cap is None or top_order.started_count < top_order.cap:
+                top_grace_rem = max(0.0, top_order.handoff_grace_s - (now_mono - top_order.last_activity_at))
+
         for item in ordered[:WAITING_DISPLAY_LIMIT]:
             dur = _est(item.work_id)
-            starts_in = round(acc_s, ROUND_S_DIGITS) if acc_s is not None else None
+            item_hold = 0.0
+            if hold_rem > 0.0:
+                if hold_mode == "all" or (hold_mode == "non_priority" and (top_order is None or not top_order.matches(item))):
+                    item_hold = hold_rem
+            if top_grace_rem > 0.0 and top_order is not None and not top_order.matches(item):
+                item_hold = max(item_hold, top_grace_rem)
+            start_s = max(acc_s, item_hold) if acc_s is not None else None
+            starts_in = round(start_s, ROUND_S_DIGITS) if start_s is not None else None
             waiting_rows.append(
                 {
                     "work_id": item.work_id,
                     "kind": item.kind,
                     "owner": item.tenant,
                     "source": item.source,
+                    "model": _model_for(item.work_id),
                     "summary": item.summary,
                     "prompt_preview": item.prompt_preview,
                     "batch_id": item.batch_id,
@@ -2678,26 +3974,15 @@ class FairQueueScheduler:
                     "lasts_s": dur,
                 }
             )
-            if acc_s is None or dur is None:
+            if start_s is None or dur is None:
                 acc_s = None
             else:
-                acc_s += dur
+                acc_s = start_s + dur
 
         # Compute if_sent_now per tenant using atomic snapshot + active hold/grace delay
         tenants_set = list(dict.fromkeys(list(known_tenants) + [w.tenant for w in running] + [w.tenant for w in pending]))
         next_seq = max((w.seq for w in pending), default=0) + 1
         next_prio = max((float(w.priority_num) for w in pending), default=0.0) + 1.0
-        top_order = stack_snap[-1] if stack_snap else None
-        top_has_matches = (
-            top_order is not None
-            and (any(top_order.matches(w) for w in pending) or any(top_order.matches(r) for r in running))
-        )
-        top_grace_rem = 0.0
-        if top_order is not None and not top_has_matches:
-            if top_order.started_count == 0:
-                top_grace_rem = max(0.0, top_order.arm_grace_s - (now_mono - top_order.created_at))
-            elif top_order.cap is None or top_order.started_count < top_order.cap:
-                top_grace_rem = max(0.0, top_order.handoff_grace_s - (now_mono - top_order.last_activity_at))
         if_sent_now: dict[str, float | None] = {}
         for tn in tenants_set:
             synth = QueuedWork(
@@ -2726,6 +4011,14 @@ class FairQueueScheduler:
             )
             sim_acc: float | None = now_info["left_s"] if now_info is not None else 0.0
             for item in sim:
+                i_hold = 0.0
+                if hold_rem > 0.0:
+                    if hold_mode == "all" or (hold_mode == "non_priority" and (top_order is None or not top_order.matches(item))):
+                        i_hold = hold_rem
+                if top_grace_rem > 0.0 and top_order is not None and not top_order.matches(item):
+                    i_hold = max(i_hold, top_grace_rem)
+                if sim_acc is not None:
+                    sim_acc = max(sim_acc, i_hold)
                 if item.work_id == "__synth__":
                     break
                 d = _est(item.work_id)
@@ -2733,12 +4026,15 @@ class FairQueueScheduler:
                     sim_acc = None
                     break
                 sim_acc += d
-            if sim_acc is not None:
-                sim_acc += extra_hold
             if_sent_now[tn] = round(sim_acc, ROUND_S_DIGITS) if sim_acc is not None else None
 
         p_stack = [o.to_dict() for o in reversed(stack_snap)]
-        paused_count = sum(1 for w in pending if not top_order.matches(w)) if top_order is not None else 0
+        if hold_rem > 0.0 and hold_mode == "all":
+            paused_count = len(pending)
+        elif top_order is not None and top_order.mode != "rush":
+            paused_count = sum(1 for w in pending if not top_order.matches(w))
+        else:
+            paused_count = 0
         hold_info = (
             {"mode": hold_mode, "left_s": round(hold_rem, ROUND_S_DIGITS), "reason": hold_reason}
             if hold_rem > 0.0
@@ -2768,12 +4064,38 @@ class ExternalTaskRegistry:
         clock: Callable[[], float] = time.monotonic,
         wall_ms_fn: Callable[[], int] | None = None,
         telemetry: TelemetryLog | None = None,
+        hw_sampler: Callable[[], dict[str, Any] | None] | None = sample_tt_cards_passive,
+        edac_sampler: Callable[[], tuple[int, int] | None] | None = read_edac_counts,
+        release_grace_s: float = PASSIVE_RELEASE_GRACE_S,
     ) -> None:
         self._clock = clock
         self._wall_ms = wall_ms_fn if wall_ms_fn is not None else (lambda: int(time.time() * MS_PER_SEC))
         self._telemetry = telemetry if telemetry is not None else TelemetryLog(None, wall_ms_fn=self._wall_ms)
+        self._hw_sampler = hw_sampler
+        self._edac_sampler = edac_sampler
+        self._release_grace_s = max(0.0, float(release_grace_s))
         self._lock = threading.RLock()
         self._tasks: dict[str, ExternalTask] = {}
+
+    def _sample_hw(self) -> dict[str, Any] | None:
+        if self._hw_sampler is None:
+            return None
+        try:
+            res = self._hw_sampler()
+            return res if isinstance(res, dict) else None
+        except Exception:
+            return None
+
+    def _sample_edac(self) -> tuple[int, int] | None:
+        if self._edac_sampler is None:
+            return None
+        try:
+            res = self._edac_sampler()
+            if isinstance(res, tuple) and len(res) == 2:
+                return int(res[0]), int(res[1])
+            return None
+        except Exception:
+            return None
 
     def _expire_locked(self, now: float) -> None:
         dead: list[str] = []
@@ -2783,11 +4105,29 @@ class ExternalTaskRegistry:
                     dead.append(tid)
             elif (now - t.last_heartbeat_mono) > t.heartbeat_ttl_s:
                 dead.append(tid)
+                exp_tgt: dict[str, Any] = {
+                    "task_id": tid,
+                    "kind": "external",
+                    "tenant": t.tenant,
+                    "batch_id": t.batch_id,
+                    "source": t.source,
+                    "summary": t.name,
+                    "status": "expired",
+                    "created_ms": t.registered_ms,
+                }
+                if t.model:
+                    exp_tgt["model"] = t.model
+                    exp_tgt["recipe"] = {"model": t.model}
                 self._telemetry.record(
                     "external_task_expired",
                     actor="system",
-                    target={"task_id": tid, "tenant": t.tenant, "batch_id": t.batch_id},
+                    target=exp_tgt,
                     detail=f"Heartbeat expired ({t.name})",
+                    metrics={
+                        "status": "expired",
+                        "error_category": "heartbeat_expired",
+                        "error_summary": clean_text(f"Heartbeat expired ({t.name})", MAX_ERROR_SUMMARY_CHARS),
+                    },
                 )
         for tid in dead:
             self._tasks.pop(tid, None)
@@ -2801,6 +4141,7 @@ class ExternalTaskRegistry:
         resumable: bool = True,
         batch_id: str | None = None,
         source: str | None = None,
+        model: str | None = None,
         heartbeat_ttl_s: float = DEFAULT_TASK_HEARTBEAT_TTL_S,
         progress: str = "",
     ) -> dict[str, Any]:
@@ -2809,8 +4150,11 @@ class ExternalTaskRegistry:
         tn = validate_tag(tenant, "tenant", required=True)
         assert tn is not None
         bid = validate_tag(batch_id, "batch_id")
+        clean_model = validate_model_name(model)
         clean_name = str(name or tid).strip()[:MAX_TASK_NAME_CHARS] or tid
         ttl = max(MIN_TASK_HEARTBEAT_TTL_S, min(MAX_TASK_HEARTBEAT_TTL_S, _require_finite_float(heartbeat_ttl_s, "heartbeat_ttl_s")))
+        init_hw = self._sample_hw()
+        init_edac = self._sample_edac()
         with self._lock:
             now = self._clock()
             now_ms = self._wall_ms()
@@ -2822,18 +4166,33 @@ class ExternalTaskRegistry:
                 resumable=bool(resumable),
                 batch_id=bid,
                 source=(validate_tag(source, "source") if isinstance(source, str) and SAFE_TAG_RE.match(source.strip()) else "external-ai"),
+                model=clean_model,
                 state="running",
                 progress=str(progress or "")[:MAX_PROGRESS_CHARS],
                 heartbeat_ttl_s=ttl,
                 registered_ms=now_ms,
                 last_heartbeat_mono=now,
                 last_heartbeat_ms=now_ms,
+                start_edac=init_edac,
             )
+            task.merge_hw_sample(init_hw)
             self._tasks[tid] = task
+            reg_tgt: dict[str, Any] = {
+                "task_id": tid,
+                "kind": "external",
+                "tenant": tn,
+                "batch_id": bid,
+                "source": task.source,
+                "summary": clean_name,
+                "resumable": bool(resumable),
+                "created_ms": now_ms,
+            }
+            if clean_model:
+                reg_tgt["model"] = clean_model
             self._telemetry.record(
                 "external_task_registered",
                 actor=tn,
-                target={"task_id": tid, "kind": "external", "tenant": tn, "batch_id": bid, "source": task.source, "summary": clean_name, "resumable": bool(resumable), "created_ms": now_ms},
+                target=reg_tgt,
                 detail=clean_name,
                 ts_ms=now_ms,
             )
@@ -2929,12 +4288,23 @@ class ExternalTaskRegistry:
                     cleared_ids.append(tid)
         return cleared_ids
 
-    def set_state(self, task_id: str, state: str, *, progress: str | None = None) -> dict[str, Any]:
+    def set_state(
+        self,
+        task_id: str,
+        state: str,
+        *,
+        progress: str | None = None,
+        error: str | None = None,
+        stages: dict[str, float] | None = None,
+        extra_metrics: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         tid = validate_tag(task_id, "task_id", required=True)
         assert tid is not None
         st = str(state or "").strip().lower()
         if st not in VALID_TASK_STATES:
             raise BadSchedulerInputError(f"Invalid task state {state!r}")
+        fin_hw = self._sample_hw() if st in ("done", "failed") else None
+        fin_edac = self._sample_edac() if st in ("done", "failed") else None
         with self._lock:
             now = self._clock()
             now_ms = self._wall_ms()
@@ -2943,6 +4313,11 @@ class ExternalTaskRegistry:
             if t is None:
                 raise SchedulerError(f"Task {tid} is not registered")
             prev = t.state
+            if prev == "paused" and st != "paused" and t.paused_since_ms is not None:
+                t.total_paused_ms += max(0, now_ms - t.paused_since_ms)
+                t.paused_since_ms = None
+            elif prev != "paused" and st == "paused":
+                t.paused_since_ms = now_ms
             t.state = st
             t.last_heartbeat_mono = now
             t.last_heartbeat_ms = now_ms
@@ -2969,13 +4344,48 @@ class ExternalTaskRegistry:
                     ts_ms=now_ms,
                 )
             elif st in ("done", "failed"):
-                dur_s = round(max(0.0, (now_ms - t.registered_ms) / MS_PER_SEC), ROUND_S_DIGITS) if t.registered_ms else None
+                active_ms = max(0, (now_ms - t.registered_ms) - t.total_paused_ms) if t.registered_ms else 0
+                dur_s = round(active_ms / MS_PER_SEC, ROUND_S_DIGITS) if t.registered_ms else None
+                done_metrics: dict[str, Any] = {"status": st}
+                if dur_s is not None:
+                    done_metrics["render_s"] = dur_s
+                if st == "failed":
+                    err_sum = clean_text(error or t.progress, MAX_ERROR_SUMMARY_CHARS)
+                    if err_sum:
+                        done_metrics["error_summary"] = err_sum
+                    done_metrics["error_category"] = classify_error(st, err_sum)
+                st_clean = sanitize_stages(stages)
+                if st_clean is not None:
+                    done_metrics["stages"] = st_clean
+                t.merge_hw_sample(fin_hw)
+                for mk, mv in t.build_hw_metrics(fin_edac).items():
+                    done_metrics[mk] = mv
+                if isinstance(extra_metrics, dict):
+                    for mk in (
+                        "peak_temp_c", "peak_power_w", "hot_warn", "hot_crit", "hottest_card",
+                        "temp_spread_c", "card_temps", "dram_free_mib", "edac_ce_delta", "edac_ue_delta",
+                    ):
+                        if mk in extra_metrics and extra_metrics[mk] is not None:
+                            done_metrics[mk] = extra_metrics[mk]
+                done_tgt: dict[str, Any] = {
+                    "task_id": tid,
+                    "kind": "external",
+                    "tenant": t.tenant,
+                    "batch_id": t.batch_id,
+                    "source": t.source,
+                    "summary": t.name,
+                    "status": st,
+                    "created_ms": t.registered_ms,
+                }
+                if t.model:
+                    done_tgt["model"] = t.model
+                    done_tgt["recipe"] = {"model": t.model}
                 self._telemetry.record(
                     "external_task_done",
                     actor=t.tenant,
-                    target={"task_id": tid, "kind": "external", "tenant": t.tenant, "batch_id": t.batch_id, "source": t.source, "summary": t.name, "status": st, "created_ms": t.registered_ms},
+                    target=done_tgt,
                     detail=t.progress or st,
-                    metrics={"status": st, **({"render_s": dur_s} if dur_s is not None else {})},
+                    metrics=done_metrics,
                     ts_ms=now_ms,
                 )
             return t.to_dict(now)
@@ -2990,6 +4400,7 @@ class ExternalTaskRegistry:
     ) -> dict[str, Any]:
         tid = validate_tag(task_id, "task_id", required=True)
         assert tid is not None
+        hb_hw = self._sample_hw()
         with self._lock:
             now = self._clock()
             now_ms = self._wall_ms()
@@ -2999,6 +4410,9 @@ class ExternalTaskRegistry:
                 raise SchedulerError(f"Task {tid} is not registered")
             t.last_heartbeat_mono = now
             t.last_heartbeat_ms = now_ms
+            t.card_release_mono = None
+            t.card_release_ms = None
+            t.merge_hw_sample(hb_hw)
             if progress is not None:
                 t.progress = str(progress)[:MAX_PROGRESS_CHARS]
             action = "continue"
@@ -3026,14 +4440,425 @@ class ExternalTaskRegistry:
                 action = "done"
             return {"ok": True, "action": action, "reason": reason, "task": t.to_dict(now)}
 
-    def has_running_card_holder(self) -> bool:
+    def dismiss(self, task_id: str) -> bool:
+        """Silently remove an auto-detected placeholder task without writing a duplicate finish event."""
+        with self._lock:
+            return self._tasks.pop(str(task_id), None) is not None
+
+    def has_explicit_registered(self, *, ignore_prefix: str = "auto-card-") -> bool:
+        """Check whether any explicit running task is present without expiring before passive keepalive."""
+        with self._lock:
+            return any(
+                t.state == "running" and not t.task_id.startswith(ignore_prefix)
+                for t in self._tasks.values()
+            )
+
+    def observe_card_activity(
+        self,
+        *,
+        cards_held: bool,
+        lock_reason: str | None = None,
+        hw_sample: dict[str, Any] | None = None,
+        ignore_prefix: str = "auto-card-",
+    ) -> bool:
+        """Keep lock/card-holding explicit tasks alive with continuous peaks, and auto-complete cleanly after release grace."""
+        reason = str(lock_reason or "").strip() or None
+        reason_lo = reason.lower() if reason else ""
+        ready_to_finish: list[str] = []
+        with self._lock:
+            now = self._clock()
+            now_ms = self._wall_ms()
+            explicit = [
+                t for t in self._tasks.values()
+                if t.state == "running" and not t.task_id.startswith(ignore_prefix)
+            ]
+            if not explicit:
+                self._expire_locked(now)
+                return False
+
+            holder_id: str | None = None
+            if cards_held:
+                if len(explicit) == 1:
+                    holder_id = explicit[0].task_id
+                else:
+                    matched: list[ExternalTask] = []
+                    if reason:
+                        matched = [t for t in explicit if t.observed_lock_reason == reason]
+                        if not matched:
+                            matched = [
+                                t for t in explicit
+                                if reason_lo in t.task_id.lower()
+                                or reason_lo in t.name.lower()
+                                or reason_lo in (t.source or "").lower()
+                            ]
+                    pool = matched if matched else explicit
+                    holder_id = max(pool, key=lambda x: x.registered_ms).task_id
+
+            for t in explicit:
+                if t.task_id == holder_id:
+                    t.merge_hw_sample(hw_sample)
+                    t.observed_card_hold = True
+                    if reason:
+                        t.observed_lock_reason = reason
+                    t.card_release_mono = None
+                    t.card_release_ms = None
+                    t.last_heartbeat_mono = now
+                    t.last_heartbeat_ms = now_ms
+                elif t.observed_card_hold:
+                    if t.card_release_mono is None:
+                        t.card_release_mono = now
+                        t.card_release_ms = now_ms
+                    elif (now - t.card_release_mono) >= self._release_grace_s:
+                        ready_to_finish.append(t.task_id)
+
+            self._expire_locked(now)
+            if not ready_to_finish:
+                return any(
+                    t.state == "running" and not t.task_id.startswith(ignore_prefix)
+                    for t in self._tasks.values()
+                )
+
+        end_edac = self._sample_edac()
+        with self._lock:
+            now = self._clock()
+            now_ms = self._wall_ms()
+            for tid in ready_to_finish:
+                t = self._tasks.get(tid)
+                if t is None or t.state != "running" or t.card_release_mono is None:
+                    continue
+                if (now - t.card_release_mono) < self._release_grace_s:
+                    continue
+                t.state = "done"
+                if not t.progress:
+                    t.progress = "Completed (cards released)"
+                fin_ms = t.card_release_ms if t.card_release_ms is not None else now_ms
+                active_ms = max(0, (fin_ms - t.registered_ms) - t.total_paused_ms) if t.registered_ms else 0
+                dur_s = round(active_ms / MS_PER_SEC, ROUND_S_DIGITS) if t.registered_ms else None
+                done_metrics: dict[str, Any] = {"status": "done", **t.build_hw_metrics(end_edac)}
+                if dur_s is not None:
+                    done_metrics["render_s"] = dur_s
+                t.last_heartbeat_mono = now
+                t.last_heartbeat_ms = now_ms
+                obs_tgt: dict[str, Any] = {
+                    "task_id": tid,
+                    "kind": "external",
+                    "tenant": t.tenant,
+                    "batch_id": t.batch_id,
+                    "source": t.source,
+                    "summary": t.name,
+                    "status": "done",
+                    "created_ms": t.registered_ms,
+                }
+                if t.model:
+                    obs_tgt["model"] = t.model
+                    obs_tgt["recipe"] = {"model": t.model}
+                self._telemetry.record(
+                    "external_task_done",
+                    actor=t.tenant,
+                    target=obs_tgt,
+                    detail=t.progress,
+                    metrics=done_metrics,
+                    ts_ms=now_ms,
+                )
+            return any(
+                t.state == "running" and not t.task_id.startswith(ignore_prefix)
+                for t in self._tasks.values()
+            )
+
+    def has_explicit_running(self, *, ignore_prefix: str = "auto-card-") -> bool:
         with self._lock:
             now = self._clock()
             self._expire_locked(now)
-            return any(t.state == "running" for t in self._tasks.values())
+            return any(
+                t.state == "running" and not t.task_id.startswith(ignore_prefix)
+                for t in self._tasks.values()
+            )
+
+    def has_running_card_holder(self, *, allow_auto_card_lock: bool = False) -> bool:
+        with self._lock:
+            now = self._clock()
+            self._expire_locked(now)
+            for t in self._tasks.values():
+                if t.state != "running":
+                    continue
+                if allow_auto_card_lock and t.task_id.startswith("auto-card-") and t.source == "card-lock":
+                    continue
+                return True
+            return False
 
     def snapshot(self) -> list[dict[str, Any]]:
         with self._lock:
             now = self._clock()
             self._expire_locked(now)
             return [t.to_dict(now) for t in self._tasks.values() if t.state in ("running", "paused")]
+
+
+def record_stack_switch_to_archive(
+    from_stack: str | None,
+    to_stack: str | None,
+    switch_s: float,
+    *,
+    actor: str = OPERATOR,
+    archive_path: Path | None = None,
+    wall_ms_fn: Callable[[], int] | None = None,
+) -> bool:
+    """Record one CLI or out-of-band stack switch directly into the durable SQLite archive."""
+    if not isinstance(switch_s, (int, float)) or isinstance(switch_s, bool) or not math.isfinite(float(switch_s)) or float(switch_s) < 0.0:
+        return False
+    db_p = Path(archive_path) if archive_path is not None else (DEFAULT_SCHEDULER_STATE_DIR / ARCHIVE_DB_FILENAME)
+    wfn = wall_ms_fn if wall_ms_fn is not None else (lambda: int(time.time() * MS_PER_SEC))
+    with OptimizationArchive(db_p, wall_ms_fn=wfn) as arch:
+        arch.record_event(
+            {
+                "type": "stack_switch",
+                "ts_ms": int(wfn()),
+                "actor": str(actor or OPERATOR),
+                "target": {"from_stack": from_stack, "to_stack": to_stack},
+                "metrics": {"switch_s": round(float(switch_s), ROUND_S_DIGITS)},
+            }
+        )
+        return arch.write_errors == 0
+
+
+class SchedulerTaskClient:
+    """Fail-open stdlib HTTP client for cooperative pause/resume of external AI tasks (e.g. LoRA training)."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        task_id: str,
+        name: str,
+        tenant: str = OPERATOR,
+        source: str = "external-ai",
+        model: str | None = None,
+        resumable: bool = True,
+        heartbeat_ttl_s: float = DEFAULT_TASK_HEARTBEAT_TTL_S,
+        owner_token_file: Path = DEFAULT_OWNER_TOKEN_FILE,
+        timeout_s: float = SCHEDULER_CLIENT_TIMEOUT_S,
+    ) -> None:
+        self._base = str(base_url).rstrip("/")
+        self._task_id = validate_tag(task_id, "task_id", required=True) or "ext-task"
+        self._name = clean_text(name, MAX_TASK_NAME_CHARS) or self._task_id
+        self._tenant = validate_tag(tenant, "tenant") or OPERATOR
+        self._source = validate_tag(source, "source") or "external-ai"
+        self._model = validate_model_name(model)
+        self._resumable = bool(resumable)
+        self._ttl_s = float(heartbeat_ttl_s)
+        self._token_file = Path(owner_token_file)
+        self._timeout_s = max(0.1, float(timeout_s))
+        self._registered = False
+
+    @property
+    def task_id(self) -> str:
+        return self._task_id
+
+    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        url = f"{self._base}{path}"
+        headers = {"Content-Type": "application/json", H3_SOURCE_HEADER: self._source}
+        tok = read_owner_token(self._token_file)
+        if tok:
+            headers[OWNER_TOKEN_HEADER] = tok
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            obj = json.loads(raw) if raw.strip() else {}
+            return obj if isinstance(obj, dict) else None
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            return None
+        except (OSError, urllib.error.URLError, ValueError):
+            return None
+
+    def register(self, *, progress: str = "") -> bool:
+        body: dict[str, Any] = {
+            "task_id": self._task_id,
+            "name": self._name,
+            "tenant": self._tenant,
+            "source": self._source,
+            "resumable": self._resumable,
+            "heartbeat_ttl_s": self._ttl_s,
+            "progress": clean_text(progress, MAX_PROGRESS_CHARS) or "",
+        }
+        if self._model:
+            body["model"] = self._model
+        obj = self._post("/scheduler/tasks/register", body)
+        ok = bool(obj and obj.get("ok"))
+        if ok:
+            self._registered = True
+        return ok
+
+    def heartbeat(self, progress: str = "") -> dict[str, Any]:
+        if not self._registered:
+            return {"ok": False, "action": "continue"}
+        obj = self._post(
+            f"/scheduler/tasks/{self._task_id}/heartbeat",
+            {"progress": clean_text(progress, MAX_PROGRESS_CHARS) or ""},
+        )
+        if not obj or not obj.get("ok"):
+            return {"ok": False, "action": "continue"}
+        return obj
+
+    def set_state(
+        self,
+        state: str,
+        *,
+        progress: str = "",
+        error: str | None = None,
+        stages: dict[str, float] | None = None,
+    ) -> bool:
+        if not self._registered:
+            return False
+        body: dict[str, Any] = {"state": str(state), "progress": clean_text(progress, MAX_PROGRESS_CHARS) or ""}
+        if error:
+            body["error"] = clean_text(error, MAX_ERROR_SUMMARY_CHARS)
+        st_c = sanitize_stages(stages)
+        if st_c:
+            body["stages"] = st_c
+        obj = self._post(f"/scheduler/tasks/{self._task_id}/state", body)
+        return bool(obj and obj.get("ok"))
+
+
+def read_tt_refcnt(path: Path = TT_REFCNT_PATH) -> int | None:
+    """Read /sys/module/tenstorrent/refcnt passively; returns None if module absent."""
+    try:
+        return int(Path(path).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def wait_tt_refcnt_zero(
+    *,
+    timeout_s: float = DEFAULT_REFCNT_TIMEOUT_S,
+    poll_s: float = DEFAULT_REFCNT_POLL_S,
+    refcnt_fn: Callable[[], int | None] = read_tt_refcnt,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Wait until Tenstorrent kernel refcnt reaches 0 (or module absent). Returns False on timeout."""
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    step = max(0.01, float(poll_s))
+    while True:
+        rc = refcnt_fn()
+        if rc is None or rc == 0:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        sleep_fn(step)
+
+
+class CardServiceHandoff:
+    """Generic P150 card handoff between an external AI task (e.g. training) and inference services."""
+
+    def __init__(
+        self,
+        *,
+        stack: str = "h3image",
+        lock_file: Path = DEFAULT_STACK_LOCK_PATH,
+        refcnt_fn: Callable[[], int | None] = read_tt_refcnt,
+        run_cmd: Callable[[Sequence[str]], int] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        refcnt_timeout_s: float = DEFAULT_REFCNT_TIMEOUT_S,
+        refcnt_poll_s: float = DEFAULT_REFCNT_POLL_S,
+    ) -> None:
+        self._stack = str(stack if stack in STACK_SERVICE_UNITS else "h3image")
+        self._lock_file = Path(lock_file)
+        self._refcnt_fn = refcnt_fn
+        self._run_cmd = run_cmd if run_cmd is not None else self._default_run_cmd
+        self._sleep_fn = sleep_fn
+        self._refcnt_timeout_s = float(refcnt_timeout_s)
+        self._refcnt_poll_s = float(refcnt_poll_s)
+        self._saved_lock_bytes: bytes | None = None
+
+    @staticmethod
+    def _default_run_cmd(argv: Sequence[str]) -> int:
+        try:
+            done = subprocess.run(list(argv), capture_output=True, text=True, timeout=180, check=False)
+            return int(done.returncode)
+        except (OSError, subprocess.TimeoutExpired):
+            return 1
+
+    def _wait_refcnt_zero(self) -> bool:
+        return wait_tt_refcnt_zero(
+            timeout_s=self._refcnt_timeout_s,
+            poll_s=self._refcnt_poll_s,
+            refcnt_fn=self._refcnt_fn,
+            sleep_fn=self._sleep_fn,
+        )
+
+    def _restore_lock_file(self) -> bool:
+        """Atomically restore saved stack lock bytes with 0o644 mode via O_EXCL|O_NOFOLLOW, refusing symlinks."""
+        if self._saved_lock_bytes is None:
+            return True
+        parent = self._lock_file.parent
+        if parent.is_symlink() or self._lock_file.is_symlink():
+            return False
+        tmp: Path | None = None
+        fd = -1
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+            if parent.is_symlink() or self._lock_file.is_symlink():
+                return False
+            tmp = parent / f".{self._lock_file.name}.tmp_{os.getpid()}_{uuid.uuid4().hex[:LOCK_TMP_HEX_CHARS]}"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(tmp), flags, STACK_LOCK_FILE_MODE)
+            os.fchmod(fd, STACK_LOCK_FILE_MODE)
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                fh.write(self._saved_lock_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if self._lock_file.is_symlink():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                return False
+            os.replace(tmp, self._lock_file)
+            return True
+        except OSError:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp is not None:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            return False
+
+    def on_pause_hand_to_inference(self) -> bool:
+        """After external AI task closes cards, wait refcnt==0, suspend stack lock, and start inference service."""
+        if not self._wait_refcnt_zero():
+            return False
+        self._saved_lock_bytes = None
+        try:
+            if self._lock_file.is_file() and not self._lock_file.is_symlink():
+                self._saved_lock_bytes = self._lock_file.read_bytes()
+                self._lock_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        unit = STACK_SERVICE_UNITS[self._stack]
+        if self._run_cmd(["systemctl", "--user", "start", unit]) != 0:
+            if self._restore_lock_file():
+                self._saved_lock_bytes = None
+            return False
+        return True
+
+    def on_resume_reclaim_cards(self) -> bool:
+        """Stop inference services, verify refcnt==0, and restore stack lock before external AI task re-opens cards."""
+        for unit in STACK_SERVICE_UNITS.values():
+            self._run_cmd(["systemctl", "--user", "stop", unit])
+        if not self._wait_refcnt_zero():
+            return False
+        if self._saved_lock_bytes is not None:
+            if self._restore_lock_file():
+                self._saved_lock_bytes = None
+        return True

@@ -452,3 +452,125 @@ def test_floor19_audio_gate_ola_kweight_and_constant_envelope_lag() -> None:
     assert cmp_tone["env_lag_ms"] == 0.0 and cmp_tone["env_pcc"] == 1.0
 
 
+def test_wave8_normalize_waveform_lufs_dynamic(monkeypatch) -> None:
+    """Wave 8 A3 red-first: piped ffmpeg loudnorm hits -16 LUFS on quiet 73f audio, guards <0.400s short clips & bools."""
+    sr = SR_32K
+    # 1. Quiet -46.5 LUFS 73f (3.0417s = 97333 samples) [1, 2, N] stereo -> exact -16.0 LUFS (+/-1.0 dB), exact shape/dtype
+    n_73f = int(round((73.0 / 24.0) * sr))
+    t = np.arange(n_73f, dtype=np.float64) / float(sr)
+    env = np.sin(math.pi * np.clip(t / (n_73f / float(sr)), 0.0, 1.0)) ** 0.5
+    quiet_l = (env * (0.004 * np.sin(2.0 * math.pi * 260.0 * t) + 0.002 * np.sin(2.0 * math.pi * 780.0 * t))).astype(np.float32)
+    quiet_r = (env * (0.0038 * np.sin(2.0 * math.pi * 260.0 * t + 0.3) + 0.0022 * np.sin(2.0 * math.pi * 520.0 * t))).astype(np.float32)
+    quiet_3d = np.stack([quiet_l, quiet_r], axis=0)[None, :, :]  # [1, 2, N]
+    in_lufs = ag.measure_integrated_lufs(quiet_3d, sr)
+    assert -52.0 <= in_lufs <= -42.0, f"expected quiet test clip around -46.5 LUFS, got {in_lufs}"
+
+    out_3d, meta = ag.normalize_waveform_lufs_dynamic(quiet_3d, sample_rate=sr, target_lufs=-16.0)
+    assert out_3d.shape == quiet_3d.shape
+    assert out_3d.dtype == np.float32
+    assert meta["enabled"] is True and meta["mode"] == "ffmpeg_loudnorm"
+    out_lufs = ag.measure_integrated_lufs(out_3d, sr)
+    assert abs(out_lufs - (-16.0)) <= 1.0, f"expected -16.0 +/-1.0 LUFS, got {out_lufs:.2f} ({meta})"
+    rep = ag.evaluate_waveform(out_3d, sample_rate=sr, video_duration_s=73.0 / 24.0)
+    assert rep.passed, f"normalized dynamic audio failed audio gate: {rep.failures}"
+
+    # 2. Short clip (< 0.400s LUFS_BLOCK_S, e.g. 5f = 0.208s) delegates to linear normalizer (NO -2.23 LUFS ffmpeg blowup!)
+    n_5f = int(round((5.0 / 24.0) * sr))
+    t5 = np.arange(n_5f, dtype=np.float64) / float(sr)
+    short_wf = np.stack([0.025 * np.sin(2.0 * math.pi * 440.0 * t5), 0.025 * np.sin(2.0 * math.pi * 445.0 * t5)], axis=0).astype(np.float32)
+    short_out, short_meta = ag.normalize_waveform_lufs_dynamic(short_wf, sample_rate=sr, target_lufs=-16.0)
+    assert short_out.shape == short_wf.shape
+    assert short_meta["mode"] == "linear_short_clip"
+    short_lufs = ag.measure_integrated_lufs(short_out, sr)
+    assert abs(short_lufs - (-16.0)) <= 1.0, f"short clip blew up to {short_lufs:.2f} LUFS!"
+
+    # 3. Dead silence must never be amplified; target_lufs == 0.0 is an exact no-op
+    zeros = np.zeros((1, 2, sr), dtype=np.float32)
+    z_out, z_meta = ag.normalize_waveform_lufs_dynamic(zeros, sample_rate=sr, target_lufs=-16.0)
+    assert float(np.max(np.abs(z_out))) == 0.0 and z_meta["applied_gain_db"] == 0.0
+    noop, noop_meta = ag.normalize_waveform_lufs_dynamic(quiet_3d, sample_rate=sr, target_lufs=0.0)
+    assert np.array_equal(noop, quiet_3d) and noop_meta["enabled"] is False
+
+    # 4. Reject (-5.0, 0.0), <-30.0, NaN, and bool targets
+    for bad_tgt in (-2.0, -4.9, -31.0, float("nan"), True, False):
+        with pytest.raises(ValueError):
+            ag.normalize_waveform_lufs_dynamic(quiet_3d, sample_rate=sr, target_lufs=bad_tgt)  # type: ignore[arg-type]
+
+    # 5. Missing ffmpeg falls back cleanly to linear normalizer
+    monkeypatch.setattr(ag.subprocess, "Popen", lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError("no ffmpeg")))
+    fb_out, fb_meta = ag.normalize_waveform_lufs_dynamic(quiet_3d, sample_rate=sr, target_lufs=-16.0)
+    assert fb_out.shape == quiet_3d.shape
+    assert fb_meta["mode"] == "linear_ffmpeg_missing"
+    assert fb_meta["applied_gain_db"] > 0.0
+
+
+def test_saudit_wave8_vuln1_lufs_dynamic_interrupt_kills_and_closes(monkeypatch) -> None:
+    """/saudit VULN-1 red-first: BaseException during ffmpeg communicate() must kill/wait child and close pipes."""
+    sr = SR_32K
+    wf = _make_clean_stereo(dur_s=1.0, sr=sr)
+    events: list[str] = []
+
+    class _FakeInterruptPopen:
+        def __init__(self, *a, **kw):
+            self.returncode = None
+
+        def __enter__(self):
+            events.append("enter")
+            return self
+
+        def __exit__(self, *exc):
+            events.append("exit")
+            return False
+
+        def communicate(self, input=None, timeout=None):
+            raise KeyboardInterrupt("simulated cancel")
+
+        def kill(self):
+            events.append("kill")
+
+        def wait(self, timeout=None):
+            events.append("wait")
+            self.returncode = -9
+            return -9
+
+    monkeypatch.setattr(ag.subprocess, "Popen", _FakeInterruptPopen)
+    with pytest.raises(KeyboardInterrupt):
+        ag.normalize_waveform_lufs_dynamic(wf, sample_rate=sr, target_lufs=-16.0)
+    assert "kill" in events and "wait" in events and "exit" in events
+
+
+def test_wave3_no_require_stereo_cli_and_low_sr_lufs_fallback(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Wave 3 #35: --no-require-stereo CLI flag wires AudioGateThresholds(require_stereo=False) & low sr <= 2*f0 returns LUFS_SILENCE_FLOOR_DB."""
+    import json as _json
+
+    # 1. Low sample rate <= 2 * KWEIGHT_S1_F0_HZ (~3363.9 Hz) must not raise ValueError in evaluate_waveform
+    for low_sr in (2000, 3363):
+        t = np.arange(low_sr, dtype=np.float32) / float(low_sr)
+        env = np.sin(math.pi * np.clip(t, 0.0, 1.0)) ** 0.5
+        mono_low = (env * 0.25 * np.sin(2.0 * math.pi * 440.0 * t)).astype(np.float32)[None, :]
+        thr_low = ag.AudioGateThresholds(expected_sample_rate=low_sr, require_stereo=False)
+        rep_low = ag.evaluate_waveform(mono_low, sample_rate=low_sr, thresholds=thr_low)
+        assert rep_low.passed, f"Expected low-sr report to pass, got failures={rep_low.failures}"
+        assert rep_low.integrated_lufs == ag.LUFS_SILENCE_FLOOR_DB
+
+    # 2. main() --no-require-stereo allows mono track (passes with flag, fails without flag)
+    mono_wf = _make_clean_stereo(dur_s=1.0, sr=16000)[:1, :]
+    dummy_clip = tmp_path / "mono_16k.mp4"
+    dummy_clip.write_bytes(b"FAKE")
+
+    def _fake_probe(_path):
+        return mono_wf, 16000, 1.0, {"audio_start_time": 0.0, "video_start_time": 0.0}
+
+    monkeypatch.setattr(ag, "probe_media_audio", _fake_probe)
+    rc_strict = ag.main([str(dummy_clip), "--expected-sr", "16000", "--json"])
+    out_strict = _json.loads(capsys.readouterr().out)
+    assert rc_strict == 1 and out_strict[0]["passed"] is False
+
+    rc_flex = ag.main([str(dummy_clip), "--expected-sr", "16000", "--no-require-stereo", "--json"])
+    out_flex = _json.loads(capsys.readouterr().out)
+    assert rc_flex == 0 and out_flex[0]["passed"] is True
+
+
+
+
+

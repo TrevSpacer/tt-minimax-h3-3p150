@@ -29,7 +29,7 @@ COMFY_ITEM_MIN_GRAPH_LEN = 3
 
 def _import_scheduler():
     here = Path(__file__).resolve().parent
-    for cand in (here.parent, here.parent.parent / "tt_minimax_h3"):
+    for cand in (here, here.parent, here.parent.parent / "tt_minimax_h3"):
         c_str = str(cand)
         if cand.is_dir() and c_str not in sys.path:
             sys.path.insert(0, c_str)
@@ -65,6 +65,7 @@ class ComfyQueueGate:
         self._orig_get = prompt_queue.get
         self._orig_task_done = prompt_queue.task_done
         self._installed = False
+        self._stage_starts: dict[str, dict[str, float]] = {}
 
     @property
     def scheduler(self) -> Any:
@@ -225,6 +226,12 @@ class ComfyQueueGate:
                             i = q.task_counter
                             q.currently_running[i] = copy.deepcopy(item)
                             q.task_counter += 1
+                            try:
+                                st0 = self._sched_mod.read_h6_stage_counters()
+                                if st0 is not None:
+                                    self._stage_starts[chosen.work_id] = st0
+                            except Exception:
+                                pass
                             srv = getattr(q, "server", None)
                             if srv is not None and hasattr(srv, "queue_updated"):
                                 srv.queue_updated()
@@ -258,29 +265,115 @@ class ComfyQueueGate:
                     pid = str(cur[1])
                     if len(cur) >= COMFY_ITEM_MIN_GRAPH_LEN and isinstance(cur[COMFY_ITEM_GRAPH_IDX], dict):
                         graph = cur[COMFY_ITEM_GRAPH_IDX]
-            res = self._orig_task_done(item_id, history_result, status, process_item=process_item)
+            est_s: float | None = None
             if pid:
                 with q.mutex:
                     if hasattr(q, "get_history"):
                         hist_snap = q.get_history(max_items=HISTORY_LIMIT_DEFAULT)
                     else:
                         hist_snap = dict(getattr(q, "history", {}))
-                est_s: float | None = None
                 try:
+                    if isinstance(hist_snap, dict) and pid in hist_snap:
+                        hist_snap = {k: v for k, v in hist_snap.items() if k != pid}
                     if hist_snap:
                         by_key, overall_s, _ = self._sched_mod.run_seconds(hist_snap)
                         if graph is not None:
-                            est_s = by_key.get(self._sched_mod.settings_key(graph), overall_s)
-                        else:
+                            est_s = by_key.get(self._sched_mod.settings_key(graph))
+                        if est_s is None and graph is not None:
+                            est_s = self._sched.estimate_for_recipe(self._sched_mod.extract_graph_recipe(graph))
+                        if est_s is None:
                             est_s = overall_s
+                    elif graph is not None:
+                        est_s = self._sched.estimate_for_recipe(self._sched_mod.extract_graph_recipe(graph))
                 except Exception:
                     est_s = None
+            res = self._orig_task_done(item_id, history_result, status, process_item=process_item)
+            if pid:
                 st_str = getattr(status, "status_str", None) or (status.get("status_str") if isinstance(status, dict) else "success")
+                err_msg: str | None = None
+                st_msgs = getattr(status, "messages", None)
+                if st_msgs is None and isinstance(status, dict):
+                    st_msgs = status.get("messages")
+                if isinstance(st_msgs, (list, tuple)):
+                    for m in st_msgs:
+                        if isinstance(m, (list, tuple)) and len(m) >= 2 and str(m[0]) == "execution_error" and isinstance(m[1], dict):
+                            md = m[1]
+                            nt = str(md.get("node_type") or "").strip()
+                            et = str(md.get("exception_type") or "").strip()
+                            em = str(md.get("exception_message") or "").strip()
+                            parts = [x for x in (nt, et, em) if x]
+                            if parts:
+                                err_msg = ": ".join(parts)
+                                break
+                stages_d: dict[str, float] | None = None
+                st_start = self._stage_starts.pop(pid, None)
                 try:
-                    self._sched.note_finished(pid, status=str(st_str or "success"), est_s=est_s)
+                    st_end = self._sched_mod.read_h6_stage_counters() if st_start is not None else None
+                    if st_start is not None and st_end is not None and st_end.get("uptime_s", 0.0) >= st_start.get("uptime_s", 0.0):
+                        dit_d = max(0.0, float(st_end.get("total_dit_s", 0.0)) - float(st_start.get("total_dit_s", 0.0)))
+                        vae_d = max(
+                            0.0,
+                            (float(st_end.get("vae_total_s", 0.0)) + float(st_end.get("vae_enc_total_s", 0.0)))
+                            - (float(st_start.get("vae_total_s", 0.0)) + float(st_start.get("vae_enc_total_s", 0.0))),
+                        )
+                        if dit_d > 0.0 or vae_d > 0.0:
+                            stages_d = {"dit_s": round(dit_d, 1), "vae_s": round(vae_d, 1)}
                 except Exception:
-                    pass
+                    stages_d = None
+                dram_mib: float | None = None
+                try:
+                    dram_mib = self._sched_mod.read_ready_dram_free_mib()
+                except Exception:
+                    dram_mib = None
+                try:
+                    deleg = bool(self._sched_mod.classify_graph(graph).get("delegated")) if graph is not None else False
+                    self._sched.note_finished(
+                        pid,
+                        status=str(st_str or "success"),
+                        est_s=est_s,
+                        error=err_msg,
+                        stages=stages_d,
+                        dram_free_mib=dram_mib,
+                        delegated=deleg,
+                    )
+                except Exception as exc:
+                    print(f"[h3-queue-gate] WARN: note_finished({pid}) failed: {exc}", flush=True)
             return res
+
+        orig_del = getattr(q, "delete_queue_item", None)
+        self._orig_delete_queue_item = orig_del if callable(orig_del) else None
+        if callable(orig_del):
+            def _wrapped_delete_queue_item(function: Any) -> Any:
+                removed_ids: list[str] = []
+                with q.mutex:
+                    for it in list(q.queue):
+                        try:
+                            if len(it) >= 2 and function(it):
+                                removed_ids.append(str(it[1]))
+                        except Exception:
+                            pass
+                res = orig_del(function)
+                for pid_r in removed_ids:
+                    try:
+                        self._sched.note_finished(pid_r, status="cancelled")
+                    except Exception:
+                        pass
+                return res
+            q.delete_queue_item = _wrapped_delete_queue_item
+
+        orig_wipe = getattr(q, "wipe_queue", None)
+        if callable(orig_wipe):
+            def _wrapped_wipe_queue() -> Any:
+                with q.mutex:
+                    wiped_ids = [str(it[1]) for it in list(q.queue) if len(it) >= 2]
+                res = orig_wipe()
+                for pid_w in wiped_ids:
+                    try:
+                        self._sched.note_finished(pid_w, status="cancelled")
+                    except Exception:
+                        pass
+                return res
+            q.wipe_queue = _wrapped_wipe_queue
 
         q.put = _wrapped_put
         q.get = _wrapped_get
@@ -331,7 +424,10 @@ class ComfyQueueGate:
                     w = self._item_to_work(it)
                     if allowed_tenant is not None and w.tenant != allowed_tenant:
                         raise s.SchedulerError("Cannot cancel another user's job")
-                    if q.delete_queue_item(lambda a: len(a) >= 2 and str(a[1]) == pid):
+                    del_fn = getattr(self, "_orig_delete_queue_item", None) or q.delete_queue_item
+                    del_res = del_fn(lambda a: len(a) >= 2 and str(a[1]) == pid)
+                    still_present = any(len(x) >= 2 and str(x[1]) == pid for x in list(q.queue))
+                    if del_res is True or not still_present:
                         outcome = "deleted_pending"
                     break
             else:
@@ -394,6 +490,11 @@ def install_on_queue(
         s = _import_scheduler()
         arm_g = float(os.environ.get("H3_PRIORITY_ARM_GRACE_S", str(s.DEFAULT_ARM_GRACE_S)))
         hand_g = float(os.environ.get("H3_PRIORITY_HANDOFF_GRACE_S", str(s.DEFAULT_HANDOFF_GRACE_S)))
+        state_p = (
+            s.DEFAULT_SCHEDULER_STATE_DIR / "video_priority.json"
+            if telemetry is not None and getattr(telemetry, "_path", None) is not None
+            else None
+        )
         sched_obj = s.FairQueueScheduler(
             kind="video",
             clock=clock,
@@ -401,6 +502,7 @@ def install_on_queue(
             telemetry=telemetry,
             arm_grace_s=arm_g,
             handoff_grace_s=hand_g,
+            state_path=state_p,
         )
         gate = ComfyQueueGate(prompt_queue, scheduler=sched_obj, loop=loop)
         gate.install()
@@ -440,12 +542,14 @@ def install_if_available(token_file: Path | None = None) -> ComfyQueueGate | Non
     def _authed(request: Any) -> bool:
         return verify_owner_token(tok_path, request.headers.get(OWNER_TOKEN_HEADER))
 
+    @srv.routes.get("/api/tt_h3/scheduler")
     @srv.routes.get("/tt_h3/scheduler")
     async def _get_scheduler(request: Any):
         if not _authed(request):
             return web.json_response({"ok": False, "error": "forbidden"}, status=403)
         return web.json_response(gate.snapshot())
 
+    @srv.routes.post("/api/tt_h3/scheduler")
     @srv.routes.post("/tt_h3/scheduler")
     async def _post_scheduler(request: Any):
         if not _authed(request):

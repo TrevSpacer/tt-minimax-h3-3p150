@@ -25,9 +25,9 @@
         "cnr_id": "comfy-core"
       },
       "widgets_values": [
-        "## MiniMax H3 4x P150 K4 — 2-Shot Storyboard Continuity (Shot 1 -> Last Frame -> Shot 2)\n\n- **One-wire shot continuity:** `TTMiniMaxH3ExtractFrame (mode='last')` feeds Shot 1's final decoded frame directly into Shot 2's `first_frame` anchor with zero manual batch math.\n- **Single StackLoader:** Both shots share one `TTMiniMaxH3StackLoader` (`~46–48 s/shot` at `1280x704x141f`), saving both `shot1` and `shot2` MP4s after passing `TTMiniMaxH3QualityGate`.\n- **Hero depth & precision:** Switch `profile` to **`pristine_hifi4`** (`0 B` instant switch, `HiFi4` FP32-acc dense SDPA) and stay at **`<=16` steps** (`10–16st`) for maximum foreground/background depth."
+        "## MiniMax H3 4x P150 K4 \u2014 2-Shot Storyboard Continuity (Shot 1 -> Last Frame -> Shot 2)\n\n- **One-wire shot continuity:** `TTMiniMaxH3ExtractFrame (mode='last')` feeds Shot 1's final decoded frame directly into Shot 2's `first_frame` anchor with zero manual batch math.\n- **Single StackLoader:** Both shots share one `TTMiniMaxH3StackLoader` (`~46\u201348 s/shot` at `1280x704x141f`), saving both `shot1` and `shot2` MP4s after passing `TTMiniMaxH3QualityGate`.\n- **Hero depth & precision:** Switch `profile` to **`pristine_hifi4`** (`0 B` instant switch, `HiFi4` FP32-acc dense SDPA) and stay at **`<=16` steps** (`10\u201316st`) for maximum foreground/background depth."
       ],
-      "title": "09 · H3 2-Shot Storyboard Continuity Guide"
+      "title": "09 \u00b7 H3 2-Shot Storyboard Continuity Guide"
     },
     {
       "id": 2,
@@ -131,8 +131,8 @@
         "Node name for S&R": "TTMiniMaxH3StackLoader"
       },
       "widgets_values": [
-        "fl2va — Image / Text / First+Last to Video (Sub-90s) [Default]",
-        "bfp8_sparse — Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
+        "fl2va \u2014 Image / Text / First+Last to Video (Sub-90s) [Default]",
+        "bfp8_sparse \u2014 Sub-90s Cinema Master v3 (1.5m 141f / 2.8m 243f) [Default]",
         "HD Widescreen 16:9 (1280x704) [Default]",
         "5.9s Standard Cinema (141 frames, ~90s) [Default]",
         true,
@@ -145,9 +145,11 @@
         "/tmp/tt_minimax_h3_h6.sock",
         "http://127.0.0.1:8198",
         180,
-        ""
+        "",
+        "None (Main Model)",
+        1.0
       ],
-      "title": "1. H3 4-Card Stack (fl2va · bfp8_sparse v3)"
+      "title": "1. H3 4-Card Stack (fl2va \u00b7 bfp8_sparse v3)"
     },
     {
       "id": 3,
@@ -233,7 +235,7 @@
         "bakeoff_bible_face_closeup.png",
         "image"
       ],
-      "title": "Optional Last Frame (<Picture 2> — Ctrl+B)"
+      "title": "Optional Last Frame (<Picture 2> \u2014 Ctrl+B)"
     },
     {
       "id": 5,
@@ -931,7 +933,7 @@
         "",
         false
       ],
-      "title": "Shot 2 · Multimodal Prompt Builder"
+      "title": "Shot 2 \u00b7 Multimodal Prompt Builder"
     },
     {
       "id": 22,
@@ -1023,7 +1025,7 @@
         704,
         141
       ],
-      "title": "Shot 2 · Positive Conditioning (FL2VA)"
+      "title": "Shot 2 \u00b7 Positive Conditioning (FL2VA)"
     },
     {
       "id": 23,
@@ -1113,7 +1115,7 @@
         704,
         141
       ],
-      "title": "Shot 2 · Negative Conditioning (FL2VA)"
+      "title": "Shot 2 \u00b7 Negative Conditioning (FL2VA)"
     },
     {
       "id": 24,
@@ -1191,7 +1193,7 @@
         "inherit",
         0
       ],
-      "title": "Shot 2 · Cinema Sampler"
+      "title": "Shot 2 \u00b7 Cinema Sampler"
     },
     {
       "id": 25,
@@ -1316,7 +1318,7 @@
         24.0,
         0.0
       ],
-      "title": "Shot 2 · Parallel Video+Audio VAE Decode"
+      "title": "Shot 2 \u00b7 Parallel Video+Audio VAE Decode"
     },
     {
       "id": 28,
@@ -1381,7 +1383,7 @@
         false,
         24.0
       ],
-      "title": "Shot 2 · Video + Audio Quality Gate"
+      "title": "Shot 2 \u00b7 Video + Audio Quality Gate"
     },
     {
       "id": 29,

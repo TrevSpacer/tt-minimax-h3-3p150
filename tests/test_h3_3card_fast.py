@@ -24,7 +24,7 @@ import tempfile
 import threading
 
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 TOOLS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "comfyui")
 ENGINE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tt_minimax_h3")
@@ -121,7 +121,8 @@ def test_h6_server_fast_wire_matches_h6_nodes() -> None:
 
     # Import only the pure socket helpers from h6_server_fast without requiring ttnn on CPU host
     spec = importlib.util.spec_from_file_location("_srv_src", os.path.join(ENGINE_DIR, "h6_server_fast.py"))
-    src = open(spec.origin, encoding="utf-8").read()
+    with open(spec.origin, encoding="utf-8") as _fh:
+        src = _fh.read()
     # Execute just the framing helpers block (everything before `def main`)
     ns: dict = {"__name__": "_srv_wire_test"}
     exec(
@@ -294,11 +295,13 @@ def test_profile_switch_node_noop_switch_and_red() -> None:
 
             while not stop.is_set():
                 if os.path.exists(prof_path):
-                    want = open(prof_path, encoding="utf-8").read().strip()
+                    with open(prof_path, encoding="utf-8") as _fh:
+                        want = _fh.read().strip()
                     os.unlink(prof_path)
                     prev = active[0]
                     active[0] = want
-                    open(ack_path, "w", encoding="utf-8").write(json.dumps({"ok": True, "previous": prev, "applied": want}))
+                    with open(ack_path, "w", encoding="utf-8") as _fh:
+                        _fh.write(json.dumps({"ok": True, "previous": prev, "applied": want}))
                 try:
                     conn, _ = srv.accept()
                 except socket.timeout:
@@ -496,7 +499,8 @@ def test_h6_server_recv_rejects_malformed_frame_lengths() -> None:
     import struct
 
     spec = importlib.util.spec_from_file_location("_srv_src_guard", os.path.join(ENGINE_DIR, "h6_server_fast.py"))
-    src = open(spec.origin, encoding="utf-8").read()
+    with open(spec.origin, encoding="utf-8") as _fh:
+        src = _fh.read()
     ns: dict = {"__name__": "_srv_guard_test"}
     exec(
         "import io, json, socket, struct, time, torch\n"
@@ -768,7 +772,8 @@ def test_sparse_profiles_and_layer_adaptive_constants() -> None:
     assert "bfp8_sparse" in input_spec and "bfp8_sparse_hi" in input_spec
 
     spec = importlib.util.spec_from_file_location("_stack_consts", os.path.join(ENGINE_DIR, "h6_stack_fast.py"))
-    txt = open(spec.origin, encoding="utf-8").read()
+    with open(spec.origin, encoding="utf-8") as _fh:
+        txt = _fh.read()
     assert "SPARSE_SDPA_MID_K = 36" in txt
     assert "SPARSE_SDPA_DEFAULT_K = 48" in txt
     assert "SPARSE_SDPA_HI_K = 56" in txt
@@ -779,7 +784,8 @@ def test_parse_sparse_k_bounds() -> None:
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("_stack_src", os.path.join(ENGINE_DIR, "h6_stack_fast.py"))
-    src_txt = open(spec.origin, encoding="utf-8").read()
+    with open(spec.origin, encoding="utf-8") as _fh:
+        src_txt = _fh.read()
     tree = ast.parse(src_txt)
     fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_parse_sparse_k")
     fn_src = ast.get_source_segment(src_txt, fn_node)
@@ -1785,7 +1791,8 @@ def test_partial_pin_db_l1_budget_and_kernel_cta_alignment() -> None:
 def test_long_seq_inner_bookend_constants_and_isolation() -> None:
     """Verify Floor 2 inner bookends activate at S >= 36,000 with K=64 while keeping outer bookends 0 & 49 dense."""
     p_stack = os.path.join(ENGINE_DIR, "h6_stack_fast.py")
-    src = open(p_stack, "r", encoding="utf-8").read()
+    with open(p_stack, "r", encoding="utf-8") as _fh:
+        src = _fh.read()
     assert "SPARSE_LONG_SEQ_INNER_MIN_S = 36000" in src
     assert "SPARSE_LONG_SEQ_INNER_K = 64" in src
     assert "is_long_inner_bk = use_long_inner_bk and (i == 1 or i == self.nblocks - 2)" in src
@@ -1844,9 +1851,12 @@ def test_card2_qwen3vl_vit_host_cache_lru_and_exactness() -> None:
 
 def test_server_and_audio_vae_thread_partition_no_oversubscription() -> None:
     """Verify h6_server_fast + Video VAE stitch + Audio PAR-3RES stay cleanly within EPYC physical core budget."""
-    srv_src = open(os.path.join(ENGINE_DIR, "h6_server_fast.py"), "r", encoding="utf-8").read()
-    vae_src = open(os.path.join(ENGINE_DIR, "h7_vae_fast.py"), "r", encoding="utf-8").read()
-    h6n_src = open(os.path.join(TOOLS_DIR, "h6_nodes.py"), "r", encoding="utf-8").read()
+    with open(os.path.join(ENGINE_DIR, "h6_server_fast.py"), "r", encoding="utf-8") as _fh:
+        srv_src = _fh.read()
+    with open(os.path.join(ENGINE_DIR, "h7_vae_fast.py"), "r", encoding="utf-8") as _fh:
+        vae_src = _fh.read()
+    with open(os.path.join(TOOLS_DIR, "h6_nodes.py"), "r", encoding="utf-8") as _fh:
+        h6n_src = _fh.read()
     assert "SERVER_TORCH_CPU_THREADS = 8" in srv_src
     assert "torch.set_num_threads(SERVER_TORCH_CPU_THREADS)" in srv_src
     assert "x_all = torch.zeros(self.tp, b_card, self.S_pad, VAE_DIM, dtype=torch.bfloat16)" in vae_src
@@ -8141,6 +8151,438 @@ def test_floor19_silicon_cache_nodes_api_and_ops_hardening(tmp_path: Path) -> No
         qsrv.server_close()
         qth.join(timeout=3)
         q2.dram_mib = orig_dram_mib
+
+
+def test_wave_b_qwen3vl_standalone_tracking_and_parent_header(tmp_path: Path, monkeypatch) -> None:
+    """Wave B: h3_3card_nodes sends X-H3-Parent-Tracked=1; h3_qwen3vl_card2 logs standalone /encode as qwen3_vl (skipping parent-tracked & vit_cache_miss)."""
+    import io
+    import threading
+    import urllib.error
+    import urllib.request
+    import torch
+    import h3_3card_nodes as h3n
+    import h3_qwen3vl_card2 as q2
+    import h3_queue_scheduler as sched
+
+    assert h3n.QWEN_PARENT_TRACKED_HEADER == "X-H3-Parent-Tracked"
+    assert q2.QWEN_PARENT_TRACKED_HEADER == "X-H3-Parent-Tracked"
+
+    qlog = tmp_path / "qwen_events.jsonl"
+    monkeypatch.setenv("H3_QWEN_EVENTS_LOG", str(qlog))
+
+    class _FakeQwenEncTrack:
+        vit_device = "card"
+        vit_fp32 = True
+        attn_bf16 = True
+        fidelity = "HiFi4"
+        fp32_acc = True
+        fuse_swiglu = True
+        bf16_layers = (6, 43)
+        load_s = 1.0
+        device = None
+
+        def prepare_sequence_host(self, prompt, images=None, ref_items=None, picture_label="Picture %d"):
+            if prompt == "miss_me":
+                raise KeyError("vit_cache_miss")
+            return {"prompt": prompt}
+
+        def encode(self, prompt, images=None, ref_items=None, **_kw):
+            return {
+                "cond": torch.zeros((1, 4, 8), dtype=torch.bfloat16),
+                "minimax_token_tags": torch.zeros((4,), dtype=torch.long),
+                "seq_len": 16,
+                "total_s": 0.002,
+            }
+
+    orig_dram_mib = q2.dram_mib
+    q2.dram_mib = lambda _dev: {"free_mib": 9000.0}
+    qsrv = q2._build_qwen_http_server(_FakeQwenEncTrack(), "127.0.0.1", 0, threading.Lock())
+    qth = threading.Thread(target=qsrv.serve_forever, daemon=True)
+    qth.start()
+    try:
+        qport = qsrv.server_address[1]
+
+        def _post(prompt_s: str, extra_hdrs: dict | None = None) -> int:
+            buf = io.BytesIO()
+            torch.save({"prompt": prompt_s}, buf)
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{qport}/encode",
+                data=buf.getvalue(),
+                headers={"Content-Type": "application/octet-stream", **(extra_hdrs or {})},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    r.read()
+                    return r.status
+            except urllib.error.HTTPError as e:
+                e.read()
+                e.close()
+                return e.code
+
+        # 1. Parent-tracked call (from h3_3card_nodes) -> NOT logged
+        assert _post("parent_video_prompt", {q2.QWEN_PARENT_TRACKED_HEADER: "1"}) == 200
+        # 2. vit_cache_miss (409) -> NOT logged
+        assert _post("miss_me") == 409
+        # 3. Standalone call -> logged as model="qwen3_vl" with render_s >= 0.001
+        assert _post("standalone_caption_bank") == 200
+
+        arch_p = qlog.parent / sched.ARCHIVE_DB_FILENAME
+        with sched.OptimizationArchive(arch_p) as arch:
+            ins = arch.insights(days=7)
+            assert "qwen3_vl" in ins["by_model"]
+            assert ins["by_model"]["qwen3_vl"]["jobs"] == 1
+            rows = arch.recent_tasks(limit=10)
+            assert len(rows) == 1 and rows[0]["model"] == "qwen3_vl"
+            # Raw SQLite row preserves 3-decimal render_s >= 0.001 even for fast 2ms encodes
+            import contextlib as _cl
+            import sqlite3 as _sq
+            with _cl.closing(_sq.connect(str(arch_p))) as _c:
+                raw_rs = _c.execute("SELECT render_s, stage_qwen_s FROM job_runs").fetchall()
+            assert len(raw_rs) == 1 and raw_rs[0][0] == pytest.approx(0.002) and raw_rs[0][1] is not None
+    finally:
+        qsrv.shutdown()
+        qsrv.server_close()
+        qth.join(timeout=3)
+        q2.dram_mib = orig_dram_mib
+
+
+def test_lora_hotswap_set_lora_lru_rollback_lofi_and_server_rpc(monkeypatch, tmp_path) -> None:
+    """Phase 3: H3FastStack.set_lora 3-slot RAM LRU, post-_ensure_out_lofi rollback, static self.lora refusal, no-op switch_ckpt, and h6_server_fast RPCs (zero h18_lora_merge import)."""
+    from collections import OrderedDict
+    from pathlib import Path
+    import test_h3_image_floor6 as f6
+
+    class _FakeTT:
+        def __init__(self, tag: str, val: float):
+            self.tag = tag
+            self.val = float(val)
+
+        def cpu(self):
+            return _FakeTT(f"h:{self.tag}", self.val)
+
+        def is_allocated(self):
+            return True
+
+    smod = f6._load_mod_with_stubs("_h6_st_lora_p3", Path(ENGINE_DIR) / "h6_stack_fast.py")
+    smod.ttnn.synchronize_device = lambda _m: None
+    smod.ttnn.deallocate = lambda _t: None
+    fail_on_val = {"v": None}
+
+    def _copy_h2d(src, dst):
+        if fail_on_val["v"] is not None and src.val == fail_on_val["v"]:
+            raise RuntimeError("injected mid-DMA fault")
+        dst.val = src.val
+
+    smod.ttnn.copy_host_to_device_tensor = _copy_h2d
+
+    p_fl = tmp_path / "minimax_h3_fl2va_pruned_bf16.safetensors"
+    p_rf = tmp_path / "minimax_h3_ref2va_pruned_bf16.safetensors"
+    lora_a = tmp_path / "proj_a.safetensors"
+    lora_b = tmp_path / "proj_b.safetensors"
+    lora_c = tmp_path / "proj_c.safetensors"
+    lora_d = tmp_path / "proj_d.safetensors"
+    for p in (p_fl, p_rf, lora_a, lora_b, lora_c, lora_d):
+        p.write_bytes(b"stub")
+
+    def _bundle(val: float, with_lofi: bool = False):
+        blk = {
+            "n1": _FakeTT("n1", 1.0), "n2": _FakeTT("n2", 1.0),
+            "qn": _FakeTT("qn", 1.0), "kn": _FakeTT("kn", 1.0),
+            "qn32": _FakeTT("qn32", 1.0), "kn32": _FakeTT("kn32", 1.0),
+            "qkv": _FakeTT("qkv", val), "out": _FakeTT("out", val),
+            "fc1": _FakeTT("fc1", val), "fc2": _FakeTT("fc2", val),
+        }
+        if with_lofi:
+            blk["out_lofi"] = _FakeTT("out_lofi", val)
+        return {
+            "W": [blk], "oc_dev": {}, "tr_w": {},
+            "adaln": [], "norm1_host": [], "norm2_host": [],
+            "_adaln_w_all": None, "_adaln_b_all": None, "_norm1_stack": None, "_norm2_stack": None,
+            "_adaln_wb_fold_t": None, "oc_w": {}, "adaln_t_table": None, "rope_inv_freq": None,
+        }
+
+    stk = object.__new__(smod.H3FastStack)
+    stk.ckpt = str(p_fl.resolve())
+    stk.mesh = "mesh"
+    stk.lora = None
+    stk.nblocks = 1
+    stk.tp = 4
+    stk.hc = 14
+    stk.hd_c = 1792
+    stk.ffn_c = 3584
+    stk.w_dt = smod.ttnn.bfloat16
+    stk.audio_enabled = True
+    stk.pdd_steps = 1
+    stk.oc_level = "off"
+    stk.oc_dev = {}
+    stk.tr_w = {}
+    stk._blocks_on_device = True
+    stk._out_lofi_loaded = False
+    stk.lofi_sdpa_start = 10
+    stk.lofi_sdpa_end = 40
+    stk._step_traces = {}
+    stk.W = [{k: _FakeTT(f"d_{k}", 1.0) for k in ("n1", "n2", "qn", "kn", "qn32", "kn32", "qkv", "out", "fc1", "fc2")}]
+    stk._host_swap_w = []
+    stk.adaln = []; stk.norm1_host = []; stk.norm2_host = []
+    stk._adaln_w_all = stk._adaln_b_all = stk._norm1_stack = stk._norm2_stack = stk._adaln_wb_fold_t = None
+    stk.oc_w = {}; stk.adaln_t_table = None; stk.rope_inv_freq = None
+    stk._ctx_cache = {}; stk._mod_dev_cache = {}; stk._mod_rm_dev_cache = {}; stk._txt_sp_cache = OrderedDict()
+    stk._route_cache = {}; stk._route_caches = OrderedDict(); stk._magcache_slots = {}
+    stk._ag_bufs = {}; stk._rs_bufs = {}; stk._own_mesh = False
+    stk._ckpt_host_bundles = {}
+    stk.st = None
+
+    monkeypatch.setattr(stk, "_build_host_bundle_from_ckpt", lambda _p: _bundle(1.0, stk._out_lofi_loaded))
+    monkeypatch.setattr(stk, "_reopen_st", lambda _p: None)
+    val_map = {str(lora_a.resolve()): 2.0, str(lora_b.resolve()): 3.0, str(lora_c.resolve()): 4.0, str(lora_d.resolve()): 5.0}
+    monkeypatch.setattr(stk, "_build_lora_host_bundle", lambda lp, sc, prev_bundle, premerged_cpu=None: _bundle(val_map[lp], stk._out_lofi_loaded))
+
+    # 1. Main -> LoRA A -> LoRA B -> Main (0 reallocs, exact restore, object.__new__ safe)
+    qkv_id = id(stk.W[0]["qkv"])
+    r_a = stk.set_lora(str(lora_a), 1.0, lora_id="proj_a")
+    assert r_a["ok"] is True and stk.W[0]["qkv"].val == 2.0 and id(stk.W[0]["qkv"]) == qkv_id
+    assert getattr(stk, "_active_lora_id", "") == "proj_a"
+    assert stk.lora is None  # static CLI --lora untouched
+
+    # No-op switch_ckpt(same ckpt) must preserve _active_lora_id
+    r_noop = stk.switch_ckpt(str(p_fl))
+    assert r_noop["ok"] is True and stk._active_lora_id == "proj_a"
+
+    # 2. Fill 3-slot LRU (A, B, C) then load D -> LRU bounded to MAX_LORA_HOST_BUNDLES=3
+    stk.set_lora(str(lora_b), 1.0, lora_id="proj_b")
+    stk.set_lora(str(lora_c), 1.0, lora_id="proj_c")
+    stk.set_lora(str(lora_d), 1.0, lora_id="proj_d")
+    assert len(stk._lora_host_bundles) == smod.MAX_LORA_HOST_BUNDLES == 3
+
+    # 3. Post-_ensure_out_lofi cache clear + injected mid-DMA failure on D->A rolls back to D cleanly without poisoning _ckpt_host_bundles
+    stk._ckpt_host_bundles.clear()
+    stk._lora_host_bundles.clear()
+    fail_on_val["v"] = 2.0
+    with pytest.raises(RuntimeError, match="mid-DMA"):
+        stk.set_lora(str(lora_a), 1.0, lora_id="proj_a")
+    fail_on_val["v"] = None
+    assert stk.W[0]["qkv"].val == 5.0
+    assert stk._active_lora_id == "proj_d"
+    assert str(p_fl.resolve()) not in stk._ckpt_host_bundles  # NEVER poisoned with LoRA D weights!
+
+    # 4. Return to Main rebuilds clean Main when absent from _ckpt_host_bundles
+    r_main = stk.set_lora("", 1.0, lora_id="")
+    assert r_main["ok"] is True and stk.W[0]["qkv"].val == 1.0 and stk._active_lora_id == ""
+
+    # 5. Static CLI --lora refuses runtime set_lora
+    stk.lora = object()
+    with pytest.raises(ValueError, match="(?i)lora"):
+        stk.set_lora(str(lora_a), 1.0, lora_id="proj_a")
+    stk.lora = None
+
+    # 6. close() clears _lora_host_bundles
+    stk.close()
+    assert len(stk._lora_host_bundles) == 0
+
+
+def test_h6_server_fast_lora_discovery_cwe22_and_zero_new_stack_imports(monkeypatch, tmp_path) -> None:
+    """Phase 3: h6_server_fast adds zero new top-level h6_stack_fast imports and enforces CWE-22 LoRA allowlist."""
+    import ast
+    import importlib.util
+    import types
+    from pathlib import Path
+
+    srv_path = Path(ENGINE_DIR) / "h6_server_fast.py"
+    tree = ast.parse(srv_path.read_text(encoding="utf-8"))
+    stack_imports: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module == "h6_stack_fast":
+            stack_imports.update(alias.name for alias in node.names)
+    assert stack_imports == {"CTX_CACHE_MAX", "DEFAULT_RS_NUM_LINKS", "ONCARD_MODES", "PROFILES", "H3FastStack"}
+
+    st_stack = types.ModuleType("h6_stack_fast")
+    st_stack.CTX_CACHE_MAX = 4
+    st_stack.DEFAULT_RS_NUM_LINKS = 2
+    st_stack.ONCARD_MODES = ("off", "final", "both")
+    st_stack.PROFILES = ("bfp8_sparse", "pristine")
+    st_stack.H3FastStack = object
+    st_enc = types.ModuleType("h7_vae_enc_fast")
+    st_enc.H3FastVAEEncoder = object
+    st_dec = types.ModuleType("h7_vae_fast")
+    st_dec.H3FastVAEDecoder = object
+    monkeypatch.setitem(sys.modules, "h6_stack_fast", st_stack)
+    monkeypatch.setitem(sys.modules, "h7_vae_enc_fast", st_enc)
+    monkeypatch.setitem(sys.modules, "h7_vae_fast", st_dec)
+    spec = importlib.util.spec_from_file_location("_h6_srv_lora_p3", srv_path)
+    srv_mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(srv_mod)
+    root = tmp_path / "loras"
+    root.mkdir()
+    good = root / "char1.safetensors"
+    good.write_bytes(b"0" * 16)
+    outside = tmp_path / "secret.safetensors"
+    outside.write_bytes(b"secret")
+    esc_link = root / "escape.safetensors"
+    esc_link.symlink_to(outside)
+
+    found = srv_mod.discover_allowed_loras((str(root),))
+    ids = [item["id"] for item in found]
+    assert "char1" in ids or "char1.safetensors" in ids
+    assert not any("escape" in x for x in ids)
+    assert all(str(tmp_path) not in json.dumps(item) for item in found)  # zero raw host paths!
+
+    # Normalization of None / "" / "none" / "None (Main Model)" -> ("", "")
+    for blank in (None, "", "none", "None (Main Model)"):
+        assert srv_mod.resolve_allowed_lora_path(blank, (str(root),)) == ("", "")
+
+    # Traversal & symlink escape refused
+    for bad in ("../secret.safetensors", "/etc/passwd", "escape.safetensors", 123):
+        with pytest.raises(ValueError):
+            srv_mod.resolve_allowed_lora_path(bad, (str(root),))
+
+    # VULN-2 / VULN-5 Repro: empty/dot segments rejected, TOCTOU symlink swap caught by revalidate_allowed_lora_path,
+    # and _sanitize_lora_rpc_error strips raw host paths from RPC error messages.
+    for bad_seg in ("proj//a", "proj/./a", "proj/a/"):
+        with pytest.raises(ValueError):
+            srv_mod.resolve_allowed_lora_path(bad_seg, (str(root),))
+
+    lid, rp = srv_mod.resolve_allowed_lora_path("char1", (str(root),))
+    assert lid == "char1" and rp == str(good.resolve())
+    # Swap regular file with an escaping symlink between resolve and dev_lock acquisition
+    good.unlink()
+    good.symlink_to(outside)
+    with pytest.raises(ValueError):
+        srv_mod.revalidate_allowed_lora_path(lid, (str(root),))
+
+    raw_err = FileNotFoundError(f"truncated safetensors in {rp!r} vs ckpt './comfy/models/fl2va.safetensors'")
+    sanitized = srv_mod._sanitize_lora_rpc_error(
+        raw_err,
+        logical_id=lid,
+        real_lora_path=rp,
+        ckpt_path="./comfy/models/fl2va.safetensors",
+        allowed_dirs=(str(root),),
+    )
+    assert str(tmp_path) not in sanitized
+    assert "./comfy/models" not in sanitized
+    assert "char1" in sanitized
+
+    # Floor 20 Wave 1 (#7): revalidate_allowed_lora_path with expected_real_path uses 0 os.walk calls
+    good.unlink()
+    good.write_bytes(b"0" * 32)
+    walk_calls = [0]
+    orig_walk = os.walk
+
+    def _counting_walk(*a, **kw):
+        walk_calls[0] += 1
+        return orig_walk(*a, **kw)
+
+    monkeypatch.setattr(os, "walk", _counting_walk)
+    lid2, rp2 = srv_mod.resolve_allowed_lora_path("char1", (str(root),))
+    assert walk_calls[0] == 1
+    rp_chk, st_chk = srv_mod.revalidate_allowed_lora_path(lid2, (str(root),), expected_real_path=rp2)
+    assert rp_chk == rp2 and st_chk.st_size == 32 and walk_calls[0] == 1
+
+
+def test_floor20_wave1_lora_zero_scale_max_bundles_and_client_timeout(monkeypatch, tmp_path) -> None:
+    """Floor 20 Wave 1 (#3/#5/#8/#9): scale==0.0 shortcuts to Main, H3_MAX_LORA_HOST_BUNDLES honored, list/set_server_lora hardened."""
+    import importlib.util
+    import types
+    from collections import OrderedDict
+    from pathlib import Path
+    import h3_3card_nodes as c3
+
+    # 1. list_server_loras fail_open with short timeout returns quickly on missing socket
+    res_off = c3.list_server_loras(str(tmp_path / "missing.sock"), timeout_s=0.1, fail_open=True)
+    assert res_off["ok"] is False and res_off["loras"] == []
+
+    # 2. set_server_lora forwards non-empty LoRAs to server even when active_lora matches (so server checks mtime/size),
+    #    normalizes .safetensors suffix, and short-circuits Main -> Main
+    rpc_calls: list[tuple[str, dict | None]] = []
+
+    def _fake_rpc(_sock, op, payload=None, extra_hdr=None, timeout_s=None):
+        rpc_calls.append((op, extra_hdr))
+        if op == "stat":
+            return {"ok": True, "active_lora": "char1", "active_lora_scale": None}, None
+        return {"ok": True, "active_lora": extra_hdr["lora"], "active_lora_scale": extra_hdr["scale"]}, None
+
+    monkeypatch.setattr(c3, "_call_h6_pickle", _fake_rpc)
+    ack = c3.set_server_lora("/fake.sock", "char1.safetensors", 1.0)
+    assert ack["ok"] is True
+    assert rpc_calls[-1] == ("set_lora", {"lora": "char1", "scale": 1.0})
+
+    # 3. H3FastStack.set_lora scale == 0.0 shortcuts to clean Main with 0 _build_lora_host_bundle calls & respects H3_MAX_LORA_HOST_BUNDLES
+    class _FakeT:
+        def __init__(self, val: float):
+            self.val = val
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_ttnn.bfloat16 = "bf16"
+    fake_ttnn.bfp8_b = "bfp8_b"
+    fake_ttnn.copy_host_to_device_tensor = lambda src, dst: setattr(dst, "val", src.val)
+    fake_ttnn.synchronize_device = lambda _m: None
+    fake_ttnn.deallocate = lambda _t: None
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
+    for mod_nm in (
+        "models", "models.tt_dit", "models.tt_dit.models", "models.tt_dit.models.transformers",
+        "models.tt_dit.models.transformers.minimax_h3", "models.tt_dit.models.transformers.minimax_h3.adaln_tilerow",
+        "models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3",
+        "models.tt_dit.utils", "models.tt_dit.utils.mochi", "models.tt_dit.utils.tensor",
+    ):
+        m = types.ModuleType(mod_nm)
+        m.tilerow_remap = lambda *a, **k: None
+        m.prepare_rope_tables = lambda *a, **k: None
+        m.rope_channel_permutation = lambda *a, **k: None
+        m.get_rot_transformation_mat = lambda *a, **k: None
+        m.prepare_for_fused_swiglu = lambda *a, **k: None
+        monkeypatch.setitem(sys.modules, mod_nm, m)
+
+    spec = importlib.util.spec_from_file_location("_h6_stk_f20", Path(ENGINE_DIR) / "h6_stack_fast.py")
+    smod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(smod)
+
+    monkeypatch.setenv("H3_MAX_LORA_HOST_BUNDLES", "1")
+    assert smod._max_lora_host_bundles() == 1
+
+    p_fl = tmp_path / "fl2va.safetensors"
+    p_fl.write_bytes(b"fl")
+    lora_a = tmp_path / "a.safetensors"
+    lora_b = tmp_path / "b.safetensors"
+    lora_a.write_bytes(b"la")
+    lora_b.write_bytes(b"lb")
+
+    def _bundle(val: float) -> dict:
+        return {"W": [{"qkv": _FakeT(val)}], "oc_dev": {}, "tr_w": {}, "_materialized": True}
+
+    stk = object.__new__(smod.H3FastStack)
+    stk.lora = None
+    stk.ckpt = str(p_fl)
+    stk.mesh = object()
+    stk.W = [{"qkv": _FakeT(1.0)}]
+    stk.oc_level = "off"
+    stk.oc_dev = {}
+    stk.tr_w = {}
+    stk._out_lofi_loaded = False
+    stk._ckpt_host_bundles = {str(p_fl.resolve()): _bundle(1.0)}
+    stk._lora_host_bundles = OrderedDict()
+    stk.release_traces = lambda: None
+    stk._free_route_cache = lambda: None
+    stk._snapshot_active_bundle = lambda: _bundle(stk.W[0]["qkv"].val)
+    builds = [0]
+
+    def _fake_build(lp, sc, _prev, premerged_cpu=None):
+        builds[0] += 1
+        return _bundle(2.0 if lp == str(lora_a.resolve()) else 3.0)
+
+    stk._build_lora_host_bundle = _fake_build
+    stk.set_lora(str(lora_a), 1.0, lora_id="a")
+    assert stk.W[0]["qkv"].val == 2.0 and builds[0] == 1
+    # scale == 0.0 shortcuts to Main with 0 new builds & 0 new LRU entries
+    r0 = stk.set_lora(str(lora_b), 0.0, lora_id="b")
+    assert r0["ok"] is True and stk.W[0]["qkv"].val == 1.0 and stk._active_lora_id == "" and builds[0] == 1
+    # H3_MAX_LORA_HOST_BUNDLES=1 caps LRU to 1
+    stk.set_lora(str(lora_b), 1.0, lora_id="b")
+    assert len(stk._lora_host_bundles) == 1
+
+
+
 
 
 

@@ -18,8 +18,10 @@ import heapq
 import inspect
 import io
 import json
+import math
 import mmap
 import os
+import re
 import selectors
 import signal
 import socket
@@ -327,6 +329,202 @@ def _atomic_write_json(path: str, payload: dict, *, preserve_mtime: bool = False
 
 
 _ATOMIC_JSON_LOCK = threading.Lock()
+
+DEFAULT_LORA_DIRS: tuple[str, ...] = ("$HOME/h3_lora", "./models/loras")
+DEFAULT_LORA_NONE_LABEL = "None (Main Model)"
+LORA_SCALE_MIN = -4.0
+LORA_SCALE_MAX = 4.0
+LORA_SCALE_ROUND_DIGITS = 6
+LORA_SCAN_MAX_DEPTH = 3
+LORA_MIB_DIV = float(1024 * 1024)
+LORA_MIB_ROUND_DIGITS = 1
+LORA_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/\-]{0,127}$")
+
+
+def parse_lora_dirs(raw: str | None = None) -> tuple[str, ...]:
+    """Parse os.pathsep-delimited H3_LORA_DIRS with env-var and tilde expansion."""
+    val = os.environ.get("H3_LORA_DIRS") if raw is None else raw
+    if not val or not str(val).strip():
+        return DEFAULT_LORA_DIRS
+    out: list[str] = []
+    for part in str(val).split(os.pathsep):
+        cleaned = part.strip()
+        if cleaned:
+            out.append(os.path.expanduser(os.path.expandvars(cleaned)))
+    return tuple(out) if out else DEFAULT_LORA_DIRS
+
+
+def _is_contained_lora_file(root_real: str, cand_path: str) -> bool:
+    """Verify every path component below root_real is non-symlink (CWE-22/59) and final target is a regular file."""
+    rel = os.path.relpath(cand_path, root_real)
+    if rel == "." or rel.startswith("..") or os.path.isabs(rel):
+        return False
+    cur = root_real
+    for part in rel.split(os.sep):
+        if part in ("", ".", ".."):
+            return False
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return False
+    real_c = os.path.realpath(cur)
+    if not real_c.startswith(root_real + os.sep):
+        return False
+    try:
+        st = os.lstat(cur)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def _scan_allowed_lora_entries(allowed_dirs: tuple[str, ...] | list[str] | None = None) -> list[tuple[str, str, int]]:
+    """Return [(logical_id, real_path, size_bytes)] across allowlisted LoRA directories (zero symlinks)."""
+    dirs = tuple(allowed_dirs) if allowed_dirs is not None else parse_lora_dirs()
+    seen_ids: set[str] = set()
+    entries: list[tuple[str, str, int]] = []
+    for raw_dir in dirs:
+        d_exp = os.path.expanduser(os.path.expandvars(str(raw_dir)))
+        if not d_exp or os.path.islink(d_exp) or not os.path.isdir(d_exp):
+            continue
+        root_real = os.path.realpath(d_exp)
+        for cur_root, subdirs, files in os.walk(root_real, followlinks=False):
+            rel_root = os.path.relpath(cur_root, root_real)
+            depth = 0 if rel_root == "." else len(rel_root.split(os.sep))
+            if depth >= LORA_SCAN_MAX_DEPTH:
+                subdirs[:] = []
+            else:
+                subdirs[:] = sorted(sd for sd in subdirs if not os.path.islink(os.path.join(cur_root, sd)))
+            for fn in sorted(files):
+                if not fn.endswith(".safetensors"):
+                    continue
+                full = os.path.join(cur_root, fn)
+                if not _is_contained_lora_file(root_real, full):
+                    continue
+                rel_p = os.path.relpath(full, root_real).replace(os.sep, "/")
+                logical_id = rel_p[: -len(".safetensors")]
+                if logical_id in seen_ids:
+                    continue
+                try:
+                    sz = int(os.lstat(full).st_size)
+                except OSError:
+                    continue
+                seen_ids.add(logical_id)
+                entries.append((logical_id, os.path.realpath(full), sz))
+    entries.sort(key=lambda row: row[0])
+    return entries
+
+
+def discover_allowed_loras(allowed_dirs: tuple[str, ...] | list[str] | None = None) -> list[dict[str, Any]]:
+    """Return UI-safe logical LoRA catalog (id, label, size_mib) with zero raw host paths."""
+    out: list[dict[str, Any]] = []
+    for logical_id, _real_p, sz in _scan_allowed_lora_entries(allowed_dirs):
+        out.append({
+            "id": logical_id,
+            "label": logical_id.replace("/", " / "),
+            "size_mib": round(sz / LORA_MIB_DIV, LORA_MIB_ROUND_DIGITS),
+        })
+    return out
+
+
+def resolve_allowed_lora_path(
+    name_or_id: Any, allowed_dirs: tuple[str, ...] | list[str] | None = None
+) -> tuple[str, str]:
+    """Resolve a logical LoRA ID to (logical_id, real_path) or ('', '') for Main; fail closed on invalid/escaping names."""
+    if name_or_id is None:
+        return ("", "")
+    if not isinstance(name_or_id, str):
+        raise ValueError(f"lora_name must be a string or None, got {type(name_or_id).__name__}")
+    raw = name_or_id.strip()
+    if not raw or raw.lower() in ("none", DEFAULT_LORA_NONE_LABEL.lower()):
+        return ("", "")
+    if (
+        "\x00" in raw
+        or "\\" in raw
+        or raw.startswith("/")
+        or any(seg in ("", ".", "..") for seg in raw.split("/"))
+    ):
+        raise ValueError(f"Rejected unsafe LoRA identifier: {name_or_id!r}")
+    if not LORA_SAFE_ID_RE.match(raw):
+        raise ValueError(f"Invalid LoRA identifier syntax: {name_or_id!r}")
+    want_id = raw[: -len(".safetensors")] if raw.endswith(".safetensors") else raw
+    entries = _scan_allowed_lora_entries(allowed_dirs)
+    for lid, real_p, _sz in entries:
+        if lid == want_id:
+            return (lid, real_p)
+    base_matches = [(lid, real_p) for lid, real_p, _sz in entries if lid.rsplit("/", 1)[-1] == want_id]
+    if len(base_matches) == 1:
+        return base_matches[0]
+    raise ValueError(f"LoRA not found in allowlisted directories: {name_or_id!r}")
+
+
+def revalidate_allowed_lora_path(
+    logical_id: str,
+    allowed_dirs: tuple[str, ...] | list[str] | None = None,
+    *,
+    expected_real_path: str | None = None,
+) -> tuple[str, os.stat_result]:
+    """Re-verify containment and non-symlink regular-file status under dev_lock (1 direct check when expected_real_path given)."""
+    dirs = tuple(allowed_dirs) if allowed_dirs is not None else parse_lora_dirs()
+    real_p = ""
+    if expected_real_path:
+        for raw_dir in dirs:
+            d_exp = os.path.expanduser(os.path.expandvars(str(raw_dir)))
+            if not d_exp or os.path.islink(d_exp) or not os.path.isdir(d_exp):
+                continue
+            root_real = os.path.realpath(d_exp)
+            if _is_contained_lora_file(root_real, expected_real_path):
+                rel_p = os.path.relpath(expected_real_path, root_real).replace(os.sep, "/")
+                if rel_p.endswith(".safetensors") and rel_p[: -len(".safetensors")] == logical_id:
+                    real_p = os.path.realpath(expected_real_path)
+                    break
+    if not real_p:
+        _lid, real_p = resolve_allowed_lora_path(logical_id, dirs)
+    if not real_p:
+        raise ValueError(f"LoRA vanished or became invalid: {logical_id!r}")
+    try:
+        st = os.lstat(real_p)
+    except OSError as exc:
+        raise ValueError(f"LoRA file unreadable for {logical_id!r}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"LoRA target is not a regular file for {logical_id!r}")
+    return (real_p, st)
+
+
+def _sanitize_lora_rpc_error(
+    exc: BaseException,
+    *,
+    logical_id: str = "",
+    real_lora_path: str = "",
+    ckpt_path: str = "",
+    allowed_dirs: tuple[str, ...] | list[str] = (),
+) -> str:
+    """Strip raw host filesystem paths from set_lora RPC error strings before sending over h6.sock."""
+    msg = str(exc)
+    label = logical_id or "<lora>"
+    for raw_p, repl in (
+        (real_lora_path, label),
+        (os.path.dirname(real_lora_path) if real_lora_path else "", "<lora_dir>"),
+        (ckpt_path, os.path.basename(ckpt_path) if ckpt_path else "<ckpt>"),
+        (os.path.dirname(ckpt_path) if ckpt_path else "", "<ckpt_dir>"),
+    ):
+        if raw_p:
+            msg = msg.replace(raw_p, repl)
+    for d in allowed_dirs:
+        d_exp = os.path.expanduser(os.path.expandvars(str(d)))
+        for cand in (d_exp, os.path.realpath(d_exp) if d_exp else ""):
+            if cand and cand != os.sep:
+                msg = msg.replace(cand, "<lora_dir>")
+    return msg
+
+
+def _validate_lora_scale(raw_scale: Any) -> float:
+    if raw_scale is None:
+        return float(DEFAULT_LORA_SCALE)
+    if isinstance(raw_scale, bool) or not isinstance(raw_scale, (int, float)):
+        raise ValueError(f"lora_scale must be finite in [{LORA_SCALE_MIN}, {LORA_SCALE_MAX}], got {raw_scale!r}")
+    sc = float(raw_scale)
+    if not math.isfinite(sc) or sc < LORA_SCALE_MIN or sc > LORA_SCALE_MAX:
+        raise ValueError(f"lora_scale must be finite in [{LORA_SCALE_MIN}, {LORA_SCALE_MAX}], got {raw_scale!r}")
+    return sc
 
 
 class _VaeShmPool:
@@ -1000,6 +1198,8 @@ def main() -> None:
             "late_sigma": getattr(eng, "late_refine_sigma", 0.0),
             "late_mode": getattr(eng, "late_refine_mode", "pristine"),
             "ckpt": eng.ckpt,
+            "active_lora": str(getattr(eng, "_active_lora_id", "") or ""),
+            "active_lora_scale": float(getattr(eng, "_active_lora_scale", DEFAULT_LORA_SCALE)),
             "hot_swap_ckpt": eng.lora is None,
             "cached_ckpts": eng.cached_ckpts() if hasattr(eng, "cached_ckpts") else [],
             "dit_steps": cur_steps,
@@ -1216,6 +1416,8 @@ def main() -> None:
                 "alt_ckpt_materialized": False,
                 "fabric_pkt_bytes": getattr(eng, "fabric_pkt_bytes", None),
                 "lora": a.lora,
+                "active_lora": "",
+                "active_lora_scale": float(DEFAULT_LORA_SCALE),
                 "vae": f"dp{a.tp}_bf16" if vae else None,
                 "image_vae": f"dp{a.tp}_24l" if img_vae else None,
                 "vae_enc": f"dp{a.tp}_bf16_1f_17f" if vae_enc else None,
@@ -1751,11 +1953,155 @@ def main() -> None:
                                     ckpt_swaps += 1
                             with ready_info_lock:
                                 ready_info["ckpt"] = eng.ckpt
+                                ready_info["active_lora"] = str(getattr(eng, "_active_lora_id", "") or "")
+                                ready_info["active_lora_scale"] = float(getattr(eng, "_active_lora_scale", DEFAULT_LORA_SCALE))
                                 ready_info["dram_free_mib_per_card"] = dram_after_swap
                                 _atomic_write_json(a.ready, dict(ready_info), preserve_mtime=True)
                         except (ValueError, RuntimeError, FileNotFoundError) as exc:
                             ack = {"ok": False, "previous": prev_ckpt, "ckpt": eng.ckpt, "error": str(exc)}
                         print(f"[h6-fast] ckpt hot-swap (rpc): {json.dumps(ack)}", flush=True)
+                        _send(conn, ack)
+                    elif op == "list_loras":
+                        allowed_dirs = parse_lora_dirs()
+                        _send(conn, {
+                            "ok": True,
+                            "loras": discover_allowed_loras(allowed_dirs),
+                            "active_lora": str(getattr(eng, "_active_lora_id", "") or ""),
+                            "active_lora_scale": float(getattr(eng, "_active_lora_scale", DEFAULT_LORA_SCALE)),
+                            "runtime_swap_enabled": eng.lora is None,
+                        })
+                    elif op == "set_lora":
+                        prev_lid = str(getattr(eng, "_active_lora_id", "") or "")
+                        logical_id = ""
+                        real_lora_path = ""
+                        allowed_dirs = parse_lora_dirs()
+                        premerged_cpu = None
+                        prebuilt_bundle = None
+                        try:
+                            if eng.lora is not None:
+                                raise ValueError("Cannot runtime-swap LoRA while static CLI --lora is active")
+                            scale_f = _validate_lora_scale(h.get("scale", DEFAULT_LORA_SCALE))
+                            logical_id, real_lora_path = resolve_allowed_lora_path(h.get("lora"), allowed_dirs)
+                            pre_sig = None
+                            if real_lora_path and scale_f != 0.0:
+                                real_lora_path, st_lora = revalidate_allowed_lora_path(
+                                    logical_id, allowed_dirs, expected_real_path=real_lora_path
+                                )
+                                # Snapshot ckpt/lofi/LRU hit & donor under brief dev_lock (no unsynchronized OrderedDict read!)
+                                with dev_lock.acquire(PRIO_MINIMAX):
+                                    cur_ckpt_snap = os.path.realpath(eng.ckpt)
+                                    cur_lofi_snap = bool(getattr(eng, "_out_lofi_loaded", False))
+                                    cand_key = (
+                                        cur_ckpt_snap,
+                                        real_lora_path,
+                                        int(st_lora.st_size),
+                                        int(st_lora.st_mtime_ns),
+                                        round(scale_f, LORA_SCALE_ROUND_DIGITS),
+                                    )
+                                    lora_lru = getattr(eng, "_lora_host_bundles", None)
+                                    cache_hit = isinstance(lora_lru, dict) and cand_key in lora_lru
+                                    donor_snap = None
+                                    if not cache_hit:
+                                        bundles_d = getattr(eng, "_ckpt_host_bundles", None)
+                                        if isinstance(bundles_d, dict) and cur_ckpt_snap in bundles_d and eng._bundle_covers_live_keys(bundles_d[cur_ckpt_snap]):
+                                            donor_snap = bundles_d[cur_ckpt_snap]
+                                        elif not getattr(eng, "_active_lora_path", ""):
+                                            bundles_d = bundles_d if isinstance(bundles_d, dict) else {}
+                                            eng._ckpt_host_bundles = bundles_d
+                                            bundles_d[cur_ckpt_snap] = eng._snapshot_active_bundle()
+                                            donor_snap = bundles_d[cur_ckpt_snap]
+                                if not cache_hit and donor_snap is not None:
+                                    # Stream 4-block CPU merges OUTSIDE dev_lock (<3.0 GiB peak vs 36 GiB!) + brief chunk conversions
+                                    from h6_stack_fast import LORA_MERGE_CHUNK_BLOCKS, _trim_host_ram, prepare_lora_cpu_weights
+
+                                    pre_sig = (cur_ckpt_snap, cur_lofi_snap, int(st_lora.st_size), int(st_lora.st_mtime_ns))
+                                    w_host_acc: list[dict] = []
+                                    tr_host_acc: dict = {}
+                                    chunk_ok = True
+                                    for b0 in range(0, eng.nblocks, LORA_MERGE_CHUNK_BLOCKS):
+                                        b1 = min(eng.nblocks, b0 + LORA_MERGE_CHUNK_BLOCKS)
+                                        premerged_cpu = prepare_lora_cpu_weights(
+                                            cur_ckpt_snap,
+                                            real_lora_path,
+                                            scale_f,
+                                            nblocks=eng.nblocks,
+                                            tp=eng.tp,
+                                            hc=eng.hc,
+                                            hd_c=eng.hd_c,
+                                            ffn_c=eng.ffn_c,
+                                            use_halfsplit_rope=bool(getattr(eng, "use_halfsplit_rope", False)),
+                                            include_lofi=cur_lofi_snap,
+                                            lofi_range=(int(getattr(eng, "lofi_sdpa_start", 0)), int(getattr(eng, "lofi_sdpa_end", -1))),
+                                            want_tr=bool(eng.tr_w),
+                                            block_start=b0,
+                                            block_end=b1,
+                                        )
+                                        with dev_lock.acquire(PRIO_MINIMAX):
+                                            if (os.path.realpath(eng.ckpt), bool(getattr(eng, "_out_lofi_loaded", False))) != (cur_ckpt_snap, cur_lofi_snap):
+                                                chunk_ok = False
+                                            else:
+                                                tr_res = eng.convert_lora_cpu_chunk(
+                                                    premerged_cpu, donor_snap, w_host_acc, include_lofi=cur_lofi_snap
+                                                )
+                                                if tr_res is not None:
+                                                    tr_host_acc = tr_res
+                                        premerged_cpu = None
+                                        if not chunk_ok:
+                                            break
+                                    if chunk_ok and len(w_host_acc) == eng.nblocks:
+                                        prebuilt_bundle = dict(donor_snap)
+                                        prebuilt_bundle["W"] = w_host_acc
+                                        prebuilt_bundle["tr_w"] = tr_host_acc
+                                        prebuilt_bundle["_materialized"] = True
+                                    w_host_acc = []
+                                    _trim_host_ram()
+                            with dev_lock.acquire(PRIO_MINIMAX):
+                                if real_lora_path:
+                                    # Re-verify containment & non-symlink regular file under dev_lock (closes TOCTOU)
+                                    real_lora_path, st_now = revalidate_allowed_lora_path(
+                                        logical_id, allowed_dirs, expected_real_path=real_lora_path
+                                    )
+                                    if prebuilt_bundle is not None:
+                                        now_sig = (
+                                            os.path.realpath(eng.ckpt),
+                                            bool(getattr(eng, "_out_lofi_loaded", False)),
+                                            int(st_now.st_size),
+                                            int(st_now.st_mtime_ns),
+                                        )
+                                        if now_sig != pre_sig:
+                                            prebuilt_bundle = None
+                                ack = eng.set_lora(
+                                    real_lora_path,
+                                    scale_f,
+                                    lora_id=logical_id,
+                                    premerged_cpu=premerged_cpu,
+                                    prebuilt_bundle=prebuilt_bundle,
+                                )
+                                premerged_cpu = None
+                                prebuilt_bundle = None
+                                dram_after_lora = round(eng.dram_free_mib(), 1)
+                            with ready_info_lock:
+                                ready_info["active_lora"] = str(getattr(eng, "_active_lora_id", "") or "")
+                                ready_info["active_lora_scale"] = float(getattr(eng, "_active_lora_scale", DEFAULT_LORA_SCALE))
+                                ready_info["dram_free_mib_per_card"] = dram_after_lora
+                                _atomic_write_json(a.ready, dict(ready_info), preserve_mtime=True)
+                        except (ValueError, RuntimeError, FileNotFoundError, OSError) as exc:
+                            ack = {
+                                "ok": False,
+                                "previous": prev_lid,
+                                "active_lora": str(getattr(eng, "_active_lora_id", "") or ""),
+                                "error": _sanitize_lora_rpc_error(
+                                    exc,
+                                    logical_id=logical_id,
+                                    real_lora_path=real_lora_path,
+                                    ckpt_path=os.path.realpath(eng.ckpt),
+                                    allowed_dirs=allowed_dirs,
+                                ),
+                            }
+                        finally:
+                            premerged_cpu = None
+                            prebuilt_bundle = None
+                        print(f"[h6-fast] lora hot-swap (rpc): {json.dumps(ack)}", flush=True)
                         _send(conn, ack)
                     elif op in ("stat", "stats"):
                         _send(conn, _runtime_stats_snapshot(dram_free=_locked_dram_free()))
@@ -1779,6 +2125,7 @@ def main() -> None:
                     blob = b""
                     d = d_raw = tiles = moments = outs = out_dict = m_packed = out_packed = None
                     rope_t = shared_r = z_packed = r_shared = x_in = out = None
+                    premerged_cpu = prebuilt_bundle = None
     finally:
         stop_flag[0] = True
         for c in list(clients):

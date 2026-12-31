@@ -26,6 +26,8 @@ H3_DIR="${H3_DIR:-./tt_minimax_h3}"
 SHM_DIR="${H3_SHM_DIR:-/dev/shm}"
 COMFY_DIR="${H3_COMFY_DIR:-./comfy}"
 FRIEND_DIR="${H3_REMOTE_CLIENT_DIR:-./comfy_remote}"
+LORA_DIR="${H3_LORA_DIR:-$HOME/h3_lora}"
+LORA_DIRS="${H3_LORA_DIRS:-${LORA_DIR}:${COMFY_DIR}/models/loras}"
 READY="${H3_READY_FILE:-${H3_DIR}/h6.ready}"
 SOCK="${H3_SOCK_FILE:-${H3_DIR}/h6.sock}"
 LOCK_FILE="${H3_STACK_LOCK_FILE:-${H3_DIR}/h3_stack.lock}"
@@ -33,6 +35,7 @@ STACK_OP_FLOCK="${H3_STACK_OP_FLOCK:-${H3_DIR}/.h3_stack_op.flock}"
 LAST_STACK_FILE="${H3_LAST_STACK_FILE:-${H3_DIR}/.h3_last_stack}"
 AER_BASELINE_FILE="${H3_AER_BASELINE_FILE:-${H3_DIR}/.h3_aer_baseline.json}"
 VIDEO_METRICS_URL="${H3_VIDEO_METRICS_URL:-http://127.0.0.1:8197/metrics}"
+VIDEO_TASKS_URL="${H3_VIDEO_TASKS_URL:-}"
 QWEN_HEALTH_URL="${H3_QWEN_HEALTH_URL:-http://127.0.0.1:8198/health}"
 IMAGE_HEALTH_URL="${H3_IMAGE_HEALTH_URL:-http://127.0.0.1:8199/health}"
 IMAGE_METRICS_URL="${H3_IMAGE_METRICS_URL:-http://127.0.0.1:8199/metrics}"
@@ -186,6 +189,7 @@ try:
         print("stack lock                         : LOCKED (non-regular lock file)")
         sys.exit(0)
     with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        fd = -1
         obj = json.loads(fh.read(8192))
     if isinstance(obj, dict) and obj.get("locked", True):
         reason = str(obj.get("reason") or "operator lock")
@@ -196,6 +200,12 @@ try:
         print("stack lock                         : unlocked")
 except Exception as exc:
     print(f"stack lock                         : LOCKED (corrupt lock file: {exc})")
+finally:
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 PY
 }
 
@@ -329,15 +339,48 @@ show_status() {
     "$s_flux" "$s_img" "$refcnt" "$LOCK_FILE" "$READY" \
     "$QWEN_HEALTH_URL" "$IMAGE_HEALTH_URL" "$VIDEO_METRICS_URL" "$IMAGE_METRICS_URL" \
     "$deep" "$H3_DIR" "$SYSFS_TT_DIR" "$HEARTBEAT_SAMPLE_S" "$EDAC_GLOB" "$EXPECTED_CARDS" \
-    "$EDAC_SYSFS_DIR" "$AER_BASELINE_FILE" "$EDAC_CE_STATE_FILE" "$SOCK" "$PRECISION_DROPIN_FILE" <<'PY'
+    "$EDAC_SYSFS_DIR" "$AER_BASELINE_FILE" "$EDAC_CE_STATE_FILE" "$SOCK" "$PRECISION_DROPIN_FILE" \
+    "$LORA_DIRS" <<'PY'
 import glob, json, os, socket, stat, struct, sys, time, urllib.request
 (
     s_flux, s_img, refcnt, lock_file, ready_file,
     qwen_url, img_health_url, vid_metrics_url, img_metrics_url,
     deep_s, h3_dir, sysfs_dir, sample_s_str, edac_glob, exp_cards_str,
     edac_dir, base_path, ce_state_path, sock_path, dropin_path,
-) = sys.argv[1:21]
+    lora_dirs_raw,
+) = sys.argv[1:22]
 deep = deep_s == "1"
+
+def _count_available_loras(dirs_raw):
+    seen = set()
+    max_depth = 3
+    for raw_d in dirs_raw.split(os.pathsep):
+        d = raw_d.strip()
+        if not d or os.path.islink(d) or not os.path.isdir(d):
+            continue
+        root_real = os.path.realpath(d)
+        for cur, subdirs, files in os.walk(root_real, followlinks=False):
+            rel_dir = os.path.relpath(cur, root_real)
+            depth = 0 if rel_dir == "." else rel_dir.count(os.sep) + 1
+            if depth >= max_depth:
+                subdirs[:] = []
+            else:
+                subdirs[:] = [sd for sd in subdirs if not os.path.islink(os.path.join(cur, sd))]
+            for fn in files:
+                if not fn.endswith(".safetensors"):
+                    continue
+                fp = os.path.join(cur, fn)
+                if os.path.islink(fp):
+                    continue
+                try:
+                    st = os.lstat(fp)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                    stem = fn[: -len(".safetensors")]
+                    lid = stem if rel_dir == "." else f"{rel_dir}/{stem}"
+                    seen.add(lid)
+    return len(seen)
 
 def _get_json(url, timeout=2.0):
     try:
@@ -424,6 +467,18 @@ precision_summary = {
     "dropin_present": dropin_info["present"],
 }
 
+raw_lora_scale = r_map.get("active_lora_scale")
+lora_scale = (
+    float(raw_lora_scale)
+    if (isinstance(raw_lora_scale, (int, float)) and not isinstance(raw_lora_scale, bool))
+    else None
+)
+lora_summary = {
+    "active_lora": str(r_map.get("active_lora") or ""),
+    "active_lora_scale": lora_scale,
+    "available_count": _count_available_loras(lora_dirs_raw),
+}
+
 out = {
     "services": {"flux3": s_flux, "h3image": s_img},
     "lock": lock_state,
@@ -432,6 +487,7 @@ out = {
     "ready": ready_obj,
     "precision": precision_summary,
     "precision_dropin": dropin_info,
+    "lora": lora_summary,
     "qwen_health": _get_json(qwen_url),
     "image_health": img_health,
 }
@@ -452,7 +508,8 @@ if deep:
         edac_ue = 0
         for p in glob.glob(edac_glob):
             try:
-                edac_ue += int(open(p, encoding="utf-8").read().strip())
+                with open(p, encoding="utf-8") as efh:
+                    edac_ue += int(efh.read().strip())
             except (OSError, ValueError):
                 pass
         edac_info = wc.collect_edac_counts(edac_dir) if os.path.isdir(edac_dir) else {"ce_total": 0, "ue_total": edac_ue}
@@ -546,6 +603,11 @@ print(
     f"bf16={pr.get('image_vae_bf16_act')},hifi4={pr.get('image_vae_hifi4')}) "
     f"dropin={'present' if pr.get('dropin_present') else 'absent'}"
 )
+lr = d.get("lora") or {}
+lr_act = lr.get("active_lora") or "none"
+lr_sc = lr.get("active_lora_scale")
+lr_sc_s = f" (scale={lr_sc})" if (lr.get("active_lora") and lr_sc is not None) else ""
+print(f"lora         -> active={lr_act}{lr_sc_s} available={lr.get('available_count', 0)}")
 if "cards" in d:
     print("--- deep passive hwmon, PCIe/AER, fan RPM & EDAC (baseline-aware 2-sample, zero tt-smi) ---")
     cards = d["cards"]
@@ -616,20 +678,27 @@ print(f"http://{host}:8188")
 PY
 )"
   fi
-  python3 - "$comfy_url" "$IMAGE_HEALTH_URL" "$IMAGE_METRICS_URL" "$VIDEO_METRICS_URL" <<'PY'
-import json, sys, urllib.error, urllib.request
-comfy_url, img_health, img_metrics, vid_metrics = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3], sys.argv[4]
+  python3 - "$comfy_url" "$IMAGE_HEALTH_URL" "$IMAGE_METRICS_URL" "$VIDEO_METRICS_URL" "$VIDEO_TASKS_URL" "$QWEN_HEALTH_URL" <<'PY'
+import json, sys, urllib.error, urllib.parse, urllib.request
+comfy_url, img_health, img_metrics, vid_metrics, vid_tasks, qwen_health = (
+    sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+)
+if not vid_tasks:
+    _vp = urllib.parse.urlsplit(vid_metrics)
+    vid_tasks = f"{_vp.scheme}://{_vp.netloc}/scheduler/tasks"
 
 def _is_refused(exc):
     cur = exc
     seen = set()
-    while cur is not None and id(cur) not in seen:
+    while isinstance(cur, BaseException) and id(cur) not in seen:
         seen.add(id(cur))
         if isinstance(cur, ConnectionRefusedError):
             return True
-        if isinstance(cur, urllib.error.URLError) and isinstance(cur.reason, ConnectionRefusedError):
-            return True
-        cur = getattr(cur, "reason", None) or cur.__cause__ or cur.__context__
+        rsn = getattr(cur, "reason", None)
+        if isinstance(rsn, BaseException):
+            cur = rsn
+        else:
+            cur = cur.__cause__ or cur.__context__
     return False
 
 try:
@@ -702,6 +771,44 @@ except Exception as exc:
     if not _is_refused(exc):
         print(f"ERROR: Image backend :8199/health probe failed ({exc}); refusing to interrupt (pass --force).", file=sys.stderr)
         sys.exit(3)
+
+try:
+    with urllib.request.urlopen(vid_tasks, timeout=2.0) as r:
+        vt = json.loads(r.read().decode("utf-8"))
+    running_ext = [
+        t for t in (vt.get("tasks") or [])
+        if isinstance(t, dict) and str(t.get("state") or "").lower() == "running"
+    ]
+    if running_ext:
+        names = ", ".join(str(t.get("name") or t.get("task_id") or "external") for t in running_ext[:3])
+        print(
+            f"ERROR: Active external card task(s) registered at :8197/scheduler/tasks ({names}). "
+            "Wait for idle or pass --force.",
+            file=sys.stderr,
+        )
+        sys.exit(3)
+except SystemExit:
+    raise
+except Exception as exc:
+    if not _is_refused(exc):
+        print(f"ERROR: External task probe ({vid_tasks}) failed ({exc}); refusing to interrupt (pass --force).", file=sys.stderr)
+        sys.exit(3)
+
+try:
+    with urllib.request.urlopen(qwen_health, timeout=2.0) as r:
+        qh = json.loads(r.read().decode("utf-8"))
+    if isinstance(qh, dict) and qh.get("busy"):
+        print(
+            "ERROR: Qwen3-VL :8198 backend is currently busy. Wait for idle or pass --force.",
+            file=sys.stderr,
+        )
+        sys.exit(3)
+except SystemExit:
+    raise
+except Exception as exc:
+    if not _is_refused(exc):
+        print(f"ERROR: Qwen3-VL :8198/health probe failed ({exc}); refusing to interrupt (pass --force).", file=sys.stderr)
+        sys.exit(3)
 PY
 }
 
@@ -738,6 +845,17 @@ switch_to() {
     check_comfy_idle
   fi
 
+  local prev_stack="unknown" target_stack="flux3" sw_t0
+  if systemctl --user is-active --quiet "$UNIT_H3IMG"; then
+    prev_stack="h3image"
+  elif systemctl --user is-active --quiet "$UNIT_FLUX3"; then
+    prev_stack="flux3"
+  fi
+  if [ "$target_unit" = "$UNIT_H3IMG" ]; then
+    target_stack="h3image"
+  fi
+  sw_t0="$(date +%s)"
+
   stop_unit_unconditional "$other_unit"
   stop_unit_unconditional "$target_unit"
   wait_refcnt_zero
@@ -759,6 +877,15 @@ switch_to() {
     st_u="$(systemctl --user is-active "$target_unit" 2>/dev/null || true)"
     if [ -f "$READY" ] && [ "$st_u" = "active" ] && is_8199_matching "$expected_svc"; then
       echo "[h3-stack] READY (${i}x2s): ${label} (${target_unit}) is live!"
+      if [ "${H3_STACK_SKIP_ARCHIVE:-0}" != "1" ]; then
+        local sw_dt="$(( $(date +%s) - sw_t0 ))"
+        python3 - "$H3_DIR" "$prev_stack" "$target_stack" "$sw_dt" <<'PYEOF' 2>/dev/null || true
+import sys
+sys.path.insert(0, sys.argv[1])
+import h3_queue_scheduler as sched
+sched.record_stack_switch_to_archive(sys.argv[2], sys.argv[3], float(sys.argv[4]), actor="operator")
+PYEOF
+      fi
       show_status
       exit 0
     fi
@@ -1059,8 +1186,12 @@ cmd_verify_deploy() {
 
   _cmp_pair "${H3_DIR}/h3_3card_nodes.py" "${COMFY_DIR}/custom_nodes/h3_3card_nodes.py" "h3_3card_nodes.py"
   _cmp_pair "${H3_DIR}/h6_nodes.py" "${COMFY_DIR}/custom_nodes/h6_nodes.py" "h6_nodes.py"
-  if [ -f "${H3_DIR}/h3_queue_scheduler.py" ] || [ -f "${COMFY_DIR}/custom_nodes/h3_queue_scheduler.py" ]; then
-    _cmp_pair "${H3_DIR}/h3_queue_scheduler.py" "${COMFY_DIR}/custom_nodes/h3_queue_scheduler.py" "h3_queue_scheduler.py"
+  if [ -f "${H3_DIR}/h3_queue_scheduler.py" ] || [ -f "${COMFY_DIR}/custom_nodes/tt_minimax_h3/h3_queue_scheduler.py" ]; then
+    _cmp_pair "${H3_DIR}/h3_queue_scheduler.py" "${COMFY_DIR}/custom_nodes/tt_minimax_h3/h3_queue_scheduler.py" "tt_minimax_h3/h3_queue_scheduler.py"
+  fi
+  if [ -f "${COMFY_DIR}/custom_nodes/h3_queue_scheduler.py" ]; then
+    _record_chk "FAIL" "stale_custom_nodes_h3_queue_scheduler" "stale top-level ${COMFY_DIR}/custom_nodes/h3_queue_scheduler.py causes ComfyUI boot skip warning (canonical: tt_minimax_h3/h3_queue_scheduler.py)"
+    fail=1
   fi
   if [ -f "${H3_DIR}/tt_minimax_h3/nodes.py" ]; then
     _cmp_pair "${H3_DIR}/tt_minimax_h3/nodes.py" "${COMFY_DIR}/custom_nodes/tt_minimax_h3/nodes.py" "h3_dir/tt_minimax_h3/nodes.py"
@@ -1070,6 +1201,9 @@ cmd_verify_deploy() {
   fi
   if [ -f "${H3_DIR}/tt_minimax_h3/queue_gate.py" ]; then
     _cmp_pair "${H3_DIR}/tt_minimax_h3/queue_gate.py" "${COMFY_DIR}/custom_nodes/tt_minimax_h3/queue_gate.py" "h3_dir/tt_minimax_h3/queue_gate.py"
+  fi
+  if [ -f "${H3_DIR}/tt_minimax_h3/video_usdu.py" ]; then
+    _cmp_pair "${H3_DIR}/tt_minimax_h3/video_usdu.py" "${COMFY_DIR}/custom_nodes/tt_minimax_h3/video_usdu.py" "h3_dir/tt_minimax_h3/video_usdu.py"
   fi
   _cmp_pair "${COMFY_DIR}/custom_nodes/tt_minimax_h3/nodes.py" "${FRIEND_DIR}/custom_nodes/tt_minimax_h3/nodes.py" "tt_minimax_h3/nodes.py"
   _cmp_pair "${COMFY_DIR}/custom_nodes/tt_minimax_h3/__init__.py" "${FRIEND_DIR}/custom_nodes/tt_minimax_h3/__init__.py" "tt_minimax_h3/__init__.py"
@@ -1139,6 +1273,144 @@ PY
     fi
   fi
 
+  if [ -d "${COMFY_DIR}/custom_nodes/tt_minimax_h3/example_workflows" ] && [ -d "${COMFY_DIR}/user/default/workflows" ] && { [ "$H3_DIR" = "./tt_minimax_h3" ] || [ "${H3_VERIFY_LOCAL_WORKFLOWS:-0}" = "1" ]; }; then
+    for f in "${COMFY_DIR}/custom_nodes/tt_minimax_h3/example_workflows"/*.json; do
+      [ -f "$f" ] || continue
+      local bn_loc
+      bn_loc="$(basename "$f")"
+      _cmp_pair "$f" "${COMFY_DIR}/user/default/workflows/${bn_loc}" "comfy/user_workflows/${bn_loc}"
+    done
+  fi
+
+  if [ "$H3_DIR" = "./tt_minimax_h3" ] || [ "${H3_VERIFY_SEEDVR2_SCRIPTS:-0}" = "1" ]; then
+    local _sv2_msg
+    if _sv2_msg="$(python3 - "$H3_DIR" <<'PY'
+import os, stat, sys
+h3_dir = sys.argv[1]
+max_bytes = 2 * 1024 * 1024
+required = (
+    "h3_seedvr2_api.py",
+    "h3_seedvr2_job.py",
+    "h3_seedvr2_tp4.py",
+    "h3_seedvr2_vae_fast.py",
+    "h3_seedvr2_kernels.py",
+    "h3_upscale.py",
+    "h3_weight_cache.py",
+    "h3_frame_gate.py",
+    "h3_audio_gate.py",
+)
+bad = []
+for fn in required:
+    p = os.path.join(h3_dir, fn)
+    fd = -1
+    try:
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            bad.append(f"{fn}(non-regular-or-oversized)")
+            continue
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            src = fh.read(max_bytes)
+        compile(src, p, "exec")
+    except FileNotFoundError:
+        bad.append(f"{fn}(missing)")
+    except OSError as exc:
+        bad.append(f"{fn}(os:{exc.strerror or exc})")
+    except Exception as exc:
+        bad.append(f"{fn}(syntax:{exc})")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+if bad:
+    print("; ".join(bad))
+    sys.exit(1)
+print(f"{len(required)} SeedVR2/upscale/QC scripts verified (read-only O_NOFOLLOW syntax OK)")
+PY
+    )"; then
+      _record_chk "OK" "seedvr2_scripts" "$_sv2_msg"
+    else
+      _record_chk "FAIL" "seedvr2_scripts" "$_sv2_msg"
+      fail=1
+    fi
+  fi
+
+  if [ "$H3_DIR" = "./tt_minimax_h3" ] || [ "${H3_VERIFY_LORA_SCRIPTS:-0}" = "1" ]; then
+    local _lora_msg
+    if _lora_msg="$(python3 - "$H3_DIR" <<'PY'
+import os, stat, sys
+h3_dir = sys.argv[1]
+max_bytes = 2 * 1024 * 1024
+required = (
+    "h18_lora_merge.py",
+    "h3_lora_data.py",
+    "h3_lora_train.py",
+    "h3_lora_turbo.py",
+    "h3_lora_kernels.py",
+    "h3_lora_emit.py",
+    "h3_lora_ref.py",
+)
+bad = []
+for fn in required:
+    p = os.path.join(h3_dir, fn)
+    fd = -1
+    try:
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            bad.append(f"{fn}(non-regular-or-oversized)")
+            continue
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            src = fh.read(max_bytes)
+        compile(src, p, "exec")
+    except FileNotFoundError:
+        bad.append(f"{fn}(missing)")
+    except OSError as exc:
+        bad.append(f"{fn}(os:{exc.strerror or exc})")
+    except Exception as exc:
+        bad.append(f"{fn}(syntax:{exc})")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+if bad:
+    print("; ".join(bad))
+    sys.exit(1)
+print(f"{len(required)} LoRA scripts verified (read-only O_NOFOLLOW syntax OK)")
+PY
+    )"; then
+      _record_chk "OK" "lora_scripts" "$_lora_msg"
+    else
+      _record_chk "FAIL" "lora_scripts" "$_lora_msg"
+      fail=1
+    fi
+    local _ldir_msg
+    if _ldir_msg="$(python3 - "$LORA_DIRS" <<'PY'
+import os, sys
+raw_dirs = [d.strip() for d in sys.argv[1].split(os.pathsep) if d.strip()]
+bad = []
+present = 0
+for d in raw_dirs:
+    if os.path.islink(d):
+        bad.append(f"symlink:{d}")
+    elif os.path.exists(d):
+        if not os.path.isdir(d):
+            bad.append(f"non-dir:{d}")
+        else:
+            present += 1
+if bad:
+    print("; ".join(bad))
+    sys.exit(1)
+print(f"{present}/{len(raw_dirs)} non-symlink LoRA dir(s) verified")
+PY
+    )"; then
+      _record_chk "OK" "lora_dir" "$_ldir_msg"
+    else
+      _record_chk "FAIL" "lora_dir" "$_ldir_msg"
+      fail=1
+    fi
+  fi
+
   if [ -d "${COMFY_DIR}/custom_nodes/tt_minimax_h3/remote_workflows" ]; then
     for f in "${COMFY_DIR}/custom_nodes/tt_minimax_h3/remote_workflows"/*.json; do
       [ -f "$f" ] || continue
@@ -1162,7 +1434,12 @@ PY
     if _wf_msg="$("${_py_cmd[@]}" - "$_friend_ex" "$_friend_user_wf" <<'PY'
 import glob, json, os, sys
 ex_dir, user_dir = sys.argv[1], sys.argv[2]
-forbidden = {"TTMiniMaxH3StackLoader", "TTMiniMaxH3CinemaSampler", "TTMiniMaxH3DecodeAV"}
+forbidden = {
+    "TTMiniMaxH3StackLoader",
+    "TTMiniMaxH3CinemaSampler",
+    "TTMiniMaxH3DecodeAV",
+    "TTMiniMaxH3SeedVR2BatchUpscale",
+}
 bad = []
 checked_ex = 0
 checked_user = 0
@@ -1175,7 +1452,8 @@ for label, scan_dir in (("example_workflows", ex_dir), ("user/default/workflows"
         else:
             checked_user += 1
         try:
-            d = json.loads(open(p, encoding="utf-8").read())
+            with open(p, encoding="utf-8") as wfh:
+                d = json.loads(wfh.read())
         except Exception as exc:
             bad.append((f"{label}/{os.path.basename(p)}", f"invalid-json:{exc}"))
             continue
@@ -1731,7 +2009,8 @@ else:
 edac_ue = 0
 for p in glob.glob(edac_glob):
     try:
-        edac_ue += int(open(p, encoding="utf-8").read().strip())
+        with open(p, encoding="utf-8") as efh:
+            edac_ue += int(efh.read().strip())
     except (OSError, ValueError):
         pass
 edac_info = wc.collect_edac_counts(edac_dir) if os.path.isdir(edac_dir) else {"ce_total": 0, "ue_total": edac_ue}

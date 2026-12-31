@@ -17,17 +17,20 @@ Security & Integrity Invariants:
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import struct
 import tempfile
 import threading
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 CACHE_SCHEMA_VERSION = 1
 DEFAULT_WEIGHT_CACHE_DIR = os.path.expanduser("~/.cache/h3_tt_weights")
@@ -37,8 +40,17 @@ CACHE_DIR_MODE = 0o700
 CACHE_FILE_MODE = 0o600
 MANIFEST_MAX_BYTES = 16 * 1024 * 1024
 MANIFEST_FILENAME = "manifest.json"
-SAFE_TENSOR_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.tensorbin$")
+SAFE_TENSOR_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.(?:tensorbin|safetensors)$")
 SAFE_COMPONENT_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+SAFETENSORS_CACHE_FORMAT = "safetensors_v1"
+MEMINFO_PATH = Path("/proc/meminfo")
+KIB_BYTES = 1024
+PREFETCH_DEFAULT_MIN_MEM_AVAIL_GIB = 24.0
+PREFETCH_DEFAULT_MAX_MEM_FRAC = 0.40
+PREFETCH_READ_CHUNK_BYTES = 4 * 1024 * 1024
+PREFETCH_MIN_TMP_NAME_LEN = 5
+FADVISE_DEFAULT_WINDOW = 16
+PREFETCH_ROUND_DIGITS = 3
 SAFE_DISK_KEY_RE = re.compile(r"^[0-9a-f]{16,64}$")
 DISK_CACHE_MAGIC = b"H3TBIN01"
 DISK_CACHE_HDR_STRUCT = "<I"
@@ -447,7 +459,14 @@ def compute_cache_key(source_ckpt: str | Path, component: str, sig: dict[str, An
 
 
 def resolve_cache_dir(cache_root: str | Path, source_ckpt: str | Path, *, component: str, sig: dict[str, Any]) -> Path:
-    root = Path(os.path.realpath(str(cache_root)))
+    raw_root = Path(os.path.expanduser(str(cache_root)))
+    if raw_root.is_symlink():
+        raise ValueError(f"Refusing symlink weight cache root: {raw_root}")
+    if raw_root.exists():
+        rst = os.lstat(raw_root)
+        if not stat.S_ISDIR(rst.st_mode) or rst.st_uid != os.getuid():
+            raise ValueError(f"Refusing non-owned or non-directory weight cache root: {raw_root}")
+    root = Path(os.path.realpath(str(raw_root)))
     key = compute_cache_key(source_ckpt, component, sig)
     cand = (root / key).resolve()
     if cand.parent != root or cand.name != key:
@@ -1288,6 +1307,7 @@ def inspect_and_prune_weight_caches(
     ref_root: str | Path | None = None,
     *,
     prune_stale: bool = False,
+    prune_obsolete_formats: bool = True,
     ttnn_version: str | None = None,
     stale_partial_min_age_s: float = STALE_PARTIAL_MIN_AGE_S,
 ) -> dict[str, Any]:
@@ -1309,7 +1329,7 @@ def inspect_and_prune_weight_caches(
         try:
             dfd = os.open(str(cdir), dflags)
             for fname in os.listdir(dfd):
-                if not (fname.startswith(".manifest_") and fname.endswith(".tmp")):
+                if not (fname.startswith(".") and fname.endswith(".tmp") and len(fname) > PREFETCH_MIN_TMP_NAME_LEN):
                     continue
                 try:
                     tst = os.stat(fname, dir_fd=dfd, follow_symlinks=False)
@@ -1379,6 +1399,22 @@ def inspect_and_prune_weight_caches(
                         elif ttnn_version and isinstance(man_ttnn, str) and man_ttnn and man_ttnn != str(ttnn_version):
                             is_stale = True
                             reason = "ttnn_version_mismatch"
+                        elif (
+                            prune_obsolete_formats
+                            and isinstance(sig, dict)
+                            and sig.get("component") == "seedvr2_7b_tp4"
+                            and sig.get("weight_dtype") == "bfp8_b"
+                        ):
+                            is_stale = True
+                            reason = "obsolete_seedvr2_bfp8"
+                        elif (
+                            prune_obsolete_formats
+                            and child.name.startswith("dit_")
+                            and isinstance(sig, dict)
+                            and sig.get("halfsplit_rope") is False
+                        ):
+                            is_stale = True
+                            reason = "obsolete_non_halfsplit_rope"
                         elif manifest.get("complete") is not True:
                             age_s = max(0.0, now_s - float(cst.st_mtime))
                             if stale_partial_min_age_s >= 0.0 and age_s >= float(stale_partial_min_age_s):
@@ -1465,3 +1501,405 @@ def inspect_and_prune_weight_caches(
         "pruned_tmp_files": pruned_tmp_files,
         "ref_nvme": ref_summary,
     }
+
+
+def safetensors_ckpt_cache_sig(component: str, *, extra_sig: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build deterministic pure-torch safetensors cache signature (omits ttnn_ver so upgrades do not prune)."""
+    if not SAFE_COMPONENT_RE.match(component):
+        raise ValueError(f"Unsafe weight cache component name: {component!r}")
+    sig: dict[str, Any] = {"component": component, "format": SAFETENSORS_CACHE_FORMAT}
+    if extra_sig:
+        sig.update(extra_sig)
+    return sig
+
+
+def check_safetensors_ckpt_cache_hit(
+    source_ckpt: str | Path,
+    *,
+    cache_root: str | Path,
+    component: str,
+    filename: str,
+    extra_sig: dict[str, Any] | None = None,
+) -> tuple[Path, Path, dict[str, Any], bool]:
+    """Pure-stdlib (zero torch) NVMe safetensors cache probe returning (cache_dir, tensor_path, sig, hit)."""
+    if not isinstance(filename, str) or not filename.endswith(".safetensors"):
+        raise ValueError(f"Safetensors cache filename must end with .safetensors, got {filename!r}")
+    sig = safetensors_ckpt_cache_sig(component, extra_sig=extra_sig)
+    cdir = resolve_cache_dir(cache_root, source_ckpt, component=component, sig=sig)
+    tp = safe_tensor_path(cdir, filename)
+    hit = validate_cache_dir(cdir, source_ckpt, expected_files=[filename], sig=sig)
+    return cdir, tp, sig, hit
+
+
+def save_safetensors_ckpt_cache(
+    tensors: dict[str, Any],
+    source_ckpt: str | Path,
+    *,
+    cache_root: str | Path,
+    component: str,
+    filename: str,
+    extra_sig: dict[str, Any] | None = None,
+) -> Path:
+    """Atomically save CPU tensors as a 0o600 safetensors file + manifest.json (zero pickle, clones views)."""
+    if not isinstance(filename, str) or not filename.endswith(".safetensors"):
+        raise ValueError(f"Safetensors cache filename must end with .safetensors, got {filename!r}")
+    if not tensors:
+        raise ValueError("Refusing to write empty safetensors cache")
+    from safetensors.torch import save_file
+
+    sig = safetensors_ckpt_cache_sig(component, extra_sig=extra_sig)
+    cdir = ensure_private_cache_dir(resolve_cache_dir(cache_root, source_ckpt, component=component, sig=sig))
+    dst = safe_tensor_path(cdir, filename)
+    clean_sd = {str(k): v.detach().cpu().contiguous().clone() for k, v in tensors.items()}
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{filename}_", suffix=".tmp", dir=str(cdir))
+    replaced = False
+    my_uid = os.getuid()
+    try:
+        os.fchmod(fd, CACHE_FILE_MODE)
+        os.close(fd)
+        fd = -1
+        save_file(clean_sd, tmp_name)
+        sfd = os.open(tmp_name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        try:
+            sst = os.fstat(sfd)
+            if not stat.S_ISREG(sst.st_mode) or sst.st_uid != my_uid or sst.st_size <= 0:
+                raise ValueError(f"Refusing invalid safetensors temp file: {tmp_name}")
+            os.fchmod(sfd, CACHE_FILE_MODE)
+            os.fsync(sfd)
+        finally:
+            os.close(sfd)
+        os.replace(tmp_name, dst)
+        replaced = True
+        write_manifest_atomic(cdir, source_ckpt, files=[filename], sig=sig)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if replaced:
+            invalidate_manifest(cdir)
+        else:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
+    return dst
+
+
+def ensure_safetensors_ckpt_cache(
+    source_ckpt: str | Path,
+    *,
+    cache_root: str | Path,
+    component: str,
+    filename: str,
+    key_filter: Callable[[str], bool] | None = None,
+    weights_only: bool = True,
+    extra_sig: dict[str, Any] | None = None,
+) -> tuple[Path, bool]:
+    """Ensure a ColdStore .pth checkpoint (or filtered subset) is cached on NVMe as zero-pickle .safetensors."""
+    _cdir, tp, _sig, hit = check_safetensors_ckpt_cache_hit(
+        source_ckpt,
+        cache_root=cache_root,
+        component=component,
+        filename=filename,
+        extra_sig=extra_sig,
+    )
+    if hit:
+        return tp, True
+    import torch
+
+    raw = torch.load(str(source_ckpt), map_location="cpu", weights_only=bool(weights_only))
+    sd = raw.get("state_dict", raw) if isinstance(raw, dict) else raw
+    if not isinstance(sd, dict):
+        raise ValueError(f"Expected dict state_dict in {source_ckpt}, got {type(sd).__name__}")
+    filtered = {
+        str(k): v
+        for k, v in sd.items()
+        if torch.is_tensor(v) and (key_filter is None or key_filter(str(k)))
+    }
+    if not filtered:
+        raise ValueError(f"No matching tensor keys extracted from {source_ckpt}")
+    dst = save_safetensors_ckpt_cache(
+        filtered,
+        source_ckpt,
+        cache_root=cache_root,
+        component=component,
+        filename=filename,
+        extra_sig=extra_sig,
+    )
+    return dst, False
+
+
+def read_mem_available_bytes(meminfo_path: Path = MEMINFO_PATH) -> int | None:
+    """Read Linux MemAvailable in bytes from /proc/meminfo, returning None if unreadable."""
+    try:
+        raw = meminfo_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1]) * KIB_BYTES
+    return None
+
+
+def fadvise_tensor_window(
+    cache_dir: str | Path,
+    files: Sequence[str],
+    idx: int,
+    *,
+    window: int = FADVISE_DEFAULT_WINDOW,
+) -> int:
+    """Issue incremental POSIX_FADV_WILLNEED lookahead (0..window-1 at idx==0, single lookahead idx+window-1 after)."""
+    fadv = getattr(os, "posix_fadvise", None)
+    willneed = getattr(os, "POSIX_FADV_WILLNEED", None)
+    if fadv is None or willneed is None or window <= 0 or idx < 0 or not files:
+        return 0
+    raw_dir = Path(str(cache_dir))
+    if raw_dir.is_symlink():
+        return 0
+    n_files = len(files)
+    if idx == 0:
+        targets = range(0, min(n_files, int(window)))
+    else:
+        nxt = idx + int(window) - 1
+        if nxt >= n_files:
+            return 0
+        targets = range(nxt, nxt + 1)
+    my_uid = os.getuid()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    advised = 0
+    for ti in targets:
+        try:
+            tp = safe_tensor_path(raw_dir, files[ti])
+            fd = os.open(str(tp), flags)
+            try:
+                st = os.fstat(fd)
+                if stat.S_ISREG(st.st_mode) and st.st_uid == my_uid and st.st_size > 0:
+                    fadv(fd, 0, 0, willneed)
+                    advised += 1
+            finally:
+                os.close(fd)
+        except (OSError, ValueError):
+            continue
+    return advised
+
+
+def prefetch_weight_cache_dirs(
+    cache_root: str | Path,
+    *,
+    prefixes: Sequence[str],
+    min_mem_avail_bytes: int = int(PREFETCH_DEFAULT_MIN_MEM_AVAIL_GIB * GIB_BYTES),
+    max_mem_frac: float = PREFETCH_DEFAULT_MAX_MEM_FRAC,
+    stop_event: threading.Event | None = None,
+    meminfo_path: Path = MEMINFO_PATH,
+    read_chunk_bytes: int = PREFETCH_READ_CHUNK_BYTES,
+) -> dict[str, Any]:
+    """Sequentially warm OS page cache for matching weight-cache dirs under strict live-RAM & cumulative caps."""
+    t0 = time.perf_counter()
+    if (
+        isinstance(max_mem_frac, bool)
+        or not isinstance(max_mem_frac, (int, float))
+        or not math.isfinite(float(max_mem_frac))
+        or float(max_mem_frac) < 0.0
+        or float(max_mem_frac) > 1.0
+        or isinstance(min_mem_avail_bytes, bool)
+        or not isinstance(min_mem_avail_bytes, (int, float))
+        or not math.isfinite(float(min_mem_avail_bytes))
+        or float(min_mem_avail_bytes) < 0.0
+    ):
+        return {"files_read": 0, "bytes_read": 0, "dirs_scanned": 0, "stopped_reason": "invalid_budget", "elapsed_s": 0.0}
+    init_avail = read_mem_available_bytes(meminfo_path)
+    if init_avail is None:
+        return {"files_read": 0, "bytes_read": 0, "dirs_scanned": 0, "stopped_reason": "meminfo_unavailable", "elapsed_s": 0.0}
+    min_mem = max(0, int(min_mem_avail_bytes))
+    if init_avail < min_mem:
+        return {"files_read": 0, "bytes_read": 0, "dirs_scanned": 0, "stopped_reason": "low_memory", "elapsed_s": 0.0}
+    frac = float(max_mem_frac)
+    max_budget = int(init_avail * frac)
+    if max_budget <= 0:
+        return {"files_read": 0, "bytes_read": 0, "dirs_scanned": 0, "stopped_reason": "budget_cap", "elapsed_s": 0.0}
+
+    clean_pfxs = tuple(str(p) for p in prefixes if str(p))
+    if not clean_pfxs:
+        return {"files_read": 0, "bytes_read": 0, "dirs_scanned": 0, "stopped_reason": "no_prefixes", "elapsed_s": 0.0}
+
+    root_raw = Path(os.path.expanduser(str(cache_root)))
+    if root_raw.is_symlink():
+        return {"files_read": 0, "bytes_read": 0, "dirs_scanned": 0, "stopped_reason": "unsafe_root", "elapsed_s": 0.0}
+    my_uid = os.getuid()
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    o_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    root_fd = -1
+    try:
+        root_fd = os.open(str(root_raw), dir_flags)
+        rst = os.fstat(root_fd)
+        if not stat.S_ISDIR(rst.st_mode) or rst.st_uid != my_uid:
+            return {"files_read": 0, "bytes_read": 0, "dirs_scanned": 0, "stopped_reason": "unsafe_root", "elapsed_s": 0.0}
+        try:
+            child_names = sorted(os.listdir(root_fd))
+        except OSError:
+            return {"files_read": 0, "bytes_read": 0, "dirs_scanned": 0, "stopped_reason": "missing_root", "elapsed_s": 0.0}
+
+        files_read = 0
+        bytes_read = 0
+        dirs_scanned = 0
+        stopped_reason = "done"
+        buf = bytearray(max(KIB_BYTES, int(read_chunk_bytes)))
+        mv = memoryview(buf)
+
+        for cname in child_names:
+            if stop_event is not None and stop_event.is_set():
+                stopped_reason = "stop_event"
+                break
+            if not any(cname.startswith(p) for p in clean_pfxs):
+                continue
+            child_fd = -1
+            try:
+                try:
+                    child_fd = os.open(cname, dir_flags, dir_fd=root_fd)
+                    cst = os.fstat(child_fd)
+                    if not stat.S_ISDIR(cst.st_mode) or cst.st_uid != my_uid:
+                        continue
+                    mst = os.stat(MANIFEST_FILENAME, dir_fd=child_fd, follow_symlinks=False)
+                    if not stat.S_ISREG(mst.st_mode) or mst.st_uid != my_uid:
+                        continue
+                    entry_names = sorted(os.listdir(child_fd))
+                except OSError:
+                    continue
+                dirs_scanned += 1
+                for ename in entry_names:
+                    if stop_event is not None and stop_event.is_set():
+                        stopped_reason = "stop_event"
+                        break
+                    if bytes_read >= max_budget:
+                        stopped_reason = "budget_cap"
+                        break
+                    cur_avail = read_mem_available_bytes(meminfo_path)
+                    if cur_avail is None or cur_avail < min_mem:
+                        stopped_reason = "low_memory"
+                        break
+                    if not SAFE_TENSOR_NAME_RE.match(ename):
+                        continue
+                    fd = -1
+                    try:
+                        fd = os.open(ename, o_flags, dir_fd=child_fd)
+                        fst = os.fstat(fd)
+                        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != my_uid or fst.st_size <= 0:
+                            continue
+                        file_bytes = 0
+                        with os.fdopen(fd, "rb", buffering=0) as fh:
+                            fd = -1
+                            while True:
+                                if stop_event is not None and stop_event.is_set():
+                                    stopped_reason = "stop_event"
+                                    break
+                                rem = max_budget - bytes_read
+                                if rem <= 0:
+                                    stopped_reason = "budget_cap"
+                                    break
+                                n_got = fh.readinto(mv[: min(len(buf), rem)])
+                                if not n_got:
+                                    break
+                                file_bytes += int(n_got)
+                                bytes_read += int(n_got)
+                        if file_bytes > 0:
+                            files_read += 1
+                        if stopped_reason != "done":
+                            break
+                    except OSError:
+                        continue
+                    finally:
+                        if fd >= 0:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+            finally:
+                if child_fd >= 0:
+                    try:
+                        os.close(child_fd)
+                    except OSError:
+                        pass
+            if stopped_reason != "done":
+                break
+    except OSError:
+        return {"files_read": 0, "bytes_read": 0, "dirs_scanned": 0, "stopped_reason": "missing_root", "elapsed_s": 0.0}
+    finally:
+        if root_fd >= 0:
+            try:
+                os.close(root_fd)
+            except OSError:
+                pass
+
+    return {
+        "files_read": files_read,
+        "bytes_read": bytes_read,
+        "dirs_scanned": dirs_scanned,
+        "stopped_reason": stopped_reason,
+        "elapsed_s": round(time.perf_counter() - t0, PREFETCH_ROUND_DIGITS),
+    }
+
+
+def _main_cli(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="NVMe weight cache prefetch & zero-pickle safetensors converter.")
+    ap.add_argument("--prefetch-dir", default=None, help="Cache root directory to warm in OS page cache")
+    ap.add_argument("--prefixes", nargs="+", default=["qwen3vl_"], help="Directory name prefixes to prefetch")
+    ap.add_argument("--min-mem-avail-gib", type=float, default=PREFETCH_DEFAULT_MIN_MEM_AVAIL_GIB)
+    ap.add_argument("--max-mem-frac", type=float, default=PREFETCH_DEFAULT_MAX_MEM_FRAC)
+    ap.add_argument("--convert-pth", default=None, help="Source ColdStore .pth checkpoint to cache as .safetensors")
+    ap.add_argument("--cache-root", default=None, help="Target weight cache root for --convert-pth")
+    ap.add_argument("--component", default=None, help="Cache component name for --convert-pth")
+    ap.add_argument("--filename", default=None, help="Target .safetensors filename for --convert-pth")
+    ap.add_argument("--unsafe-pickle", action="store_true", help="Allow weights_only=False when loading legacy .pth")
+    args = ap.parse_args(argv)
+
+    if args.prefetch_dir:
+        min_gib = float(args.min_mem_avail_gib)
+        max_frac = float(args.max_mem_frac)
+        if not math.isfinite(min_gib) or min_gib < 0.0:
+            ap.error(f"--min-mem-avail-gib must be finite and >= 0, got {args.min_mem_avail_gib!r}")
+        if not math.isfinite(max_frac) or not (0.0 <= max_frac <= 1.0):
+            ap.error(f"--max-mem-frac must be finite in [0.0, 1.0], got {args.max_mem_frac!r}")
+        stop_ev = threading.Event()
+
+        def _on_sig(_signum: int, _frame: Any) -> None:
+            stop_ev.set()
+
+        for sig_num in (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(sig_num, _on_sig)
+            except (ValueError, OSError):
+                pass
+        res = prefetch_weight_cache_dirs(
+            args.prefetch_dir,
+            prefixes=args.prefixes,
+            min_mem_avail_bytes=int(min_gib * GIB_BYTES),
+            max_mem_frac=max_frac,
+            stop_event=stop_ev,
+        )
+        print(json.dumps(res), flush=True)
+        return 0
+
+    if args.convert_pth:
+        if not args.cache_root or not args.component or not args.filename:
+            ap.error("--convert-pth requires --cache-root, --component, and --filename")
+        dst, hit = ensure_safetensors_ckpt_cache(
+            args.convert_pth,
+            cache_root=args.cache_root,
+            component=args.component,
+            filename=args.filename,
+            weights_only=not bool(args.unsafe_pickle),
+        )
+        print(json.dumps({"path": str(dst), "cache_hit": hit}), flush=True)
+        return 0
+
+    ap.error("specify --prefetch-dir or --convert-pth")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main_cli())

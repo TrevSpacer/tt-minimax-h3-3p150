@@ -50,6 +50,7 @@ QWEN_SHM_DIR = "/dev/shm"
 QWEN_SHM_PREFIX = "/dev/shm/h3_qwen3vl_resp_"
 QWEN_SHM_MIME = "application/vnd.h3-shm+json"
 QWEN_SHM_HEADER = "X-H3-Shm"
+QWEN_PARENT_TRACKED_HEADER = "X-H3-Parent-Tracked"
 QWEN_SHM_HAVE_COND_HEADER = "X-H3-Have-Cond"
 QWEN_SHM_LOCAL_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
 QWEN_SHM_COND_ELEM_BYTES = 2
@@ -670,7 +671,12 @@ def _call_h6_raw(
 
 
 def _call_h6_pickle(
-    sock_path: str, op: str, payload: dict | None = None, extra_hdr: dict | None = None
+    sock_path: str,
+    op: str,
+    payload: dict | None = None,
+    extra_hdr: dict | None = None,
+    *,
+    timeout_s: float | None = None,
 ) -> tuple[dict, dict | None]:
     """One pickle-framed request to h6_server_fast.py (exact <u32 hdr><u64 blob> wire contract)."""
     blob = b""
@@ -683,10 +689,12 @@ def _call_h6_pickle(
         hdr_dict.update(extra_hdr)
     hb = json.dumps(hdr_dict).encode("utf-8")
     frame = struct.pack(HDR_LEN_STRUCT, len(hb)) + struct.pack(BLOB_LEN_STRUCT, len(blob)) + hb
+    conn_to = float(timeout_s) if timeout_s is not None else SOCK_CONNECT_TIMEOUT_S
+    read_to = float(timeout_s) if timeout_s is not None else H6_RPC_DEFAULT_TIMEOUT_S
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(SOCK_CONNECT_TIMEOUT_S)
+        s.settimeout(conn_to)
         s.connect(sock_path)
-        s.settimeout(H6_RPC_DEFAULT_TIMEOUT_S)
+        s.settimeout(read_to)
         s.sendall(frame)
         if blob:
             s.sendall(blob)
@@ -1134,7 +1142,10 @@ class _TTCard2CLIP:
             resp_ct = ""
             body = b""
             sent_keys: list[bytes] = []
-            req_headers = {"Content-Type": "application/octet-stream"}
+            req_headers = {
+                "Content-Type": "application/octet-stream",
+                QWEN_PARENT_TRACKED_HEADER: "1",
+            }
             last_entry = None
             if _is_loopback_url(self.url):
                 req_headers[QWEN_SHM_HEADER] = "1"
@@ -2735,6 +2746,49 @@ class TTMiniMaxH3ProfileSwitch:
                 return (model,)
             time.sleep(PROFILE_POLL_SLEEP_S)
         raise TimeoutError(f"Timed out waiting for profile switch ack at {ack_file}")
+
+
+DEFAULT_LORA_NONE_LABEL = "None (Main Model)"
+LORA_SCALE_MIN = -4.0
+LORA_SCALE_MAX = 4.0
+LORA_SCALE_EPS = 1e-6
+LORA_LIST_DEFAULT_TIMEOUT_S = 2.0
+
+
+def list_server_loras(
+    sock: str, *, timeout_s: float = LORA_LIST_DEFAULT_TIMEOUT_S, fail_open: bool = False
+) -> dict:
+    """Query resident h6_server_fast for allowlisted logical LoRAs with short bounded timeout."""
+    try:
+        hdr, _ = _call_h6_pickle(sock, "list_loras", timeout_s=timeout_s)
+        return hdr
+    except (OSError, TimeoutError, RuntimeError, ValueError) as exc:
+        if fail_open:
+            return {"ok": False, "loras": [], "active_lora": "", "active_lora_scale": 1.0, "error": str(exc)}
+        raise
+
+
+def set_server_lora(sock: str, lora_name: str | None, lora_scale: float = 1.0) -> dict:
+    """Hot-swap resident h6_server_fast LoRA (Main <-> Project LoRA), preserving server mtime/size cache validation."""
+    if isinstance(lora_scale, bool) or not isinstance(lora_scale, (int, float)):
+        raise ValueError(f"lora_scale must be finite in [{LORA_SCALE_MIN}, {LORA_SCALE_MAX}], got {lora_scale!r}")
+    sc = float(lora_scale)
+    if not math.isfinite(sc) or sc < LORA_SCALE_MIN or sc > LORA_SCALE_MAX:
+        raise ValueError(f"lora_scale must be finite in [{LORA_SCALE_MIN}, {LORA_SCALE_MAX}], got {lora_scale!r}")
+    raw = "" if lora_name is None else str(lora_name).strip()
+    if not raw or raw.lower() in ("none", DEFAULT_LORA_NONE_LABEL.lower()):
+        target_id = ""
+    else:
+        target_id = raw[: -len(".safetensors")] if raw.endswith(".safetensors") else raw
+    stat_hdr, _ = _call_h6_pickle(sock, "stat")
+    cur_id = str(stat_hdr.get("active_lora") or "")
+    # Only short-circuit locally on Main -> Main; non-empty LoRAs always pass through set_lora so
+    # h6_stack_fast validates (st_size, st_mtime_ns, scale) when a LoRA file is retrained in-place.
+    if target_id == "" and cur_id == "":
+        return {"ok": True, "active_lora": "", "active_lora_scale": 1.0, "noop": True}
+    ack, _ = _call_h6_pickle(sock, "set_lora", extra_hdr={"lora": target_id, "scale": sc})
+    print(f"[h3-3card] Switched Cards LoRA (rpc): {cur_id or 'main'} -> {ack.get('active_lora') or 'main'} (scale={ack.get('active_lora_scale', sc)})", flush=True)
+    return ack
 
 
 def _apg_combine(

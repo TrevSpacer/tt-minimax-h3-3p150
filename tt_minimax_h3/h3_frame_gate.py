@@ -367,7 +367,7 @@ def evaluate_frames(
             if not np.all(fin):
                 bad_n += int(np.count_nonzero(~fin))
                 bad_frames.append(t)
-            else:
+            elif p99_max <= UNIT_FLOAT_MAX:
                 v_max = float(fr_t.max())
                 if v_max <= UNIT_FLOAT_MAX:
                     if v_max > p99_max:
@@ -755,6 +755,7 @@ def load_media_frames_rgb(path: str | Path) -> np.ndarray:
                 raise ValueError(f"No video frames decoded from {p}")
             return np.stack(overflow, axis=0)
     except ImportError:
+        p = Path(path).resolve()
         probe = json.loads(
             subprocess.check_output(
                 [

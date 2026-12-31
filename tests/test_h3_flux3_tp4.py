@@ -10,7 +10,9 @@ import time
 import urllib.error
 import urllib.request
 from PIL import Image
-import torch
+import pytest
+
+torch = pytest.importorskip("torch")
 import torch.nn.functional as F
 
 
@@ -1195,6 +1197,203 @@ def test_floor14_flux3_oom_uaf_preserved_and_trace_cleanup_on_error() -> None:
     assert oom_idx < clr_idx, "out_dev.cpu() must execute BEFORE clear_trace_cache()"
     assert src.count("ttnn.release_trace(") >= 5
     assert "timeout = HTTP_CLIENT_TIMEOUT_S" in src
+
+
+def test_wave_b_flux3_queue_gate_priority_hold_upsample_and_cancel(tmp_path, monkeypatch):
+    """Wave B: _FluxQueueGate enforces holds, single-grant pick_next priority, /upsample flux3_pup tracking, cancel 409, and clean close."""
+    import contextlib
+    import json
+    import threading
+    import time
+    import urllib.error
+    import urllib.request
+    from PIL import Image
+    import h3_flux3_tp4 as f3
+    import h3_queue_scheduler as sched
+
+    log_p = tmp_path / "flux_events.jsonl"
+    monkeypatch.setenv("H3_IMAGE_EVENTS_LOG", str(log_p))
+    tok_p = tmp_path / "owner.token"
+    tok_p.write_text("fedcba9876543210fedcba9876543210\n", encoding="utf-8")
+    tok_p.chmod(0o600)
+    monkeypatch.setenv("H3_OWNER_TOKEN_FILE", str(tok_p))
+
+    order: list[str] = []
+    started_first = threading.Event()
+    release_first = threading.Event()
+
+    class _FakeFluxEng:
+        tp = 4
+        load_pup = True
+        busy = False
+        started_at = time.monotonic()
+        requests_ok = 0
+        requests_err = 0
+        last_dram = {"free_mib": 11000.0}
+        cached_traces = 1
+
+        def generate(self, **kw):
+            p = kw["prompt"]
+            order.append(p)
+            if p == "first_hold":
+                started_first.set()
+                release_first.wait(timeout=5.0)
+            self.requests_ok += 1
+            return Image.new("RGB", (kw["width"], kw["height"]), (1, 2, 3)), {"denoise_s": 0.2, "vae_s": 0.1, "text_enc_s": 0.05}
+
+        def upsample_prompt(self, **kw):
+            p = kw["prompt"]
+            order.append(f"pup:{p}")
+            return f"expanded {p}", {"pup_s": 0.35}
+
+    srv, th = f3.start_flux3_http_background(_FakeFluxEng(), "127.0.0.1", 0, threading.Lock(), prio=1)
+    port = srv.server_address[1]
+    owner_hdr = {"Content-Type": "application/json", "X-H3-Owner-Token": "fedcba9876543210fedcba9876543210"}
+
+    def _post(path: str, body: dict, extra_hdrs: dict | None = None):
+        hdrs = {"Content-Type": "application/json", **(extra_hdrs or {})}
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(), headers=hdrs, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=8) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode()
+            e.close()
+            return e.code, json.loads(raw)
+
+    def _get(path: str, extra_hdrs: dict | None = None):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=dict(extra_hdrs or {}), method="GET")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, json.loads(r.read().decode())
+
+    try:
+        # Start first_hold to occupy slot
+        res_first: list[tuple[int, dict]] = []
+        t1 = threading.Thread(
+            target=lambda: res_first.append(_post("/generate", {"prompt": "first_hold", "width": 256, "height": 256, "return_png": False})),
+            daemon=True,
+        )
+        t1.start()
+        assert started_first.wait(timeout=3.0)
+
+        # Push priority for friend while first_hold runs, then queue operator /generate, friend /upsample (flux3_pup), and cancelable operator /generate
+        sc_p, _ = _post("/v1/images/scheduler", {"action": "priority", "actor": "friend", "target_tenant": "friend", "mode": "cap", "cap": 1}, owner_hdr)
+        assert sc_p == 200
+
+        res_op: list[tuple[int, dict]] = []
+        res_pup: list[tuple[int, dict]] = []
+        res_can: list[tuple[int, dict]] = []
+        t_op = threading.Thread(
+            target=lambda: res_op.append(_post("/generate", {"prompt": "op_wait", "width": 256, "height": 256, "return_png": False})),
+            daemon=True,
+        )
+        t_pup = threading.Thread(
+            target=lambda: res_pup.append(_post("/upsample", {"prompt": "friend_pup"}, {**owner_hdr, "X-H3-Tenant": "friend"})),
+            daemon=True,
+        )
+        t_can = threading.Thread(
+            target=lambda: res_can.append(_post("/generate", {"prompt": "op_cancel", "width": 256, "height": 256, "return_png": False})),
+            daemon=True,
+        )
+        t_op.start()
+        t_pup.start()
+        t_can.start()
+
+        # Wait until all 3 appear in /v1/images/scheduler waiting and /health reports queue_depth >= 4
+        deadline = time.monotonic() + 3.0
+        cancel_wid = None
+        while time.monotonic() < deadline:
+            _, snap = _get("/v1/images/scheduler", owner_hdr)
+            by_prev = {w.get("prompt_preview"): w for w in snap.get("waiting") or []}
+            if "op_wait" in by_prev and "friend_pup" in by_prev and "op_cancel" in by_prev:
+                assert by_prev["friend_pup"]["model"] == "flux3_pup"
+                assert snap["has_priority_waiting"] is True
+                cancel_wid = by_prev["op_cancel"]["work_id"]
+                break
+            time.sleep(0.02)
+        assert cancel_wid is not None
+
+        _, h_snap = _get("/health")
+        assert h_snap["queue_depth"] >= 4
+
+        # Cancel op_cancel while waiting -> 409 on waiting request
+        sc_c, body_c = _post("/v1/images/scheduler", {"action": "cancel_if_present", "actor": "operator", "work_id": cancel_wid}, owner_hdr)
+        assert sc_c == 200 and body_c["cancel"]["outcome"] == "deleted_pending"
+        t_can.join(timeout=3.0)
+        assert res_can and res_can[0][0] == 409
+
+        # Release first_hold -> friend_pup MUST run BEFORE op_wait!
+        release_first.set()
+        for thr in (t1, t_pup, t_op):
+            thr.join(timeout=5.0)
+        assert res_first and res_first[0][0] == 200
+        assert res_pup and res_pup[0][0] == 200
+        assert res_op and res_op[0][0] == 200
+        assert order.index("pup:friend_pup") < order.index("op_wait"), f"Priority pup stolen by op_wait: {order}"
+
+        # Archive contains both flux3 and flux3_pup + exactly 1 cancelled row for cancel_wid
+        arch_p = log_p.parent / sched.ARCHIVE_DB_FILENAME
+        with sched.OptimizationArchive(arch_p) as arch:
+            ins = arch.insights(days=7)
+            assert "flux3" in ins["by_model"] and "flux3_pup" in ins["by_model"]
+            can_rows = [r for r in arch.recent_tasks(limit=20) if r["work_id"] == cancel_wid]
+            assert len(can_rows) == 1 and can_rows[0]["status"] == "cancelled"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5.0)
+
+
+def test_saudit_vuln7_flux3_rejects_unvalidated_profile_dims_before_queue_archive(tmp_path, monkeypatch):
+    """/saudit VULN-7: invalid profile or dims on /generate must return 400 BEFORE wait_slot() and write 0 archive rows."""
+    import json
+    import threading
+    import time
+    import urllib.error
+    import urllib.request
+    import pytest
+    import h3_flux3_tp4 as f3
+    import h3_queue_scheduler as sched
+
+    log_p = tmp_path / "v7_events.jsonl"
+    monkeypatch.setenv("H3_IMAGE_EVENTS_LOG", str(log_p))
+
+    class _EngV7:
+        tp = 4
+        load_pup = True
+        busy = False
+        started_at = time.monotonic()
+        requests_ok = 0
+        requests_err = 0
+        last_dram = {}
+        cached_traces = 0
+
+        def generate(self, **_kw):
+            raise AssertionError("generate() must not run for invalid profile/dims")
+
+    srv, th = f3.start_flux3_http_background(_EngV7(), "127.0.0.1", 0, threading.Lock(), prio=1)
+    port = srv.server_address[1]
+    try:
+        bad_payload = json.dumps({"prompt": "hi", "profile": "EVIL_" + "X" * 20000, "width": -999, "height": -999}).encode()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/generate",
+            data=bad_payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_e:
+            urllib.request.urlopen(req, timeout=5)
+        exc_e.value.read()
+        exc_e.value.close()
+        assert exc_e.value.code == 400
+
+        arch_p = log_p.parent / sched.ARCHIVE_DB_FILENAME
+        with sched.OptimizationArchive(arch_p) as arch:
+            assert arch.recent_tasks(limit=10) == [], "VULN-7: invalid /generate polluted archive.sqlite!"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5.0)
 
 
 

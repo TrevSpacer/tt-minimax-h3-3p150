@@ -23,16 +23,19 @@ import json
 import math
 import mmap
 import os
+from pathlib import Path
 import pickle
 import re
 import signal
 import socket
 import stat
 import struct
+import sys
 import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -149,6 +152,10 @@ QWEN_SHM_DIR = "/dev/shm"
 QWEN_SHM_PREFIX = "/dev/shm/h3_qwen3vl_resp_"
 QWEN_SHM_MIME = "application/vnd.h3-shm+json"
 QWEN_SHM_HEADER = "X-H3-Shm"
+QWEN_PARENT_TRACKED_HEADER = "X-H3-Parent-Tracked"
+QWEN_STANDALONE_MIN_RENDER_S = 0.001
+QWEN_STANDALONE_ROUND_DIGITS = 3
+QWEN_WORK_ID_HEX_CHARS = 10
 QWEN_SHM_HAVE_COND_HEADER = "X-H3-Have-Cond"
 QWEN_SHM_FILE_MODE = 0o600
 QWEN_SHM_TTL_S = 120.0
@@ -1969,8 +1976,11 @@ class OnCardMiniMaxQwen3VL:
         if not wc.validate_cache_dir(cache_dir, self.ckpt_path, expected_files=files, sig=sig):
             return False
         loaded_all: list[Any] = []
+        ld_idx = [0]
 
         def _ld(fname: str):
+            wc.fadvise_tensor_window(cache_dir, files, ld_idx[0])
+            ld_idx[0] += 1
             t = ttnn.load_tensor(str(wc.safe_tensor_path(cache_dir, fname)), device=self.device)
             loaded_all.append(t)
             return t
@@ -4255,6 +4265,71 @@ def serve_http(enc: OnCardMiniMaxQwen3VL, host: str, port: int) -> None:
     srv.server_close()
 
 
+class _QwenStandaloneTracker:
+    """Fail-open telemetry recorder for standalone :8198 Qwen3-VL /encode calls (not parent-tracked)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._closed = False
+        self._sched_mod: Any = None
+        self._telemetry: Any = None
+        try:
+            tools_d = str(Path(__file__).resolve().parent)
+            if tools_d not in sys.path:
+                sys.path.insert(0, tools_d)
+            import h3_queue_scheduler as _qsched
+
+            self._sched_mod = _qsched
+            qlog = Path(os.environ.get("H3_QWEN_EVENTS_LOG", str(_qsched.DEFAULT_SCHEDULER_STATE_DIR / "qwen_events.jsonl")))
+            self._telemetry = _qsched.TelemetryLog(qlog)
+        except Exception:
+            self._sched_mod = None
+            self._telemetry = None
+
+    def record(self, *, seq_len: int, total_s: float) -> None:
+        with self._lock:
+            if self._closed or self._telemetry is None or self._sched_mod is None:
+                return
+            tel = self._telemetry
+            smod = self._sched_mod
+        dur_s = round(max(QWEN_STANDALONE_MIN_RENDER_S, float(total_s)), QWEN_STANDALONE_ROUND_DIGITS)
+        try:
+            tel.record(
+                "external_task_done",
+                actor=smod.OPERATOR,
+                target={
+                    "work_id": f"qwen_{uuid.uuid4().hex[:QWEN_WORK_ID_HEX_CHARS]}",
+                    "kind": "external",
+                    "tenant": smod.OPERATOR,
+                    "source": "qwen3-vl",
+                    "model": "qwen3_vl",
+                    "recipe": {"model": "qwen3_vl"},
+                    "summary": f"qwen3-vl encode (S={int(seq_len)})",
+                    "created_ms": int(time.time() * 1000),
+                },
+                metrics={
+                    "status": "done",
+                    "render_s": dur_s,
+                    "stages": {"qwen_s": dur_s},
+                },
+            )
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            tel = self._telemetry
+            self._telemetry = None
+        if tel is not None:
+            try:
+                tel.close()
+            except Exception:
+                pass
+
+
 def _build_qwen_http_server(
     enc: OnCardMiniMaxQwen3VL,
     host: str,
@@ -4266,6 +4341,7 @@ def _build_qwen_http_server(
     vit_cpu_lock = threading.Lock()
     cached_dram: list[dict[str, float]] = [dram_mib(enc.device)]
     stats = {"requests": 0, "last_s": 0.0, "boot_ts": time.time()}
+    qwen_tracker = _QwenStandaloneTracker()
 
     def _dev_ctx():
         if getattr(device_lock, "supports_release_traces_only", False):
@@ -4280,6 +4356,15 @@ def _build_qwen_http_server(
     class _ReusableQwenHTTPServer(ThreadingHTTPServer):
         allow_reuse_address = True
         daemon_threads = True
+
+        def server_close(self) -> None:
+            js = getattr(self, "job_store", None)
+            if js is not None and callable(getattr(js, "close", None)):
+                try:
+                    js.close()
+                except Exception:
+                    pass
+            super().server_close()
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -4586,6 +4671,12 @@ def _build_qwen_http_server(
                     finally:
                         cached_dram[0] = dram_mib(enc.device)
 
+                if self.headers.get(QWEN_PARENT_TRACKED_HEADER) != "1":
+                    qwen_tracker.record(
+                        seq_len=int(res.get("seq_len") or 0),
+                        total_s=float(res.get("total_s") or 0.0),
+                    )
+
                 if want_shm:
                     delta_p = int(res.get("prefix_len", 0)) if res.get("cond_is_delta", False) else 0
                     meta = write_qwen_shm_response(
@@ -4627,7 +4718,9 @@ def _build_qwen_http_server(
                     HTTP_INTERNAL_ERROR, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}, close=True
                 )
 
-    return _ReusableQwenHTTPServer((host, port), Handler)
+    srv = _ReusableQwenHTTPServer((host, port), Handler)
+    srv.job_store = qwen_tracker  # type: ignore[attr-defined]
+    return srv
 
 
 def start_http_background(

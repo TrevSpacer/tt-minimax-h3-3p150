@@ -22,11 +22,13 @@ import io
 import json
 import math
 import os
+from pathlib import Path
 import struct
 import sys
 import threading
 import time
 import traceback
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -279,8 +281,13 @@ PUP_MAX_NEW = 1024
 MAX_BODY_BYTES = 128 * 1024 * 1024
 HTTP_OK = 200
 HTTP_BAD_REQUEST = 400
+HTTP_FORBIDDEN = 403
 HTTP_NOT_FOUND = 404
+HTTP_CONFLICT = 409
 HTTP_INTERNAL_ERROR = 500
+HTTP_SERVICE_UNAVAILABLE = 503
+FLUX3_WORK_ID_HEX_CHARS = 10
+FLUX3_MIN_STAGE_S = 0.001
 FLUX3_ALLOWED_IO_ROOTS = (
     "/tmp",
     "./comfy",
@@ -5985,9 +5992,259 @@ def encode_pil_png_fast(img: Image.Image) -> bytes:
     return buf.getvalue()
 
 
+class _FluxJobCancelledError(RuntimeError):
+    """Raised when a queued FLUX 3 or PUP request is cancelled before dispatch."""
+
+
+class _FluxStoreClosedError(RuntimeError):
+    """Raised when the FLUX 3 HTTP server shuts down while requests wait in queue."""
+
+
+class _FluxQueueGate:
+    """Single-grant FairQueueScheduler gate for co-resident :8199 FLUX 3 (/generate) & 9B PUP (/upsample)."""
+
+    def __init__(self, sched: Any, sched_mod: Any) -> None:
+        self._sched = sched
+        self._sched_mod = sched_mod
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._waiting: dict[str, Any] = {}
+        self._running: dict[str, Any] = {}
+        self._granted_ids: set[str] = set()
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._closed = False
+
+    def queue_depth(self) -> int:
+        with self._lock:
+            return len(self._waiting) + len(self._running)
+
+    def wake(self) -> None:
+        with self._lock:
+            self._cond.notify_all()
+
+    def wait_slot(
+        self,
+        wid: str,
+        *,
+        tenant: str,
+        source: str,
+        summary: str | None,
+        prompt_preview: str | None,
+        recipe: dict[str, Any],
+        batch_id: str | None = None,
+        atomic_group: str | None = None,
+    ) -> float | None:
+        est_s = self._sched.estimate_for_recipe(recipe)
+        now_ms = int(time.time() * MS_PER_SEC)
+        need_exc_cancel = False
+        exc_raised: BaseException | None = None
+        aborted_closed = False
+        aborted_cancelled = False
+        with self._lock:
+            if self._closed:
+                raise _FluxStoreClosedError("FLUX 3 server is shutting down")
+            q_depth = len(self._waiting) + len(self._running) + 1
+            seq = self._sched.note_enqueued(
+                wid,
+                tenant=tenant,
+                batch_id=batch_id,
+                priority_num=float(q_depth),
+                atomic_group=atomic_group,
+                queue_depth=q_depth,
+                source=source,
+                summary=summary,
+                prompt_preview=prompt_preview,
+                created_ms=now_ms,
+                recipe=recipe,
+            )
+            work = self._sched_mod.QueuedWork(
+                work_id=wid,
+                kind="image",
+                tenant=tenant,
+                batch_id=batch_id,
+                seq=seq,
+                priority_num=float(seq),
+                atomic_group=atomic_group,
+                resumable=False,
+                created_ms=now_ms,
+                source=source,
+                summary=summary,
+                prompt_preview=prompt_preview,
+            )
+            cancel_ev = threading.Event()
+            self._waiting[wid] = work
+            self._cancel_events[wid] = cancel_ev
+            self._cond.notify_all()
+            try:
+                while True:
+                    if wid in self._granted_ids:
+                        self._granted_ids.discard(wid)
+                        self._waiting.pop(wid, None)
+                        break
+                    if self._closed:
+                        self._waiting.pop(wid, None)
+                        self._cancel_events.pop(wid, None)
+                        aborted_closed = True
+                        break
+                    if cancel_ev.is_set():
+                        self._waiting.pop(wid, None)
+                        self._cancel_events.pop(wid, None)
+                        aborted_cancelled = True
+                        break
+                    if not self._running:
+                        pending_w = [
+                            w
+                            for k, w in self._waiting.items()
+                            if (ev := self._cancel_events.get(k)) is None or not ev.is_set()
+                        ]
+                        chosen, wake_s = self._sched.pick_next(pending_w, [])
+                        if chosen is not None:
+                            cid = chosen.work_id
+                            cw = self._waiting.pop(cid, None)
+                            if cw is not None:
+                                self._running[cid] = cw
+                                self._granted_ids.add(cid)
+                                self._cond.notify_all()
+                                if cid == wid:
+                                    self._granted_ids.discard(wid)
+                                    break
+                            continue
+                        self._cond.wait(timeout=wake_s)
+                    else:
+                        self._cond.wait()
+            except BaseException as exc:
+                was_waiting = self._waiting.pop(wid, None) is not None
+                was_granted = wid in self._granted_ids
+                if was_granted:
+                    self._granted_ids.discard(wid)
+                    self._running.pop(wid, None)
+                self._cancel_events.pop(wid, None)
+                self._cond.notify_all()
+                need_exc_cancel = (was_waiting or was_granted) and not self._closed and not cancel_ev.is_set()
+                exc_raised = exc
+        if exc_raised is not None:
+            if need_exc_cancel:
+                self._sched.note_finished(wid, status="cancelled", est_s=est_s)
+            raise exc_raised
+        if aborted_closed:
+            raise _FluxStoreClosedError("FLUX 3 server is shutting down")
+        if aborted_cancelled:
+            raise _FluxJobCancelledError("Cancelled while queued")
+        return est_s
+
+    def finish(
+        self,
+        wid: str,
+        *,
+        status: str,
+        est_s: float | None = None,
+        error: str | None = None,
+        stages: dict[str, float] | None = None,
+        dram_free_mib: float | None = None,
+    ) -> None:
+        try:
+            self._sched.note_finished(
+                wid,
+                status=status,
+                est_s=est_s,
+                error=error,
+                stages=stages,
+                dram_free_mib=dram_free_mib,
+            )
+        finally:
+            with self._lock:
+                self._running.pop(wid, None)
+                self._granted_ids.discard(wid)
+                self._cancel_events.pop(wid, None)
+                self._cond.notify_all()
+
+    def cancel_if_present(self, work_id: str, *, actor: str, allowed_tenant: str | None = None) -> dict[str, Any]:
+        wid = self._sched_mod.validate_tag(work_id, "work_id", required=True)
+        act = self._sched_mod.validate_tag(actor, "actor", required=True)
+        assert wid is not None and act is not None
+        outcome = "already_absent"
+        with self._lock:
+            if wid in self._waiting:
+                w = self._waiting[wid]
+                if allowed_tenant is not None and w.tenant != allowed_tenant:
+                    raise self._sched_mod.SchedulerError("Cannot cancel another user's FLUX 3 job")
+                self._waiting.pop(wid, None)
+                ev = self._cancel_events.pop(wid, None)
+                if ev is not None:
+                    ev.set()
+                self._cond.notify_all()
+                outcome = "deleted_pending"
+            elif wid in self._running:
+                w = self._running[wid]
+                if allowed_tenant is not None and w.tenant != allowed_tenant:
+                    raise self._sched_mod.SchedulerError("Cannot cancel another user's FLUX 3 job")
+                raise self._sched_mod.SchedulerError("Cannot stop a non-resumable FLUX 3 render in progress; waiting for it to finish")
+        if outcome == "deleted_pending":
+            self._sched.note_finished(wid, status="cancelled")
+        self._sched.telemetry.record("cancel_job", actor=act, target={"kind": "image", "work_id": wid}, detail=outcome)
+        return {"ok": True, "work_id": wid, "outcome": outcome}
+
+    def snapshot(self) -> dict[str, Any]:
+        now_ms = int(time.time() * MS_PER_SEC)
+        with self._lock:
+            pending_w = [
+                w
+                for k, w in self._waiting.items()
+                if (ev := self._cancel_events.get(k)) is None or not ev.is_set()
+            ]
+            running_w = list(self._running.values())
+            wait_ages = [max(0.0, (now_ms - int(w.created_ms)) / MS_PER_SEC) for w in pending_w if w.created_ms]
+            oldest_age = max(wait_ages, default=0.0)
+            has_prio = self._sched.has_matching_priority(pending_w)
+        view = self._sched.view(pending_w, running_w, {}, now_ms)
+        view["ok"] = True
+        view["oldest_waiting_age_s"] = round(oldest_age, 1)
+        view["has_priority_waiting"] = bool(has_prio)
+        return view
+
+    def close(self) -> None:
+        drained_cancel_ids: list[str] = []
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for wid in list(self._waiting):
+                self._waiting.pop(wid, None)
+                ev = self._cancel_events.pop(wid, None)
+                if ev is not None:
+                    ev.set()
+                drained_cancel_ids.append(wid)
+            for wid in list(self._granted_ids):
+                self._granted_ids.discard(wid)
+                self._running.pop(wid, None)
+                ev = self._cancel_events.pop(wid, None)
+                if ev is not None:
+                    ev.set()
+                drained_cancel_ids.append(wid)
+            self._cond.notify_all()
+        for cid in drained_cancel_ids:
+            try:
+                self._sched.note_finished(cid, status="cancelled")
+            except Exception:
+                pass
+        try:
+            self._sched.telemetry.close()
+        except Exception:
+            pass
+
+
 class _Flux3HTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def server_close(self) -> None:
+        js = getattr(self, "job_store", None)
+        if js is not None and callable(getattr(js, "close", None)):
+            try:
+                js.close()
+            except Exception:
+                pass
+        super().server_close()
 
 
 def _allowed_io_roots() -> tuple[str, ...]:
@@ -6064,12 +6321,74 @@ def start_flux3_http_background(
         return device_lock
 
     HTTP_CLIENT_TIMEOUT_S = 60.0
+    _sched_mod: Any = None
+    _flux_sched: Any = None
+    _flux_gate: _FluxQueueGate | None = None
+    _flux_tok_path = Path(os.environ.get("H3_OWNER_TOKEN_FILE", str(Path.home() / ".config" / "h3-video-api" / "owner.token")))
+    _flux_tenant_uids: dict[int, str] = {}
+    _flux_trusted_ips: frozenset[str] = frozenset()
+    try:
+        tools_d = str(Path(__file__).resolve().parent)
+        if tools_d not in sys.path:
+            sys.path.insert(0, tools_d)
+        import h3_queue_scheduler as _qsched
+
+        _sched_mod = _qsched
+        _flog = Path(os.environ.get("H3_IMAGE_EVENTS_LOG", str(_qsched.DEFAULT_SCHEDULER_STATE_DIR / "image_events.jsonl")))
+        _flux_sched = _qsched.FairQueueScheduler(
+            kind="image",
+            telemetry=_qsched.TelemetryLog(_flog),
+            arm_grace_s=_qsched.DEFAULT_IMAGE_ARM_GRACE_S,
+            handoff_grace_s=_qsched.DEFAULT_IMAGE_HANDOFF_GRACE_S,
+            state_path=_qsched.DEFAULT_SCHEDULER_STATE_DIR / "image_priority.json",
+        )
+        _flux_gate = _FluxQueueGate(_flux_sched, _sched_mod)
+        _flux_tenant_uids = _qsched.parse_tenant_uids(os.environ.get("H3_TENANT_UIDS"))
+        _flux_trusted_ips = _qsched.parse_trusted_ips(os.environ.get("H3_OPERATOR_IPS"))
+    except Exception:
+        _sched_mod = None
+        _flux_sched = None
+        _flux_gate = None
 
     class Handler(BaseHTTPRequestHandler):
         timeout = HTTP_CLIENT_TIMEOUT_S
 
         def log_message(self, fmt, *args):
-            print(f"[h3-flux3-http] {self.address_string()} - {fmt % args}", flush=True)
+            msg = fmt % args if args else str(fmt)
+            if "/v1/images/scheduler" in msg or '"GET /health ' in msg:
+                return
+            print(f"[h3-flux3-http] {self.address_string()} - {msg}", flush=True)
+
+        def _is_sched_authed(self) -> bool:
+            if _sched_mod is None:
+                return False
+            if _sched_mod.verify_owner_token(_flux_tok_path, self.headers.get(_sched_mod.OWNER_TOKEN_HEADER)):
+                return True
+            try:
+                srv_addr = self.connection.getsockname()[:2] if self.connection is not None else self.server.server_address
+                uid = _sched_mod.peer_uid(self.client_address, srv_addr)
+                return uid is not None and int(uid) == os.getuid()
+            except Exception:
+                return False
+
+        def _resolve_caller(self) -> tuple[str, str]:
+            assert _sched_mod is not None
+            try:
+                srv_a = self.connection.getsockname()[:2] if self.connection is not None else self.server.server_address
+                c_uid = _sched_mod.peer_uid(self.client_address, srv_a)
+            except Exception:
+                c_uid = None
+            return _sched_mod.resolve_caller_attribution(
+                uid=c_uid,
+                my_uid=os.getuid(),
+                tenant_uids=_flux_tenant_uids,
+                owner_token_valid=_sched_mod.verify_owner_token(_flux_tok_path, self.headers.get(_sched_mod.OWNER_TOKEN_HEADER)),
+                client_ip=str(self.client_address[0]) if self.client_address else None,
+                trusted_ips=_flux_trusted_ips,
+                hdr_tenant=self.headers.get(_sched_mod.H3_TENANT_HEADER),
+                hdr_source=self.headers.get(_sched_mod.H3_SOURCE_HEADER),
+                default_local_source="flux3-api",
+            )
 
         def _send_json(self, code: int, payload: dict[str, Any]) -> None:
             body = json.dumps(payload).encode("utf-8")
@@ -6106,6 +6425,7 @@ def start_flux3_http_background(
                         "service": "h3-flux3-tp4-coresident",
                         "tp": getattr(engine, "tp", DEFAULT_TP),
                         "busy": bool(engine.busy or device_lock.locked()),
+                        "queue_depth": _flux_gate.queue_depth() if _flux_gate is not None else 0,
                         "uptime_s": round(time.monotonic() - engine.started_at, 1),
                         "requests_ok": engine.requests_ok,
                         "requests_err": engine.requests_err,
@@ -6119,41 +6439,228 @@ def start_flux3_http_background(
             if self.path == "/profiles":
                 self._send_json(HTTP_OK, {"ok": True, "default": "ultra", "profiles": PROFILES})
                 return
+            if self.path == "/v1/images/scheduler" and _flux_gate is not None:
+                if not self._is_sched_authed():
+                    self._send_json(HTTP_FORBIDDEN, {"ok": False, "error": "forbidden"})
+                    return
+                self._send_json(HTTP_OK, _flux_gate.snapshot())
+                return
             self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": f"unknown endpoint {self.path!r}"})
 
         def do_POST(self):
+            if self.path == "/v1/images/scheduler" and _flux_sched is not None and _flux_gate is not None and _sched_mod is not None:
+                if not self._is_sched_authed():
+                    self._send_json(HTTP_FORBIDDEN, {"ok": False, "error": "forbidden"})
+                    return
+                try:
+                    body = self._read_json_body()
+                except ValueError as exc:
+                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                act = str(body.get("action") or "").strip().lower()
+                actor = str(body.get("actor") or _sched_mod.OPERATOR)
+                try:
+                    if act == "priority":
+                        pk: dict[str, Any] = {
+                            "target_tenant": body.get("target_tenant"),
+                            "target_batch": body.get("target_batch"),
+                            "mode": str(body.get("mode") or "cap"),
+                            "ratio": body.get("ratio"),
+                            "order_id": body.get("order_id"),
+                        }
+                        if "cap" in body and body.get("cap") is not None:
+                            pk["cap"] = body["cap"]
+                        _flux_sched.push_priority(actor, **pk)
+                        _flux_gate.wake()
+                    elif act == "clear":
+                        _flux_sched.clear_priority(actor, order_id=body.get("order_id"))
+                        _flux_gate.wake()
+                    elif act == "hold":
+                        _flux_sched.set_external_hold(
+                            float(body.get("hold_s", 0.0)),
+                            mode=str(body.get("mode") or "non_priority"),
+                            reason=str(body.get("reason") or ""),
+                            actor=actor,
+                        )
+                        _flux_gate.wake()
+                    elif act == "cancel_if_present":
+                        res_c = _flux_gate.cancel_if_present(
+                            str(body.get("work_id") or ""),
+                            actor=actor,
+                            allowed_tenant=body.get("allowed_tenant"),
+                        )
+                        snap = _flux_gate.snapshot()
+                        snap["cancel"] = res_c
+                        self._send_json(HTTP_OK, snap)
+                        return
+                    else:
+                        self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"unknown action {act!r}"})
+                        return
+                except Exception as exc:
+                    code = HTTP_CONFLICT if isinstance(exc, _sched_mod.SchedulerError) else HTTP_BAD_REQUEST
+                    self._send_json(code, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTP_OK, _flux_gate.snapshot())
+                return
             if self.path not in ("/generate", "/upsample"):
                 self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": f"unknown endpoint {self.path!r}"})
                 return
             try:
                 req = self._read_json_body()
-                if "prompt" not in req:
-                    raise ValueError("missing required field 'prompt'")
+                raw_prompt = req.get("prompt")
+                if not isinstance(raw_prompt, str) or not raw_prompt.strip():
+                    raise ValueError("missing or invalid required field 'prompt'")
                 refs = _decode_refs(req)
                 if self.path == "/upsample":
-                    with _dev_ctx():
-                        caption, meta = engine.upsample_prompt(
-                            prompt=req["prompt"],
-                            ref_images=refs,
-                            max_new_tokens=int(req.get("max_new_tokens", req.get("pup_max_new_tokens", PUP_DEFAULT_MAX_NEW))),
-                            ref_area=int(req.get("ref_area", REF_DEFAULT_AREA)),
+                    raw_max_new = req.get("max_new_tokens", req.get("pup_max_new_tokens", PUP_DEFAULT_MAX_NEW))
+                    if isinstance(raw_max_new, bool):
+                        raise ValueError("max_new_tokens must be an integer")
+                    max_new_i = int(raw_max_new)
+                    if not (PUP_MIN_NEW <= max_new_i <= PUP_MAX_NEW):
+                        raise ValueError(f"max_new_tokens must be in [{PUP_MIN_NEW}, {PUP_MAX_NEW}]")
+                    raw_ra = req.get("ref_area", REF_DEFAULT_AREA)
+                    if isinstance(raw_ra, bool):
+                        raise ValueError("ref_area must be an integer")
+                    ref_area_i = int(raw_ra)
+                    p_wid: str | None = None
+                    p_est: float | None = None
+                    p_status = "error"
+                    p_err: str | None = None
+                    p_stages: dict[str, float] | None = None
+                    if _flux_gate is not None and _sched_mod is not None:
+                        p_bid = _sched_mod.validate_tag(req.get("batch_id"), "batch_id") if req.get("batch_id") is not None else None
+                        p_agrp = _sched_mod.validate_tag(req.get("atomic_group"), "atomic_group") if req.get("atomic_group") is not None else None
+                        p_wid = f"pup_{uuid.uuid4().hex[:FLUX3_WORK_ID_HEX_CHARS]}"
+                        p_tn, p_src = self._resolve_caller()
+                        p_rec = {"model": "flux3_pup", "refs": len(refs), "batch_n": 1}
+                        p_sum = _sched_mod.clean_text(
+                            "flux3-pup upsample" + (f" {len(refs)}ref" if refs else ""),
+                            _sched_mod.MAX_SUMMARY_CHARS,
                         )
+                        p_prev = _sched_mod.clean_text(raw_prompt, _sched_mod.MAX_PROMPT_PREVIEW_CHARS)
+                        p_est = _flux_gate.wait_slot(
+                            p_wid,
+                            tenant=p_tn,
+                            source=p_src,
+                            summary=p_sum,
+                            prompt_preview=p_prev,
+                            recipe=p_rec,
+                            batch_id=p_bid,
+                            atomic_group=p_agrp,
+                        )
+                    t_pup0 = time.monotonic()
+                    try:
+                        with _dev_ctx():
+                            caption, meta = engine.upsample_prompt(
+                                prompt=raw_prompt,
+                                ref_images=refs,
+                                max_new_tokens=max_new_i,
+                                ref_area=ref_area_i,
+                            )
+                        p_status = "success"
+                        pup_dur = time.monotonic() - t_pup0
+                        if isinstance(meta, dict):
+                            raw_ps = meta.get("pup_s") or meta.get("total_s")
+                            if isinstance(raw_ps, (int, float)) and not isinstance(raw_ps, bool):
+                                pup_dur = float(raw_ps)
+                        p_stages = {"qwen_s": round(max(FLUX3_MIN_STAGE_S, pup_dur), ROUND_S_DIGITS)}
+                    except Exception as exc:
+                        p_err = f"{type(exc).__name__}: {exc}"
+                        raise
+                    finally:
+                        if p_wid is not None and _flux_gate is not None:
+                            _flux_gate.finish(
+                                p_wid,
+                                status=p_status,
+                                est_s=p_est,
+                                error=p_err,
+                                stages=p_stages,
+                                dram_free_mib=None,
+                            )
                     self._send_json(HTTP_OK, {"ok": True, "upsampled_prompt": caption, "metrics": meta})
                     return
 
                 safe_out = validate_io_path(req["out_path"], for_write=True) if req.get("out_path") else None
-                with _dev_ctx():
-                    img, metrics = engine.generate(
-                        prompt=req["prompt"],
-                        width=int(req.get("width", DEFAULT_WIDTH)),
-                        height=int(req.get("height", DEFAULT_HEIGHT)),
-                        seed=int(req.get("seed", DEFAULT_SEED)),
-                        profile=req.get("profile", "ultra"),
-                        ref_images=refs,
-                        ref_area=int(req.get("ref_area", REF_DEFAULT_AREA)),
-                        auto_upsample=bool(req.get("auto_upsample", False)),
-                        pup_max_new_tokens=int(req.get("pup_max_new_tokens", PUP_DEFAULT_MAX_NEW)),
+                raw_w = req.get("width", DEFAULT_WIDTH)
+                raw_h = req.get("height", DEFAULT_HEIGHT)
+                if isinstance(raw_w, bool) or isinstance(raw_h, bool):
+                    raise ValueError("width/height must be integers")
+                w_i, h_i = int(raw_w), int(raw_h)
+                if w_i < MIN_DIM_PX or h_i < MIN_DIM_PX or w_i > MAX_DIM_PX or h_i > MAX_DIM_PX:
+                    raise ValueError(f"width/height must be in [{MIN_DIM_PX}, {MAX_DIM_PX}], got {w_i}x{h_i}")
+                if (w_i % ALIGN_PX) or (h_i % ALIGN_PX):
+                    raise ValueError(f"width/height must be multiples of {ALIGN_PX}, got {w_i}x{h_i}")
+                raw_prof = req.get("profile", "ultra")
+                if not isinstance(raw_prof, str) or raw_prof not in PROFILES:
+                    raise ValueError(f"unknown profile {raw_prof!r}, choose from {sorted(PROFILES)}")
+                prof_s = raw_prof
+                auto_up = bool(req.get("auto_upsample", False))
+                raw_pmn = req.get("pup_max_new_tokens", PUP_DEFAULT_MAX_NEW)
+                if isinstance(raw_pmn, bool):
+                    raise ValueError("pup_max_new_tokens must be an integer")
+                pup_max_i = int(raw_pmn)
+                if auto_up and not (PUP_MIN_NEW <= pup_max_i <= PUP_MAX_NEW):
+                    raise ValueError(f"pup_max_new_tokens must be in [{PUP_MIN_NEW}, {PUP_MAX_NEW}]")
+                f_wid: str | None = None
+                f_est: float | None = None
+                f_status = "error"
+                f_err: str | None = None
+                f_stages: dict[str, float] | None = None
+                f_dram: float | None = None
+                if _flux_gate is not None and _sched_mod is not None:
+                    f_bid = _sched_mod.validate_tag(req.get("batch_id"), "batch_id") if req.get("batch_id") is not None else None
+                    f_agrp = _sched_mod.validate_tag(req.get("atomic_group"), "atomic_group") if req.get("atomic_group") is not None else None
+                    f_wid = f"flux_{uuid.uuid4().hex[:FLUX3_WORK_ID_HEX_CHARS]}"
+                    f_rec = {"model": "flux3", "mode": prof_s, "width": w_i, "height": h_i, "refs": len(refs), "batch_n": 1}
+                    c_tn, c_src = self._resolve_caller()
+                    f_sum = _sched_mod.clean_text(f"flux3 {prof_s} {w_i}x{h_i}" + (f" {len(refs)}ref" if refs else ""), _sched_mod.MAX_SUMMARY_CHARS)
+                    f_prev = _sched_mod.clean_text(raw_prompt, _sched_mod.MAX_PROMPT_PREVIEW_CHARS)
+                    f_est = _flux_gate.wait_slot(
+                        f_wid,
+                        tenant=c_tn,
+                        source=c_src,
+                        summary=f_sum,
+                        prompt_preview=f_prev,
+                        recipe=f_rec,
+                        batch_id=f_bid,
+                        atomic_group=f_agrp,
                     )
+                try:
+                    with _dev_ctx():
+                        img, metrics = engine.generate(
+                            prompt=raw_prompt,
+                            width=w_i,
+                            height=h_i,
+                            seed=int(req.get("seed", DEFAULT_SEED)),
+                            profile=prof_s,
+                            ref_images=refs,
+                            ref_area=int(req.get("ref_area", REF_DEFAULT_AREA)),
+                            auto_upsample=auto_up,
+                            pup_max_new_tokens=pup_max_i,
+                        )
+                    f_status = "success"
+                    if isinstance(metrics, dict):
+                        f_stages = {
+                            "qwen_s": round(float(metrics.get("text_enc_s") or 0.0), 1),
+                            "dit_s": round(float(metrics.get("denoise_s") or 0.0), 1),
+                            "vae_s": round(float(metrics.get("vae_s") or 0.0) + float(metrics.get("ref_enc_s") or 0.0), 1),
+                        }
+                        dm = metrics.get("dram_free_mib")
+                        if isinstance(dm, (int, float)) and not isinstance(dm, bool):
+                            f_dram = round(float(dm), 1)
+                except Exception as exc:
+                    f_err = f"{type(exc).__name__}: {exc}"
+                    raise
+                finally:
+                    if f_wid is not None and _flux_gate is not None:
+                        _flux_gate.finish(
+                            f_wid,
+                            status=f_status,
+                            est_s=f_est,
+                            error=f_err,
+                            stages=f_stages,
+                            dram_free_mib=f_dram,
+                        )
                 want_png = bool(req.get("return_png", True))
                 png_bytes: bytes | None = None
                 if safe_out or want_png:
@@ -6165,6 +6672,10 @@ def start_flux3_http_background(
                 if want_png and png_bytes is not None:
                     resp["png_b64"] = base64.b64encode(png_bytes).decode("ascii")
                 self._send_json(HTTP_OK, resp)
+            except _FluxStoreClosedError as exc:
+                self._send_json(HTTP_SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)})
+            except _FluxJobCancelledError as exc:
+                self._send_json(HTTP_CONFLICT, {"ok": False, "error": str(exc)})
             except (ValueError, KeyError, TypeError, FileNotFoundError, UnidentifiedImageError) as exc:
                 self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
             except Exception as exc:
@@ -6172,6 +6683,7 @@ def start_flux3_http_background(
                 self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": str(exc)})
 
     srv = _Flux3HTTPServer((host, port), Handler)
+    srv.job_store = _flux_gate  # type: ignore[attr-defined]
     th = threading.Thread(target=srv.serve_forever, name="h3-flux3-http", daemon=True)
     th.start()
     print(

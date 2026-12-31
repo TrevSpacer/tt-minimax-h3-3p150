@@ -1,0 +1,96 @@
+{
+  "id": "h3-upscale-seedvr2-7b-batch-folder-2k-v1",
+  "revision": 0,
+  "last_node_id": 2,
+  "last_link_id": 0,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        40,
+        40
+      ],
+      "size": [
+        880,
+        240
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "MarkdownNote",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "## 13 · Batch Folder 2K Video Upscaler (SeedVR2-7B Hero or TT-USDU Fast · TrevSpacer :8188 Only · Wave 7)\n\n- **End-of-production multi-clip folder upscaler:** Point `input_folder` at a folder of chosen final `.mp4` shots and `output_folder` at a new folder inside `./output`, `/mnt/storage/Video-review`, `./input`, or `./output`.\n- **Dual-backend choice (`backend` widget at bottom):**\n  - **`seedvr2_7b` [Default]:** Maximum Hero 2K micro-texture on 4x Blackhole P150 (DoD zero-host-RAM carries, 8-thread fusion, streaming `<12 GiB` NVMe window safe for 15+ min films, writes `<clip>_seedvr2_2k.mp4`).\n  - **`tt_usdu_video`:** Fast 2K batch on the resident H3 Video-DiT (**zero service stop**, loads stack once, `<= 243f`/clip, writes `<clip>_usdu_2k.mp4`).\n- Both backends write `batch_manifest.json` + on-node QC badge. **Sandbox-strict:** Available ONLY on TrevSpacer's local `:8188` ComfyUI (never exposed on remote-client's `:8196`)."
+      ],
+      "title": "13 · SeedVR2-7B Batch Folder 2K Guide"
+    },
+    {
+      "id": 2,
+      "type": "TTMiniMaxH3SeedVR2BatchUpscale",
+      "pos": [
+        40,
+        320
+      ],
+      "size": [
+        620,
+        460
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "output_folder",
+          "type": "STRING",
+          "slot_index": 0,
+          "links": []
+        },
+        {
+          "name": "batch_report_json",
+          "type": "STRING",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TTMiniMaxH3SeedVR2BatchUpscale"
+      },
+      "widgets_values": [
+        "./output/video",
+        "./output/video_2k_seedvr2",
+        "Auto 1.5x Match Aspect (Zero Crop) [Default]",
+        1920,
+        1056,
+        "adaptive — Smart Detail Preserve (Hero Default)",
+        "8-bit H.264 (ComfyUI Preview + Universal) [Default]",
+        666,
+        "fixed",
+        0.0,
+        true,
+        0.0,
+        3600,
+        "seedvr2_7b — SeedVR2-7B Hero 2K (4x P150) [Default]"
+      ],
+      "title": "1. SeedVR2-7B Batch Folder 2K Upscaler (4x P150 Streaming)"
+    }
+  ],
+  "links": [],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.9,
+      "offset": [
+        40,
+        40
+      ]
+    }
+  },
+  "version": 0.4
+}

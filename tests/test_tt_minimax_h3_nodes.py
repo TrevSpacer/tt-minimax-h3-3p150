@@ -437,10 +437,21 @@ def test_example_workflows_valid_schema() -> None:
         node_types = {n["type"] for n in data["nodes"]}
         is_image_only = "TTMiniMaxH3ImageGenerate" in node_types and "TTMiniMaxH3StackLoader" not in node_types
         is_stack_switch = "TTMiniMaxH3StackSwitch" in node_types and "TTMiniMaxH3StackLoader" not in node_types
+        is_standalone_upscale = bool(
+            {"TTMiniMaxH3SeedVR2Upscale", "TTMiniMaxH3VideoUltimateUpscale"} & node_types
+        ) and "TTMiniMaxH3StackLoader" not in node_types
+        is_batch_upscale = (
+            "TTMiniMaxH3SeedVR2BatchUpscale" in node_types and "TTMiniMaxH3StackLoader" not in node_types
+        )
         if is_image_only:
             assert "SaveImage" in node_types, f"{path.name}: missing SaveImage"
         elif is_stack_switch:
             assert "TTMiniMaxH3StackSwitch" in node_types
+        elif is_batch_upscale:
+            assert "TTMiniMaxH3SeedVR2BatchUpscale" in node_types
+        elif is_standalone_upscale:
+            assert "LoadVideo" in node_types, f"{path.name}: standalone upscaler missing LoadVideo"
+            assert "SaveVideo" in node_types, f"{path.name}: standalone upscaler missing SaveVideo"
         else:
             assert "TTMiniMaxH3StackLoader" in node_types, f"{path.name}: missing TTMiniMaxH3StackLoader"
             assert "TTMiniMaxH3CinemaSampler" in node_types, f"{path.name}: missing TTMiniMaxH3CinemaSampler"
@@ -511,10 +522,16 @@ def test_remote_workflows_valid_schema() -> None:
         node_types = {n["type"] for n in data["nodes"]}
         is_image_only = "TTMiniMaxH3ImageGenerate" in node_types and "TTMiniMaxH3GenerateRemote" not in node_types
         is_stack_switch = "TTMiniMaxH3StackSwitch" in node_types and "TTMiniMaxH3GenerateRemote" not in node_types
+        is_standalone_upscale = bool(
+            {"TTMiniMaxH3SeedVR2Upscale", "TTMiniMaxH3VideoUltimateUpscale"} & node_types
+        ) and "TTMiniMaxH3GenerateRemote" not in node_types
         if is_image_only:
             assert "SaveImage" in node_types, f"{path.name}: image workflow missing SaveImage"
         elif is_stack_switch:
             assert "TTMiniMaxH3StackSwitch" in node_types
+        elif is_standalone_upscale:
+            assert "LoadVideo" in node_types, f"{path.name}: remote standalone upscaler missing LoadVideo"
+            assert "SaveVideo" in node_types, f"{path.name}: remote standalone upscaler missing SaveVideo"
         else:
             assert "TTMiniMaxH3GenerateRemote" in node_types, f"{path.name}: missing TTMiniMaxH3GenerateRemote"
             assert "TTMiniMaxH3PromptBuilder" in node_types, f"{path.name}: missing TTMiniMaxH3PromptBuilder"
@@ -762,7 +779,7 @@ def test_saudit_cinema_sampler_rejects_nonfinite_shift_override(monkeypatch) -> 
 def test_tt_minimax_h3_quality_gate_node_passes_clean_and_flags_dots() -> None:
     """Track 4 red-first: ComfyUI TTMiniMaxH3QualityGate checks every frame in-memory and flags dot grids."""
     import numpy as np
-    import torch
+    torch = pytest.importorskip("torch")
 
     assert "TTMiniMaxH3QualityGate" in h3_pack.NODE_CLASS_MAPPINGS
     assert "TTMiniMaxH3QualityGate" in h3_pack.REMOTE_NODE_KEYS
@@ -794,9 +811,9 @@ def test_tt_minimax_h3_quality_gate_node_passes_clean_and_flags_dots() -> None:
     with pytest.raises(RuntimeError, match="Quality Gate FAILED"):
         gate_node.check(images=bad, strict_raise=True)
 
-    # Verify TTMiniMaxH3GenerateRemote appends quality_gate, max_retries, Floor 9 audio/LUFS, and Floor 15 shift_video_override without shifting order
+    # Verify TTMiniMaxH3GenerateRemote appends quality_gate, max_retries, Floor 9 audio/LUFS, Floor 15 shift_video_override, batch_id, lora_name, and lora_scale without shifting order
     rem_opt = list(h3_pack.TTMiniMaxH3GenerateRemote.INPUT_TYPES()["optional"].keys())
-    assert rem_opt[-7:] == ["quality_gate", "max_retries", "cfg_audio_override", "audio_mode", "normalize_lufs", "shift_video_override", "batch_id"]
+    assert rem_opt[-9:] == ["quality_gate", "max_retries", "cfg_audio_override", "audio_mode", "normalize_lufs", "shift_video_override", "batch_id", "lora_name", "lora_scale"]
 
     # Floor 7 /saudit VULN-3 red-first: malformed empty / 2D / 1-channel tensors raise clean ValueError
     with pytest.raises(ValueError, match="images"):
@@ -834,7 +851,7 @@ def test_cinema_sampler_preserves_custom_model_shift_audio(monkeypatch) -> None:
 def test_quality_gate_node_evaluates_optional_audio_and_cleans_streams(monkeypatch) -> None:
     """Track 1+3 red-first: TTMiniMaxH3QualityGate accepts optional audio/fps, runs h3_audio_gate, cleans streams on strict fail."""
     import numpy as np
-    import torch
+    torch = pytest.importorskip("torch")
 
     opt_keys = list(h3_pack.TTMiniMaxH3QualityGate.INPUT_TYPES()["optional"].keys())
     assert opt_keys[:3] == ["max_p16", "max_p8", "strict_raise"], f"Existing widget order shifted: {opt_keys}"
@@ -875,13 +892,13 @@ def test_quality_gate_node_evaluates_optional_audio_and_cleans_streams(monkeypat
 def test_all_workflows_match_comfyui_050_widget_counts_autogrow_and_quality_gate() -> None:
     """Track 3 red-first: every example & remote workflow matches live ComfyUI 0.50 schemas, 0-based Autogrow, and QualityGate."""
     expected_wlen = {
-        "TTMiniMaxH3StackLoader": 15,
+        "TTMiniMaxH3StackLoader": 17,
         "TTMiniMaxH3PromptBuilder": 10,
         "TTMiniMaxH3CinemaSampler": 10,
         "TTMiniMaxH3DecodeAV": 2,
         "TTMiniMaxH3QualityGate": 4,
         "TTMiniMaxH3ImageGenerate": 15,
-        "TTMiniMaxH3GenerateRemote": 25,
+        "TTMiniMaxH3GenerateRemote": 27,
         "CreateVideo": 5,
     }
     ex_dir = TOOLS_DIR / "tt_minimax_h3" / "example_workflows"
@@ -1091,7 +1108,7 @@ def test_floor10_remote_multiref_9p3v3a_progress_cancel_and_image_batch(monkeypa
     """Refinement #1+#3 red-first: 9p+3v+3a remote slots, async /jobs ProgressBar + cancel, Image batch_count 1..4."""
     import base64
     import io
-    import torch
+    torch = pytest.importorskip("torch")
     from PIL import Image
 
     # 1. TTMiniMaxH3GenerateRemote supports ref_image_1..9, ref_video_1..3, ref_audio_1..3 without shifting widgets
@@ -1281,6 +1298,7 @@ def test_floor11_image_node_async_jobs_progressbar_cancel_and_404_fallback() -> 
 
 def test_floor12_image_node_ref_max_short_edge_and_progress_poll(monkeypatch, capsys) -> None:
     """Floor 12 Items 17 & 18 red-first: ref_max_short_edge appended at end of optional, pre-submit interrupt check & stage log."""
+    pytest.importorskip("torch")
     it = h3_pack.TTMiniMaxH3ImageGenerate.INPUT_TYPES()
     opt_keys = list(it["optional"].keys())
     assert opt_keys[-2:] == ["ref_max_short_edge", "batch_id"], f"ref_max_short_edge, batch_id must be last optional keys, got {opt_keys[-3:]}"
@@ -1338,9 +1356,10 @@ def test_floor12_all_16_workflow_templates_schema_and_links_valid() -> None:
     ex_files = sorted((pack_root / "example_workflows").glob("*.json"))
     rm_files = sorted((pack_root / "remote_workflows").glob("*.json"))
     has_flux3_ex = (pack_root / "example_workflows" / "04-MASTER-FLUX3-4Ref-to-H3-Sub90s-APG.json").is_file()
-    expected_ex = 10 if has_flux3_ex else 9
+    expected_ex = 13 if has_flux3_ex else 12
     assert len(ex_files) == expected_ex, f"Expected {expected_ex} example_workflows, got {len(ex_files)}"
-    assert len(rm_files) == 10, f"Expected 10 remote_workflows, got {len(rm_files)}"
+    assert len(rm_files) == 12, f"Expected 12 remote_workflows, got {len(rm_files)}"
+    assert "TTMiniMaxH3SeedVR2BatchUpscale" not in h3_pack.REMOTE_NODE_KEYS
 
     link_only_types = {
         "MODEL", "CLIP", "VAE", "AUDIO", "IMAGE", "CONDITIONING",
@@ -1590,6 +1609,7 @@ def test_floor13_extract_frame_continuity_node_and_registration() -> None:
 
 def test_floor13_cinema_sampler_optional_quality_gate_retries(monkeypatch) -> None:
     """Floor 13 Track 2 Item 5 red-first: trailing optional quality_gate_retries auto-bumps seed on frame/audio gate fail."""
+    pytest.importorskip("torch")
     import numpy as np
     import h3_frame_gate as fg
 
@@ -1892,7 +1912,7 @@ def test_floor14_nodes_stability_async_retry_timeout_probe_and_video_b64(monkeyp
 def test_floor15_nodes_extract_video_frame_last_anchor_mode_guard_and_handoff(tmp_path: Path, monkeypatch) -> None:
     """Floor 15 #11/#34b/#35/#37b/#38a/#39/#40a: ExtractVideoFrame, last_frame_anchor, remote mode guard, shift_video preservation, handoff stash."""
     import numpy as np
-    import torch
+    torch = pytest.importorskip("torch")
     import h3_3card_nodes as c3
 
     # 1. #35 TTMiniMaxH3ExtractVideoFrame registered for both local & remote
@@ -2169,7 +2189,7 @@ def test_floor17_nodes_workflows_stack_and_ckpt_refinements(tmp_path: Path, monk
     import os
     import subprocess
     import time
-    import torch
+    torch = pytest.importorskip("torch")
 
     # 1. #29 _video_input_to_b64 stages via TemporaryDirectory/clip.mp4 for path-based save_to
     saved_paths: list[str] = []
@@ -2264,6 +2284,8 @@ def test_floor17_nodes_workflows_stack_and_ckpt_refinements(tmp_path: Path, monk
     env["H3_DIR"] = str(tmp_path / "h3")
     env["H3_COMFY_URL"] = "http://127.0.0.1:1"
     env["H3_VIDEO_METRICS_URL"] = "http://127.0.0.1:1"
+    env["H3_VIDEO_TASKS_URL"] = "http://127.0.0.1:1"
+    env["H3_QWEN_HEALTH_URL"] = "http://127.0.0.1:1"
     env["H3_IMAGE_HEALTH_URL"] = "http://127.0.0.1:1"
     env["H3_IMAGE_METRICS_URL"] = "http://127.0.0.1:1"
     (tmp_path / "comfy" / "input").mkdir(parents=True)
@@ -2280,7 +2302,7 @@ def test_floor17_nodes_workflows_stack_and_ckpt_refinements(tmp_path: Path, monk
 
 def test_floor18_nodes_4card_labels_2mp_preset_and_workflows() -> None:
     """Floor 18 Wave 3 (#40-#42): 2048x1120 preset, 4-Card display names, no Floor 9 stickies, trailing batch_id."""
-    import nodes as nmod
+    nmod = h3_pack
 
     vals = [v for v, _lbl in nmod.IMAGE_SIZE_TABLE]
     assert "2048x1120" in vals
@@ -2297,7 +2319,9 @@ def test_floor18_nodes_4card_labels_2mp_preset_and_workflows() -> None:
                 if n.get("type") == "TTMiniMaxH3ImageGenerate":
                     assert len(n["widgets_values"]) == 15 and n["widgets_values"][-1] == ""
                 elif n.get("type") == "TTMiniMaxH3GenerateRemote":
-                    assert len(n["widgets_values"]) == 25 and n["widgets_values"][-1] == ""
+                    assert len(n["widgets_values"]) == 27 and n["widgets_values"][-3:] == ["", "None (Main Model)", 1.0]
+                elif n.get("type") == "TTMiniMaxH3StackLoader":
+                    assert len(n["widgets_values"]) == 17 and n["widgets_values"][-3:] == ["", "None (Main Model)", 1.0]
 
 
 def test_floor19_nodes_2mp_cap_batch_id_hifi4_retry_queue_gate_and_wf09(tmp_path: Path, monkeypatch) -> None:
@@ -2307,9 +2331,9 @@ def test_floor19_nodes_2mp_cap_batch_id_hifi4_retry_queue_gate_and_wf09(tmp_path
     import tt_minimax_h3.queue_gate as qg
 
     nmod = h3_pack
-    # 1. #34 StackLoader trailing batch_id (index 14) + accurate hifi4_active when switching off pristine_hifi4
+    # 1. #34 StackLoader trailing batch_id + Phase 3 lora_name/lora_scale + accurate hifi4_active when switching off pristine_hifi4
     opt_keys = list(nmod.TTMiniMaxH3StackLoader.INPUT_TYPES()["optional"].keys())
-    assert opt_keys[-1] == "batch_id" and len(opt_keys) == 10
+    assert opt_keys[-3:] == ["batch_id", "lora_name", "lora_scale"] and len(opt_keys) == 12
 
     dummy_model = types.SimpleNamespace(model_options={"transformer_options": {}}, model=types.SimpleNamespace())
     hooks = nmod._StackHooks(
@@ -2391,7 +2415,12 @@ def test_floor19_nodes_2mp_cap_batch_id_hifi4_retry_queue_gate_and_wf09(tmp_path
             self.queue = []
             self.currently_running = {0: (0, "p1", {}, {})}
             self.task_counter = 1
-            self.history = {}
+            self.history = {
+                "p0": {
+                    "status": {"status_str": "success", "messages": [["execution_start", {"timestamp": 1000}], ["execution_success", {"timestamp": 11000}]]},
+                    "prompt": [0, "p0", {}],
+                }
+            }
 
         def put(self, item):
             self.queue.append(item)
@@ -2438,7 +2467,10 @@ def test_floor19_nodes_2mp_cap_batch_id_hifi4_retry_queue_gate_and_wf09(tmp_path
 
     est_seen: list[float | None] = []
     orig_nf = gate.scheduler.note_finished
-    gate.scheduler.note_finished = lambda pid, *, status="success", est_s=None: (est_seen.append(est_s), orig_nf(pid, status=status, est_s=est_s))[1]
+    gate.scheduler.note_finished = lambda pid, *, status="success", est_s=None, **kw: (
+        est_seen.append(est_s),
+        orig_nf(pid, status=status, est_s=est_s, **kw),
+    )[1]
     pq.task_done(0, {}, {"status_str": "success"})
     assert est_seen == [10.0]
 
@@ -2453,5 +2485,249 @@ def test_floor19_nodes_2mp_cap_batch_id_hifi4_retry_queue_gate_and_wf09(tmp_path
     lk_by_id = {lk[0]: lk for lk in wf09["links"]}
     assert lk_by_id[42][3:5] == [22, 3] and lk_by_id[46][3:5] == [22, 4] and lk_by_id[48][3:5] == [22, 6]
     assert lk_by_id[43][3:5] == [23, 3] and lk_by_id[51][3:5] == [23, 4] and lk_by_id[53][3:5] == [23, 6]
+
+
+def test_tt_minimax_h3_ultimate_upscale_node_and_contract(monkeypatch) -> None:
+    """Red-first: TTMiniMaxH3UltimateUpscale exported locally & on remote-client without altering ImageGenerate."""
+    import base64
+    import io
+    import numpy as np
+    from PIL import Image
+
+    assert "TTMiniMaxH3UltimateUpscale" in h3_pack.NODE_CLASS_MAPPINGS
+    assert "TTMiniMaxH3UltimateUpscale" in h3_pack.NODE_DISPLAY_NAME_MAPPINGS
+    assert "TTMiniMaxH3UltimateUpscale" in h3_pack.REMOTE_NODE_KEYS
+
+    # Existing TTMiniMaxH3ImageGenerate 15-widget contract remains strictly intact
+    img_it = h3_pack.TTMiniMaxH3ImageGenerate.INPUT_TYPES()
+    assert list(img_it["required"].keys()) == ["prompt", "size_preset", "seed", "steps"]
+    assert list(img_it["optional"].keys())[-3:] == ["batch_count", "ref_max_short_edge", "batch_id"]
+
+    cls = h3_pack.TTMiniMaxH3UltimateUpscale
+    it = cls.INPUT_TYPES()
+    assert "image" in it["required"] and "prompt" in it["required"] and "denoise" in it["required"]
+    assert cls.RETURN_TYPES == ("IMAGE", "STRING")
+
+    calls: list[tuple[str, dict]] = []
+
+    def _fake_post(endpoint: str, payload: dict, timeout_s: int) -> dict:
+        calls.append((endpoint, dict(payload)))
+        raw = base64.b64decode(payload["init_image_b64"])
+        with Image.open(io.BytesIO(raw)) as im:
+            buf = io.BytesIO()
+            im.convert("RGB").save(buf, format="PNG")
+            return {"data": [{"b64_json": base64.b64encode(buf.getvalue()).decode("ascii")}], "timing": {"total_s": 1.2}}
+
+    monkeypatch.setattr(h3_pack, "_IMAGE_POST_FN", _fake_post)
+
+    # Works cleanly with numpy or torch-like [1, H, W, 3] float32 input in [0, 1]
+    inp = np.full((1, 256, 320, 3), 0.5, dtype=np.float32)
+    node = cls()
+    out_img, metrics_json = node.upscale(
+        image=inp,
+        prompt="crisp film photography detail",
+        scale_by=2.0,
+        tile_size=384,
+        tile_padding=64,
+        denoise=0.35,
+        steps=6,
+        seed=42,
+        seam_fix=False,
+    )
+    assert tuple(out_img.shape) == (1, 512, 640, 3)
+    assert len(calls) >= 4
+    for ep, pl in calls:
+        assert ep.endswith("/v1/images/edits")
+        assert pl["denoise"] == pytest.approx(0.35)
+        assert pl["min_generation_area"] == 384 * 384
+    m = json.loads(metrics_json)
+    assert m["tiles"] == len(calls) and m["out_size"] == "640x512"
+
+
+def test_wave_c_tt_usdu_stills_node_model_and_atomic_group(monkeypatch) -> None:
+    """Wave C: TTMiniMaxH3UltimateUpscale sends model='tt_usdu_stills' + consistent per-image batch_id/atomic_group across grid+seam tiles."""
+    import base64
+    import io
+    import numpy as np
+    from PIL import Image
+    import tt_minimax_h3.nodes as nmod
+
+    calls: list[dict] = []
+
+    def _fake_post(_ep: str, payload: dict, _to: int) -> dict:
+        calls.append(dict(payload))
+        raw = base64.b64decode(payload["init_image_b64"])
+        with Image.open(io.BytesIO(raw)) as im:
+            buf = io.BytesIO()
+            im.convert("RGB").save(buf, format="PNG")
+            return {"data": [{"b64_json": base64.b64encode(buf.getvalue()).decode("ascii")}]}
+
+    monkeypatch.setattr(nmod, "_IMAGE_POST_FN", _fake_post)
+    inp = np.full((1, 256, 320, 3), 0.5, dtype=np.float32)
+    nmod.TTMiniMaxH3UltimateUpscale().upscale(
+        image=inp, prompt="sharp detail", scale_by=2.0, tile_size=384, tile_padding=64, denoise=0.35, steps=6, seed=42, seam_fix=True,
+    )
+    assert len(calls) >= 5
+    bids = {c.get("batch_id") for c in calls}
+    agrps = {c.get("atomic_group") for c in calls}
+    assert len(bids) == 1 and len(agrps) == 1 and bids == agrps
+    tag = next(iter(bids))
+    assert isinstance(tag, str) and tag.startswith("usdu_")
+    assert all(c.get("model") == "tt_usdu_stills" for c in calls)
+
+
+def test_phase3_lora_stack_loader_and_generate_remote_hooks(tmp_path: Path, monkeypatch) -> None:
+    """Phase 3 (torch-free): StackLoader guards hooks.set_lora, calls set_lora AFTER switch_profile incl Main reset; GenerateRemote normalizes & forwards lora_name/lora_scale."""
+    import types
+
+    # 1. Trailing optional keys appended strictly after batch_id on both nodes
+    sl_opt = list(h3_pack.TTMiniMaxH3StackLoader.INPUT_TYPES()["optional"].keys())
+    assert sl_opt[-3:] == ["batch_id", "lora_name", "lora_scale"] and len(sl_opt) == 12
+    rem_opt = list(h3_pack.TTMiniMaxH3GenerateRemote.INPUT_TYPES()["optional"].keys())
+    assert rem_opt[-3:] == ["batch_id", "lora_name", "lora_scale"]
+
+    # 2. StackLoader invokes set_lora AFTER switch_profile (both project LoRA and Main reset) and appends lora=... to status_info
+    order: list[str] = []
+    dummy_model = types.SimpleNamespace(model_options={"transformer_options": {}}, model=types.SimpleNamespace())
+    hooks = h3_pack._StackHooks(
+        arm_fast_paths=lambda: None,
+        server_stat=lambda _s: {"mode": "fl2va", "profile": "bfp8_sparse", "dram_free_mib_per_card": 9000},
+        switch_ckpt=lambda _m, _p: None,
+        reset_sock_pool=lambda _s: None,
+        load_unet=lambda _c: dummy_model,
+        load_vae=lambda _v: object(),
+        wrap_dit=lambda m, _s: m,
+        switch_profile=lambda m, _s, _p: order.append("switch_profile") or m,
+        sigma_shift=lambda m, _sv, _sa: m,
+        wrap_vae=lambda v, _s, _t: v,
+        load_clip=lambda _u, _t: object(),
+        hot_swap_ckpt=None,
+        set_lora=lambda _s, lid, sc: order.append(f"set_lora:{lid}:{sc}") or {"ok": True},
+    )
+    monkeypatch.setattr(h3_pack, "_RUNTIME_HOOKS", hooks)
+    res_p = h3_pack.TTMiniMaxH3StackLoader().load(
+        mode=h3_pack.DEFAULT_MODE_LABEL,
+        profile=h3_pack.DEFAULT_PROFILE_LABEL,
+        canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+        duration=h3_pack.DEFAULT_DURATION_LABEL,
+        h6_sock=str(tmp_path / "h6.sock"),
+        lora_name="char1_v1",
+        lora_scale=0.85,
+    )
+    assert order == ["switch_profile", "set_lora:char1_v1:0.85"]
+    assert "lora=char1_v1" in res_p[7]
+
+    order.clear()
+    res_m = h3_pack.TTMiniMaxH3StackLoader().load(
+        mode=h3_pack.DEFAULT_MODE_LABEL,
+        profile=h3_pack.DEFAULT_PROFILE_LABEL,
+        canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+        duration=h3_pack.DEFAULT_DURATION_LABEL,
+        h6_sock=str(tmp_path / "h6.sock"),
+        lora_name="None (Main Model)",
+        lora_scale=1.0,
+    )
+    assert order == ["switch_profile", "set_lora::1.0"]
+    assert "lora=main" in res_m[7]
+
+    # Strict lora_scale validation on StackLoader
+    for bad_sc in (float("nan"), float("inf"), True, -4.5, 4.5):
+        with pytest.raises(ValueError, match="lora_scale"):
+            h3_pack.TTMiniMaxH3StackLoader().load(
+                mode=h3_pack.DEFAULT_MODE_LABEL,
+                profile=h3_pack.DEFAULT_PROFILE_LABEL,
+                canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+                duration=h3_pack.DEFAULT_DURATION_LABEL,
+                h6_sock=str(tmp_path / "h6.sock"),
+                lora_name="char1_v1",
+                lora_scale=bad_sc,  # type: ignore[arg-type]
+            )
+
+    # 3. GenerateRemote normalizes "None (Main Model)" -> "" and forwards lora_name/lora_scale
+    sent: list[dict] = []
+    monkeypatch.setattr(h3_pack, "_REMOTE_POST_FN", lambda _u, pl, _t: sent.append(dict(pl)) or (b"MP4", "{}"))
+    monkeypatch.setattr(h3_pack, "_REMOTE_VIDEO_WRAP_FN", lambda b: b)
+    h3_pack.TTMiniMaxH3GenerateRemote().generate(
+        mode="t2va",
+        profile=h3_pack.DEFAULT_PROFILE_LABEL,
+        tier=h3_pack.DEFAULT_TIER_LABEL,
+        canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+        duration=h3_pack.DEFAULT_DURATION_LABEL,
+        seed=42,
+        positive_prompt="cinematic shot",
+        lora_name="None (Main Model)",
+        lora_scale=1.0,
+    )
+    assert sent[-1]["lora_name"] == "" and sent[-1]["lora_scale"] == 1.0
+    h3_pack.TTMiniMaxH3GenerateRemote().generate(
+        mode="t2va",
+        profile=h3_pack.DEFAULT_PROFILE_LABEL,
+        tier=h3_pack.DEFAULT_TIER_LABEL,
+        canvas=h3_pack.DEFAULT_CANVAS_LABEL,
+        duration=h3_pack.DEFAULT_DURATION_LABEL,
+        seed=42,
+        positive_prompt="cinematic shot",
+        lora_name="char1_v1",
+        lora_scale=0.75,
+    )
+    assert sent[-1]["lora_name"] == "char1_v1" and sent[-1]["lora_scale"] == 0.75
+
+
+def test_floor20_lora_combo_validate_is_changed_and_queue_gate_cancel_none_return(monkeypatch) -> None:
+    """Floor 20 Wave 1 (#10/#11): dynamic fail-open LoRA COMBO, VALIDATE_INPUTS, IS_CHANGED, and None-returning delete_queue_item."""
+    import math
+    import threading
+    import tt_minimax_h3.queue_gate as qg
+
+    # 1. Dynamic fail-open LoRA COMBO choices + VALIDATE_INPUTS accepts fresh IDs & rejects traversal + IS_CHANGED nan
+    sl_it = h3_pack.TTMiniMaxH3StackLoader.INPUT_TYPES()["optional"]
+    rem_it = h3_pack.TTMiniMaxH3GenerateRemote.INPUT_TYPES()["optional"]
+    assert isinstance(sl_it["lora_name"][0], list) and h3_pack.DEFAULT_LORA_NONE_LABEL in sl_it["lora_name"][0]
+    assert isinstance(rem_it["lora_name"][0], list) and h3_pack.DEFAULT_LORA_NONE_LABEL in rem_it["lora_name"][0]
+    assert h3_pack.TTMiniMaxH3StackLoader.VALIDATE_INPUTS(lora_name="fresh_lora_v2") is True
+    assert h3_pack.TTMiniMaxH3GenerateRemote.VALIDATE_INPUTS(lora_name="proj/fresh_v2") is True
+    assert isinstance(h3_pack.TTMiniMaxH3StackLoader.VALIDATE_INPUTS(lora_name="../escape"), str)
+    assert isinstance(h3_pack.TTMiniMaxH3GenerateRemote.VALIDATE_INPUTS(lora_name="bad//id"), str)
+    assert math.isnan(h3_pack.TTMiniMaxH3StackLoader.IS_CHANGED())
+
+    # 2. ComfyQueueGate.cancel_if_present handles stock ComfyUI None-returning delete_queue_item and calls note_finished ONCE
+    class _StockNonePQ:
+        def __init__(self):
+            self.mutex = threading.RLock()
+            self.not_empty = threading.Condition(self.mutex)
+            self.queue = [(0, "p_pend", {}, {})]
+            self.currently_running = {}
+            self.task_counter = 1
+            self.history = {}
+
+        def put(self, item):
+            self.queue.append(item)
+
+        def get(self, timeout=None):
+            return None
+
+        def task_done(self, *_a, **_kw):
+            pass
+
+        def delete_queue_item(self, fn):
+            self.queue = [it for it in self.queue if not fn(it)]
+            return None  # Stock ComfyUI PromptQueue.delete_queue_item returns None!
+
+    pq = _StockNonePQ()
+    gate = qg.install_on_queue(pq)
+    assert gate is not None
+    nf_calls: list[tuple[str, str]] = []
+    orig_nf = gate.scheduler.note_finished
+    gate.scheduler.note_finished = lambda pid, *, status="success", **kw: (
+        nf_calls.append((pid, status)),
+        orig_nf(pid, status=status, **kw),
+    )[1]
+    out = gate.cancel_if_present("p_pend", actor="trev")
+    assert out["outcome"] == "deleted_pending"
+    assert nf_calls == [("p_pend", "cancelled")]
+
+
+
+
 
 

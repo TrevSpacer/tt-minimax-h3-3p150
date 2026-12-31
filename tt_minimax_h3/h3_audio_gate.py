@@ -25,6 +25,7 @@ import json
 import math
 from pathlib import Path
 import subprocess
+import tempfile
 from typing import Any, Sequence
 
 import numpy as np
@@ -93,9 +94,19 @@ LUFS_DEFAULT_TARGET_DB = -16.0
 LUFS_DEFAULT_PEAK_CEILING_DB = -1.0
 LUFS_DEFAULT_MAX_GAIN_DB = 18.0
 LUFS_MIN_VALID_TARGET_DB = -30.0
+LUFS_MAX_ACTIVE_TARGET_DB = -5.0
+LUFS_DYNAMIC_DEFAULT_TP_DB = -1.5
+LUFS_DYNAMIC_MIN_TP_DB = -9.0
+LUFS_DYNAMIC_DEFAULT_LRA_DB = 11.0
+LUFS_DYNAMIC_MIN_LRA_DB = 1.0
+LUFS_DYNAMIC_MAX_LRA_DB = 50.0
+LUFS_DYNAMIC_SPOOL_MAX_BYTES = 1024 * 1024
+LUFS_DYNAMIC_TIMEOUT_S = 120.0
+LUFS_PEAK_LIMIT_RATIO = 0.99
 LUFS_IR_PAD_SAMPLES = 4096
 # Exact ITU-R BS.1770-4 Stage 1 (pre-filter high-shelf) & Stage 2 (RLB high-pass) analog prototypes
 KWEIGHT_S1_F0_HZ = 1681.974450955533
+KWEIGHT_MIN_SAMPLE_RATE_HZ = 2.0 * KWEIGHT_S1_F0_HZ
 KWEIGHT_S1_GAIN_DB = 3.999843853973347
 KWEIGHT_S1_Q = 0.7071752369554196
 KWEIGHT_S1_VB_EXP = 0.4996667741545416
@@ -127,9 +138,9 @@ STFT_CHUNK_FRAMES = 512
 def _kweight_biquads(sample_rate: int) -> tuple[tuple[float, float, float, float, float], tuple[float, float, float, float, float]]:
     """Compute exact bilinear-transformed ITU-R BS.1770-4 Stage 1 + Stage 2 biquad coeffs for any fs."""
     fs = float(sample_rate)
-    if not math.isfinite(fs) or fs <= 2.0 * KWEIGHT_S1_F0_HZ:
+    if not math.isfinite(fs) or fs <= KWEIGHT_MIN_SAMPLE_RATE_HZ:
         raise ValueError(
-            f"sample_rate must be > {2.0 * KWEIGHT_S1_F0_HZ:.1f} Hz (Nyquist for K-weighting), got {sample_rate}"
+            f"sample_rate must be > {KWEIGHT_MIN_SAMPLE_RATE_HZ:.1f} Hz (Nyquist for K-weighting), got {sample_rate}"
         )
     # Stage 1: pre-filter high-shelf
     vh = 10.0 ** (KWEIGHT_S1_GAIN_DB / DB_AMPLITUDE_FACTOR)
@@ -356,6 +367,192 @@ def normalize_waveform_lufs(
         "output_lufs": round(out_lufs, ROUND_DB_DIGITS),
         "applied_gain_db": round(eff_gain_db, ROUND_DB_DIGITS),
         "peak_limited": bool(peak_limited),
+        "peak_db": round(DB_AMPLITUDE_FACTOR * math.log10(max(out_pk, EPS)), ROUND_DB_DIGITS),
+        "true_peak_db": round(DB_AMPLITUDE_FACTOR * math.log10(max(out_tp, EPS)), ROUND_DB_DIGITS),
+    }
+
+
+def normalize_waveform_lufs_dynamic(
+    waveform: np.ndarray,
+    sample_rate: int = EXPECTED_SAMPLE_RATE,
+    *,
+    target_lufs: float = LUFS_DEFAULT_TARGET_DB,
+    true_peak_db: float = LUFS_DYNAMIC_DEFAULT_TP_DB,
+    lra_db: float = LUFS_DYNAMIC_DEFAULT_LRA_DB,
+    timeout_s: float = LUFS_DYNAMIC_TIMEOUT_S,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Normalize loudness to exact target_lufs via zero-temp-file piped ffmpeg loudnorm + aresample.
+
+    Delegates silence and clips shorter than LUFS_BLOCK_S (0.400 s) to linear normalize_waveform_lufs
+    to avoid ffmpeg loudnorm's short-clip gain blowup, and falls back to linear if ffmpeg is absent.
+    """
+    orig = np.asarray(waveform)
+    if not np.issubdtype(orig.dtype, np.floating):
+        raise ValueError(f"normalize_waveform_lufs_dynamic requires floating-point waveform, got dtype {orig.dtype}")
+    if orig.size and not bool(np.all(np.isfinite(orig))):
+        raise ValueError("normalize_waveform_lufs_dynamic received non-finite (NaN/Inf) samples")
+    if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0:
+        raise ValueError(f"sample_rate must be a positive int, got {sample_rate!r}")
+    if isinstance(target_lufs, bool) or not isinstance(target_lufs, (int, float)):
+        raise ValueError(f"target_lufs must be a finite number, got {target_lufs!r}")
+    tgt = float(target_lufs)
+    if not math.isfinite(tgt):
+        raise ValueError(f"target_lufs must be finite, got {target_lufs!r}")
+    if isinstance(true_peak_db, bool) or not isinstance(true_peak_db, (int, float)):
+        raise ValueError(f"true_peak_db must be a finite number, got {true_peak_db!r}")
+    tp_db = float(true_peak_db)
+    if not math.isfinite(tp_db) or not (LUFS_DYNAMIC_MIN_TP_DB <= tp_db <= 0.0):
+        raise ValueError(f"true_peak_db must be in [{LUFS_DYNAMIC_MIN_TP_DB}, 0.0], got {true_peak_db!r}")
+    if isinstance(lra_db, bool) or not isinstance(lra_db, (int, float)):
+        raise ValueError(f"lra_db must be a finite number, got {lra_db!r}")
+    lra = float(lra_db)
+    if not math.isfinite(lra) or not (LUFS_DYNAMIC_MIN_LRA_DB <= lra <= LUFS_DYNAMIC_MAX_LRA_DB):
+        raise ValueError(f"lra_db must be in [{LUFS_DYNAMIC_MIN_LRA_DB}, {LUFS_DYNAMIC_MAX_LRA_DB}], got {lra_db!r}")
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(float(timeout_s)) or float(timeout_s) <= 0.0:
+        raise ValueError(f"timeout_s must be finite and > 0, got {timeout_s!r}")
+
+    if orig.ndim == AUDIO_3D_NDIM and orig.shape[0] > 1:
+        outs: list[np.ndarray] = []
+        items_meta: list[dict[str, Any]] = []
+        for b_i in range(int(orig.shape[0])):
+            ob, mb = normalize_waveform_lufs_dynamic(
+                orig[b_i],
+                sample_rate=sample_rate,
+                target_lufs=tgt,
+                true_peak_db=tp_db,
+                lra_db=lra,
+                timeout_s=float(timeout_s),
+            )
+            outs.append(ob)
+            items_meta.append(mb)
+        stacked = np.stack(outs, axis=0)
+        summary = dict(items_meta[0])
+        summary["batch_size"] = len(items_meta)
+        summary["peak_limited"] = any(bool(m.get("peak_limited")) for m in items_meta)
+        summary["batch_items"] = items_meta
+        return stacked, summary
+
+    arr_2d = _normalize_waveform_2d(orig)
+    ch, n_samples = int(arr_2d.shape[0]), int(arr_2d.shape[1])
+    in_lufs = measure_integrated_lufs(orig, sample_rate)
+    pk = float(np.max(np.abs(arr_2d))) if arr_2d.size else 0.0
+    tp = _measure_true_peak_4x(arr_2d)
+
+    if tgt >= 0.0:
+        return orig.copy(), {
+            "enabled": False,
+            "mode": "disabled",
+            "target_lufs": tgt,
+            "input_lufs": round(in_lufs, ROUND_DB_DIGITS),
+            "output_lufs": round(in_lufs, ROUND_DB_DIGITS),
+            "applied_gain_db": 0.0,
+            "peak_limited": False,
+            "peak_db": round(DB_AMPLITUDE_FACTOR * math.log10(max(pk, EPS)), ROUND_DB_DIGITS),
+            "true_peak_db": round(DB_AMPLITUDE_FACTOR * math.log10(max(tp, EPS)), ROUND_DB_DIGITS),
+        }
+    if tgt < LUFS_MIN_VALID_TARGET_DB or tgt > LUFS_MAX_ACTIVE_TARGET_DB:
+        raise ValueError(
+            f"target_lufs must be 0.0 (disabled) or in [{LUFS_MIN_VALID_TARGET_DB}, {LUFS_MAX_ACTIVE_TARGET_DB}], got {target_lufs!r}"
+        )
+    if in_lufs <= LUFS_ABS_GATE_DB or tp <= LUFS_SILENCE_PEAK_EPS:
+        return orig.copy(), {
+            "enabled": True,
+            "mode": "silence_noop",
+            "target_lufs": tgt,
+            "input_lufs": round(in_lufs, ROUND_DB_DIGITS),
+            "output_lufs": round(in_lufs, ROUND_DB_DIGITS),
+            "applied_gain_db": 0.0,
+            "peak_limited": False,
+            "peak_db": round(DB_AMPLITUDE_FACTOR * math.log10(max(pk, EPS)), ROUND_DB_DIGITS),
+            "true_peak_db": round(DB_AMPLITUDE_FACTOR * math.log10(max(tp, EPS)), ROUND_DB_DIGITS),
+        }
+
+    min_loudnorm_samples = int(math.ceil(LUFS_BLOCK_S * float(sample_rate)))
+    if n_samples < min_loudnorm_samples:
+        lin_out, lin_meta = normalize_waveform_lufs(orig, sample_rate=sample_rate, target_lufs=tgt, peak_ceiling_db=tp_db)
+        lin_meta["mode"] = "linear_short_clip"
+        return lin_out, lin_meta
+
+    raw_pcm = np.ascontiguousarray(arr_2d.T, dtype="<f4").tobytes()
+    af = f"loudnorm=I={tgt:.2f}:TP={tp_db:.2f}:LRA={lra:.2f},aresample={sample_rate}"
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-v",
+        "error",
+        "-f",
+        "f32le",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        str(ch),
+        "-i",
+        "pipe:0",
+        "-af",
+        af,
+        "-f",
+        "f32le",
+        "-acodec",
+        "pcm_f32le",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        str(ch),
+        "pipe:1",
+    ]
+    with tempfile.SpooledTemporaryFile(max_size=LUFS_DYNAMIC_SPOOL_MAX_BYTES) as err_f:
+        try:
+            proc_cm = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_f)
+        except FileNotFoundError:
+            lin_out, lin_meta = normalize_waveform_lufs(orig, sample_rate=sample_rate, target_lufs=tgt, peak_ceiling_db=tp_db)
+            lin_meta["mode"] = "linear_ffmpeg_missing"
+            return lin_out, lin_meta
+        with proc_cm as proc:
+            try:
+                out_bytes, _ = proc.communicate(input=raw_pcm, timeout=float(timeout_s))
+            except subprocess.TimeoutExpired as exc:
+                proc.kill()
+                proc.communicate()
+                raise RuntimeError(f"ffmpeg loudnorm timed out after {timeout_s}s") from exc
+            except BaseException:
+                proc.kill()
+                proc.wait()
+                raise
+            if proc.returncode != 0:
+                err_f.seek(0)
+                err_txt = err_f.read().decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"ffmpeg loudnorm failed (rc={proc.returncode}): {err_txt}")
+
+    frame_bytes = ch * PCM_F32_BYTES
+    if not out_bytes or (len(out_bytes) % frame_bytes) != 0:
+        raise RuntimeError(f"ffmpeg loudnorm produced invalid PCM length ({len(out_bytes)} B for {ch} ch)")
+    out_2d = np.frombuffer(out_bytes, dtype="<f4").reshape(-1, ch).T.copy()
+    if out_2d.shape[1] > n_samples:
+        out_2d = out_2d[:, :n_samples]
+    elif out_2d.shape[1] < n_samples:
+        out_2d = np.pad(out_2d, ((0, 0), (0, n_samples - int(out_2d.shape[1]))))
+    if not bool(np.all(np.isfinite(out_2d))):
+        raise RuntimeError("ffmpeg loudnorm produced non-finite samples")
+
+    out_cast = out_2d.astype(orig.dtype, copy=False)
+    if orig.ndim == AUDIO_3D_NDIM:
+        out_shaped = out_cast.reshape((1, ch, n_samples))
+    elif orig.ndim == 1:
+        out_shaped = out_cast.reshape((n_samples,))
+    else:
+        out_shaped = out_cast
+    out_lufs = measure_integrated_lufs(out_2d, sample_rate)
+    out_pk = float(np.max(np.abs(out_2d))) if out_2d.size else 0.0
+    out_tp = _measure_true_peak_4x(out_2d)
+    ceiling_lin = 10.0 ** (tp_db / DB_AMPLITUDE_FACTOR)
+    return out_shaped, {
+        "enabled": True,
+        "mode": "ffmpeg_loudnorm",
+        "target_lufs": tgt,
+        "input_lufs": round(in_lufs, ROUND_DB_DIGITS),
+        "output_lufs": round(out_lufs, ROUND_DB_DIGITS),
+        "applied_gain_db": round(out_lufs - in_lufs, ROUND_DB_DIGITS),
+        "peak_limited": bool(out_tp >= ceiling_lin * LUFS_PEAK_LIMIT_RATIO),
         "peak_db": round(DB_AMPLITUDE_FACTOR * math.log10(max(out_pk, EPS)), ROUND_DB_DIGITS),
         "true_peak_db": round(DB_AMPLITUDE_FACTOR * math.log10(max(out_tp, EPS)), ROUND_DB_DIGITS),
     }
@@ -739,7 +936,7 @@ def evaluate_waveform(
                 f"interior_click_pop: step={worst_ex:.3f} > {thresholds.max_interior_click_step:.2f}"
             )
 
-    int_lufs = measure_integrated_lufs(wf, sr)
+    int_lufs = measure_integrated_lufs(wf, sr) if float(sr) > KWEIGHT_MIN_SAMPLE_RATE_HZ else LUFS_SILENCE_FLOOR_DB
 
     return AudioGateReport(
         passed=(len(failures) == 0),
@@ -1011,6 +1208,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--recursive", action="store_true", help="Recurse into subdirectories when scanning directories")
     ap.add_argument("--expected-sr", type=int, default=EXPECTED_SAMPLE_RATE)
     ap.add_argument("--allow-silence", action="store_true")
+    ap.add_argument("--no-require-stereo", action="store_true", help="Allow mono tracks without failing stereo check")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Emit deterministic JSON report")
     args = ap.parse_args(argv)
 
@@ -1022,7 +1220,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("[FAIL] No matching audio/media files found.")
         return 1
 
-    thr = AudioGateThresholds(expected_sample_rate=int(args.expected_sr), allow_silence=bool(args.allow_silence))
+    thr = AudioGateThresholds(
+        expected_sample_rate=int(args.expected_sr),
+        allow_silence=bool(args.allow_silence),
+        require_stereo=not bool(args.no_require_stereo),
+    )
     all_ok = True
     records = []
     for mpath in paths:

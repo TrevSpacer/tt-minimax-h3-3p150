@@ -18,10 +18,12 @@ import argparse
 import base64
 from collections import deque
 from dataclasses import dataclass, field
+import errno
 import glob
 import hashlib
 import hmac
 import http.server
+import inspect
 import json
 import math
 import os
@@ -58,6 +60,148 @@ SCHEDULER_HTTP_TIMEOUT_S = 5.0
 SCHEDULER_BODY_MAX_BYTES = 16384
 TELEMETRY_DEFAULT_LIMIT = 500
 TELEMETRY_MAX_LIMIT = 2000
+DEFAULT_LORA_NONE_LABEL = "None (Main Model)"
+DEFAULT_LORA_SCALE = 1.0
+LORA_SCALE_MIN = -4.0
+LORA_SCALE_MAX = 4.0
+LORA_SCAN_MAX_DEPTH = 3
+LORA_MIB_DIV = float(1024 * 1024)
+LORA_MIB_ROUND_DIGITS = 1
+DEFAULT_LORA_DIRS: tuple[Path, ...] = (Path("$HOME/h3_lora"), Path("./models/loras"))
+SAFE_LORA_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/\-]{0,127}$")
+
+
+def parse_lora_dirs(raw: str | None = None) -> tuple[Path, ...]:
+    """Parse os.pathsep-delimited H3_LORA_DIRS with env-var and tilde expansion (pure stdlib, TORCH_MAPS=0)."""
+    val = os.environ.get("H3_LORA_DIRS") if raw is None else raw
+    if not val or not str(val).strip():
+        return DEFAULT_LORA_DIRS
+    out: list[Path] = []
+    for part in str(val).split(os.pathsep):
+        cleaned = part.strip()
+        if cleaned:
+            out.append(Path(os.path.expanduser(os.path.expandvars(cleaned))))
+    return tuple(out) if out else DEFAULT_LORA_DIRS
+
+
+def _is_contained_lora_file(root_real: str, cand_path: str) -> bool:
+    rel = os.path.relpath(cand_path, root_real)
+    if rel == "." or rel.startswith("..") or os.path.isabs(rel):
+        return False
+    cur = root_real
+    for part in rel.split(os.sep):
+        if part in ("", ".", ".."):
+            return False
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return False
+    real_c = os.path.realpath(cur)
+    if not real_c.startswith(root_real + os.sep):
+        return False
+    try:
+        st = os.lstat(cur)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def _safe_ready_lora_scale(ready: dict[str, Any]) -> float:
+    raw = ready.get("active_lora_scale", DEFAULT_LORA_SCALE)
+    if raw is None or isinstance(raw, bool):
+        return float(DEFAULT_LORA_SCALE)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return float(DEFAULT_LORA_SCALE)
+    return val if math.isfinite(val) else float(DEFAULT_LORA_SCALE)
+
+
+MAX_READY_FILE_BYTES = 65536
+
+
+def _read_ready_file_safe(ready_file: Path) -> tuple[int | None, dict[str, Any]]:
+    """Read h6.ready via O_RDONLY|O_NOFOLLOW|O_NONBLOCK + fstat(S_ISREG, <= MAX_READY_FILE_BYTES)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(str(ready_file), flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_READY_FILE_BYTES:
+            return None, {}
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(MAX_READY_FILE_BYTES + 1)
+        if len(raw) > MAX_READY_FILE_BYTES:
+            return None, {}
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            return None, {}
+        return int(st.st_mtime_ns), parsed
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None, {}
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _read_ready_dict(ready_file: Path) -> dict[str, Any]:
+    return _read_ready_file_safe(ready_file)[1]
+
+
+def discover_loras_catalog(cfg: GatewayConfig) -> dict[str, Any]:
+    """Pure-stdlib LoRA catalog for GET/HEAD /v1/loras (TORCH_MAPS=0, zero raw host paths)."""
+    seen: set[str] = set()
+    items: list[dict[str, Any]] = []
+    for raw_dir in cfg.lora_dirs:
+        d_str = os.path.expanduser(os.path.expandvars(str(raw_dir)))
+        if not d_str or os.path.islink(d_str) or not os.path.isdir(d_str):
+            continue
+        root_real = os.path.realpath(d_str)
+        for cur_root, subdirs, files in os.walk(root_real, followlinks=False):
+            rel_root = os.path.relpath(cur_root, root_real)
+            depth = 0 if rel_root == "." else len(rel_root.split(os.sep))
+            if depth >= LORA_SCAN_MAX_DEPTH:
+                subdirs[:] = []
+            else:
+                subdirs[:] = sorted(sd for sd in subdirs if not os.path.islink(os.path.join(cur_root, sd)))
+            for fn in sorted(files):
+                if not fn.endswith(".safetensors"):
+                    continue
+                full = os.path.join(cur_root, fn)
+                if not _is_contained_lora_file(root_real, full):
+                    continue
+                rel_p = os.path.relpath(full, root_real).replace(os.sep, "/")
+                lid = rel_p[: -len(".safetensors")]
+                if (
+                    lid in seen
+                    or any(seg in ("", ".", "..") for seg in lid.split("/"))
+                    or not SAFE_LORA_ID_RE.match(lid)
+                ):
+                    continue
+                try:
+                    sz = int(os.lstat(full).st_size)
+                except OSError:
+                    continue
+                if sz <= 0:
+                    continue
+                seen.add(lid)
+                items.append({
+                    "id": lid,
+                    "label": lid.replace("/", " / "),
+                    "size_mib": round(sz / LORA_MIB_DIV, LORA_MIB_ROUND_DIGITS),
+                })
+    items.sort(key=lambda x: x["id"])
+    ready = _read_ready_dict(cfg.ready_file)
+    return {
+        "ok": True,
+        "loras": items,
+        "active_lora": str(ready.get("active_lora") or ""),
+        "active_lora_scale": _safe_ready_lora_scale(ready),
+        "lora_scale_bounds": {"min": LORA_SCALE_MIN, "max": LORA_SCALE_MAX, "default": DEFAULT_LORA_SCALE},
+    }
 DEFAULT_BIND_PORT = 8197
 DEFAULT_COMFY_URL = "http://127.0.0.1:8188"
 DEFAULT_COMFY_INPUT_DIR = "./input"
@@ -96,6 +240,11 @@ STACK_TO_IMAGE_BACKEND: dict[str, str] = {
     "h3image": "minimax-h3-image",
     "flux3": "flux3",
 }
+AUTO_CARD_TASK_PREFIX = "auto-card-"
+AUTO_CARD_HEARTBEAT_TTL_S = 180.0
+FRIEND_COMFY_QUEUE_TIMEOUT_S = 1.0
+KNOWN_INFERENCE_STACKS = frozenset({"h3image", "flux3"})
+KNOWN_INFERENCE_PROC_NAMES = frozenset({"h6_server_fast.py", "h3_3card_fast.py", "h3_flux3_tp4.py", "h3_image_engine.py"})
 
 POLL_INTERVAL_S = 0.03
 WS_ACTIVE_POLL_INTERVAL_S = 0.25
@@ -156,6 +305,7 @@ MAX_ETA_OVERRIDE = 1.0
 MAX_SHIFT_VIDEO_OVERRIDE = 20.0
 MIN_NORMALIZE_LUFS = -30.0
 MAX_NORMALIZE_LUFS = 0.0
+SEEDVR2_LOUDNORM_MAX_LUFS = -5.0
 MAX_CUSTOM_AUDIO_PROMPT_CHARS = 1024
 HTTP_PARTIAL_CONTENT = 206
 HTTP_RANGE_NOT_SATISFIABLE = 416
@@ -222,6 +372,8 @@ HTTP_GONE = 410
 HTTP_TOO_MANY_REQUESTS = 429
 COMFY_NODE_STAGES: dict[str, str] = {
     "1": "Loading H3 Stack",
+    "2": "Loading Source Video",
+    "3": "Video USDU Tiled Refinement",
     "4": "Encoding Conditioning",
     "5": "Encoding Conditioning",
     "6": "Preparing Sampler",
@@ -238,7 +390,54 @@ DEFAULT_GATE_PYTHON_CANDIDATES = (
     "python3",
 )
 
-VALID_MODES = frozenset({"fl2va", "t2va", "ref2va"})
+VALID_MODES = frozenset({"fl2va", "t2va", "ref2va", "video_usdu", "seedvr2_7b"})
+SEEDVR2_MAX_W = 2560
+SEEDVR2_MAX_H = 1440
+SEEDVR2_MAX_SIDE = SEEDVR2_MAX_W
+SEEDVR2_MAX_AREA = SEEDVR2_MAX_W * SEEDVR2_MAX_H
+SEEDVR2_DEFAULT_W = 1920
+SEEDVR2_DEFAULT_H = 1056
+SEEDVR2_VALID_FUSIONS = frozenset({"adaptive", "tone-lock", "raw"})
+SEEDVR2_DEFAULT_FUSION = "adaptive"
+SEEDVR2_BIT_DEPTH_8 = 8
+SEEDVR2_BIT_DEPTH_10 = 10
+SEEDVR2_VALID_BIT_DEPTHS = frozenset({SEEDVR2_BIT_DEPTH_8, SEEDVR2_BIT_DEPTH_10})
+SEEDVR2_DEFAULT_BIT_DEPTH = SEEDVR2_BIT_DEPTH_8
+SEEDVR2_DEFAULT_SEED = 666
+SEEDVR2_MAX_GRAIN_SIGMA = 6.0
+VUSDU_MAX_W = 3840
+VUSDU_MAX_H = 2176
+VUSDU_MAX_SIDE = VUSDU_MAX_W
+VUSDU_MAX_AREA = VUSDU_MAX_W * VUSDU_MAX_H
+VUSDU_DEFAULT_W = 1920
+VUSDU_DEFAULT_H = 1056
+VUSDU_DEFAULT_TILE_W = 1024
+VUSDU_DEFAULT_TILE_H = 576
+VUSDU_DEFAULT_TILE_PADDING = 128
+VUSDU_MIN_TILE_PADDING = 16
+VUSDU_MAX_TILE_PADDING = 256
+VUSDU_DEFAULT_DENOISE = 0.28
+VUSDU_MIN_DENOISE = 0.05
+VUSDU_MAX_DENOISE = 0.85
+VUSDU_DEFAULT_STEPS = 5
+VUSDU_MIN_STEPS = 2
+VUSDU_MAX_STEPS = 16
+VUSDU_DEFAULT_CFG_VIDEO = 1.0
+VUSDU_MIN_CFG_VIDEO = 1.0
+VUSDU_MAX_CFG_VIDEO = 4.0
+VUSDU_DEFAULT_SHIFT_VIDEO = 5.0
+VUSDU_MIN_SHIFT_VIDEO = 1.0
+VUSDU_MAX_SHIFT_VIDEO = 15.0
+UPSCALE_PRESET_TABLE: tuple[tuple[str, str, tuple[int, int] | None], ...] = (
+    ("auto_1_5x", "Auto 1.5x Match Aspect (Zero Crop) [Default]", None),
+    ("cinema_16_9", "2K Cinema 16:9 (1920x1056)", (1920, 1056)),
+    ("portrait_9_16", "2K Portrait 9:16 (1056x1920)", (1056, 1920)),
+    ("square_1_1", "2K Square 1:1 (1440x1440)", (1440, 1440)),
+    ("custom", "Custom (width x height)", None),
+)
+UPSCALE_PRESET_KEY_TO_LABEL: dict[str, str] = {k: lbl for k, lbl, _d in UPSCALE_PRESET_TABLE}
+UPSCALE_PRESET_LABEL_TO_KEY: dict[str, str] = {lbl: k for k, lbl, _d in UPSCALE_PRESET_TABLE}
+UPSCALE_PRESET_FIXED_DIMS: dict[str, tuple[int, int] | None] = {k: d for k, _lbl, d in UPSCALE_PRESET_TABLE}
 VALID_PROFILES = frozenset(
     {
         "bfp8_sparse",
@@ -333,6 +532,8 @@ CUSTOM_DURATION_LABEL = "Custom (use custom_frames — snapped to 17k+5)"
 TEMP_PREFIX = "_h3api_"
 
 HTTP_OK = 200
+HTTP_NOT_MODIFIED = 304
+QUEUE_ETAG_BYTES = 12
 HTTP_BAD_REQUEST = 400
 HTTP_FORBIDDEN = 403
 HTTP_PAYLOAD_TOO_LARGE = 413
@@ -389,6 +590,14 @@ class GatewayConfig:
     max_active_jobs: int = MAX_ACTIVE_JOBS
     scheduler_log_path: Path | None = None
     telemetry_retention_s: float = _sched.DEFAULT_TELEMETRY_RETENTION_S
+    trusted_operator_ips: frozenset[str] = field(
+        default_factory=lambda: _sched.parse_trusted_ips(os.environ.get("H3_OPERATOR_IPS"))
+    )
+    friend_comfy_url: str | None = field(
+        default_factory=lambda: (os.environ.get("H3_FRIEND_COMFY_URL") or "").strip() or None
+    )
+    seedvr2_exec_fn: Callable[..., tuple[bytes, dict[str, Any]]] | None = None
+    lora_dirs: tuple[Path, ...] = field(default_factory=lambda: parse_lora_dirs(os.environ.get("H3_LORA_DIRS")))
 
 
 @dataclass(frozen=True)
@@ -423,6 +632,22 @@ class GenerateRequest:
     music: str | None = None
     batch_id: str | None = None
     atomic_group: str | None = None
+    source_video: bytes | None = None
+    tile_w: int = VUSDU_DEFAULT_TILE_W
+    tile_h: int = VUSDU_DEFAULT_TILE_H
+    tile_padding: int = VUSDU_DEFAULT_TILE_PADDING
+    denoise: float = VUSDU_DEFAULT_DENOISE
+    usdu_steps: int = VUSDU_DEFAULT_STEPS
+    usdu_cfg_video: float = VUSDU_DEFAULT_CFG_VIDEO
+    usdu_shift_video: float = VUSDU_DEFAULT_SHIFT_VIDEO
+    seam_fix: bool = False
+    seedvr2_fusion: str = SEEDVR2_DEFAULT_FUSION
+    seedvr2_bit_depth: int = SEEDVR2_DEFAULT_BIT_DEPTH
+    seedvr2_grain_sigma: float = 0.0
+    resolution_preset: str = "custom"
+    caller_prompt_id: str | None = None
+    lora_name: str = ""
+    lora_scale: float = DEFAULT_LORA_SCALE
 
 
 def _parse_int_bounded(raw: Any, default: int, lo: int, hi: int, label: str) -> int:
@@ -596,7 +821,12 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
         raise BadRequestError(f"Unsupported tier {tier!r}; expected one of {sorted(VALID_TIERS)}")
 
     pos = payload.get("positive_prompt")
-    if not isinstance(pos, str) or not pos.strip():
+    if mode == "seedvr2_7b":
+        if pos is None:
+            pos = ""
+        elif not isinstance(pos, str):
+            raise BadRequestError("positive_prompt must be a string")
+    elif not isinstance(pos, str) or not pos.strip():
         raise BadRequestError("positive_prompt must be a non-empty string")
     if len(pos) > MAX_PROMPT_CHARS:
         raise BadRequestError(f"positive_prompt exceeds {MAX_PROMPT_CHARS} chars")
@@ -613,7 +843,8 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
     if ref_img_size not in VALID_REF_IMAGE_SIZES:
         raise BadRequestError(f"Unsupported ref_image_size {ref_img_size!r}")
 
-    seed = _parse_int_bounded(payload.get("seed"), DEFAULT_SEED, 0, MAX_SEED, "seed")
+    seed_default = SEEDVR2_DEFAULT_SEED if mode == "seedvr2_7b" else DEFAULT_SEED
+    seed = _parse_int_bounded(payload.get("seed"), seed_default, 0, MAX_SEED, "seed")
     steps_ov = _parse_int_bounded(payload.get("steps_override"), 0, 0, MAX_STEPS_OVERRIDE, "steps_override")
     cfg_ov = _parse_float_bounded(payload.get("cfg_video_override"), 0.0, 0.0, MAX_CFG_OVERRIDE, "cfg_video_override")
     cfg_a_ov = _parse_float_bounded(
@@ -635,6 +866,11 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
         if not math.isfinite(norm_lufs) or norm_lufs < MIN_NORMALIZE_LUFS or norm_lufs > MAX_NORMALIZE_LUFS:
             raise BadRequestError(
                 f"normalize_lufs must be finite in [{MIN_NORMALIZE_LUFS}, {MAX_NORMALIZE_LUFS}], got {raw_lufs!r}"
+            )
+        if mode in ("seedvr2_7b", "video_usdu") and norm_lufs != 0.0 and norm_lufs > SEEDVR2_LOUDNORM_MAX_LUFS:
+            raise BadRequestError(
+                f"{mode} normalize_lufs must be 0.0 (off) or in [{MIN_NORMALIZE_LUFS}, {SEEDVR2_LOUDNORM_MAX_LUFS}] "
+                f"(loudnorm requires target <= -5.0), got {raw_lufs!r}"
             )
     eta_ov = _parse_float_bounded(payload.get("eta_override"), -1.0, MIN_ETA_OVERRIDE, MAX_ETA_OVERRIDE, "eta_override")
     shift_v_ov = _parse_float_bounded(
@@ -659,17 +895,67 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
 
     width = _snap_dim(payload.get("width"), DEFAULT_W)
     height = _snap_dim(payload.get("height"), DEFAULT_H)
+    resolution_preset = "custom"
+    if mode in ("video_usdu", "seedvr2_7b"):
+        raw_rp = payload.get("resolution_preset")
+        if raw_rp is not None and str(raw_rp).strip():
+            rp_s = str(raw_rp).strip()
+            if rp_s in UPSCALE_PRESET_LABEL_TO_KEY:
+                resolution_preset = UPSCALE_PRESET_LABEL_TO_KEY[rp_s]
+            elif rp_s.lower() in UPSCALE_PRESET_KEY_TO_LABEL:
+                resolution_preset = rp_s.lower()
+            else:
+                raise BadRequestError(
+                    f"Unsupported resolution_preset {raw_rp!r}; expected one of {sorted(UPSCALE_PRESET_KEY_TO_LABEL)}"
+                )
+
+        def _parse_upscale_dim(raw: Any, default: int, max_side: int, label: str) -> int:
+            if isinstance(raw, bool):
+                raise BadRequestError(f"Invalid dimension {label}: {raw!r}")
+            try:
+                val = int(raw) if raw is not None else default
+            except (TypeError, ValueError) as exc:
+                raise BadRequestError(f"Invalid dimension {label}: {raw!r}") from exc
+            if val < MIN_DIM_PX or val > max_side:
+                raise BadRequestError(f"Dimension {label}={val} out of bounds [{MIN_DIM_PX}, {max_side}]")
+            snapped = (val // CANVAS_MULTIPLE) * CANVAS_MULTIPLE
+            if snapped < MIN_DIM_PX:
+                raise BadRequestError(f"Dimension {label}={val} below minimum {MIN_DIM_PX} after {CANVAS_MULTIPLE}px alignment")
+            return snapped
+
+        max_side = VUSDU_MAX_SIDE if mode == "video_usdu" else SEEDVR2_MAX_SIDE
+        max_area = VUSDU_MAX_AREA if mode == "video_usdu" else SEEDVR2_MAX_AREA
+        def_w = VUSDU_DEFAULT_W if mode == "video_usdu" else SEEDVR2_DEFAULT_W
+        def_h = VUSDU_DEFAULT_H if mode == "video_usdu" else SEEDVR2_DEFAULT_H
+        if resolution_preset == "auto_1_5x":
+            width, height = 0, 0
+        elif UPSCALE_PRESET_FIXED_DIMS.get(resolution_preset) is not None:
+            fixed_wh = UPSCALE_PRESET_FIXED_DIMS[resolution_preset]
+            assert fixed_wh is not None
+            width, height = fixed_wh
+        else:
+            width = _parse_upscale_dim(payload.get("width"), def_w, max_side, "width")
+            height = _parse_upscale_dim(payload.get("height"), def_h, max_side, "height")
+            if (width * height) > max_area:
+                raise BadRequestError(
+                    f"Upscale dimensions {width}x{height} ({width * height} px) exceed max area {max_area} px"
+                )
     length = _snap_frames(payload.get("length"))
 
     raw_qg = payload.get("quality_gate")
-    quality_gate = (length >= QUALITY_GATE_MIN_FRAMES) if raw_qg is None else _parse_bool_flag(raw_qg, "quality_gate")
-    raw_retries = payload.get("max_retries", DEFAULT_QUALITY_GATE_RETRIES)
-    if isinstance(raw_retries, bool):
-        raise BadRequestError(f"Invalid max_retries: {raw_retries!r}")
-    try:
-        max_retries = int(raw_retries)
-    except (TypeError, ValueError) as exc:
-        raise BadRequestError(f"Invalid max_retries: {exc}") from exc
+    quality_gate = (
+        False if mode in ("video_usdu", "seedvr2_7b") else (length >= QUALITY_GATE_MIN_FRAMES)
+    ) if raw_qg is None else _parse_bool_flag(raw_qg, "quality_gate")
+    raw_retries = payload.get("max_retries")
+    if raw_retries is None:
+        max_retries = 0 if mode == "video_usdu" else DEFAULT_QUALITY_GATE_RETRIES
+    else:
+        if isinstance(raw_retries, bool):
+            raise BadRequestError(f"Invalid max_retries: {raw_retries!r}")
+        try:
+            max_retries = int(raw_retries)
+        except (TypeError, ValueError) as exc:
+            raise BadRequestError(f"Invalid max_retries: {exc}") from exc
     if max_retries < 0 or max_retries > MAX_QUALITY_GATE_RETRIES:
         raise BadRequestError(f"max_retries must be in [0, {MAX_QUALITY_GATE_RETRIES}], got {max_retries}")
     raw_rej = payload.get("reject_on_gate_fail")
@@ -710,12 +996,115 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
     ref_videos = _decode_list("ref_videos_b64", MAX_REF_VIDEOS, MAX_VIDEO_BYTES, "video")
     ref_audios = _decode_list("ref_audios_b64", MAX_REF_AUDIOS, MAX_AUDIO_BYTES, "audio")
 
+    source_video = (
+        _check_video_magic(_decode_b64_blob(payload["source_video_b64"], "source_video_b64", MAX_VIDEO_BYTES), "source_video_b64")
+        if payload.get("source_video_b64")
+        else None
+    )
+    tile_w = _parse_int_bounded(payload.get("tile_w"), VUSDU_DEFAULT_TILE_W, MIN_DIM_PX, MAX_DIM_PX, "tile_w")
+    tile_h = _parse_int_bounded(payload.get("tile_h"), VUSDU_DEFAULT_TILE_H, MIN_DIM_PX, MAX_DIM_PX, "tile_h")
+    tile_w = max(MIN_DIM_PX, (tile_w // CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+    tile_h = max(MIN_DIM_PX, (tile_h // CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+    tile_padding = _parse_int_bounded(
+        payload.get("tile_padding"), VUSDU_DEFAULT_TILE_PADDING, VUSDU_MIN_TILE_PADDING, VUSDU_MAX_TILE_PADDING, "tile_padding"
+    )
+    raw_den = payload.get("denoise")
+    if raw_den is None:
+        usdu_denoise = VUSDU_DEFAULT_DENOISE
+    else:
+        if isinstance(raw_den, bool):
+            raise BadRequestError(f"Invalid denoise: {raw_den!r}")
+        try:
+            usdu_denoise = float(raw_den)
+        except (TypeError, ValueError) as exc:
+            raise BadRequestError(f"Invalid denoise: {raw_den!r}") from exc
+        if not math.isfinite(usdu_denoise) or not (VUSDU_MIN_DENOISE <= usdu_denoise <= VUSDU_MAX_DENOISE):
+            raise BadRequestError(f"denoise must be finite in [{VUSDU_MIN_DENOISE}, {VUSDU_MAX_DENOISE}], got {raw_den!r}")
+    usdu_steps = _parse_int_bounded(payload.get("steps"), VUSDU_DEFAULT_STEPS, VUSDU_MIN_STEPS, VUSDU_MAX_STEPS, "steps")
+    usdu_cfg_video = _parse_float_bounded(
+        payload.get("cfg_video"), VUSDU_DEFAULT_CFG_VIDEO, VUSDU_MIN_CFG_VIDEO, VUSDU_MAX_CFG_VIDEO, "cfg_video"
+    )
+    usdu_shift_video = _parse_float_bounded(
+        payload.get("shift_video"), VUSDU_DEFAULT_SHIFT_VIDEO, VUSDU_MIN_SHIFT_VIDEO, VUSDU_MAX_SHIFT_VIDEO, "shift_video"
+    )
+    seam_fix = _parse_bool_flag(payload.get("seam_fix", False), "seam_fix")
+    sv2_fusion = str(payload.get("fusion", SEEDVR2_DEFAULT_FUSION)).strip().lower()
+    if sv2_fusion not in SEEDVR2_VALID_FUSIONS:
+        raise BadRequestError(f"Unsupported fusion {sv2_fusion!r}; expected one of {sorted(SEEDVR2_VALID_FUSIONS)}")
+    raw_bd = payload.get("bit_depth", SEEDVR2_DEFAULT_BIT_DEPTH)
+    if isinstance(raw_bd, bool):
+        raise BadRequestError(f"Invalid bit_depth: {raw_bd!r}")
+    try:
+        sv2_bit_depth = int(raw_bd)
+    except (TypeError, ValueError) as exc:
+        raise BadRequestError(f"Invalid bit_depth: {raw_bd!r}") from exc
+    if sv2_bit_depth not in SEEDVR2_VALID_BIT_DEPTHS:
+        raise BadRequestError(f"Unsupported bit_depth {sv2_bit_depth!r}; expected one of {sorted(SEEDVR2_VALID_BIT_DEPTHS)}")
+    sv2_grain = _parse_float_bounded(payload.get("grain_sigma"), 0.0, 0.0, SEEDVR2_MAX_GRAIN_SIGMA, "grain_sigma")
+    raw_cpid = payload.get("caller_prompt_id")
+    caller_pid: str | None = None
+    if raw_cpid is not None and str(raw_cpid).strip():
+        if not isinstance(raw_cpid, str) or not SAFE_PROMPT_ID_RE.match(raw_cpid.strip()):
+            raise BadRequestError("Invalid caller_prompt_id format")
+        caller_pid = raw_cpid.strip()
+
+    if mode == "video_usdu":
+        if source_video is None:
+            raise BadRequestError("video_usdu mode requires source_video_b64")
+        if first_frame is not None or last_frame is not None or ref_images or ref_videos or ref_audios:
+            raise BadRequestError("video_usdu mode only accepts source_video_b64, not keyframes or ref media")
+        if tile_padding >= (min(tile_w, tile_h) // 2):
+            raise BadRequestError(f"tile_padding ({tile_padding}) must be < min(tile_w, tile_h)//2 ({min(tile_w, tile_h) // 2})")
+    elif mode == "seedvr2_7b":
+        if source_video is None:
+            raise BadRequestError("seedvr2_7b mode requires source_video_b64")
+        if first_frame is not None or last_frame is not None or ref_images or ref_videos or ref_audios:
+            raise BadRequestError("seedvr2_7b mode only accepts source_video_b64, not keyframes or ref media")
+    elif source_video is not None:
+        raise BadRequestError("source_video_b64 is only supported for mode='video_usdu' or mode='seedvr2_7b'")
+
     if mode == "t2va" and (first_frame is not None or last_frame is not None or ref_images or ref_videos or ref_audios):
         raise BadRequestError("t2va mode does not accept first/last frames or reference media; use fl2va or ref2va")
     if mode == "fl2va" and (ref_images or ref_videos or ref_audios):
         raise BadRequestError("fl2va mode does not accept ref_images_b64/ref_videos_b64/ref_audios_b64; use ref2va")
     if mode == "ref2va" and (first_frame is not None or last_frame is not None):
         raise BadRequestError("ref2va mode does not accept first_frame_b64/last_frame_b64; use fl2va or ref_images_b64")
+
+    raw_lora_scale = payload.get("lora_scale", DEFAULT_LORA_SCALE)
+    if raw_lora_scale is None:
+        lora_scale_val = float(DEFAULT_LORA_SCALE)
+    elif isinstance(raw_lora_scale, bool) or not isinstance(raw_lora_scale, (int, float)):
+        raise BadRequestError(f"Invalid lora_scale: {raw_lora_scale!r}")
+    else:
+        lora_scale_val = float(raw_lora_scale)
+        if not math.isfinite(lora_scale_val) or lora_scale_val < LORA_SCALE_MIN or lora_scale_val > LORA_SCALE_MAX:
+            raise BadRequestError(f"lora_scale must be finite in [{LORA_SCALE_MIN}, {LORA_SCALE_MAX}], got {raw_lora_scale!r}")
+
+    raw_lora_name = payload.get("lora_name")
+    if raw_lora_name is None:
+        lora_name_clean = ""
+    elif not isinstance(raw_lora_name, str):
+        raise BadRequestError(f"lora_name must be a string, got {type(raw_lora_name).__name__}")
+    else:
+        stripped_ln = raw_lora_name.strip()
+        if not stripped_ln or stripped_ln.lower() in ("none", DEFAULT_LORA_NONE_LABEL.lower()):
+            lora_name_clean = ""
+        else:
+            if (
+                "\x00" in stripped_ln
+                or "\\" in stripped_ln
+                or stripped_ln.startswith("/")
+                or any(seg in ("", ".", "..") for seg in stripped_ln.split("/"))
+            ):
+                raise BadRequestError(f"Unsafe lora_name rejected: {raw_lora_name!r}")
+            if not SAFE_LORA_ID_RE.match(stripped_ln):
+                raise BadRequestError(f"Invalid lora_name format: {raw_lora_name!r}")
+            lora_name_clean = stripped_ln
+
+    if lora_name_clean and mode in ("seedvr2_7b", "video_usdu"):
+        raise BadRequestError(f"{mode} mode does not support runtime LoRA adapters; pass lora_name='' or '{DEFAULT_LORA_NONE_LABEL}'")
+    if not lora_name_clean:
+        lora_scale_val = float(DEFAULT_LORA_SCALE)
 
     stack_mode = "ref2va" if mode == "ref2va" else "fl2va"
     return GenerateRequest(
@@ -749,6 +1138,22 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
         music=music_opt,
         batch_id=_parse_opt_sched_tag(payload.get("batch_id"), "batch_id"),
         atomic_group=_parse_opt_sched_tag(payload.get("atomic_group"), "atomic_group"),
+        source_video=source_video,
+        tile_w=tile_w,
+        tile_h=tile_h,
+        tile_padding=tile_padding,
+        denoise=usdu_denoise,
+        usdu_steps=usdu_steps,
+        usdu_cfg_video=usdu_cfg_video,
+        usdu_shift_video=usdu_shift_video,
+        seam_fix=seam_fix,
+        seedvr2_fusion=sv2_fusion,
+        seedvr2_bit_depth=sv2_bit_depth,
+        seedvr2_grain_sigma=sv2_grain,
+        resolution_preset=resolution_preset,
+        caller_prompt_id=caller_pid,
+        lora_name=lora_name_clean,
+        lora_scale=lora_scale_val,
     )
 
 
@@ -815,6 +1220,61 @@ def build_comfy_graph(
     allow_ckpt_switch: bool,
 ) -> dict[str, Any]:
     """Build a strictly hardcoded ComfyUI API graph targeting local TTMiniMaxH3 nodes."""
+    if req.mode == "video_usdu":
+        src_name = staged.get("source_video")
+        if not src_name:
+            raise BadRequestError("video_usdu graph requires staged source_video")
+        return {
+            "1": {
+                "class_type": "TTMiniMaxH3StackLoader",
+                "inputs": {
+                    "mode": MODE_KEY_TO_LABEL["fl2va"],
+                    "profile": PROFILE_KEY_TO_LABEL[req.profile],
+                    "canvas": CUSTOM_CANVAS_LABEL,
+                    "duration": CUSTOM_DURATION_LABEL,
+                    "auto_switch_ckpt": bool(allow_ckpt_switch),
+                    "custom_width": req.tile_w,
+                    "custom_height": req.tile_h,
+                    "custom_frames": req.length,
+                    "lora_name": DEFAULT_LORA_NONE_LABEL,
+                    "lora_scale": DEFAULT_LORA_SCALE,
+                },
+            },
+            "2": {
+                "class_type": "LoadVideo",
+                "inputs": {"file": src_name},
+            },
+            "3": {
+                "class_type": "TTMiniMaxH3VideoUltimateUpscale",
+                "inputs": {
+                    "video": ["2", 0],
+                    "resolution_preset": UPSCALE_PRESET_KEY_TO_LABEL.get(req.resolution_preset, UPSCALE_PRESET_KEY_TO_LABEL["custom"]),
+                    "width": (req.width if req.width > 0 else VUSDU_DEFAULT_W),
+                    "height": (req.height if req.height > 0 else VUSDU_DEFAULT_H),
+                    "tile_w": req.tile_w,
+                    "tile_h": req.tile_h,
+                    "tile_padding": req.tile_padding,
+                    "denoise": req.denoise,
+                    "steps": req.usdu_steps,
+                    "cfg_video": req.usdu_cfg_video,
+                    "seed": req.seed,
+                    "prompt": req.positive_prompt,
+                    "negative_prompt": req.negative_prompt,
+                    "model": ["1", 0],
+                    "clip": ["1", 1],
+                    "video_vae": ["1", 2],
+                    "shift_video": req.usdu_shift_video,
+                    "seam_fix": bool(req.seam_fix),
+                    "profile": PROFILE_KEY_TO_LABEL[req.profile],
+                    "quality_gate": False,
+                    "normalize_lufs": float(req.normalize_lufs),
+                },
+            },
+            "11": {
+                "class_type": "SaveVideo",
+                "inputs": {"video": ["3", 0], "filename_prefix": output_prefix, "format": "auto", "codec": "auto"},
+            },
+        }
     is_unguided = req.tier == "fast_daily_unguided"
     sampler_inputs: dict[str, Any] = {
         "model": ["1", 0],
@@ -844,6 +1304,8 @@ def build_comfy_graph(
                 "custom_width": req.width,
                 "custom_height": req.height,
                 "custom_frames": req.length,
+                "lora_name": (req.lora_name or DEFAULT_LORA_NONE_LABEL),
+                "lora_scale": (DEFAULT_LORA_SCALE if not req.lora_name else req.lora_scale),
             },
         },
         "6": {
@@ -1055,8 +1517,14 @@ def _safe_unlink_under(root_dir: Path, subfolder: str, filename: str) -> None:
 
 
 def _http_get_json(url: str, timeout_s: float) -> dict[str, Any]:
-    with urllib.request.urlopen(url, timeout=timeout_s) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            raise
+        finally:
+            exc.close()
 
 
 def _http_post_json(url: str, payload: dict[str, Any], timeout_s: float) -> dict[str, Any]:
@@ -1089,33 +1557,12 @@ def _resolve_gate_python() -> str:
     return sys.executable
 
 
-def _run_gate_script_json(
-    script_name: str,
-    mp4_path: Path,
-    *,
-    cancel_event: threading.Event | None = None,
-) -> dict[str, Any]:
-    if cancel_event is not None and cancel_event.is_set():
-        raise _JobCancelledError(f"Cancelled before {script_name}")
-    gate_script = Path(__file__).resolve().parent / script_name
-    if not gate_script.is_file():
-        raise FileNotFoundError(f"Gate script missing: {gate_script}")
-    gate_py = _resolve_gate_python()
-    cmd = [gate_py, str(gate_script), str(mp4_path), "--json"]
-    if cancel_event is None:
-        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=GATE_SUBPROC_TIMEOUT_S, check=False)
-        rc, stdout_s, stderr_s = cp.returncode, cp.stdout, cp.stderr
-    else:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        deadline = time.monotonic() + GATE_SUBPROC_TIMEOUT_S
-
-        def _kill_proc_group() -> None:
+def _cleanup_subprocess(proc: subprocess.Popen[Any] | None) -> None:
+    """Kill/reap any still-running process group and close stdout/stderr pipes unconditionally."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
@@ -1126,22 +1573,61 @@ def _run_gate_script_json(
             try:
                 proc.communicate(timeout=SUBPROCESS_KILL_WAIT_S)
             except Exception:
-                pass
+                try:
+                    proc.wait(timeout=SUBPROCESS_KILL_WAIT_S)
+                except Exception:
+                    pass
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
-        while True:
-            if cancel_event.is_set():
-                _kill_proc_group()
-                raise _JobCancelledError(f"Cancelled during {script_name}")
-            rem_s = deadline - time.monotonic()
-            if rem_s <= 0.0:
-                _kill_proc_group()
-                raise TimeoutError(f"{script_name} subprocess timed out after {GATE_SUBPROC_TIMEOUT_S:.0f}s")
-            try:
-                stdout_s, stderr_s = proc.communicate(timeout=min(GATE_POLL_INTERVAL_S, rem_s))
-                break
-            except subprocess.TimeoutExpired:
-                continue
-        rc = proc.returncode
+
+def _run_gate_script_json(
+    script_name: str,
+    mp4_path: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+    extra_args: Sequence[str] = (),
+) -> dict[str, Any]:
+    if cancel_event is not None and cancel_event.is_set():
+        raise _JobCancelledError(f"Cancelled before {script_name}")
+    gate_script = Path(__file__).resolve().parent / script_name
+    if not gate_script.is_file():
+        raise FileNotFoundError(f"Gate script missing: {gate_script}")
+    gate_py = _resolve_gate_python()
+    cmd = [gate_py, str(gate_script), str(mp4_path), "--json", *(str(a) for a in extra_args)]
+    if cancel_event is None:
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=GATE_SUBPROC_TIMEOUT_S, check=False)
+        rc, stdout_s, stderr_s = cp.returncode, cp.stdout, cp.stderr
+    else:
+        proc: subprocess.Popen[str] | None = None
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + GATE_SUBPROC_TIMEOUT_S
+            while True:
+                if cancel_event.is_set():
+                    raise _JobCancelledError(f"Cancelled during {script_name}")
+                rem_s = deadline - time.monotonic()
+                if rem_s <= 0.0:
+                    raise TimeoutError(f"{script_name} subprocess timed out after {GATE_SUBPROC_TIMEOUT_S:.0f}s")
+                try:
+                    stdout_s, stderr_s = proc.communicate(timeout=min(GATE_POLL_INTERVAL_S, rem_s))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            rc = proc.returncode
+        finally:
+            _cleanup_subprocess(proc)
     if rc not in (0, 1):
         raise RuntimeError(f"{script_name} subprocess failed (rc={rc}): {stderr_s.strip()}")
     records = json.loads(stdout_s)
@@ -1150,10 +1636,35 @@ def _run_gate_script_json(
     return records[0]
 
 
+AUDIO_PROBE_TIMEOUT_S = 15.0
+
+
+def _probe_mp4_audio_stream(mp4_path: Path) -> tuple[bool, int | None]:
+    """Return (has_audio, sample_rate_hz) via ffprobe; fails closed (True, None) on ffprobe errors."""
+    try:
+        cp = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "a:0",
+                "-show_entries", "stream=sample_rate", "-of", "json", str(mp4_path),
+            ],
+            capture_output=True, text=True, timeout=AUDIO_PROBE_TIMEOUT_S, check=False,
+        )
+        if cp.returncode != 0 or not cp.stdout.strip():
+            return True, None
+        streams = json.loads(cp.stdout).get("streams") or []
+        if not streams:
+            return False, None
+        sr_raw = streams[0].get("sample_rate")
+        return True, (int(sr_raw) if sr_raw and str(sr_raw).isdigit() else None)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return True, None
+
+
 def _default_gate_eval_mp4(
     mp4_bytes: bytes,
     *,
     cancel_event: threading.Event | None = None,
+    flexible_audio: bool = False,
 ) -> dict[str, Any]:
     """Evaluate every decoded frame + audio track of MP4 bytes with h3_frame_gate + h3_audio_gate."""
     if cancel_event is not None and cancel_event.is_set():
@@ -1176,24 +1687,48 @@ def _default_gate_eval_mp4(
             raise _JobCancelledError("Cancelled during quality gate evaluation")
         audio_summary: dict[str, Any] | None = None
         audio_error: str | None = None
-        try:
-            import h3_audio_gate as ag
+        run_audio = True
+        probed_sr: int | None = None
+        if flexible_audio:
+            run_audio, probed_sr = _probe_mp4_audio_stream(mp4_path)
+        if run_audio:
+            try:
+                import dataclasses as _dc
+                import h3_audio_gate as ag
 
-            a_rep, _wf = ag.evaluate_media_file(mp4_path)
-            audio_summary = a_rep.to_summary_dict()
-        except ImportError:
-            audio_script = Path(__file__).resolve().parent / "h3_audio_gate.py"
-            if audio_script.is_file():
-                try:
-                    audio_summary = _run_gate_script_json("h3_audio_gate.py", mp4_path, cancel_event=cancel_event)
-                except _JobCancelledError:
-                    raise
-                except Exception as exc:
-                    audio_error = f"audio_gate_error:{type(exc).__name__}:{exc}"
-        except _JobCancelledError:
-            raise
-        except Exception as exc:
-            audio_error = f"audio_gate_error:{type(exc).__name__}:{exc}"
+                if flexible_audio and hasattr(ag, "DEFAULT_AUDIO_THRESHOLDS"):
+                    a_thr = _dc.replace(
+                        ag.DEFAULT_AUDIO_THRESHOLDS,
+                        expected_sample_rate=(int(probed_sr) if probed_sr else ag.DEFAULT_AUDIO_THRESHOLDS.expected_sample_rate),
+                        require_stereo=False,
+                    )
+                    a_rep, _wf = ag.evaluate_media_file(mp4_path, thresholds=a_thr)
+                else:
+                    a_rep, _wf = ag.evaluate_media_file(mp4_path)
+                audio_summary = a_rep.to_summary_dict()
+            except ImportError:
+                audio_script = Path(__file__).resolve().parent / "h3_audio_gate.py"
+                if audio_script.is_file():
+                    try:
+                        extra_audio_args: list[str] = (
+                            ["--no-require-stereo", *(("--expected-sr", str(int(probed_sr))) if probed_sr else ())]
+                            if flexible_audio
+                            else []
+                        )
+                        audio_summary = _run_gate_script_json(
+                            "h3_audio_gate.py",
+                            mp4_path,
+                            cancel_event=cancel_event,
+                            extra_args=extra_audio_args,
+                        )
+                    except _JobCancelledError:
+                        raise
+                    except Exception as exc:
+                        audio_error = f"audio_gate_error:{type(exc).__name__}:{exc}"
+            except _JobCancelledError:
+                raise
+            except Exception as exc:
+                audio_error = f"audio_gate_error:{type(exc).__name__}:{exc}"
 
         if audio_error is not None:
             print(f"[h3-video-api] WARN: {audio_error}", flush=True)
@@ -1735,11 +2270,16 @@ def _stage_request_inputs(
     staged_names: dict[str, Any] = {
         "first_frame": None,
         "last_frame": None,
+        "source_video": None,
         "ref_images": [],
         "ref_videos": [],
         "ref_audios": [],
     }
     try:
+        if req.source_video is not None:
+            fn = f"{TEMP_PREFIX}{job_id}_src{_video_ext(req.source_video)}"
+            staged_paths.append(_safe_write_staged(comfy_input_dir, fn, req.source_video))
+            staged_names["source_video"] = fn
         if req.first_frame is not None:
             fn = f"{TEMP_PREFIX}{job_id}_kf1{_image_ext(req.first_frame)}"
             staged_paths.append(_safe_write_staged(comfy_input_dir, fn, req.first_frame))
@@ -1798,6 +2338,22 @@ def _stage_request_inputs(
         music=req.music,
         batch_id=req.batch_id,
         atomic_group=req.atomic_group,
+        source_video=None,
+        tile_w=req.tile_w,
+        tile_h=req.tile_h,
+        tile_padding=req.tile_padding,
+        denoise=req.denoise,
+        usdu_steps=req.usdu_steps,
+        usdu_cfg_video=req.usdu_cfg_video,
+        usdu_shift_video=req.usdu_shift_video,
+        seam_fix=req.seam_fix,
+        seedvr2_fusion=req.seedvr2_fusion,
+        seedvr2_bit_depth=req.seedvr2_bit_depth,
+        seedvr2_grain_sigma=req.seedvr2_grain_sigma,
+        resolution_preset=req.resolution_preset,
+        caller_prompt_id=req.caller_prompt_id,
+        lora_name=req.lora_name,
+        lora_scale=req.lora_scale,
     )
     return staged_paths, staged_names, slim_req
 
@@ -1862,6 +2418,22 @@ def _run_comfy_attempt(
                 music=req.music,
                 batch_id=req.batch_id,
                 atomic_group=req.atomic_group,
+                source_video=None,
+                tile_w=req.tile_w,
+                tile_h=req.tile_h,
+                tile_padding=req.tile_padding,
+                denoise=req.denoise,
+                usdu_steps=req.usdu_steps,
+                usdu_cfg_video=req.usdu_cfg_video,
+                usdu_shift_video=req.usdu_shift_video,
+                seam_fix=req.seam_fix,
+                seedvr2_fusion=req.seedvr2_fusion,
+                seedvr2_bit_depth=req.seedvr2_bit_depth,
+                seedvr2_grain_sigma=req.seedvr2_grain_sigma,
+                resolution_preset=req.resolution_preset,
+                caller_prompt_id=req.caller_prompt_id,
+                lora_name=req.lora_name,
+                lora_scale=req.lora_scale,
             )
         )
         suffix = "" if attempt_idx == 0 else f"_a{attempt_idx}"
@@ -1881,10 +2453,14 @@ def _run_comfy_attempt(
 
             ws_mon = _ComfyWsProgressMonitor(base, client_id, _ws_cb, wakeup_event=ws_wakeup)
             ws_mon.start()
+        if att_req.mode == "video_usdu" and (att_req.width <= 0 or att_req.height <= 0):
+            dim_lbl = str(att_req.resolution_preset or "auto_1_5x")
+        else:
+            dim_lbl = f"{att_req.width}x{att_req.height}"
         extra_data: dict[str, Any] = {
             _sched.H3_TENANT_KEY: owner,
             _sched.H3_SOURCE_KEY: source or ("friend-ui" if owner == _sched.DEFAULT_FRIEND else "video-api"),
-            _sched.H3_SUMMARY_KEY: f"{att_req.mode} {att_req.length}f {att_req.width}x{att_req.height}",
+            _sched.H3_SUMMARY_KEY: f"{att_req.mode} {att_req.length}f {dim_lbl}",
         }
         p_prev = _sched.clean_text(att_req.positive_prompt, _sched.MAX_PROMPT_PREVIEW_CHARS)
         if p_prev:
@@ -1926,6 +2502,7 @@ def _run_comfy_attempt(
                     in_pending = False
                     in_running = False
                     q_check_failed = False
+                    q_check_4xx = False
                     try:
                         q_chk = _http_get_json(f"{base}/api/queue", HEALTH_TIMEOUT_S)
                         first_poll_err_t = None
@@ -1937,14 +2514,31 @@ def _run_comfy_attempt(
                             isinstance(it, (list, tuple)) and len(it) >= 2 and str(it[1]) == prompt_id
                             for it in (q_chk.get("queue_running") or ())
                         )
+                    except urllib.error.HTTPError as exc:
+                        q_check_failed = True
+                        if HTTP_BAD_REQUEST <= exc.code < HTTP_INTERNAL_ERROR:
+                            q_check_4xx = True
                     except Exception:
                         q_check_failed = True
                     if q_check_failed:
+                        if cancel_event is not None and cancel_event.is_set():
+                            _cancel_comfy_prompt(base, prompt_id)
+                            raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
+                        if q_check_4xx:
+                            break
                         now_err = time.monotonic()
                         if first_poll_err_t is None:
                             first_poll_err_t = now_err
-                        if (now_err - first_poll_err_t) < HISTORY_POLL_MAX_RETRY_S:
-                            time.sleep(HISTORY_POLL_RETRY_SLEEP_S)
+                        retry_cap_s = min(HISTORY_POLL_MAX_RETRY_S, max(0.0, render_budget_s))
+                        rem_retry_s = retry_cap_s - (now_err - first_poll_err_t)
+                        if rem_retry_s > 0.0:
+                            sleep_s = min(HISTORY_POLL_RETRY_SLEEP_S, rem_retry_s)
+                            if cancel_event is not None:
+                                if cancel_event.wait(timeout=sleep_s):
+                                    _cancel_comfy_prompt(base, prompt_id)
+                                    raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
+                            else:
+                                time.sleep(sleep_s)
                             continue
                         break
                     if in_pending:
@@ -1987,16 +2581,32 @@ def _run_comfy_attempt(
                 hist = _http_get_json(f"{base}/api/history/{urllib.parse.quote(prompt_id)}", HTTP_CLIENT_TIMEOUT_S)
                 first_poll_err_t = None
             except Exception as poll_exc:
+                if (
+                    isinstance(poll_exc, urllib.error.HTTPError)
+                    and HTTP_BAD_REQUEST <= poll_exc.code < HTTP_INTERNAL_ERROR
+                ):
+                    _cancel_comfy_prompt(base, prompt_id, interrupt_if_queue_unavailable=True)
+                    raise RuntimeError(
+                        f"ComfyUI /api/history returned HTTP {poll_exc.code} (prompt_id={prompt_id}): {poll_exc}"
+                    ) from poll_exc
+                retry_cap_s = min(HISTORY_POLL_MAX_RETRY_S, max(0.0, render_budget_s))
                 now_err = time.monotonic()
                 if first_poll_err_t is None:
                     first_poll_err_t = now_err
-                elif (now_err - first_poll_err_t) >= HISTORY_POLL_MAX_RETRY_S:
+                rem_retry_s = retry_cap_s - (now_err - first_poll_err_t)
+                if rem_retry_s <= 0.0:
                     _cancel_comfy_prompt(base, prompt_id, interrupt_if_queue_unavailable=True)
                     raise RuntimeError(
-                        f"Lost contact with ComfyUI /api/history for {HISTORY_POLL_MAX_RETRY_S:.0f}s "
+                        f"Lost contact with ComfyUI /api/history for {retry_cap_s:.0f}s "
                         f"(prompt_id={prompt_id}): {poll_exc}"
                     ) from poll_exc
-                time.sleep(HISTORY_POLL_RETRY_SLEEP_S)
+                sleep_s = min(HISTORY_POLL_RETRY_SLEEP_S, rem_retry_s)
+                if cancel_event is not None:
+                    if cancel_event.wait(timeout=sleep_s):
+                        _cancel_comfy_prompt(base, prompt_id)
+                        raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
+                else:
+                    time.sleep(sleep_s)
                 continue
             if prompt_id in hist:
                 entry = hist[prompt_id]
@@ -2043,7 +2653,8 @@ def _run_comfy_attempt(
 
         if entry is None:
             _cancel_comfy_prompt(base, prompt_id, interrupt_if_queue_unavailable=True)
-            raise TimeoutError(f"MiniMax H3 render timed out after {cfg.job_timeout_s:.0f}s (prompt_id={prompt_id})")
+            eff_t = float(render_budget_override_s) if render_budget_override_s is not None else float(cfg.job_timeout_s)
+            raise TimeoutError(f"MiniMax H3 render timed out after {eff_t:.0f}s active budget / {cfg.queue_wait_timeout_s:.0f}s queue limit (prompt_id={prompt_id})")
 
         status = entry.get("status", {})
         if status.get("status_str") != "success":
@@ -2071,14 +2682,30 @@ def _run_comfy_attempt(
         mp4_bytes = _safe_read_under(cfg.comfy_output_dir, out_subfolder, out_filename) if out_type == "output" else None
         if mp4_bytes is None:
             qs = urllib.parse.urlencode({"filename": out_filename, "subfolder": out_subfolder, "type": out_type})
-            with urllib.request.urlopen(f"{base}/api/view?{qs}", timeout=HTTP_CLIENT_TIMEOUT_S) as r:
-                mp4_bytes = _read_capped_stream(r, MAX_RESPONSE_MP4_BYTES)
+            try:
+                with urllib.request.urlopen(f"{base}/api/view?{qs}", timeout=HTTP_CLIENT_TIMEOUT_S) as r:
+                    mp4_bytes = _read_capped_stream(r, MAX_RESPONSE_MP4_BYTES)
+            except urllib.error.HTTPError as exc:
+                try:
+                    raise
+                finally:
+                    exc.close()
         return mp4_bytes
     finally:
         if ws_mon is not None:
             ws_mon.stop()
         if out_filename:
             _safe_unlink_under(cfg.comfy_output_dir, out_subfolder, out_filename)
+
+
+def _loopback_scheduler_url(host: str, port: int) -> str | None:
+    """Resolve gateway bind host/port into a loopback http:// URL accepted by h3_seedvr2_job."""
+    if int(port) <= 0:
+        return None
+    h = str(host or "").strip()
+    if h in ("", "0.0.0.0", "::", "[::]"):
+        h = DEFAULT_BIND_HOST
+    return f"http://{h}:{int(port)}"
 
 
 def execute_generate(
@@ -2092,6 +2719,10 @@ def execute_generate(
     pre_staged: tuple[list[Path], dict[str, Any]] | None = None,
     owner: str = _sched.OPERATOR,
     source: str | None = None,
+    owner_authed: bool = False,
+    has_other_running_jobs_fn: Callable[[], bool] | None = None,
+    is_stack_switching_fn: Callable[[], bool] | None = None,
+    has_external_card_holder_fn: Callable[[], bool] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     t0 = time.perf_counter()
     overall_deadline = t0 + float(cfg.job_timeout_s)
@@ -2107,6 +2738,90 @@ def execute_generate(
             if on_progress is None:
                 return None
             return lambda v, m, s: on_progress(v, m, s, att_num)
+
+        if work_req.mode == "seedvr2_7b":
+            src_name = staged_names.get("source_video")
+            if not src_name:
+                raise BadRequestError("seedvr2_7b execution requires staged source_video")
+            in_root = cfg.comfy_input_dir.resolve()
+            raw_src_path = in_root / str(src_name)
+            if raw_src_path.is_symlink():
+                raise BadRequestError(f"Unsafe symlink source_video path: {src_name!r}")
+            src_path = raw_src_path.resolve()
+            if not src_path.is_relative_to(in_root):
+                raise BadRequestError(f"Unsafe staged source_video path: {src_name!r}")
+            eff_caller_pid = work_req.caller_prompt_id if owner_authed else None
+            sv2_prog = _att_prog(1)
+            other_jobs_fn = has_other_running_jobs_fn or (lambda: False)
+            switching_fn = is_stack_switching_fn or (lambda: False)
+            ext_holder_fn = has_external_card_holder_fn or (lambda: False)
+            import h3_seedvr2_api as _sv2_api
+
+            try:
+                if cfg.seedvr2_exec_fn is not None:
+                    exec_kw: dict[str, Any] = {
+                        "source_mp4": src_path,
+                        "job_id": job_id,
+                        "width": work_req.width,
+                        "height": work_req.height,
+                        "fusion": work_req.seedvr2_fusion,
+                        "bit_depth": work_req.seedvr2_bit_depth,
+                        "grain_sigma": work_req.seedvr2_grain_sigma,
+                        "seed": work_req.seed,
+                        "owner": owner,
+                        "owner_authed": owner_authed,
+                        "caller_prompt_id": eff_caller_pid,
+                        "comfy_url": cfg.comfy_url,
+                        "image_backend_url": cfg.image_backend_url,
+                        "stack_lock_file": cfg.stack_lock_file,
+                        "has_other_running_jobs_fn": other_jobs_fn,
+                        "is_stack_switching_fn": switching_fn,
+                        "has_external_card_holder_fn": ext_holder_fn,
+                        "cancel_event": cancel_event,
+                        "on_progress": sv2_prog,
+                        "timeout_s": float(cfg.job_timeout_s),
+                    }
+                    try:
+                        esig = inspect.signature(cfg.seedvr2_exec_fn)
+                        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in esig.parameters.values())
+                        for ek, ev in (
+                            ("resolution_preset", work_req.resolution_preset),
+                            ("quality_gate", work_req.quality_gate),
+                            ("normalize_lufs", work_req.normalize_lufs),
+                        ):
+                            if has_var_kw or ek in esig.parameters:
+                                exec_kw[ek] = ev
+                    except (TypeError, ValueError):
+                        pass
+                    return cfg.seedvr2_exec_fn(**exec_kw)
+                return _sv2_api.run_seedvr2_api_job(
+                    src_path,
+                    job_id=job_id,
+                    width=work_req.width,
+                    height=work_req.height,
+                    resolution_preset=work_req.resolution_preset,
+                    fusion=work_req.seedvr2_fusion,
+                    bit_depth=work_req.seedvr2_bit_depth,
+                    grain_sigma=work_req.seedvr2_grain_sigma,
+                    seed=work_req.seed,
+                    quality_gate=work_req.quality_gate,
+                    normalize_lufs=work_req.normalize_lufs,
+                    owner=owner,
+                    owner_authed=owner_authed,
+                    caller_prompt_id=eff_caller_pid,
+                    comfy_url=cfg.comfy_url,
+                    image_backend_url=cfg.image_backend_url,
+                    stack_lock_file=cfg.stack_lock_file,
+                    scheduler_url=_loopback_scheduler_url(cfg.host, cfg.port),
+                    has_other_running_jobs_fn=other_jobs_fn,
+                    is_stack_switching_fn=switching_fn,
+                    has_external_card_holder_fn=ext_holder_fn,
+                    cancel_event=cancel_event,
+                    on_progress=sv2_prog,
+                    timeout_s=max(float(cfg.job_timeout_s), float(cfg.queue_wait_timeout_s)),
+                )
+            except _sv2_api.SeedVR2CancelledError as exc:
+                raise _JobCancelledError(str(exc)) from exc
 
         if not work_req.quality_gate:
             mp4_bytes = _run_comfy_attempt(
@@ -2134,6 +2849,8 @@ def execute_generate(
                 "height": work_req.height,
                 "length": work_req.length,
                 "seed": work_req.seed,
+                "lora_name": work_req.lora_name,
+                "lora_scale": work_req.lora_scale,
                 "wall_s": elapsed_s,
                 "bytes": len(mp4_bytes),
                 "quality_gate": {"enabled": False},
@@ -2178,7 +2895,11 @@ def execute_generate(
             if on_progress is not None:
                 on_progress(None, None, "Quality Gate", idx + 1)
             rep = (
-                _default_gate_eval_mp4(mp4_i, cancel_event=cancel_event)
+                _default_gate_eval_mp4(
+                    mp4_i,
+                    cancel_event=cancel_event,
+                    flexible_audio=(work_req.mode == "video_usdu"),
+                )
                 if eval_fn is _default_gate_eval_mp4
                 else eval_fn(mp4_i)
             )
@@ -2191,6 +2912,9 @@ def execute_generate(
                 "max_p16": round(p16, GATE_METRIC_ROUND_DIGITS),
                 "max_p8": round(float(rep.get("max_p8", 0.0)), GATE_METRIC_ROUND_DIGITS),
                 "failures": list(rep.get("failures") or []),
+                "width": rep.get("width"),
+                "height": rep.get("height"),
+                "num_frames": rep.get("num_frames"),
             }
             attempts_hist.append(att_rec)
             audio_failed = any(str(f).startswith("audio") for f in att_rec["failures"])
@@ -2207,16 +2931,20 @@ def execute_generate(
                 best_att = att_rec
             if passed:
                 elapsed_s = round(time.perf_counter() - t0, METRICS_ROUND_DIGITS)
+                out_w_m = int(att_rec["width"]) if att_rec.get("width") else req.width
+                out_h_m = int(att_rec["height"]) if att_rec.get("height") else req.height
                 metrics = {
                     "ok": True,
                     "job_id": job_id,
                     "mode": req.mode,
                     "profile": req.profile,
                     "tier": req.tier,
-                    "width": req.width,
-                    "height": req.height,
+                    "width": out_w_m,
+                    "height": out_h_m,
                     "length": req.length,
                     "seed": seed_i,
+                    "lora_name": work_req.lora_name,
+                    "lora_scale": work_req.lora_scale,
                     "wall_s": elapsed_s,
                     "bytes": len(mp4_i),
                     "quality_gate": {
@@ -2230,20 +2958,31 @@ def execute_generate(
                         "history": attempts_hist,
                     },
                 }
+                if req.mode == "video_usdu":
+                    if out_w_m > 0 and out_h_m > 0:
+                        metrics["out_size"] = f"{out_w_m}x{out_h_m}"
+                    if att_rec.get("num_frames"):
+                        metrics["orig_frames"] = int(att_rec["num_frames"])
+                    metrics["qc_passed"] = True
+                    metrics["frame_gate"] = {"passed": True, "max_p16": att_rec["max_p16"], "max_p8": att_rec["max_p8"]}
                 return mp4_i, metrics
 
         elapsed_s = round(time.perf_counter() - t0, METRICS_ROUND_DIGITS)
         rep_att = best_att if best_att is not None else (attempts_hist[-1] if attempts_hist else None)
+        fail_w_m = int(rep_att["width"]) if (rep_att and rep_att.get("width")) else req.width
+        fail_h_m = int(rep_att["height"]) if (rep_att and rep_att.get("height")) else req.height
         fail_metrics = {
             "ok": False,
             "job_id": job_id,
             "mode": req.mode,
             "profile": req.profile,
             "tier": req.tier,
-            "width": req.width,
-            "height": req.height,
+            "width": fail_w_m,
+            "height": fail_h_m,
             "length": req.length,
             "seed": best_seed,
+            "lora_name": work_req.lora_name,
+            "lora_scale": work_req.lora_scale,
             "wall_s": elapsed_s,
             "bytes": len(best_mp4),
             "quality_gate": {
@@ -2257,6 +2996,17 @@ def execute_generate(
                 "history": attempts_hist,
             },
         }
+        if req.mode == "video_usdu":
+            if fail_w_m > 0 and fail_h_m > 0:
+                fail_metrics["out_size"] = f"{fail_w_m}x{fail_h_m}"
+            if rep_att and rep_att.get("num_frames"):
+                fail_metrics["orig_frames"] = int(rep_att["num_frames"])
+            fail_metrics["qc_passed"] = False
+            fail_metrics["frame_gate"] = {
+                "passed": False,
+                "max_p16": fail_metrics["quality_gate"]["max_p16"],
+                "max_p8": fail_metrics["quality_gate"]["max_p8"],
+            }
         if req.reject_on_gate_fail:
             raise QualityGateFailedError(fail_metrics)
         return best_mp4, fail_metrics
@@ -2423,6 +3173,7 @@ def get_capabilities_info(cfg: GatewayConfig) -> dict[str, Any]:
             "eta_override": {"min": MIN_ETA_OVERRIDE, "max": MAX_ETA_OVERRIDE, "default": MIN_ETA_OVERRIDE},
             "shift_video_override": {"min": 0.0, "max": MAX_SHIFT_VIDEO_OVERRIDE, "default": 0.0},
             "normalize_lufs": {"min": MIN_NORMALIZE_LUFS, "max": MAX_NORMALIZE_LUFS, "default": 0.0},
+            "lora_scale": {"min": LORA_SCALE_MIN, "max": LORA_SCALE_MAX, "default": DEFAULT_LORA_SCALE},
         },
         "allow_ckpt_switch": cfg.allow_ckpt_switch,
     }
@@ -2442,12 +3193,7 @@ def get_health_info(cfg: GatewayConfig) -> dict[str, Any]:
     except Exception:
         comfy_ok = False
 
-    ready: dict[str, Any] = {}
-    if cfg.ready_file.is_file():
-        try:
-            ready = json.loads(cfg.ready_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            ready = {}
+    ready = _read_ready_dict(cfg.ready_file)
 
     return {
         "ok": comfy_ok and bool(ready),
@@ -2456,6 +3202,8 @@ def get_health_info(cfg: GatewayConfig) -> dict[str, Any]:
         "queue_pending": q_pend,
         "active_ckpt": Path(str(ready.get("ckpt", ""))).name if ready.get("ckpt") else None,
         "active_profile": ready.get("profile"),
+        "active_lora": str(ready.get("active_lora") or ""),
+        "active_lora_scale": _safe_ready_lora_scale(ready),
         "pristine_hifi4": bool(ready.get("pristine_hifi4", False)),
         "image_profile": ready.get("image_profile"),
         "video_vae_hi_prec": bool(ready.get("video_vae_hi_prec", False)),
@@ -2608,9 +3356,12 @@ def _run_stack_script_subprocess(cfg: GatewayConfig, target: str, pass_force: bo
         cmd.append("--force")
     proc: subprocess.Popen[str] | None = None
     try:
+        sub_env = dict(os.environ)
+        sub_env["H3_STACK_SKIP_ARCHIVE"] = "1"
         proc = subprocess.Popen(
             cmd,
             shell=False,
+            env=sub_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -2618,21 +3369,11 @@ def _run_stack_script_subprocess(cfg: GatewayConfig, target: str, pass_force: bo
         )
         stdout_s, stderr_s = proc.communicate(timeout=float(cfg.stack_switch_timeout_s))
     except subprocess.TimeoutExpired:
-        if proc is not None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-            try:
-                proc.communicate(timeout=SUBPROCESS_KILL_WAIT_S)
-            except Exception:
-                pass
         return False, f"h3-stack {target} timed out after {cfg.stack_switch_timeout_s:.0f}s"
     except OSError as exc:
         return False, f"failed to invoke {script}: {exc}"
+    finally:
+        _cleanup_subprocess(proc)
     if proc.returncode != 0:
         detail = (stderr_s or stdout_s or "").strip()
         return False, f"h3-stack {target} failed (rc={proc.returncode}): {detail[:STACK_SCRIPT_DETAIL_MAX_CHARS]}"
@@ -2650,6 +3391,10 @@ class _StackSwitchManager:
         self._sync_generate_active = 0
         self._submitting_jobs = 0
         self._last_switch_mono: float | None = None
+        self._has_external_card_holder_fn: Callable[..., bool] | None = None
+
+    def set_external_card_holder_fn(self, fn: Callable[..., bool]) -> None:
+        self._has_external_card_holder_fn = fn
 
     def _cooldown_remaining_locked(self, now: float) -> float:
         if self._last_switch_mono is None or self._cfg.stack_switch_cooldown_s <= 0.0:
@@ -2678,15 +3423,20 @@ class _StackSwitchManager:
         with self._lock:
             self._sync_generate_active = max(0, self._sync_generate_active - 1)
 
-    def get_stack_status(self) -> dict[str, Any]:
+    def is_switching(self) -> bool:
+        with self._lock:
+            return bool(self._switching)
+
+    def get_stack_status(self, *, check_comfy: bool = True) -> dict[str, Any]:
         active_stack, image_backend, port_8199_busy, _indet = _probe_image_backend_state(self._cfg.image_backend_url)
         locked, lock_reason = read_stack_lock_state(self._cfg.stack_lock_file)
         comfy_busy = False
-        try:
-            q = _http_get_json(f"{self._cfg.comfy_url.rstrip('/')}/api/queue", STACK_HEALTH_PROBE_TIMEOUT_S)
-            comfy_busy = bool((q.get("queue_running") or []) or (q.get("queue_pending") or []))
-        except Exception:
-            comfy_busy = False
+        if check_comfy:
+            try:
+                q = _http_get_json(f"{self._cfg.comfy_url.rstrip('/')}/api/queue", STACK_HEALTH_PROBE_TIMEOUT_S)
+                comfy_busy = bool((q.get("queue_running") or []) or (q.get("queue_pending") or []))
+            except Exception:
+                comfy_busy = False
         now = time.monotonic()
         with self._lock:
             switching = bool(self._switching)
@@ -2788,6 +3538,17 @@ class _StackSwitchManager:
             self._switching = True
 
         try:
+            ext_fn = self._has_external_card_holder_fn
+            if ext_fn is not None:
+                try:
+                    ext_busy = bool(ext_fn(allow_auto_card_lock=bool(owner_authed and locked)))
+                except TypeError:
+                    ext_busy = bool(ext_fn())
+                if ext_busy:
+                    return HTTP_CONFLICT, {
+                        "ok": False,
+                        "error": "Active external AI card task is currently running; pause or wait for it to finish",
+                    }
             active_stack, image_backend, port_8199_busy, probe_indet = _probe_image_backend_state(
                 self._cfg.image_backend_url
             )
@@ -2912,6 +3673,20 @@ def _request_idempotency_digest(req: GenerateRequest) -> str:
         "music": req.music,
         "batch_id": req.batch_id,
         "atomic_group": req.atomic_group,
+        "tile_w": req.tile_w,
+        "tile_h": req.tile_h,
+        "tile_padding": req.tile_padding,
+        "denoise": req.denoise,
+        "usdu_steps": req.usdu_steps,
+        "usdu_cfg_video": req.usdu_cfg_video,
+        "usdu_shift_video": req.usdu_shift_video,
+        "seam_fix": req.seam_fix,
+        "seedvr2_fusion": req.seedvr2_fusion,
+        "seedvr2_bit_depth": req.seedvr2_bit_depth,
+        "seedvr2_grain_sigma": req.seedvr2_grain_sigma,
+        "resolution_preset": req.resolution_preset,
+        "lora_name": req.lora_name,
+        "lora_scale": req.lora_scale,
     }
     h.update(json.dumps(scalar_meta, sort_keys=True, separators=(",", ":")).encode("utf-8"))
 
@@ -2923,6 +3698,7 @@ def _request_idempotency_digest(req: GenerateRequest) -> str:
             h.update(f"B{len(blob)}:".encode("ascii"))
             h.update(blob)
 
+    _feed_blob(b"|sv|", req.source_video)
     _feed_blob(b"|ff|", req.first_frame)
     _feed_blob(b"|lf|", req.last_frame)
     for tag, seq in ((b"|ri|", req.ref_images), (b"|rv|", req.ref_videos), (b"|ra|", req.ref_audios)):
@@ -2948,6 +3724,8 @@ def get_metrics_info(
         "comfy_ok": h["comfy_ok"],
         "active_ckpt": h["active_ckpt"],
         "active_profile": h["active_profile"],
+        "active_lora": h["active_lora"],
+        "active_lora_scale": h["active_lora_scale"],
         "pristine_hifi4": h["pristine_hifi4"],
         "image_profile": h["image_profile"],
         "video_vae_hi_prec": h["video_vae_hi_prec"],
@@ -3157,6 +3935,9 @@ class _AsyncJobStore:
         self._idempotency_map: dict[str, str] = {}
         self._sync_jobs: dict[str, dict[str, Any]] = {}
         self._terminating_jobs: dict[str, dict[str, Any]] = {}
+        self._seedvr2_caller_pids: dict[str, str] = {}
+        self._is_stack_switching_fn: Callable[[], bool] = lambda: False
+        self._has_external_card_holder_fn: Callable[[], bool] = lambda: False
         self._workers: set[threading.Thread] = set()
         self._state_path = _active_jobs_state_path(cfg)
         self._reaper_stop = threading.Event()
@@ -3291,6 +4072,58 @@ class _AsyncJobStore:
     def record_error(self) -> None:
         with self._lock:
             self._errors_total += 1
+
+    def set_stack_switching_fn(self, fn: Callable[[], bool]) -> None:
+        self._is_stack_switching_fn = fn
+
+    def set_external_card_holder_fn(self, fn: Callable[[], bool]) -> None:
+        self._has_external_card_holder_fn = fn
+
+    def active_seedvr2_caller_prompt_ids(self) -> frozenset[str]:
+        with self._lock:
+            return frozenset(self._seedvr2_caller_pids.values())
+
+    def pending_external_jobs(self) -> list[dict[str, Any]]:
+        """Return active seedvr2_7b async jobs still in pre-registration stages (Queued/Prep/Waiting*)."""
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            for jid, rec in self._jobs.items():
+                if not isinstance(rec, dict) or rec.get("mode") != "seedvr2_7b":
+                    continue
+                st = str(rec.get("status") or "")
+                stage = str(rec.get("stage") or "")
+                if st not in ("queued", "running"):
+                    continue
+                if not (stage in ("Queued", "SeedVR2 Prep (CPU)") or stage.startswith("Waiting")):
+                    continue
+                out.append(
+                    {
+                        "work_id": f"seedvr2-{jid}",
+                        "kind": "external",
+                        "owner": str(rec.get("owner") or _sched.OPERATOR),
+                        "source": str(rec.get("source") or "seedvr2"),
+                        "model": "seedvr2_7b",
+                        "summary": str(rec.get("summary") or f"SeedVR2-7B 2K ({stage})"),
+                        "stage": stage,
+                        "prompt_preview": None,
+                        "batch_id": rec.get("batch_id"),
+                        "created_ms": rec.get("created_ms"),
+                        "starts_in_s": None,
+                        "lasts_s": None,
+                    }
+                )
+        return out
+
+    def has_other_running_jobs(self, exclude_job_id: str) -> bool:
+        with self._lock:
+            if self._sync_jobs or self._terminating_jobs:
+                return True
+            return any(
+                jid != exclude_job_id
+                and r["status"] in ("running", "cancelling")
+                and not str(r.get("stage") or "").startswith("Waiting")
+                for jid, r in self._jobs.items()
+            )
 
     def has_active_jobs(self) -> bool:
         with self._lock:
@@ -3442,6 +4275,8 @@ class _AsyncJobStore:
             "queue_position": q_pos,
             "eta_s": eta_s,
             "elapsed_s": elapsed,
+            "lora_name": str(r.get("lora_name") or ""),
+            "lora_scale": float(r.get("lora_scale", DEFAULT_LORA_SCALE)),
             "error": r["error"],
             "metrics": r["metrics"],
         }
@@ -3453,6 +4288,7 @@ class _AsyncJobStore:
         idempotency_key: str | None = None,
         owner: str = _sched.OPERATOR,
         source: str | None = None,
+        owner_authed: bool = False,
     ) -> tuple[str, dict[str, Any]]:
         now = time.monotonic()
         clean_ikey: str | None = None
@@ -3527,14 +4363,35 @@ class _AsyncJobStore:
                         pass
                 raise RuntimeError(f"Too many active jobs ({active} >= {max_act})")
             cancel_ev = threading.Event()
+            if slim_req.mode == "seedvr2_7b":
+                dim_s = (
+                    str(slim_req.resolution_preset or "auto_1_5x")
+                    if (slim_req.width <= 0 or slim_req.height <= 0)
+                    else f"{slim_req.width}x{slim_req.height}"
+                )
+                job_summary = f"seedvr2_7b {slim_req.length}f {dim_s}"
+            else:
+                job_summary = f"{slim_req.mode} {slim_req.length}f {slim_req.width}x{slim_req.height}"
             rec: dict[str, Any] = {
                 "job_id": job_id,
+                "mode": slim_req.mode,
+                "owner": owner,
+                "source": source or ("friend-ui" if owner == _sched.DEFAULT_FRIEND else "video-api"),
+                "summary": job_summary,
+                "batch_id": slim_req.batch_id,
+                "lora_name": slim_req.lora_name,
+                "lora_scale": slim_req.lora_scale,
+                "created_ms": int(time.time() * _sched.MS_PER_SEC),
                 "status": "queued",
                 "step": 0,
                 "max_steps": 1,
                 "stage": "Queued",
                 "attempt": 1,
-                "max_attempts": (slim_req.max_retries + 1) if slim_req.quality_gate else 1,
+                "max_attempts": (
+                    1
+                    if slim_req.mode == "seedvr2_7b"
+                    else ((slim_req.max_retries + 1) if slim_req.quality_gate else 1)
+                ),
                 "prompt_id": None,
                 "created_at": now2,
                 "started_at": None,
@@ -3552,6 +4409,8 @@ class _AsyncJobStore:
                 "cancel_event": cancel_ev,
             }
             self._jobs[job_id] = rec
+            if slim_req.mode == "seedvr2_7b" and owner_authed and slim_req.caller_prompt_id:
+                self._seedvr2_caller_pids[job_id] = slim_req.caller_prompt_id
             if clean_ikey is not None:
                 self._idempotency_map[clean_ikey] = job_id
             self._jobs_submitted += 1
@@ -3582,7 +4441,8 @@ class _AsyncJobStore:
                     if r is None or r["status"] in ("cancelling", "cancelled", "done", "failed"):
                         return
                     now_p = time.monotonic()
-                    if r["status"] == "queued":
+                    is_waiting_stage = s is not None and str(s).startswith("Waiting")
+                    if r["status"] == "queued" and not is_waiting_stage:
                         r["status"] = "running"
                         r["started_at"] = now_p
                     att_int = int(att)
@@ -3628,6 +4488,11 @@ class _AsyncJobStore:
                     exec_kw["source"] = source
                 if staged_paths:
                     exec_kw["pre_staged"] = (staged_paths, staged_names)
+                if slim_req.mode == "seedvr2_7b":
+                    exec_kw["owner_authed"] = owner_authed
+                    exec_kw["has_other_running_jobs_fn"] = lambda: self.has_other_running_jobs(job_id)
+                    exec_kw["is_stack_switching_fn"] = self._is_stack_switching_fn
+                    exec_kw["has_external_card_holder_fn"] = self._has_external_card_holder_fn
                 mp4_bytes, metrics = execute_generate(self._cfg, slim_req, **exec_kw)
                 spool_path: Path | None = None
                 if not cancel_ev.is_set():
@@ -3694,7 +4559,14 @@ class _AsyncJobStore:
                     if r is not None:
                         r["status"] = "cancelled" if cancel_ev.is_set() else "failed"
                         r["error"] = str(exc)
-                        r["error_code"] = HTTP_GATEWAY_TIMEOUT if isinstance(exc, TimeoutError) else HTTP_INTERNAL_ERROR
+                        if isinstance(exc, TimeoutError):
+                            r["error_code"] = HTTP_GATEWAY_TIMEOUT
+                        elif isinstance(exc, BadRequestError):
+                            r["error_code"] = HTTP_BAD_REQUEST
+                        elif isinstance(getattr(exc, "status_code", None), int):
+                            r["error_code"] = int(getattr(exc, "status_code"))
+                        else:
+                            r["error_code"] = HTTP_INTERNAL_ERROR
                         r["finished_at"] = time.monotonic()
                         self._notify_locked(r)
             finally:
@@ -3705,6 +4577,7 @@ class _AsyncJobStore:
                     except OSError:
                         pass
                 with self._lock:
+                    self._seedvr2_caller_pids.pop(job_id, None)
                     self._terminating_jobs.pop(job_id, None)
                     self._workers.discard(threading.current_thread())
                     self._sync_state_file_locked()
@@ -3923,6 +4796,23 @@ COMFY_QUEUE_EXTRA_MIN_LEN = 4
 ORDER_ID_HEX_CHARS = 10
 
 
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    target = etag.strip()
+    if target.startswith("W/"):
+        target = target[2:].strip()
+    for part in if_none_match.split(","):
+        tok = part.strip()
+        if tok == "*":
+            return True
+        if tok.startswith("W/"):
+            tok = tok[2:].strip()
+        if tok == target:
+            return True
+    return False
+
+
 def _read_local_owner_token(token_file: Path) -> str | None:
     return _sched.read_owner_token(token_file)
 
@@ -3957,21 +4847,58 @@ def _http_json_with_headers(
         return int(exc.code), obj if isinstance(obj, dict) else {"ok": False, "error": str(exc)}
 
 
+def _short_ckpt_label(raw_ckpt: Any) -> str | None:
+    if not isinstance(raw_ckpt, str) or not raw_ckpt.strip():
+        return None
+    name = Path(raw_ckpt.strip()).name.lower()
+    if "fl2va" in name:
+        return "fl2va"
+    if "ref2va" in name:
+        return "ref2va"
+    if "t2va" in name:
+        return "t2va"
+    return Path(raw_ckpt.strip()).stem[:32]
+
+
 class _SchedulerCoordinator:
     """Unified coordinator aggregating :8188 video gate, :8199 image scheduler, external AI tasks & 2-day telemetry."""
 
-    def __init__(self, cfg: GatewayConfig) -> None:
+    def __init__(
+        self,
+        cfg: GatewayConfig,
+        *,
+        stack_manager: _StackSwitchManager | None = None,
+        job_store: _AsyncJobStore | None = None,
+    ) -> None:
         self._cfg = cfg
+        self._stack_manager = stack_manager
+        self._job_store = job_store
         self._telemetry = _sched.TelemetryLog(cfg.scheduler_log_path, retention_s=cfg.telemetry_retention_s)
         self._external = _sched.ExternalTaskRegistry(telemetry=self._telemetry)
         self._fallback_sched = _sched.FairQueueScheduler(kind="video", telemetry=self._telemetry)
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._hold_lock = threading.Lock()
+        self._ready_lock = threading.Lock()
+        self._last_ready_sig: tuple[int, Any] | None = None
         self._holding = False
         self._holding_image = False
         self._last_gate_ok = False
         self._last_image_ok = False
+        self._comfy_sched_path = "/api/tt_h3/scheduler"
+        self._auto_card_lock = threading.Lock()
+        self._auto_card_task_id: str | None = None
+        self._auto_card_label: str | None = None
+        self._auto_card_source: str | None = None
+        self._auto_card_started_mono: float = 0.0
+        self._auto_card_peak_temp_c: float | None = None
+        self._auto_card_peak_power_w: float | None = None
+        self._auto_card_hottest_card: str | None = None
+        self._auto_card_hot_warn: bool = False
+        self._auto_card_hot_crit: bool = False
+        self._auto_card_temps: dict[str, float] = {}
+        self._auto_card_max_spread_c: float | None = None
+        self._auto_card_start_edac: tuple[int, int] | None = None
         self._watch_th = threading.Thread(target=self._watchdog_loop, name="h3-sched-watchdog", daemon=True)
         self._watch_th.start()
 
@@ -3997,15 +4924,24 @@ class _SchedulerCoordinator:
         tok = _read_local_owner_token(self._cfg.owner_token_file)
         return {OWNER_TOKEN_HEADER: tok} if tok else {}
 
+    def _comfy_sched_suffixes(self) -> tuple[str, str]:
+        cur = self._comfy_sched_path
+        alt = "/tt_h3/scheduler" if cur == "/api/tt_h3/scheduler" else "/api/tt_h3/scheduler"
+        return (cur, alt)
+
     def _comfy_sched_get(self) -> dict[str, Any]:
         base = self._cfg.comfy_url.rstrip("/")
-        try:
-            code, obj = _http_json_with_headers("GET", f"{base}/tt_h3/scheduler", None, SCHEDULER_HTTP_TIMEOUT_S, self._tok_headers())
-            if code == HTTP_OK and isinstance(obj, dict) and obj.get("ok"):
-                self._last_gate_ok = True
-                return obj
-        except Exception:
-            pass
+        for suffix in self._comfy_sched_suffixes():
+            try:
+                code, obj = _http_json_with_headers("GET", f"{base}{suffix}", None, SCHEDULER_HTTP_TIMEOUT_S, self._tok_headers())
+                if code == HTTP_OK and isinstance(obj, dict) and obj.get("ok"):
+                    self._comfy_sched_path = suffix
+                    self._last_gate_ok = True
+                    return obj
+                if code != HTTP_NOT_FOUND:
+                    break
+            except Exception:
+                break
         # Fallback to raw /api/queue + /api/history when queue_gate is not installed yet
         self._last_gate_ok = False
         q = _http_get_json(f"{base}/api/queue", SCHEDULER_HTTP_TIMEOUT_S)
@@ -4036,7 +4972,13 @@ class _SchedulerCoordinator:
 
     def _comfy_sched_post(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         base = self._cfg.comfy_url.rstrip("/")
-        return _http_json_with_headers("POST", f"{base}/tt_h3/scheduler", payload, SCHEDULER_HTTP_TIMEOUT_S, self._tok_headers())
+        first, second = self._comfy_sched_suffixes()
+        code, obj = _http_json_with_headers("POST", f"{base}{first}", payload, SCHEDULER_HTTP_TIMEOUT_S, self._tok_headers())
+        if code == HTTP_NOT_FOUND:
+            code, obj = _http_json_with_headers("POST", f"{base}{second}", payload, SCHEDULER_HTTP_TIMEOUT_S, self._tok_headers())
+            if code != HTTP_NOT_FOUND:
+                self._comfy_sched_path = second
+        return code, obj
 
     def _image_sched_get(self) -> dict[str, Any] | None:
         base = self._cfg.image_backend_url.rstrip("/")
@@ -4092,12 +5034,356 @@ class _SchedulerCoordinator:
                 if img_res is None or img_res[0] == HTTP_OK:
                     self._holding_image = False
 
+    def _read_ready_json(self) -> tuple[int | None, dict[str, Any]]:
+        return _read_ready_file_safe(self._cfg.ready_file)
+
+    def _observe_ready_file_restart(self, *, now_ms: int | None = None) -> bool:
+        """Detect out-of-band engine restarts via ready_file mtime/pid/load_s changes and log deduplicated switch_events."""
+        if self._stack_manager is not None and self._stack_manager.is_switching():
+            return False
+        mtime_ns, ready = self._read_ready_json()
+        if mtime_ns is None:
+            return False
+        sig = (mtime_ns, ready.get("pid"))
+        with self._ready_lock:
+            prev = self._last_ready_sig
+            self._last_ready_sig = sig
+        if prev is None or sig == prev:
+            return False
+        dur_raw = ready.get("warmup_elapsed_s")
+        if isinstance(dur_raw, bool) or not isinstance(dur_raw, (int, float)) or float(dur_raw) <= 0.0:
+            dur_raw = ready.get("load_s")
+        if isinstance(dur_raw, bool) or not isinstance(dur_raw, (int, float)) or float(dur_raw) <= 0.0:
+            return False
+        cur_ms = int(time.time() * _sched.MS_PER_SEC) if now_ms is None else int(now_ms)
+        arch = self._telemetry.archive
+        if arch is not None and arch.has_recent_switch(within_s=_sched.SWITCH_DEDUP_WINDOW_S, now_ms=cur_ms):
+            return False
+        to_stack = None
+        if self._stack_manager is not None:
+            try:
+                to_stack = self._stack_manager.get_stack_status(check_comfy=False).get("active_stack")
+            except Exception:
+                to_stack = None
+        to_lbl = str(to_stack or _short_ckpt_label(ready.get("ckpt")) or "engine")
+        self._telemetry.record(
+            "stack_switch",
+            actor="system",
+            target={"from_stack": "restart", "to_stack": to_lbl},
+            detail=f"Engine restart ({to_lbl}, {float(dur_raw):.1f}s)",
+            metrics={"switch_s": round(float(dur_raw), _sched.ROUND_S_DIGITS)},
+            ts_ms=cur_ms,
+        )
+        return True
+
+    def hardware_snapshot(
+        self,
+        *,
+        hw_sample: dict[str, Any] | None = None,
+        stack_status: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build strictly passive live card temp + active stack summary for Queue UI headers."""
+        hw = hw_sample if hw_sample is not None else _sched.sample_tt_cards_passive()
+        _, ready = self._read_ready_json()
+        st = stack_status
+        if st is None and self._stack_manager is not None:
+            try:
+                st = self._stack_manager.get_stack_status(check_comfy=False)
+            except Exception:
+                st = None
+        max_t = hw.get("max_temp_c") if isinstance(hw, dict) else None
+        max_tf = float(max_t) if isinstance(max_t, (int, float)) and not isinstance(max_t, bool) else None
+        if max_tf is None:
+            temp_status = "unknown"
+        elif max_tf >= _sched.CARD_TEMP_CRIT_C:
+            temp_status = "crit"
+        elif max_tf >= _sched.CARD_TEMP_WARN_C:
+            temp_status = "warn"
+        else:
+            temp_status = "ok"
+        pow_raw = hw.get("total_power_w") if isinstance(hw, dict) else None
+        pow_f = round(float(pow_raw), 1) if isinstance(pow_raw, (int, float)) and not isinstance(pow_raw, bool) else None
+        cards = hw.get("cards") if isinstance(hw, dict) and isinstance(hw.get("cards"), list) else []
+        dram_raw = ready.get("dram_free_mib_per_card")
+        dram_f = round(float(dram_raw), 1) if isinstance(dram_raw, (int, float)) and not isinstance(dram_raw, bool) else None
+        return {
+            "active_stack": st.get("active_stack") if isinstance(st, dict) else None,
+            "active_ckpt": _short_ckpt_label(ready.get("ckpt")),
+            "active_profile": ready.get("profile") if isinstance(ready.get("profile"), str) else None,
+            "active_lora": str(ready.get("active_lora") or ""),
+            "active_lora_scale": _safe_ready_lora_scale(ready),
+            "dram_free_mib": dram_f,
+            "max_temp_c": round(max_tf, 1) if max_tf is not None else None,
+            "temp_spread_c": hw.get("temp_spread_c") if isinstance(hw, dict) else None,
+            "card_temps": hw.get("card_temps") if isinstance(hw, dict) and isinstance(hw.get("card_temps"), dict) else None,
+            "hottest_card": str(hw.get("hottest_card")) if isinstance(hw, dict) and hw.get("hottest_card") else None,
+            "total_power_w": pow_f,
+            "card_count": len(cards),
+            "temp_status": temp_status,
+            "locked": bool(st.get("locked")) if isinstance(st, dict) else False,
+            "lock_reason": str(st.get("lock_reason") or "").strip() or None if isinstance(st, dict) else None,
+            "switching": bool(st.get("switching")) if isinstance(st, dict) else False,
+        }
+
+    def _reset_auto_card_peaks_locked(self) -> None:
+        self._auto_card_peak_temp_c = None
+        self._auto_card_peak_power_w = None
+        self._auto_card_hottest_card = None
+        self._auto_card_hot_warn = False
+        self._auto_card_hot_crit = False
+        self._auto_card_temps = {}
+        self._auto_card_max_spread_c = None
+        self._auto_card_start_edac = None
+
+    def _auto_card_extra_metrics_locked(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self._auto_card_peak_temp_c is not None:
+            out["peak_temp_c"] = round(self._auto_card_peak_temp_c, 1)
+            out["hot_warn"] = self._auto_card_hot_warn
+            out["hot_crit"] = self._auto_card_hot_crit
+        if self._auto_card_peak_power_w is not None:
+            out["peak_power_w"] = round(self._auto_card_peak_power_w, 1)
+        if self._auto_card_hottest_card:
+            out["hottest_card"] = self._auto_card_hottest_card
+        if self._auto_card_max_spread_c is not None:
+            out["temp_spread_c"] = round(self._auto_card_max_spread_c, 1)
+        if self._auto_card_temps:
+            out["card_temps"] = dict(self._auto_card_temps)
+        if self._auto_card_start_edac is not None:
+            end_edac = _sched.read_edac_counts()
+            if end_edac is not None:
+                out["edac_ce_delta"] = max(0, int(end_edac[0]) - int(self._auto_card_start_edac[0]))
+                out["edac_ue_delta"] = max(0, int(end_edac[1]) - int(self._auto_card_start_edac[1]))
+        return out
+
+    def _observe_unregistered_card_activity(
+        self,
+        *,
+        refcnt: int | None = None,
+        active_stack: str | None = None,
+    ) -> None:
+        """Passively detect & log card-holding scripts and keep explicit lock-holding tasks alive with peak telemetry."""
+        if self._stack_manager is not None and self._stack_manager.is_switching():
+            return
+        locked, lock_reason = read_stack_lock_state(self._cfg.stack_lock_file)
+        cur_refcnt = _sched.read_tt_refcnt() if refcnt is None else refcnt
+        cur_stack = active_stack
+        if cur_stack is None:
+            if self._stack_manager is not None:
+                try:
+                    cur_stack = str(self._stack_manager.get_stack_status(check_comfy=False).get("active_stack") or "unknown")
+                except Exception:
+                    cur_stack = "unknown"
+            else:
+                cur_stack = "unknown"
+
+        cards_held_non_inf = bool(
+            locked
+            or (cur_refcnt is not None and cur_refcnt > 0 and cur_stack not in KNOWN_INFERENCE_STACKS and not self._last_image_ok)
+        )
+        has_explicit_raw = self._external.has_explicit_registered(ignore_prefix=AUTO_CARD_TASK_PREFIX)
+        hw: dict[str, Any] | None = None
+        if has_explicit_raw:
+            hw = _sched.sample_tt_cards_passive()
+            still_explicit = self._external.observe_card_activity(
+                cards_held=cards_held_non_inf,
+                lock_reason=lock_reason if locked else None,
+                hw_sample=hw,
+                ignore_prefix=AUTO_CARD_TASK_PREFIX,
+            )
+            if still_explicit:
+                with self._auto_card_lock:
+                    old_id = self._auto_card_task_id
+                    self._auto_card_task_id = None
+                    self._auto_card_label = None
+                    self._auto_card_source = None
+                    self._auto_card_started_mono = 0.0
+                    self._reset_auto_card_peaks_locked()
+                if old_id:
+                    self._external.dismiss(old_id)
+                return
+
+        detected = False
+        label = ""
+        source = "card-lock"
+        if locked:
+            detected = True
+            label = (lock_reason or "").strip() or "card-lock"
+            source = "card-lock"
+        elif cur_refcnt is not None and cur_refcnt > 0 and cur_stack not in KNOWN_INFERENCE_STACKS and not self._last_image_ok:
+            holder = _sched.detect_tt_device_holder()
+            if holder is not None:
+                if holder[1] not in KNOWN_INFERENCE_PROC_NAMES:
+                    detected = True
+                    label = holder[1]
+                    source = "card-proc"
+            elif cur_stack == "none":
+                detected = True
+                label = f"unregistered-card-job (refcnt={cur_refcnt})"
+                source = "card-proc"
+
+        now_mono = time.monotonic()
+        if hw is None and (detected or self._auto_card_task_id is not None):
+            hw = _sched.sample_tt_cards_passive()
+        with self._auto_card_lock:
+            if isinstance(hw, dict):
+                mt = hw.get("max_temp_c")
+                if isinstance(mt, (int, float)) and not isinstance(mt, bool):
+                    mt_f = float(mt)
+                    if self._auto_card_peak_temp_c is None or mt_f > self._auto_card_peak_temp_c:
+                        self._auto_card_peak_temp_c = mt_f
+                        if hw.get("hottest_card"):
+                            self._auto_card_hottest_card = str(hw["hottest_card"])
+                    if mt_f >= _sched.CARD_TEMP_WARN_C:
+                        self._auto_card_hot_warn = True
+                    if mt_f >= _sched.CARD_TEMP_CRIT_C:
+                        self._auto_card_hot_crit = True
+                pw = hw.get("total_power_w")
+                if isinstance(pw, (int, float)) and not isinstance(pw, bool):
+                    pw_f = float(pw)
+                    if self._auto_card_peak_power_w is None or pw_f > self._auto_card_peak_power_w:
+                        self._auto_card_peak_power_w = pw_f
+                sp = hw.get("temp_spread_c")
+                if isinstance(sp, (int, float)) and not isinstance(sp, bool):
+                    sp_f = float(sp)
+                    if self._auto_card_max_spread_c is None or sp_f > self._auto_card_max_spread_c:
+                        self._auto_card_max_spread_c = sp_f
+                cm = hw.get("card_temps")
+                if isinstance(cm, dict):
+                    for cdev, cv in cm.items():
+                        if isinstance(cv, (int, float)) and not isinstance(cv, bool):
+                            cvf = round(float(cv), 1)
+                            if str(cdev) not in self._auto_card_temps or cvf > self._auto_card_temps[str(cdev)]:
+                                self._auto_card_temps[str(cdev)] = cvf
+
+            if detected:
+                if self._auto_card_task_id is not None and self._auto_card_label != label:
+                    old_tid = self._auto_card_task_id
+                    old_el = max(0.0, now_mono - self._auto_card_started_mono)
+                    old_met = self._auto_card_extra_metrics_locked()
+                    self._auto_card_task_id = None
+                    self._auto_card_label = None
+                    self._auto_card_source = None
+                    self._reset_auto_card_peaks_locked()
+                    try:
+                        self._external.set_state(old_tid, "done", progress=f"Finished ({old_el:.0f}s)", extra_metrics=old_met)
+                    except Exception:
+                        pass
+                if self._auto_card_task_id is None:
+                    tid = f"{AUTO_CARD_TASK_PREFIX}{uuid.uuid4().hex[:8]}"
+                    prog = f"Active ({source})"
+                    if self._auto_card_peak_temp_c is not None:
+                        prog += f" · {self._auto_card_peak_temp_c:.1f}°C"
+                    self._external.register(
+                        tid,
+                        name=label,
+                        tenant=_sched.OPERATOR,
+                        resumable=False,
+                        source=source,
+                        heartbeat_ttl_s=AUTO_CARD_HEARTBEAT_TTL_S,
+                        progress=prog,
+                    )
+                    self._auto_card_task_id = tid
+                    self._auto_card_label = label
+                    self._auto_card_source = source
+                    self._auto_card_started_mono = now_mono
+                    self._auto_card_start_edac = _sched.read_edac_counts()
+                else:
+                    el = max(0.0, now_mono - self._auto_card_started_mono)
+                    prog = f"Running {el:.0f}s"
+                    if self._auto_card_peak_temp_c is not None:
+                        prog += f" · peak {self._auto_card_peak_temp_c:.1f}°C"
+                    try:
+                        self._external.heartbeat(self._auto_card_task_id, progress=prog)
+                    except Exception:
+                        self._auto_card_task_id = None
+                        self._auto_card_label = None
+                        self._auto_card_source = None
+                        self._reset_auto_card_peaks_locked()
+                return
+
+            if self._auto_card_task_id is not None:
+                cards_released = (cur_refcnt is None or cur_refcnt == 0 or cur_stack in KNOWN_INFERENCE_STACKS)
+                if cards_released:
+                    done_tid = self._auto_card_task_id
+                    done_el = max(0.0, now_mono - self._auto_card_started_mono)
+                    done_met = self._auto_card_extra_metrics_locked()
+                    self._auto_card_task_id = None
+                    self._auto_card_label = None
+                    self._auto_card_source = None
+                    self._auto_card_started_mono = 0.0
+                    self._reset_auto_card_peaks_locked()
+                    try:
+                        self._external.set_state(done_tid, "done", progress=f"Finished ({done_el:.0f}s)", extra_metrics=done_met)
+                    except Exception:
+                        pass
+                else:
+                    el = max(0.0, now_mono - self._auto_card_started_mono)
+                    try:
+                        self._external.heartbeat(self._auto_card_task_id, progress=f"Releasing cards ({el:.0f}s)")
+                    except Exception:
+                        self._auto_card_task_id = None
+                        self._auto_card_label = None
+                        self._auto_card_source = None
+                        self._reset_auto_card_peaks_locked()
+
+    def _friend_comfy_pending(self) -> list[dict[str, Any]]:
+        """Passively read pending workflows queued inside the optional secondary friend ComfyUI instance."""
+        f_url = (self._cfg.friend_comfy_url or "").strip().rstrip("/")
+        if not f_url:
+            return []
+        try:
+            q = _http_get_json(f"{f_url}/api/queue", FRIEND_COMFY_QUEUE_TIMEOUT_S)
+        except Exception:
+            return []
+        pend = q.get("queue_pending") if isinstance(q, dict) else None
+        if not isinstance(pend, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for it in pend:
+            if not isinstance(it, (list, tuple)) or len(it) < 2:
+                continue
+            wid = str(it[1] or "").strip()
+            if not wid:
+                continue
+            g = it[2] if len(it) >= 3 and isinstance(it[2], dict) else {}
+            ex = it[3] if len(it) >= 4 and isinstance(it[3], dict) else {}
+            summary, preview = _sched.extract_graph_task_info(g)
+            ct = ex.get("create_time")
+            created_ms = int(ct) if isinstance(ct, (int, float)) and not isinstance(ct, bool) else None
+            out.append(
+                {
+                    "work_id": wid,
+                    "kind": "video",
+                    "owner": _sched.DEFAULT_FRIEND,
+                    "source": "friend-queue",
+                    "model": _sched.classify_graph(g).get("model"),
+                    "summary": summary or "friend workflow",
+                    "prompt_preview": preview,
+                    "batch_id": _sched.extract_graph_batch_id(g),
+                    "created_ms": created_ms,
+                    "starts_in_s": None,
+                    "est_s": None,
+                    "position": None,
+                    "paused": False,
+                }
+            )
+        return out
+
     def _watchdog_loop(self) -> None:
         while not self._stop.is_set():
             self._wake.wait(timeout=SCHEDULER_WATCHDOG_POLL_S)
             self._wake.clear()
             if self._stop.is_set():
                 break
+            try:
+                self._observe_ready_file_restart()
+            except Exception:
+                pass
+            try:
+                self._observe_unregistered_card_activity()
+            except Exception:
+                pass
             try:
                 with self._hold_lock:
                     ext_active = self._external.has_running_card_holder()
@@ -4158,7 +5444,7 @@ class _SchedulerCoordinator:
             except Exception:
                 pass
 
-    def get_unified_queue(self) -> dict[str, Any]:
+    def get_unified_queue(self, *, slim: bool = False) -> dict[str, Any]:
         vid = self._comfy_sched_get()
         img = self._image_sched_get()
         ext = self._external.snapshot()
@@ -4179,28 +5465,29 @@ class _SchedulerCoordinator:
                 else:
                     bmap[bid] = dict(src_b)
 
-        # Merge recent press/activity events newest-first (dedup shared order_id across gateway/video/image)
+        # Merge recent press/activity events newest-first (skipped when slim=True for low-bandwidth badge polls)
         merged_ev: list[dict[str, Any]] = []
-        seen_keys: set[tuple[Any, ...]] = set()
-        for src_list in (
-            self._telemetry.recent(limit=_sched.RECENT_EVENTS_LIMIT, event_types=_sched.PRESS_EVENT_TYPES, now_ms=now_ms),
-            vid.get("recent_events") or (),
-            (img.get("recent_events") or ()) if img is not None else (),
-        ):
-            for ev in src_list:
-                if not isinstance(ev, dict):
-                    continue
-                ev_type = str(ev.get("type", ""))
-                tgt = ev.get("target") if isinstance(ev.get("target"), dict) else {}
-                oid = tgt.get("order_id")
-                if isinstance(oid, str) and oid and ev_type in ("priority_push", "priority_clear"):
-                    k: tuple[Any, ...] = ("oid", ev_type, oid)
-                else:
-                    k = (int(ev.get("ts_ms", 0)), ev_type, str(ev.get("actor", "")), str(ev.get("detail", "")))
-                if k not in seen_keys:
-                    seen_keys.add(k)
-                    merged_ev.append(ev)
-        merged_ev.sort(key=lambda e: int(e.get("ts_ms", 0)), reverse=True)
+        if not slim:
+            seen_keys: set[tuple[Any, ...]] = set()
+            for src_list in (
+                self._telemetry.recent(limit=_sched.RECENT_EVENTS_LIMIT, event_types=_sched.PRESS_EVENT_TYPES, now_ms=now_ms),
+                vid.get("recent_events") or (),
+                (img.get("recent_events") or ()) if img is not None else (),
+            ):
+                for ev in src_list:
+                    if not isinstance(ev, dict):
+                        continue
+                    ev_type = str(ev.get("type", ""))
+                    tgt = ev.get("target") if isinstance(ev.get("target"), dict) else {}
+                    oid = tgt.get("order_id")
+                    if isinstance(oid, str) and oid and ev_type in ("priority_push", "priority_clear"):
+                        k: tuple[Any, ...] = ("oid", ev_type, oid)
+                    else:
+                        k = (int(ev.get("ts_ms", 0)), ev_type, str(ev.get("actor", "")), str(ev.get("detail", "")))
+                    if k not in seen_keys:
+                        seen_keys.add(k)
+                        merged_ev.append(ev)
+            merged_ev.sort(key=lambda e: int(e.get("ts_ms", 0)), reverse=True)
 
         # Merge priority_stack across video + image schedulers by order_id so image-only priorities stay visible
         merged_pstack: list[dict[str, Any]] = []
@@ -4224,18 +5511,63 @@ class _SchedulerCoordinator:
         tel["image_dispatched"] = (i_tel or {}).get("dispatched_by_kind_tenant", {})
         tel["active_holds"] = (1 if vid.get("hold") else 0) + (1 if (img is not None and img.get("hold")) else 0)
 
-        merged_tasks = self._merge_recent_tasks(
-            self._telemetry.recent_tasks(limit=_sched.RECENT_TASKS_LIMIT, now_ms=now_ms),
-            vid.get("recent_tasks") if isinstance(vid, dict) else None,
-            img.get("recent_tasks") if isinstance(img, dict) else None,
-        )
+        merged_tasks: list[dict[str, Any]] = []
+        if not slim:
+            arch_tasks = (
+                self._telemetry.archive.recent_tasks(limit=_sched.RECENT_TASKS_LIMIT)
+                if self._telemetry.archive is not None
+                else None
+            )
+            merged_tasks = self._merge_recent_tasks(
+                self._telemetry.recent_tasks(limit=_sched.RECENT_TASKS_LIMIT, now_ms=now_ms),
+                vid.get("recent_tasks") if isinstance(vid, dict) else None,
+                img.get("recent_tasks") if isinstance(img, dict) else None,
+                arch_tasks,
+            )
 
+        now_vid = dict(vid["now"]) if isinstance(vid.get("now"), dict) else None
+        if now_vid is not None and self._job_store is not None:
+            wid = str(now_vid.get("work_id") or "")
+            if wid:
+                with self._job_store._lock:
+                    for jrec in self._job_store._jobs.values():
+                        if str(jrec.get("prompt_id") or "") == wid and jrec.get("status") in ("running", "cancelling"):
+                            if jrec.get("max_steps"):
+                                now_vid["step"] = int(jrec.get("step") or 0)
+                                now_vid["max_steps"] = int(jrec.get("max_steps") or 0)
+                            if jrec.get("stage"):
+                                now_vid["stage"] = str(jrec["stage"])
+                            break
+        vid_waiting = list(vid.get("waiting") or [])
+        vid_wait_total = int(vid.get("waiting_total") if vid.get("waiting_total") is not None else len(vid_waiting))
+        if self._job_store is not None:
+            active_ext_ids = {str(t.get("task_id") or "") for t in ext if isinstance(t, dict)}
+            seen_wait_ids = {str(w.get("work_id") or "") for w in vid_waiting if isinstance(w, dict)}
+            for p_ext in self._job_store.pending_external_jobs():
+                p_wid = str(p_ext.get("work_id") or "")
+                if p_wid and p_wid not in active_ext_ids and p_wid not in seen_wait_ids:
+                    seen_wait_ids.add(p_wid)
+                    vid_waiting.append(p_ext)
+                    vid_wait_total += 1
+        friend_pend = self._friend_comfy_pending()
+        if friend_pend:
+            seen_w = {str(w.get("work_id") or "") for w in vid_waiting if isinstance(w, dict)}
+            if isinstance(now_vid, dict) and now_vid.get("work_id"):
+                seen_w.add(str(now_vid["work_id"]))
+            added = 0
+            for fp in friend_pend:
+                fwid = str(fp.get("work_id") or "")
+                if fwid and fwid not in seen_w:
+                    seen_w.add(fwid)
+                    vid_waiting.append(fp)
+                    added += 1
+            vid_wait_total += added
         return {
             "ok": True,
-            "now": vid.get("now"),
+            "now": now_vid,
             "now_image": img.get("now") if img is not None else None,
-            "waiting": vid.get("waiting") or [],
-            "waiting_total": int(vid.get("waiting_total") if vid.get("waiting_total") is not None else len(vid.get("waiting") or [])),
+            "waiting": vid_waiting,
+            "waiting_total": vid_wait_total,
             "waiting_images": (img.get("waiting") or []) if img is not None else [],
             "waiting_images_total": int(img.get("waiting_total") if (img is not None and img.get("waiting_total") is not None) else len((img.get("waiting") or []) if img is not None else [])),
             "batches": list(bmap.values()),
@@ -4247,6 +5579,7 @@ class _SchedulerCoordinator:
             "recent_events": merged_ev[: _sched.RECENT_EVENTS_LIMIT],
             "recent_tasks": merged_tasks,
             "telemetry": tel,
+            "hardware": self.hardware_snapshot(),
         }
 
     @staticmethod
@@ -4289,10 +5622,16 @@ class _SchedulerCoordinator:
         tel = _sched.merge_telemetry_summaries(self._telemetry.summary(now_ms=now_ms), v_tel, i_tel)
         tel["comfy_gate_active"] = bool(vid.get("gate_active", False)) if isinstance(vid, dict) else False
         tel["image_scheduler_ok"] = img is not None
+        arch_tasks = (
+            self._telemetry.archive.recent_tasks(limit=_sched.RECENT_TASKS_LIMIT, since_ms=since_ms)
+            if self._telemetry.archive is not None
+            else None
+        )
         recent_tasks = self._merge_recent_tasks(
             self._telemetry.recent_tasks(limit=_sched.RECENT_TASKS_LIMIT, since_ms=since_ms, now_ms=now_ms),
             vid.get("recent_tasks") if isinstance(vid, dict) else None,
             img.get("recent_tasks") if isinstance(img, dict) else None,
+            arch_tasks,
         )
         return {
             "ok": True,
@@ -4407,10 +5746,13 @@ class _SchedulerCoordinator:
             if v_code == HTTP_NOT_FOUND:
                 self._fallback_sched.clear_priority(actor, order_id=oid)
             self._image_sched_post(fwd)
-            self._external.on_priority_cleared(actor=actor)
             self._telemetry.record("priority_clear", actor=actor, target={"order_id": oid}, detail="Resumed normal turns")
+            q_after = self.get_unified_queue()
+            if not q_after.get("priority_stack"):
+                if self._external.on_priority_cleared(actor=actor):
+                    q_after["external_tasks"] = self._external.snapshot()
             self._wake.set()
-            return HTTP_OK, self.get_unified_queue()
+            return HTTP_OK, q_after
 
         if action == "cancel":
             wid = _sched.validate_tag(payload.get("work_id"), "work_id", required=True)
@@ -4487,15 +5829,47 @@ class _SchedulerCoordinator:
         }
 
 
+_BENIGN_SOCKET_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)
+_BENIGN_SOCKET_ERRNOS = frozenset({errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED})
+
+
 class _ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def server_close(self) -> None:
+        if not getattr(self, "_stores_closed", False):
+            self._stores_closed = True
+            js = getattr(self, "job_store", None)
+            if js is not None and callable(getattr(js, "close", None)):
+                try:
+                    js.close()
+                except Exception:
+                    pass
+            sc = getattr(self, "scheduler_coord", None)
+            if sc is not None and callable(getattr(sc, "close", None)):
+                try:
+                    sc.close()
+                except Exception:
+                    pass
+        super().server_close()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, _BENIGN_SOCKET_ERRORS):
+            return
+        if isinstance(exc, OSError) and getattr(exc, "errno", None) in _BENIGN_SOCKET_ERRNOS:
+            return
+        super().handle_error(request, client_address)
 
 
 def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer:
     job_store = _AsyncJobStore(cfg)
     stack_manager = _StackSwitchManager(cfg, job_store)
-    sched_coord = _SchedulerCoordinator(cfg)
+    job_store.set_stack_switching_fn(stack_manager.is_switching)
+    sched_coord = _SchedulerCoordinator(cfg, stack_manager=stack_manager, job_store=job_store)
+    job_store.set_external_card_holder_fn(sched_coord.external_tasks.has_running_card_holder)
+    stack_manager.set_external_card_holder_fn(sched_coord.external_tasks.has_running_card_holder)
 
     class _Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -4519,6 +5893,8 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 my_uid=os.getuid(),
                 tenant_uids=cfg.tenant_uids,
                 owner_token_valid=tok_ok,
+                client_ip=str(self.client_address[0]) if self.client_address else None,
+                trusted_ips=cfg.trusted_operator_ips,
                 hdr_tenant=self.headers.get(_sched.H3_TENANT_HEADER),
                 hdr_source=self.headers.get(_sched.H3_SOURCE_HEADER),
                 default_local_source="video-api",
@@ -4818,6 +6194,72 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 return None
             return payload
 
+        def _drain_optional_small_body(self, max_bytes: int) -> bool:
+            """Reject Transfer-Encoding, validate Content-Length <= max_bytes, and drain cleanly for keep-alive."""
+            if self.headers.get("Transfer-Encoding"):
+                self._send_json(
+                    HTTP_BAD_REQUEST,
+                    {"ok": False, "error": "chunked Transfer-Encoding is not supported"},
+                    close=True,
+                )
+                return False
+            clen = self._parse_strict_content_length(allow_zero=True)
+            if clen is None:
+                return False
+            if clen > max_bytes:
+                self._send_json(
+                    HTTP_PAYLOAD_TOO_LARGE,
+                    {"ok": False, "error": f"payload size {clen} out of bounds (max {max_bytes})"},
+                    close=True,
+                )
+                return False
+            if clen > 0:
+                try:
+                    raw = self.rfile.read(clen)
+                    if len(raw) != clen:
+                        self.close_connection = True
+                except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError, OSError):
+                    self.close_connection = True
+            return True
+
+        def _serve_queue(self, *, query: str, head_only: bool) -> None:
+            qs = urllib.parse.parse_qs(query)
+            slim_raw = (qs.get("slim") or ["0"])[0].strip().lower()
+            slim = slim_raw in ("1", "true", "yes")
+            try:
+                payload = sched_coord.get_unified_queue(slim=slim)
+            except Exception as exc:
+                self._send_json(
+                    HTTP_BAD_GATEWAY,
+                    {"ok": False, "error": f"ComfyUI queue unreachable: {exc}"},
+                    head_only=head_only,
+                )
+                return
+            raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            etag = f'"{hashlib.blake2b(raw, digest_size=QUEUE_ETAG_BYTES).hexdigest()}"'
+            if _etag_matches(self.headers.get("If-None-Match"), etag):
+                try:
+                    self.send_response(HTTP_NOT_MODIFIED)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+                    self.close_connection = True
+                return
+            try:
+                self.send_response(HTTP_OK)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(raw)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+                self.close_connection = True
+
         def _build_metrics_payload(self) -> dict[str, Any]:
             info = get_metrics_info(cfg, job_store, stack_manager)
             info["scheduler"] = sched_coord.metrics_summary()
@@ -4836,28 +6278,53 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
             if req_path == "/metrics":
                 self._send_json(HTTP_OK, self._build_metrics_payload(), head_only=True)
                 return
+            if req_path == "/queue":
+                self._serve_queue(query=parsed.query, head_only=True)
+                return
+            if req_path == "/scheduler/tasks":
+                self._send_json(HTTP_OK, {"ok": True, "tasks": sched_coord.external_tasks.snapshot()}, head_only=True)
+                return
             if req_path == "/capabilities":
                 self._send_json(HTTP_OK, get_capabilities_info(cfg), head_only=True)
                 return
-            if req_path.startswith("/jobs/") and req_path.endswith("/result"):
-                jid = req_path[len("/jobs/") : -len("/result")]
-                if not SAFE_JOB_ID_RE.match(jid):
+            if req_path in ("/v1/loras", "/loras"):
+                self._send_json(HTTP_OK, discover_loras_catalog(cfg), head_only=True)
+                return
+            if req_path == "/jobs":
+                self._send_json(HTTP_OK, {"ok": True, "jobs": job_store.list_jobs()}, head_only=True)
+                return
+            if req_path.startswith("/jobs/"):
+                rest = req_path[len("/jobs/") :]
+                if rest.endswith("/result"):
+                    jid = rest[: -len("/result")]
+                    if not SAFE_JOB_ID_RE.match(jid):
+                        self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"}, head_only=True)
+                        return
+                    code, src, total_sz, meta = job_store.peek_result_info(jid)
+                    if code != HTTP_OK or src is None:
+                        self._send_json(code, meta, head_only=True)
+                        return
+                    self._send_mp4(src, total_sz, meta, job_id=jid, head_only=True, range_hdr=self.headers.get("Range"))
+                    return
+                if not SAFE_JOB_ID_RE.match(rest):
                     self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"}, head_only=True)
                     return
-                code, src, total_sz, meta = job_store.peek_result_info(jid)
-                if code != HTTP_OK or src is None:
-                    self._send_json(code, meta, head_only=True)
+                st = job_store.status(rest)
+                if st is None:
+                    self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "job not found"}, head_only=True)
                     return
-                self._send_mp4(src, total_sz, meta, job_id=jid, head_only=True, range_hdr=self.headers.get("Range"))
+                self._send_json(HTTP_OK, st, head_only=True)
                 return
             self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"}, head_only=True)
 
         def do_DELETE(self) -> None:
             req_path = urllib.parse.urlsplit(self.path).path
             if req_path.startswith("/jobs/"):
+                if not self._drain_optional_small_body(CANCEL_DRAIN_MAX_BYTES):
+                    return
                 jid = req_path[len("/jobs/") :]
                 code, obj = job_store.delete_job(jid)
-                self._send_json(code, obj)
+                self._send_json(code, obj, close=bool(self.close_connection))
                 return
             self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
 
@@ -4875,10 +6342,7 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 self._send_json(HTTP_OK, self._build_metrics_payload())
                 return
             if req_path == "/queue":
-                try:
-                    self._send_json(HTTP_OK, sched_coord.get_unified_queue())
-                except Exception as exc:
-                    self._send_json(HTTP_BAD_GATEWAY, {"ok": False, "error": f"ComfyUI queue unreachable: {exc}"})
+                self._serve_queue(query=parsed.query, head_only=False)
                 return
             if req_path == "/queue/telemetry":
                 qs = urllib.parse.parse_qs(parsed.query)
@@ -4909,6 +6373,9 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 return
             if req_path == "/capabilities":
                 self._send_json(HTTP_OK, get_capabilities_info(cfg))
+                return
+            if req_path in ("/v1/loras", "/loras"):
+                self._send_json(HTTP_OK, discover_loras_catalog(cfg))
                 return
             if req_path == "/jobs":
                 self._send_json(HTTP_OK, {"ok": True, "jobs": job_store.list_jobs()})
@@ -4999,7 +6466,7 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                         return
                 try:
                     code, resp_obj = sched_coord.apply_turn_action(actor, payload)
-                except _sched.BadSchedulerInputError as exc:
+                except (_sched.BadSchedulerInputError, BadRequestError) as exc:
                     self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
                 except _sched.SchedulerError as exc:
@@ -5021,15 +6488,36 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                     return
                 try:
                     if req_path == "/scheduler/tasks/register":
+                        raw_tid = payload.get("task_id")
+                        if not isinstance(raw_tid, str):
+                            raise _sched.BadSchedulerInputError("task_id must be a string")
+                        raw_name = payload.get("name", "")
+                        if raw_name is None:
+                            raw_name = ""
+                        elif not isinstance(raw_name, str):
+                            raise _sched.BadSchedulerInputError("name must be a string")
+                        raw_tenant = payload.get("tenant", _sched.OPERATOR)
+                        if raw_tenant is None:
+                            raw_tenant = _sched.OPERATOR
+                        elif not isinstance(raw_tenant, str):
+                            raise _sched.BadSchedulerInputError("tenant must be a string")
+                        raw_progress = payload.get("progress", "")
+                        if raw_progress is None:
+                            raw_progress = ""
+                        elif not isinstance(raw_progress, str):
+                            raise _sched.BadSchedulerInputError("progress must be a string")
+                        raw_resumable = payload.get("resumable", True)
+                        resumable_val = True if raw_resumable is None else _parse_bool_flag(raw_resumable, "resumable")
                         task_obj = sched_coord.external_tasks.register(
-                            str(payload.get("task_id") or ""),
-                            name=str(payload.get("name") or ""),
-                            tenant=str(payload.get("tenant") or _sched.OPERATOR),
-                            resumable=bool(payload.get("resumable", True)),
+                            raw_tid,
+                            name=raw_name,
+                            tenant=raw_tenant or _sched.OPERATOR,
+                            resumable=resumable_val,
                             batch_id=payload.get("batch_id"),
                             source=payload.get("source") or self.headers.get(_sched.H3_SOURCE_HEADER),
+                            model=payload.get("model"),
                             heartbeat_ttl_s=payload.get("heartbeat_ttl_s", _sched.DEFAULT_TASK_HEARTBEAT_TTL_S),
-                            progress=str(payload.get("progress") or ""),
+                            progress=raw_progress,
                         )
                         sched_coord.sync_external_holds()
                         sched_coord._wake.set()
@@ -5041,10 +6529,22 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                         try:
                             q_snap = sched_coord.get_unified_queue()
                             prio_act = bool(q_snap.get("priority_stack"))
+                            now_vid = q_snap.get("now")
+                            sv2_pids = job_store.active_seedvr2_caller_prompt_ids()
+                            now_is_sv2_owner = (
+                                isinstance(now_vid, dict)
+                                and bool(sv2_pids)
+                                and str(now_vid.get("work_id") or "") in sv2_pids
+                            )
+                            inf_waiting = [
+                                w
+                                for w in (q_snap.get("waiting") or [])
+                                if not (isinstance(w, dict) and w.get("kind") == "external")
+                            ]
                             cards_idle = (
-                                (q_snap.get("now") is None)
+                                (now_vid is None or now_is_sv2_owner)
                                 and (q_snap.get("now_image") is None)
-                                and not (q_snap.get("waiting") or [])
+                                and not inf_waiting
                                 and not (q_snap.get("waiting_images") or [])
                                 and not prio_act
                             )
@@ -5064,12 +6564,14 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                             tid,
                             str(payload.get("state") or ""),
                             progress=payload.get("progress"),
+                            error=payload.get("error"),
+                            stages=payload.get("stages"),
                         )
                         sched_coord.sync_external_holds()
                         sched_coord._wake.set()
                         self._send_json(HTTP_OK, {"ok": True, "task": task_obj})
                         return
-                except _sched.BadSchedulerInputError as exc:
+                except (_sched.BadSchedulerInputError, BadRequestError) as exc:
                     self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
                 except _sched.SchedulerError as exc:
@@ -5083,9 +6585,16 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                     return
                 idem_key = self.headers.get(IDEMPOTENCY_KEY_HEADER)
                 _uid, req_owner, req_source = self._caller_attribution()
+                owner_authed = verify_owner_token(cfg.owner_token_file, self.headers.get(OWNER_TOKEN_HEADER))
                 try:
                     _jid, st = stack_manager.try_enter_job_submission(
-                        lambda: job_store.submit(req, idempotency_key=idem_key, owner=req_owner, source=req_source)
+                        lambda: job_store.submit(
+                            req,
+                            idempotency_key=idem_key,
+                            owner=req_owner,
+                            source=req_source,
+                            owner_authed=owner_authed,
+                        )
                     )
                 except BadRequestError as exc:
                     self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
@@ -5102,32 +6611,34 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
                 self._send_json(HTTP_ACCEPTED, st)
                 return
             if req_path.startswith("/jobs/") and req_path.endswith("/cancel"):
+                if not self._drain_optional_small_body(CANCEL_DRAIN_MAX_BYTES):
+                    return
                 jid = req_path[len("/jobs/") : -len("/cancel")]
                 if not SAFE_JOB_ID_RE.match(jid):
-                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"})
+                    self._send_json(
+                        HTTP_BAD_REQUEST,
+                        {"ok": False, "error": "invalid job_id"},
+                        close=bool(self.close_connection),
+                    )
                     return
-                # Drain any small request body cleanly for HTTP/1.1 keep-alive safety
-                clen = self._parse_strict_content_length(allow_zero=True)
-                if clen is None:
-                    return
-                try:
-                    if 0 < clen <= CANCEL_DRAIN_MAX_BYTES:
-                        self.rfile.read(clen)
-                    elif clen > CANCEL_DRAIN_MAX_BYTES:
-                        self.close_connection = True
-                except OSError:
-                    self.close_connection = True
                 st = job_store.cancel(jid)
                 if st is None:
-                    self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "job not found"})
+                    self._send_json(
+                        HTTP_NOT_FOUND,
+                        {"ok": False, "error": "job not found"},
+                        close=bool(self.close_connection),
+                    )
                     return
-                self._send_json(HTTP_OK, st)
+                self._send_json(HTTP_OK, st, close=bool(self.close_connection))
                 return
             if req_path != "/generate":
                 self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
                 return
             req = self._parse_generate_request()
             if req is None:
+                return
+            if req.mode == "seedvr2_7b":
+                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "mode='seedvr2_7b' requires async POST /jobs"})
                 return
 
             try:
@@ -5232,6 +6743,7 @@ def main() -> None:
     parser.add_argument("--stack-script", default=os.environ.get("H3_STACK_SCRIPT", DEFAULT_STACK_SCRIPT))
     parser.add_argument("--stack-lock-file", default=os.environ.get("H3_STACK_LOCK_FILE", DEFAULT_STACK_LOCK_FILE))
     parser.add_argument("--owner-token-file", default=os.environ.get("H3_OWNER_TOKEN_FILE", DEFAULT_OWNER_TOKEN_FILE))
+    parser.add_argument("--friend-comfy-url", default=os.environ.get("H3_FRIEND_COMFY_URL", ""))
     parser.add_argument(
         "--stack-cooldown-s",
         type=float,
@@ -5266,6 +6778,7 @@ def main() -> None:
         stack_switch_cooldown_s=max(0.0, float(args.stack_cooldown_s)),
         stack_switch_timeout_s=max(MIN_STACK_SWITCH_TIMEOUT_S, float(args.stack_timeout_s)),
         scheduler_log_path=Path(os.environ.get("H3_SCHEDULER_LOG_PATH", str(DEFAULT_SCHEDULER_LOG_PATH))),
+        friend_comfy_url=(args.friend_comfy_url.strip() or None),
         telemetry_retention_s=max(
             60.0,
             float(os.environ.get("H3_SCHEDULER_RETENTION_DAYS", str(_sched.DEFAULT_TELEMETRY_RETENTION_DAYS)))

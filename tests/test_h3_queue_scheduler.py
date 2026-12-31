@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import heapq
 import json
 import os
@@ -216,37 +217,40 @@ def test_atomic_group_finishes_before_priority_switches() -> None:
 def test_external_ai_task_cooperative_pause_resumable_and_auto_resume(tmp_path: Path) -> None:
     clk = _FakeClock()
     log = sched.TelemetryLog(tmp_path / "events.jsonl", wall_ms_fn=clk.wall_ms, retention_s=2 * 86400.0)
-    reg = sched.ExternalTaskRegistry(clock=clk, wall_ms_fn=clk.wall_ms, telemetry=log)
+    try:
+        reg = sched.ExternalTaskRegistry(clock=clk, wall_ms_fn=clk.wall_ms, telemetry=log)
 
-    reg.register("lora-1", name="LoRA train", tenant="operator", resumable=True, heartbeat_ttl_s=120.0)
-    reg.register("bench-1", name="Non-resumable bench", tenant="operator", resumable=False, heartbeat_ttl_s=120.0)
+        reg.register("lora-1", name="LoRA train", tenant="operator", resumable=True, heartbeat_ttl_s=120.0)
+        reg.register("bench-1", name="Non-resumable bench", tenant="operator", resumable=False, heartbeat_ttl_s=120.0)
 
-    # Non-resumable refuses forced pause
-    with pytest.raises(sched.SchedulerError, match="not resumable"):
-        reg.request_pause("bench-1", actor="friend", reason="priority")
+        # Non-resumable refuses forced pause
+        with pytest.raises(sched.SchedulerError, match="not resumable"):
+            reg.request_pause("bench-1", actor="friend", reason="priority")
 
-    # Friend presses Priority -> resumable task gets action="pause", non-resumable keeps "continue"
-    reg.on_priority_pushed(actor="friend", reason="priority:friend")
-    hb_lora = reg.heartbeat("lora-1", progress="step 100/500", priority_active=True, cards_idle_for_resume=False)
-    hb_bench = reg.heartbeat("bench-1", progress="pass 1/1", priority_active=True, cards_idle_for_resume=False)
-    assert hb_lora["action"] == "pause"
-    assert hb_bench["action"] == "continue"
-    assert reg.has_running_card_holder() is True
+        # Friend presses Priority -> resumable task gets action="pause", non-resumable keeps "continue"
+        reg.on_priority_pushed(actor="friend", reason="priority:friend")
+        hb_lora = reg.heartbeat("lora-1", progress="step 100/500", priority_active=True, cards_idle_for_resume=False)
+        hb_bench = reg.heartbeat("bench-1", progress="pass 1/1", priority_active=True, cards_idle_for_resume=False)
+        assert hb_lora["action"] == "pause"
+        assert hb_bench["action"] == "continue"
+        assert reg.has_running_card_holder() is True
 
-    # Bench finishes, LoRA saves checkpoint & pauses -> cards now free
-    reg.set_state("bench-1", "done")
-    reg.set_state("lora-1", "paused", progress="saved ckpt step 100/500")
-    assert reg.has_running_card_holder() is False
+        # Bench finishes, LoRA saves checkpoint & pauses -> cards now free
+        reg.set_state("bench-1", "done")
+        reg.set_state("lora-1", "paused", progress="saved ckpt step 100/500")
+        assert reg.has_running_card_holder() is False
 
-    # While friend priority still active, paused task stays paused
-    hb_wait = reg.heartbeat("lora-1", priority_active=True, cards_idle_for_resume=False)
-    assert hb_wait["action"] == "wait"
+        # While friend priority still active, paused task stays paused
+        hb_wait = reg.heartbeat("lora-1", priority_active=True, cards_idle_for_resume=False)
+        assert hb_wait["action"] == "wait"
 
-    # Friend priority finishes & cards ready -> task receives action="resume" automatically!
-    hb_res = reg.heartbeat("lora-1", priority_active=False, cards_idle_for_resume=True)
-    assert hb_res["action"] == "resume"
-    reg.set_state("lora-1", "running", progress="resumed step 101/500")
-    assert reg.has_running_card_holder() is True
+        # Friend priority finishes & cards ready -> task receives action="resume" automatically!
+        hb_res = reg.heartbeat("lora-1", priority_active=False, cards_idle_for_resume=True)
+        assert hb_res["action"] == "resume"
+        reg.set_state("lora-1", "running", progress="resumed step 101/500")
+        assert reg.has_running_card_holder() is True
+    finally:
+        log.close()
 
 
 def test_wait_estimates_preset_vs_custom_ref2va_file_and_empty_history() -> None:
@@ -349,21 +353,23 @@ def test_telemetry_2day_retention_press_audit_and_symlink_safety(tmp_path: Path)
     clk = _FakeClock(start_ms=1_700_000_000_000)
     log_path = tmp_path / "events.jsonl"
     tl = sched.TelemetryLog(log_path, wall_ms_fn=clk.wall_ms, retention_s=2 * 86400.0)
-
-    # Record an old press (>2 days ago) and a fresh press
-    tl.record("priority_push", actor="friend", target={"batch_id": "old-b", "mode": "full"}, detail="old press")
-    clk.advance(2 * 86400.0 + 120.0)
-    tl.record("priority_push", actor="operator", target={"batch_id": "scene-4", "mode": "cap", "cap": 3}, detail="new press")
-    # Append a corrupt line to prove prune skips it safely
-    with open(log_path, "a", encoding="utf-8") as fh:
-        fh.write("{not-json\n")
-    removed = tl.prune()
-    assert removed >= 1
-    rec = tl.recent(limit=10)
-    assert len(rec) == 1
-    assert rec[0]["actor"] == "operator"
-    assert rec[0]["target"]["batch_id"] == "scene-4"
-    assert rec[0]["ts_ms"] == clk.wall_ms()
+    try:
+        # Record an old press (>2 days ago) and a fresh press
+        tl.record("priority_push", actor="friend", target={"batch_id": "old-b", "mode": "full"}, detail="old press")
+        clk.advance(2 * 86400.0 + 120.0)
+        tl.record("priority_push", actor="operator", target={"batch_id": "scene-4", "mode": "cap", "cap": 3}, detail="new press")
+        # Append a corrupt line to prove prune skips it safely
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write("{not-json\n")
+        removed = tl.prune()
+        assert removed >= 1
+        rec = tl.recent(limit=10)
+        assert len(rec) == 1
+        assert rec[0]["actor"] == "operator"
+        assert rec[0]["target"]["batch_id"] == "scene-4"
+        assert rec[0]["ts_ms"] == clk.wall_ms()
+    finally:
+        tl.close()
 
     # Symlink refusal (O_NOFOLLOW)
     victim = tmp_path / "victim.txt"
@@ -371,8 +377,11 @@ def test_telemetry_2day_retention_press_audit_and_symlink_safety(tmp_path: Path)
     sym = tmp_path / "sym.jsonl"
     sym.symlink_to(victim)
     tl_sym = sched.TelemetryLog(sym, wall_ms_fn=clk.wall_ms, retention_s=2 * 86400.0)
-    tl_sym.record("priority_push", actor="friend", target={"tenant": "friend"}, detail="test")
-    assert victim.read_text(encoding="utf-8") == "KEEP"
+    try:
+        tl_sym.record("priority_push", actor="friend", target={"tenant": "friend"}, detail="test")
+        assert victim.read_text(encoding="utf-8") == "KEEP"
+    finally:
+        tl_sym.close()
 
 
 def test_comfy_queue_gate_hook_fail_open_and_check_before_cancel() -> None:
@@ -548,7 +557,7 @@ def test_video_api_unified_queue_priority_telemetry_and_external_tasks(tmp_path:
                 seen_prompts.append(body)
                 self._json(200, {"prompt_id": "pid-1"})
                 return
-            self._json(200, {"ok": True})
+            self._json(404, {"ok": False})
 
     class _FakeImg(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -939,31 +948,37 @@ def test_task_attribution_recent_tasks_persisted_reload_and_merged_telemetry(tmp
     log_p = tmp_path / "video_events.jsonl"
     clk = _FakeClock()
     tlog = sched.TelemetryLog(log_p, wall_ms_fn=clk.wall_ms)
-    s = sched.FairQueueScheduler(kind="video", clock=clk, wall_ms_fn=clk.wall_ms, telemetry=tlog)
+    try:
+        s = sched.FairQueueScheduler(kind="video", clock=clk, wall_ms_fn=clk.wall_ms, telemetry=tlog)
 
-    s.note_enqueued("p1", tenant="friend", batch_id="b9", source="friend-ui", summary="t2va 5f 1280x704", prompt_preview="red sphere")
-    clk.advance(4.0)
-    w1 = sched.QueuedWork(work_id="p1", kind="video", tenant="friend", batch_id="b9", seq=s.seq_for("p1"), source="friend-ui", summary="t2va 5f 1280x704", prompt_preview="red sphere", created_ms=clk.wall_ms() - 4000)
-    c, _ = s.pick_next([w1], ())
-    assert c is not None
-    v_run = s.view([], [w1], {}, clk.wall_ms())
-    assert v_run["now"]["source"] == "friend-ui"
-    assert v_run["now"]["summary"] == "t2va 5f 1280x704"
-    assert v_run["now"]["prompt_preview"] == "red sphere"
-    assert v_run["now"]["created_ms"] == w1.created_ms
-    clk.advance(6.0)
-    s.note_finished("p1", status="success", est_s=5.0)
+        s.note_enqueued("p1", tenant="friend", batch_id="b9", source="friend-ui", summary="t2va 5f 1280x704", prompt_preview="red sphere")
+        clk.advance(4.0)
+        w1 = sched.QueuedWork(work_id="p1", kind="video", tenant="friend", batch_id="b9", seq=s.seq_for("p1"), source="friend-ui", summary="t2va 5f 1280x704", prompt_preview="red sphere", created_ms=clk.wall_ms() - 4000)
+        c, _ = s.pick_next([w1], ())
+        assert c is not None
+        v_run = s.view([], [w1], {}, clk.wall_ms())
+        assert v_run["now"]["source"] == "friend-ui"
+        assert v_run["now"]["summary"] == "t2va 5f 1280x704"
+        assert v_run["now"]["prompt_preview"] == "red sphere"
+        assert v_run["now"]["created_ms"] == w1.created_ms
+        clk.advance(6.0)
+        s.note_finished("p1", status="success", est_s=5.0)
+    finally:
+        tlog.close()
 
     # Reload from disk into a fresh TelemetryLog -> counts, waits, and recent_tasks MUST survive restart!
     tlog2 = sched.TelemetryLog(log_p, wall_ms_fn=clk.wall_ms)
-    summ = tlog2.summary(now_ms=clk.wall_ms())
-    assert summ["dispatched_by_kind_tenant"].get("video:friend") == 1
-    assert summ["avg_queue_wait_s"] == 4.0 and summ["max_queue_wait_s"] == 4.0
-    tasks = tlog2.recent_tasks(now_ms=clk.wall_ms())
-    assert len(tasks) == 1
-    assert tasks[0]["owner"] == "friend" and tasks[0]["source"] == "friend-ui"
-    assert tasks[0]["summary"] == "t2va 5f 1280x704" and tasks[0]["prompt_preview"] == "red sphere"
-    assert tasks[0]["wait_s"] == 4.0 and tasks[0]["render_s"] == 6.0 and tasks[0]["status"] == "success"
+    try:
+        summ = tlog2.summary(now_ms=clk.wall_ms())
+        assert summ["dispatched_by_kind_tenant"].get("video:friend") == 1
+        assert summ["avg_queue_wait_s"] == 4.0 and summ["max_queue_wait_s"] == 4.0
+        tasks = tlog2.recent_tasks(now_ms=clk.wall_ms())
+        assert len(tasks) == 1
+        assert tasks[0]["owner"] == "friend" and tasks[0]["source"] == "friend-ui"
+        assert tasks[0]["summary"] == "t2va 5f 1280x704" and tasks[0]["prompt_preview"] == "red sphere"
+        assert tasks[0]["wait_s"] == 4.0 and tasks[0]["render_s"] == 6.0 and tasks[0]["status"] == "success"
+    finally:
+        tlog2.close()
 
     # Merge telemetry summaries across gateway + video + image
     merged = sched.merge_telemetry_summaries(
@@ -1057,42 +1072,47 @@ def test_500_item_windows_and_dedicated_press_task_rings(tmp_path: Path) -> None
     log_p = tmp_path / "ring500.jsonl"
     clk = _FakeClock()
     tlog = sched.TelemetryLog(log_p, wall_ms_fn=clk.wall_ms)
+    try:
+        # Record 500 button presses first
+        for i in range(500):
+            clk.advance(0.1)
+            tlog.record("priority_push", actor="friend", target={"target_batch": f"b{i}"}, detail=f"press {i}")
 
-    # Record 500 button presses first
-    for i in range(500):
-        clk.advance(0.1)
-        tlog.record("priority_push", actor="friend", target={"target_batch": f"b{i}"}, detail=f"press {i}")
+        # Now flood 600 completed tasks (1800 events: enqueue + dispatch + finish) -> MUST NOT evict the 500 presses!
+        s = sched.FairQueueScheduler(kind="video", clock=clk, wall_ms_fn=clk.wall_ms, telemetry=tlog)
+        for i in range(600):
+            clk.advance(0.1)
+            wid = f"t{i}"
+            s.note_enqueued(wid, tenant="operator", source="video-api", summary=f"vid {i}")
+            w = _work(wid, "operator", i + 1)
+            s.pick_next([w], ())
+            s.note_finished(wid, status="success", render_s=1.0)
 
-    # Now flood 600 completed tasks (1800 events: enqueue + dispatch + finish) -> MUST NOT evict the 500 presses!
-    s = sched.FairQueueScheduler(kind="video", clock=clk, wall_ms_fn=clk.wall_ms, telemetry=tlog)
-    for i in range(600):
-        clk.advance(0.1)
-        wid = f"t{i}"
-        s.note_enqueued(wid, tenant="operator", source="video-api", summary=f"vid {i}")
-        w = _work(wid, "operator", i + 1)
-        s.pick_next([w], ())
-        s.note_finished(wid, status="success", render_s=1.0)
+        presses = tlog.recent(limit=sched.RECENT_EVENTS_LIMIT, event_types=sched.PRESS_EVENT_TYPES, now_ms=clk.wall_ms())
+        tasks = tlog.recent_tasks(limit=sched.RECENT_TASKS_LIMIT, now_ms=clk.wall_ms())
+        assert len(presses) == 500, f"Expected all 500 presses preserved, got {len(presses)}"
+        assert presses[0]["detail"] == "press 499" and presses[-1]["detail"] == "press 0"
+        assert len(tasks) == 500, f"Expected last 500 tasks, got {len(tasks)}"
+        assert tasks[0]["work_id"] == "t599" and tasks[-1]["work_id"] == "t100"
 
-    presses = tlog.recent(limit=sched.RECENT_EVENTS_LIMIT, event_types=sched.PRESS_EVENT_TYPES, now_ms=clk.wall_ms())
-    tasks = tlog.recent_tasks(limit=sched.RECENT_TASKS_LIMIT, now_ms=clk.wall_ms())
-    assert len(presses) == 500, f"Expected all 500 presses preserved, got {len(presses)}"
-    assert presses[0]["detail"] == "press 499" and presses[-1]["detail"] == "press 0"
-    assert len(tasks) == 500, f"Expected last 500 tasks, got {len(tasks)}"
-    assert tasks[0]["work_id"] == "t599" and tasks[-1]["work_id"] == "t100"
+        # Reload from disk into a fresh TelemetryLog -> all 500 presses and last 500 tasks survive restart!
+        tlog2 = sched.TelemetryLog(log_p, wall_ms_fn=clk.wall_ms)
+        try:
+            presses2 = tlog2.recent(limit=500, event_types=sched.PRESS_EVENT_TYPES, now_ms=clk.wall_ms())
+            tasks2 = tlog2.recent_tasks(limit=500, now_ms=clk.wall_ms())
+            assert len(presses2) == 500 and len(tasks2) == 500
+        finally:
+            tlog2.close()
 
-    # Reload from disk into a fresh TelemetryLog -> all 500 presses and last 500 tasks survive restart!
-    tlog2 = sched.TelemetryLog(log_p, wall_ms_fn=clk.wall_ms)
-    presses2 = tlog2.recent(limit=500, event_types=sched.PRESS_EVENT_TYPES, now_ms=clk.wall_ms())
-    tasks2 = tlog2.recent_tasks(limit=500, now_ms=clk.wall_ms())
-    assert len(presses2) == 500 and len(tasks2) == 500
-
-    # View caps waiting list to next 500 while exposing exact waiting_total=620
-    pend = [_work(f"q{i}", "operator" if i % 2 == 0 else "friend", i + 1) for i in range(620)]
-    v = s.view(pend, (), {}, clk.wall_ms())
-    assert len(v["waiting"]) == 500
-    assert v["waiting_total"] == 620
-    assert len(v["recent_events"]) == 500
-    assert len(v["recent_tasks"]) == 500
+        # View caps waiting list to next 500 while exposing exact waiting_total=620
+        pend = [_work(f"q{i}", "operator" if i % 2 == 0 else "friend", i + 1) for i in range(620)]
+        v = s.view(pend, (), {}, clk.wall_ms())
+        assert len(v["waiting"]) == 500
+        assert v["waiting_total"] == 620
+        assert len(v["recent_events"]) == 500
+        assert len(v["recent_tasks"]) == 500
+    finally:
+        tlog.close()
 
 
 def test_rush_ratio_3_to_1_interleave_and_prediction():
@@ -1186,7 +1206,7 @@ def test_recipe_extraction_and_durable_sqlite_archive_insights(tmp_path):
         }
     }
     rec = sched.extract_graph_recipe(graph)
-    assert rec["model"] == "TTMiniMaxH3GenerateRemote"
+    assert rec["model"] == "minimax_h3"
     assert rec["width"] == 1280 and rec["height"] == 704
     assert rec["frames"] == 121 and rec["steps"] == 24
 
@@ -1194,58 +1214,61 @@ def test_recipe_extraction_and_durable_sqlite_archive_insights(tmp_path):
     log_p = tmp_path / "video_events.jsonl"
     arch_p = tmp_path / "archive.sqlite"
     tlog = sched.TelemetryLog(log_p, wall_ms_fn=clk.wall_ms, archive_path=arch_p)
-    hw_reads = iter([
-        {"max_temp_c": 74.0, "total_power_w": 520.0, "hottest_card": "tenstorrent!2", "over_warn_cards": [], "over_crit_cards": []},
-        {"max_temp_c": 87.2, "total_power_w": 610.0, "hottest_card": "tenstorrent!3", "over_warn_cards": ["tenstorrent!3"], "over_crit_cards": []},
-        {"max_temp_c": 70.0, "total_power_w": 480.0, "hottest_card": "tenstorrent!0", "over_warn_cards": [], "over_crit_cards": []},
-        {"max_temp_c": 75.0, "total_power_w": 500.0, "hottest_card": "tenstorrent!0", "over_warn_cards": [], "over_crit_cards": []},
-    ])
-    s = sched.FairQueueScheduler(clock=clk, wall_ms_fn=clk.wall_ms, telemetry=tlog, hw_sampler=lambda: next(hw_reads))
+    try:
+        hw_reads = iter([
+            {"max_temp_c": 74.0, "total_power_w": 520.0, "hottest_card": "tenstorrent!2", "over_warn_cards": [], "over_crit_cards": []},
+            {"max_temp_c": 87.2, "total_power_w": 610.0, "hottest_card": "tenstorrent!3", "over_warn_cards": ["tenstorrent!3"], "over_crit_cards": []},
+            {"max_temp_c": 70.0, "total_power_w": 480.0, "hottest_card": "tenstorrent!0", "over_warn_cards": [], "over_crit_cards": []},
+            {"max_temp_c": 75.0, "total_power_w": 500.0, "hottest_card": "tenstorrent!0", "over_warn_cards": [], "over_crit_cards": []},
+        ])
+        s = sched.FairQueueScheduler(clock=clk, wall_ms_fn=clk.wall_ms, telemetry=tlog, hw_sampler=lambda: next(hw_reads))
 
-    # Job 1: operator video (hot warn 87.2 C)
-    s.note_enqueued("j1", tenant="operator", source="studio", summary="t2v 121f", recipe=rec)
-    clk.advance(10.0)
-    w1 = _work("j1", "operator", 1)
-    s.pick_next([w1], ())
-    clk.advance(110.0)
-    s.note_finished("j1", status="success", est_s=100.0, render_s=110.0)
+        # Job 1: operator video (hot warn 87.2 C)
+        s.note_enqueued("j1", tenant="operator", source="studio", summary="t2v 121f", recipe=rec)
+        clk.advance(10.0)
+        w1 = _work("j1", "operator", 1)
+        s.pick_next([w1], ())
+        clk.advance(110.0)
+        s.note_finished("j1", status="success", est_s=100.0, render_s=110.0)
 
-    # Stack switch event (30s)
-    tlog.record("stack_switch", actor="system", target={"from_stack": "h3image", "to_stack": "flux3"}, detail="switch", metrics={"switch_s": 30.0})
+        # Stack switch event (30s)
+        tlog.record("stack_switch", actor="system", target={"from_stack": "h3image", "to_stack": "flux3"}, detail="switch", metrics={"switch_s": 30.0})
 
-    # Job 2: friend video after 20s idle gap
-    clk.advance(20.0)
-    s.note_enqueued("j2", tenant="friend", source="friend-ui", summary="i2v 61f", recipe={"model": "TTMiniMaxH3GenerateRemote", "width": 1280, "height": 704, "frames": 61, "steps": 20})
-    clk.advance(5.0)
-    w2 = _work("j2", "friend", 2)
-    s.pick_next([w2], ())
-    clk.advance(60.0)
-    s.note_finished("j2", status="success", est_s=58.0, render_s=60.0)
+        # Job 2: friend video after 20s idle gap
+        clk.advance(20.0)
+        s.note_enqueued("j2", tenant="friend", source="friend-ui", summary="i2v 61f", recipe={"model": "TTMiniMaxH3GenerateRemote", "width": 1280, "height": 704, "frames": 61, "steps": 20})
+        clk.advance(5.0)
+        w2 = _work("j2", "friend", 2)
+        s.pick_next([w2], ())
+        clk.advance(60.0)
+        s.note_finished("j2", status="success", est_s=58.0, render_s=60.0)
 
-    # Advance 5 days and prune the 2-day JSONL log -> JSONL drops old items, SQLite archive KEEPS them!
-    clk.advance(5 * 86400.0)
-    tlog.prune(now_ms=clk.wall_ms())
-    assert tlog.recent_tasks(now_ms=clk.wall_ms()) == []
+        # Advance 5 days and prune the 2-day JSONL log -> JSONL drops old items, SQLite archive KEEPS them!
+        clk.advance(5 * 86400.0)
+        tlog.prune(now_ms=clk.wall_ms())
+        assert tlog.recent_tasks(now_ms=clk.wall_ms()) == []
+    finally:
+        tlog.close()
 
-    arch = sched.OptimizationArchive(arch_p, wall_ms_fn=clk.wall_ms)
-    ins = arch.insights(days=30, now_ms=clk.wall_ms())
-    assert ins["ok"] is True
-    assert ins["total_jobs"] == 2
-    assert ins["success_rate_pct"] == 100.0
-    assert ins["busy_s"] == 170.0
-    assert ins["switch_s"] == 30.0
-    assert ins["stack_switches"]["count"] == 1
-    assert ins["thermal"]["max_temp_c"] == 87.2
-    assert ins["thermal"]["jobs_over_86c"] == 1
-    assert ins["thermal"]["jobs_over_90c"] == 0
-    assert ins["thermal"]["hottest_card"] == "tenstorrent!3"
-    assert ins["by_tenant"]["operator"]["jobs"] == 1
-    assert ins["by_tenant"]["friend"]["jobs"] == 1
-    assert ins["by_model"]["TTMiniMaxH3GenerateRemote"]["jobs"] == 2
-    assert len(ins["daily"]) >= 1
+    with sched.OptimizationArchive(arch_p, wall_ms_fn=clk.wall_ms) as arch:
+        ins = arch.insights(days=30, now_ms=clk.wall_ms())
+        assert ins["ok"] is True
+        assert ins["total_jobs"] == 2
+        assert ins["success_rate_pct"] == 100.0
+        assert ins["busy_s"] == 170.0
+        assert ins["switch_s"] == 30.0
+        assert ins["stack_switches"]["count"] == 1
+        assert ins["thermal"]["max_temp_c"] == 87.2
+        assert ins["thermal"]["jobs_over_86c"] == 1
+        assert ins["thermal"]["jobs_over_90c"] == 0
+        assert ins["thermal"]["hottest_card"] == "tenstorrent!3"
+        assert ins["by_tenant"]["operator"]["jobs"] == 1
+        assert ins["by_tenant"]["friend"]["jobs"] == 1
+        assert ins["by_model"]["minimax_h3"]["jobs"] == 2
+        assert len(ins["daily"]) >= 1
 
 
-def test_floor18_scheduler_hardening_and_archive_bounds(tmp_path: Path) -> None:
+def test_floor18_scheduler_hardening_and_archive_bounds(tmp_path: Path, monkeypatch) -> None:
     """Floor 18 Wave 2 (#13-#31): rush cap=3, burst saturation, pause_origin, tenant atomic_group, archive merged-idle, off-bus power, token perms."""
     clk = _FakeClock()
 
@@ -1385,9 +1408,21 @@ def test_floor18_scheduler_hardening_and_archive_bounds(tmp_path: Path) -> None:
     os.chmod(bad_tok, 0o600)
     assert sched.read_owner_token(bad_tok) is None
 
-    # /saudit VULN-6: pre-existing root-owned /tmp parent dir must work for TelemetryLog + OptimizationArchive
-    tmp_log = Path("/tmp") / f".h3_test_saudit_{os.getpid()}.jsonl"
-    tmp_db = Path("/tmp") / f".h3_test_saudit_{os.getpid()}.sqlite"
+    # /saudit VULN-6: pre-existing root-owned parent dir must work for TelemetryLog + OptimizationArchive
+    root_parent = tmp_path / "sim_root_parent"
+    root_parent.mkdir(mode=0o777)
+    real_lstat = Path.lstat
+    foreign_uid = 0 if os.getuid() != 0 else 65534
+
+    def _fake_lstat(self_p: Path, *args, **kwargs):
+        st = real_lstat(self_p, *args, **kwargs)
+        if self_p == root_parent:
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, foreign_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+        return st
+
+    monkeypatch.setattr(Path, "lstat", _fake_lstat)
+    tmp_log = root_parent / "saudit.jsonl"
+    tmp_db = root_parent / "saudit.sqlite"
     t_tmp = sched.TelemetryLog(tmp_log, wall_ms_fn=clk.wall_ms, archive_path=tmp_db)
     try:
         t_tmp.record("finish", actor="operator", target={"kind": "video", "work_id": "vtmp"}, metrics={"status": "success", "render_s": 5.0})
@@ -1396,12 +1431,7 @@ def test_floor18_scheduler_hardening_and_archive_bounds(tmp_path: Path) -> None:
         assert ins_tmp["total_jobs"] == 1 and ins_tmp["write_errors"] == 0
     finally:
         t_tmp.close()
-        for suf in ("", "-wal", "-shm"):
-            for base_p in (tmp_log, tmp_db):
-                try:
-                    Path(f"{base_p}{suf}").unlink()
-                except FileNotFoundError:
-                    pass
+        monkeypatch.undo()
 
     # /saudit VULN-9: non-operator cannot resume operator-owned or operator-paused external task
     ext2 = sched.ExternalTaskRegistry(clock=clk, wall_ms_fn=clk.wall_ms)
@@ -1450,9 +1480,12 @@ def test_floor19_scheduler_rush_hold_grace_eta_heartbeat_and_sqlite_gc(tmp_path:
         c3, wake3 = s.pick_next([w_fr1], ())
         assert c3 is None and wake3 is not None and wake3 > 0.0
 
-        # 3. view().if_sent_now includes active arm/handoff grace for non-matching tenant
+        # 3. Rush yields zero-idle (only active non_priority hold=8s delays friend); full mode includes arm/handoff grace
         vw = s.view([], [], {}, clk.wall_ms(), known_tenants=("operator", "friend"))
-        assert vw["if_sent_now"]["friend"] is not None and vw["if_sent_now"]["friend"] >= 12.0
+        assert vw["if_sent_now"]["friend"] == pytest.approx(8.0)
+        s.push_priority("operator", target_tenant="operator", mode="full")
+        vw_full = s.view([], [], {}, clk.wall_ms(), known_tenants=("operator", "friend"))
+        assert vw_full["if_sent_now"]["friend"] is not None and vw_full["if_sent_now"]["friend"] >= 29.0
 
     # 4. ExternalTaskRegistry.heartbeat clears stale pause_origin='priority' when priority clears, preserves 'manual'
     ext = sched.ExternalTaskRegistry(clock=clk, wall_ms_fn=clk.wall_ms)
@@ -1465,4 +1498,1395 @@ def test_floor19_scheduler_rush_hold_grace_eta_heartbeat_and_sqlite_gc(tmp_path:
     ext.request_pause("t-man", actor="operator", reason="user_click")
     hb_man = ext.heartbeat("t-man", priority_active=False)
     assert hb_man["action"] == "pause" and hb_man["task"]["pause_origin"] == "manual"
+
+
+
+def test_model_name_normalization_tier_steps_and_image_recipe_eta(tmp_path: Path) -> None:
+    """A1 polish: clean model labels, tier-default steps, and recipe-keyed image ETAs without cross-contamination."""
+    # 1. Canonical model labels + tier steps extraction when steps_override == 0
+    g_vid = {
+        "1": {
+            "class_type": "TTMiniMaxH3StackLoader",
+            "inputs": {
+                "mode": "fl2va — Image / Text",
+                "canvas": "Custom",
+                "custom_width": 1280,
+                "custom_height": 704,
+                "duration": "Custom",
+                "custom_frames": 73,
+            },
+        },
+        "2": {
+            "class_type": "TTMiniMaxH3CinemaSampler",
+            "inputs": {"steps_override": 0, "tier": "Fast-48s Pristine (10st res_2m, sh=8.0)"},
+        },
+    }
+    rec_v = sched.extract_graph_recipe(g_vid)
+    assert rec_v["model"] == "minimax_h3"
+    assert rec_v["mode"] == "fl2va"
+    assert rec_v["width"] == 1280 and rec_v["height"] == 704 and rec_v["frames"] == 73
+    assert rec_v["steps"] == 10
+
+    assert sched.normalize_model_name("TTMiniMaxH3StackLoader") == "minimax_h3"
+    assert sched.normalize_model_name("TTMiniMaxH3GenerateRemote") == "minimax_h3"
+    assert sched.normalize_model_name("TTMiniMaxH3ImageGenerate") == "h3image"
+    assert sched.normalize_model_name("TTFlux3Generate") == "flux3"
+    assert sched.normalize_model_name("h3image") == "h3image"
+
+    # Legacy raw node-name rows normalize inside OptimizationArchive.insights()
+    clk = _FakeClock()
+    with sched.OptimizationArchive(tmp_path / "norm.sqlite", wall_ms_fn=clk.wall_ms) as arch:
+        arch.record_event({
+            "ts_ms": clk.wall_ms(),
+            "type": "finish",
+            "actor": "operator",
+            "target": {"kind": "video", "work_id": "v_old", "recipe": {"model": "TTMiniMaxH3StackLoader"}},
+            "metrics": {"status": "success", "render_s": 66.0},
+        })
+        ins = arch.insights(days=7, now_ms=clk.wall_ms())
+        assert "minimax_h3" in ins["by_model"]
+        assert "TTMiniMaxH3StackLoader" not in ins["by_model"]
+        assert ins["by_model"]["minimax_h3"]["jobs"] == 1
+
+    # 2. Image ETAs keyed by (model, width, height, steps, refs, batch_n) with refs-tier fallback
+    s = sched.FairQueueScheduler(kind="image", clock=clk, wall_ms_fn=clk.wall_ms, hw_sampler=lambda: None)
+    r_0ref = {"model": "h3image", "width": 2048, "height": 1120, "steps": 6, "refs": 0, "batch_n": 1}
+    r_16ref = {"model": "h3image", "width": 2048, "height": 2048, "steps": 6, "refs": 16, "batch_n": 1}
+    r_2ref = {"model": "h3image", "width": 2560, "height": 1408, "steps": 6, "refs": 2, "batch_n": 1}
+    r_3ref = {"model": "h3image", "width": 2560, "height": 1408, "steps": 6, "refs": 3, "batch_n": 1}
+    r_4k = {"model": "h3image", "width": 4096, "height": 4096, "steps": 12, "refs": 0, "batch_n": 1}
+
+    # Record 2048x1120 0ref (~3.0s) and 2048x2048 16ref (~30.0s) and 2560x1408 2ref (~32.0s)
+    for wid, rec, dur in (("i1", r_0ref, 3.0), ("i2", r_16ref, 30.0), ("i3", r_2ref, 32.0)):
+        s.note_enqueued(wid, tenant="operator", recipe=rec)
+        w = sched.QueuedWork(work_id=wid, kind="image", tenant="operator", seq=s.seq_for(wid))
+        s.pick_next([w], ())
+        clk.advance(dur)
+        s.note_finished(wid, status="success", render_s=dur)
+
+    # Exact matches stay isolated (no cross-contamination from last_s!)
+    assert s.estimate_for_recipe(r_0ref) == 3.0
+    assert s.estimate_for_recipe(r_16ref) == 30.0
+    assert s.estimate_for_recipe(r_2ref) == 32.0
+    # Unseen 4K 12st 0ref must NOT inherit 30s/32s from a different resolution/ref bucket
+    assert s.estimate_for_recipe(r_4k) is None
+    # Same resolution/steps small-ref tier (3ref) falls back to 2ref (~32.0s), NOT 0ref (3.0s)
+    assert s.estimate_for_recipe(r_3ref) == 32.0
+
+    # Once 3ref finishes at 22.8s, exact key takes over for future 3ref runs while 2ref stays 32.0s
+    s.note_enqueued("i4", tenant="friend", recipe=r_3ref)
+    w4 = sched.QueuedWork(work_id="i4", kind="image", tenant="friend", seq=s.seq_for("i4"))
+    s.pick_next([w4], ())
+    clk.advance(22.8)
+    s.note_finished("i4", status="success", render_s=22.8)
+    assert s.estimate_for_recipe(r_3ref) == 22.8
+    assert s.estimate_for_recipe(r_2ref) == 32.0
+
+    # FairQueueScheduler.view() uses recipe ETAs for queued/running image jobs even when history={}
+    s.note_enqueued("q_run", tenant="operator", recipe=r_16ref, created_ms=clk.wall_ms())
+    w_run = sched.QueuedWork(work_id="q_run", kind="image", tenant="operator", seq=s.seq_for("q_run"))
+    s.pick_next([w_run], ())
+    clk.advance(5.0)
+    s.note_enqueued("q_wait", tenant="friend", recipe=r_0ref, created_ms=clk.wall_ms())
+    w_wait = sched.QueuedWork(work_id="q_wait", kind="image", tenant="friend", seq=s.seq_for("q_wait"))
+    vw = s.view([w_wait], [w_run], {}, clk.wall_ms())
+    assert vw["now"] is not None and vw["now"]["est_s"] == 30.0 and vw["now"]["left_s"] == 25.0
+    assert vw["waiting"][0]["lasts_s"] == 3.0 and vw["waiting"][0]["starts_in_s"] == 25.0
+
+
+def test_refinements_1_2_3_4_archive_warmstart_switch_dedup_client_and_hardware(tmp_path: Path) -> None:
+    """Refinements 1-4: archive refs/batch_n migration + warm-start ETAs, CLI switch dedup, SchedulerTaskClient, passive hardware strip."""
+    import http.server
+    import json as _json
+    import sqlite3
+    import threading
+    import h3_video_api as vapi
+
+    clk = _FakeClock()
+
+    # --- Ref 4: migrate legacy DB (without refs/batch_n), backfill from summary, warm-start new scheduler ---
+    db_p = tmp_path / "warm.sqlite"
+    con = sqlite3.connect(db_p)
+    con.execute(
+        """CREATE TABLE job_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, created_ms INTEGER,
+            work_id TEXT, kind TEXT NOT NULL, tenant TEXT NOT NULL, source TEXT, batch_id TEXT,
+            status TEXT NOT NULL, wait_s REAL, render_s REAL, est_s REAL, est_err_s REAL,
+            idle_gap_s REAL, model TEXT, mode TEXT, width INTEGER, height INTEGER, frames INTEGER,
+            steps INTEGER, peak_temp_c REAL, peak_power_w REAL, hot_warn INTEGER DEFAULT 0,
+            hot_crit INTEGER DEFAULT 0, hottest_card TEXT, summary TEXT
+        )"""
+    )
+    con.execute(
+        "INSERT INTO job_runs (ts_ms, work_id, kind, tenant, status, render_s, model, width, height, steps, summary) "
+        "VALUES (?, 'leg1', 'image', 'friend', 'success', 29.5, 'h3image', 2560, 1408, 6, 'image 2560x1408 6st 2ref')",
+        (clk.wall_ms(),),
+    )
+    con.commit()
+    con.close()
+
+    tlog1 = sched.TelemetryLog(tmp_path / "image_events.jsonl", wall_ms_fn=clk.wall_ms, archive_path=db_p)
+    try:
+        # New write populates refs + batch_n columns cleanly after auto-migration
+        s1 = sched.FairQueueScheduler(kind="image", clock=clk, wall_ms_fn=clk.wall_ms, telemetry=tlog1, hw_sampler=lambda: None)
+        # Immediately warm-seeded from legacy row's summary ('2ref')!
+        assert s1.estimate_for_recipe({"model": "h3image", "width": 2560, "height": 1408, "steps": 6, "refs": 2, "batch_n": 1}) == 29.5
+        assert s1.estimate_for_recipe({"model": "h3image", "width": 2560, "height": 1408, "steps": 6, "refs": 3, "batch_n": 1}) == 29.5
+        # Write a fresh 0-ref run and restart a brand-new scheduler instance
+        rec0 = {"model": "h3image", "width": 2048, "height": 1120, "steps": 6, "refs": 0, "batch_n": 1}
+        s1.note_enqueued("new0", tenant="operator", recipe=rec0)
+        w0 = sched.QueuedWork(work_id="new0", kind="image", tenant="operator", seq=s1.seq_for("new0"))
+        s1.pick_next([w0], ())
+        clk.advance(3.2)
+        s1.note_finished("new0", status="success", render_s=3.2)
+    finally:
+        tlog1.close()
+
+    tlog2 = sched.TelemetryLog(tmp_path / "image_events2.jsonl", wall_ms_fn=clk.wall_ms, archive_path=db_p)
+    try:
+        s2 = sched.FairQueueScheduler(kind="image", clock=clk, wall_ms_fn=clk.wall_ms, telemetry=tlog2, hw_sampler=lambda: None)
+        assert s2.estimate_for_recipe({"model": "h3image", "width": 2048, "height": 1120, "steps": 6, "refs": 0, "batch_n": 1}) == 3.2
+        assert s2.estimate_for_recipe({"model": "h3image", "width": 2560, "height": 1408, "steps": 6, "refs": 2, "batch_n": 1}) == 29.5
+    finally:
+        tlog2.close()
+
+    # --- Ref 1: record_stack_switch_to_archive + ready_file cold-restart dedup ---
+    sw_db = tmp_path / "sw.sqlite"
+    assert sched.record_stack_switch_to_archive(
+        "flux3", "h3image", 42.5, actor="operator", archive_path=sw_db, wall_ms_fn=clk.wall_ms
+    ) is True
+    with sched.OptimizationArchive(sw_db, wall_ms_fn=clk.wall_ms) as arch_sw:
+        assert arch_sw.has_recent_switch(within_s=30.0, now_ms=clk.wall_ms()) is True
+        ins_sw = arch_sw.insights(days=7, now_ms=clk.wall_ms())
+        assert ins_sw["stack_switches"]["count"] == 1
+        assert ins_sw["stack_switches"]["total_switch_s"] == 42.5
+
+    # Ready-file watcher records out-of-band restart once, and deduplicates against recent switches
+    ready_p = tmp_path / "h6.ready"
+    ready_p.write_text(_json.dumps({"ckpt": "/models/minimax_h3_fl2va_pruned_bf16.safetensors", "profile": "bfp8_sparse", "dram_free_mib_per_card": 9100.0, "warmup_elapsed_s": 21.4}), encoding="utf-8")
+    cfg = vapi.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url="http://127.0.0.1:9",
+        comfy_input_dir=tmp_path,
+        comfy_output_dir=tmp_path,
+        ready_file=ready_p,
+        image_backend_url="http://127.0.0.1:9",
+        scheduler_log_path=tmp_path / "gw_events.jsonl",
+    )
+    coord = vapi._SchedulerCoordinator(cfg)
+    try:
+        # First poll establishes baseline ready_file mtime; second poll after rewrite logs 1 restart
+        coord._observe_ready_file_restart(now_ms=clk.wall_ms())
+        time.sleep(0.02)
+        ready_p.write_text(_json.dumps({"ckpt": "/models/minimax_h3_ref2va_pruned_bf16.safetensors", "profile": "bfp8_sparse", "dram_free_mib_per_card": 9250.0, "warmup_elapsed_s": 19.8}), encoding="utf-8")
+        clk.advance(40.0)
+        assert coord._observe_ready_file_restart(now_ms=clk.wall_ms()) is True
+        # Second change within 15s of recorded switch is deduplicated
+        time.sleep(0.02)
+        ready_p.write_text(_json.dumps({"ckpt": "/models/minimax_h3_ref2va_pruned_bf16.safetensors", "profile": "bfp8_sparse", "warmup_elapsed_s": 19.8}), encoding="utf-8")
+        clk.advance(5.0)
+        assert coord._observe_ready_file_restart(now_ms=clk.wall_ms()) is False
+        ins_gw = coord.telemetry.archive.insights(days=7, now_ms=clk.wall_ms())
+        assert ins_gw["stack_switches"]["count"] == 1
+        assert ins_gw["stack_switches"]["total_switch_s"] == 19.8
+
+        # --- Ref 3 (backend): passive hardware snapshot ---
+        hw_warn = coord.hardware_snapshot(
+            hw_sample={"max_temp_c": 87.2, "hottest_card": "tenstorrent!3", "total_power_w": 540.0, "cards": [{} for _ in range(4)]},
+            stack_status={"active_stack": "h3image", "locked": False},
+        )
+        assert hw_warn["active_stack"] == "h3image"
+        assert hw_warn["active_ckpt"] == "ref2va"
+        assert hw_warn["active_profile"] == "bfp8_sparse"
+        assert hw_warn["max_temp_c"] == 87.2
+        assert hw_warn["temp_status"] == "warn"
+        assert hw_warn["card_count"] == 4
+        hw_crit = coord.hardware_snapshot(
+            hw_sample={"max_temp_c": 91.0, "hottest_card": "tenstorrent!1", "total_power_w": 600.0, "cards": [{} for _ in range(4)]},
+            stack_status={"active_stack": "flux3", "locked": True},
+        )
+        assert hw_crit["temp_status"] == "crit" and hw_crit["locked"] is True
+    finally:
+        coord.close()
+
+    # --- Ref 2: SchedulerTaskClient HTTP contract + fail-open ---
+    seen_reqs: list[tuple[str, dict]] = []
+    hb_actions = iter(["continue", "pause", "wait", "resume"])
+
+    class _StubHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length", "0"))
+            body = _json.loads(self.rfile.read(ln).decode() or "{}")
+            seen_reqs.append((self.path, body))
+            resp = {"ok": True}
+            if self.path.endswith("/heartbeat"):
+                resp["action"] = next(hb_actions, "continue")
+            raw = _json.dumps(resp).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        cli = sched.SchedulerTaskClient(
+            f"http://127.0.0.1:{srv.server_address[1]}",
+            task_id="lora-test-1",
+            name="LoRA R4 test",
+            source="h3_lora_train",
+            resumable=True,
+        )
+        assert cli.register(progress="init") is True
+        assert cli.heartbeat("step 1/4")["action"] == "continue"
+        assert cli.heartbeat("step 2/4")["action"] == "pause"
+        assert cli.set_state("paused", progress="ckpt step 2") is True
+        assert cli.heartbeat("paused")["action"] == "wait"
+        assert cli.heartbeat("paused")["action"] == "resume"
+        assert cli.set_state("running", progress="resumed step 2") is True
+        assert cli.set_state("done", progress="4/4") is True
+        assert seen_reqs[0][0] == "/scheduler/tasks/register"
+        assert seen_reqs[0][1]["task_id"] == "lora-test-1"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Fail-open on unreachable port
+    dead_cli = sched.SchedulerTaskClient("http://127.0.0.1:9", task_id="dead-1", name="Dead", timeout_s=0.3)
+    assert dead_cli.register() is False
+    assert dead_cli.heartbeat("step 1")["action"] == "continue"
+
+
+def test_packs_abc_handoff_persistence_rush_eta_recipes_and_restart_fix(tmp_path: Path) -> None:
+    """Packs A/B/C: CardServiceHandoff + refcnt guard, pause-time exclusion, priority persistence, waiting ETA hold/grace, rush zero-idle, ready_file load_s fix, lock_reason, by_recipe."""
+    import json as _json
+    import h3_video_api as vapi
+
+    clk = _FakeClock()
+
+    # 1. CardServiceHandoff: pause -> wait refcnt=0 -> suspend lock -> start inference; resume -> stop -> wait refcnt=0 -> restore lock
+    lock_p = tmp_path / "h3_stack.lock"
+    lock_p.write_text(_json.dumps({"locked": True, "reason": "lora-run-1"}), encoding="utf-8")
+    cmds: list[list[str]] = []
+    refcnt_vals = iter([0, 0])
+    handoff = sched.CardServiceHandoff(
+        stack="h3image",
+        lock_file=lock_p,
+        refcnt_fn=lambda: next(refcnt_vals, 0),
+        run_cmd=lambda argv: (cmds.append(list(argv)), 0)[1],
+        sleep_fn=lambda _s: None,
+    )
+    assert handoff.on_pause_hand_to_inference() is True
+    assert not lock_p.exists()
+    assert any("h6-card-h3family.service" in c and "start" in c for c in cmds)
+    assert handoff.on_resume_reclaim_cards() is True
+    assert lock_p.exists() and _json.loads(lock_p.read_text())["reason"] == "lora-run-1"
+    assert any("stop" in c for c in cmds)
+
+    # Refuse resume if refcnt stays > 0 (silicon protection)
+    handoff_busy = sched.CardServiceHandoff(
+        stack="h3image",
+        lock_file=lock_p,
+        refcnt_fn=lambda: 12,
+        run_cmd=lambda argv: 0,
+        sleep_fn=lambda _s: None,
+        refcnt_timeout_s=0.05,
+        refcnt_poll_s=0.01,
+    )
+    assert handoff_busy.on_resume_reclaim_cards() is False
+
+    # 2. ExternalTaskRegistry excludes paused time from logged render_s
+    tlog_ext = sched.TelemetryLog(tmp_path / "ext_events.jsonl", wall_ms_fn=clk.wall_ms, archive_path=tmp_path / "ext.sqlite")
+    try:
+        ext = sched.ExternalTaskRegistry(clock=clk, wall_ms_fn=clk.wall_ms, telemetry=tlog_ext)
+        ext.register("job-a", name="AI Train", tenant="operator", resumable=True)
+        clk.advance(30.0)
+        ext.set_state("job-a", "paused", progress="ckpt")
+        clk.advance(100.0)  # paused 100s — must NOT count as active card time
+        ext.set_state("job-a", "running", progress="resumed")
+        clk.advance(20.0)
+        ext.set_state("job-a", "done", progress="finished")
+        ins_ext = tlog_ext.archive.insights(days=7, now_ms=clk.wall_ms())
+        assert ins_ext["busy_s"] == 50.0
+    finally:
+        tlog_ext.close()
+
+    # 3. Rush mode yields immediately with 0 pending rush jobs + view() includes hold_rem in waiting[].starts_in_s + paused_count accuracy
+    s_rush = sched.FairQueueScheduler(kind="video", clock=clk, wall_ms_fn=clk.wall_ms, arm_grace_s=60.0, handoff_grace_s=20.0, hw_sampler=lambda: None)
+    s_rush.push_priority("operator", target_tenant="operator", mode="rush", ratio=3)
+    w_fr = sched.QueuedWork(work_id="f1", kind="video", tenant="friend", seq=1)
+    ch, wk = s_rush.pick_next([w_fr], ())
+    assert ch is not None and ch.work_id == "f1" and wk is None
+    vw_r = s_rush.view([w_fr], [], {}, clk.wall_ms())
+    assert vw_r["paused_count"] == 0
+
+    s_hold = sched.FairQueueScheduler(kind="video", clock=clk, wall_ms_fn=clk.wall_ms, hw_sampler=lambda: None)
+    s_hold.set_external_hold(15.0, mode="all", reason="ext_running", actor="system")
+    vw_h = s_hold.view([w_fr], [], {}, clk.wall_ms())
+    assert vw_h["paused_count"] == 1
+    assert vw_h["waiting"][0]["starts_in_s"] is not None and vw_h["waiting"][0]["starts_in_s"] >= 14.5
+
+    # 4. Priority stack persists across FairQueueScheduler restart
+    st_file = tmp_path / "video_priority.json"
+    s_p1 = sched.FairQueueScheduler(kind="video", clock=clk, wall_ms_fn=clk.wall_ms, state_path=st_file, hw_sampler=lambda: None)
+    s_p1.push_priority("friend", target_tenant="friend", mode="cap", cap=4)
+    s_p2 = sched.FairQueueScheduler(kind="video", clock=clk, wall_ms_fn=clk.wall_ms, state_path=st_file, hw_sampler=lambda: None)
+    assert s_p2.has_active_priority() is True
+    assert s_p2.view([], [], {}, clk.wall_ms())["priority_stack"][0]["cap"] == 4
+
+    # 5. OptimizationArchive.insights(): by_recipe breakdown + utilization_pct capped cleanly via merged intervals
+    with sched.OptimizationArchive(tmp_path / "rec.sqlite", wall_ms_fn=clk.wall_ms) as arch:
+        arch.record_event({
+            "type": "finish", "ts_ms": 160_000, "actor": "operator",
+            "target": {"kind": "video", "work_id": "v1", "recipe": {"model": "minimax_h3", "mode": "fl2va", "width": 1280, "height": 704, "frames": 73, "steps": 10}},
+            "metrics": {"status": "success", "render_s": 60.0, "est_err_s": 1.0, "peak_temp_c": 74.0},
+        })
+        arch.record_event({
+            "type": "finish", "ts_ms": 160_000, "actor": "friend",
+            "target": {"kind": "image", "work_id": "i1", "recipe": {"model": "h3image", "width": 2048, "height": 2048, "steps": 6, "refs": 16, "batch_n": 1}},
+            "metrics": {"status": "success", "render_s": 30.0, "est_err_s": -2.0, "peak_temp_c": 78.0},
+        })
+        ins = arch.insights(days=7, now_ms=170_000)
+        assert ins["utilization_pct"] is not None and ins["utilization_pct"] <= 100.0
+        assert isinstance(ins.get("by_recipe"), list) and len(ins["by_recipe"]) == 2
+        assert any("fl2va" in r["recipe"] and "73f" in r["recipe"] for r in ins["by_recipe"])
+        assert any("16ref" in r["recipe"] for r in ins["by_recipe"])
+
+    # 6. _observe_ready_file_restart() handles real h6_server_fast load_s (no warmup_elapsed_s) + skips while switching + hardware lock_reason/switching
+    ready_p = tmp_path / "h6.ready"
+    ready_p.write_text(_json.dumps({"ckpt": "/m/minimax_h3_fl2va.safetensors", "load_s": 14.2}), encoding="utf-8")
+    cfg = vapi.GatewayConfig(
+        host="127.0.0.1", port=0, comfy_url="http://127.0.0.1:9",
+        comfy_input_dir=tmp_path, comfy_output_dir=tmp_path, ready_file=ready_p,
+        image_backend_url="http://127.0.0.1:9", scheduler_log_path=tmp_path / "gw2.jsonl",
+    )
+    coord = vapi._SchedulerCoordinator(cfg)
+    try:
+        coord._observe_ready_file_restart(now_ms=clk.wall_ms())
+        time.sleep(0.02)
+        ready_p.write_text(_json.dumps({"ckpt": "/m/minimax_h3_fl2va.safetensors", "load_s": 16.5}), encoding="utf-8")
+        clk.advance(45.0)
+        assert coord._observe_ready_file_restart(now_ms=clk.wall_ms()) is True
+        ins_r = coord.telemetry.archive.insights(days=7, now_ms=clk.wall_ms())
+        assert ins_r["stack_switches"]["count"] == 1 and ins_r["stack_switches"]["total_switch_s"] == 16.5
+
+        hw = coord.hardware_snapshot(
+            hw_sample={"max_temp_c": 65.0, "hottest_card": "tenstorrent!0", "total_power_w": 220.0, "cards": [{} for _ in range(4)]},
+            stack_status={"active_stack": "unknown", "locked": True, "lock_reason": "h3-lora-r4-char1", "switching": True},
+        )
+        assert hw["lock_reason"] == "h3-lora-r4-char1"
+        assert hw["switching"] is True
+    finally:
+        coord.close()
+
+
+def test_queue_slim_and_etag_304_not_modified(tmp_path: Path) -> None:
+    """A1: GET /queue supports ?slim=1 (omits recent_tasks/recent_events) and ETag/If-None-Match 304 Not Modified."""
+    import http.server
+    import h3_video_api as api  # noqa: E402
+    from tt_minimax_h3 import queue_gate as qg  # noqa: E402
+
+    # queue_gate._import_scheduler searches its own directory first (lets host avoid top-level custom_nodes warning)
+    import inspect
+    assert "for cand in (here," in inspect.getsource(qg._import_scheduler)
+
+    tok_file = tmp_path / "owner.token"
+    api.ensure_owner_token_file(tok_file)
+
+    class _FakeComfy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path == "/api/tt_h3/scheduler":
+                body = json.dumps({
+                    "ok": True,
+                    "gate_active": True,
+                    "now": None,
+                    "waiting": [],
+                    "batches": [],
+                    "if_sent_now": {"operator": 0.0},
+                    "priority_stack": [],
+                    "paused_count": 0,
+                    "hold": None,
+                    "recent_events": [{"ts_ms": 1700000000000, "type": "priority_push", "actor": "operator", "target": {}, "detail": "x"}],
+                    "recent_tasks": [{"ts_ms": 1700000000000, "kind": "video", "work_id": "v1", "owner": "operator", "status": "success"}],
+                    "telemetry": {"dispatched_by_kind_tenant": {"video:operator": 1}},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    comfy_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeComfy)
+    threading.Thread(target=comfy_srv.serve_forever, daemon=True).start()
+    in_dir, out_dir = tmp_path / "in", tmp_path / "out"
+    in_dir.mkdir(); out_dir.mkdir()
+    ready = tmp_path / "h6.ready"
+    ready.write_text("{}", encoding="utf-8")
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url=f"http://127.0.0.1:{comfy_srv.server_address[1]}",
+        comfy_input_dir=in_dir,
+        comfy_output_dir=out_dir,
+        ready_file=ready,
+        image_backend_url="http://127.0.0.1:9",
+        owner_token_file=tok_file,
+        scheduler_log_path=tmp_path / "events.jsonl",
+    )
+    gw = api.create_gateway_server(cfg)
+    gw_port = gw.server_address[1]
+    threading.Thread(target=gw.serve_forever, daemon=True).start()
+
+    def _raw_get(path: str, inm: str | None = None) -> tuple[int, dict[str, str], bytes]:
+        hdrs = {"If-None-Match": inm} if inm else {}
+        req = urllib.request.Request(f"http://127.0.0.1:{gw_port}{path}", headers=hdrs, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+            finally:
+                e.close()
+
+    try:
+        sc1, h1, b1 = _raw_get("/queue")
+        assert sc1 == 200
+        etag1 = h1.get("etag", "")
+        assert etag1.startswith('"') and etag1.endswith('"')
+        d1 = json.loads(b1.decode("utf-8"))
+        assert len(d1["recent_events"]) == 1 and len(d1["recent_tasks"]) == 1
+
+        sc_304, h_304, b_304 = _raw_get("/queue", inm=etag1)
+        assert sc_304 == 304 and b_304 == b"" and h_304.get("etag") == etag1
+
+        sc_s, h_s, b_s = _raw_get("/queue?slim=1")
+        assert sc_s == 200
+        etag_s = h_s.get("etag", "")
+        assert etag_s and etag_s != etag1
+        ds = json.loads(b_s.decode("utf-8"))
+        assert ds["recent_events"] == [] and ds["recent_tasks"] == []
+        assert len(b_s) < len(b1)
+
+        sc_s304, _, b_s304 = _raw_get("/queue?slim=1", inm=f"W/{etag_s}")
+        assert sc_s304 == 304 and b_s304 == b""
+    finally:
+        gw.shutdown()
+        gw.server_close()
+        comfy_srv.shutdown()
+        comfy_srv.server_close()
+
+
+def test_split_video_image_eta_err_and_frame_scaled_cold_video_eta(tmp_path: Path) -> None:
+    """A3: insights splits est_median_abs_err by video vs image; cold video frame count scales linearly from cached length."""
+    clk = _FakeClock()
+
+    # 1. Split video vs image ETA accuracy (many 0.0s images must NOT mask video error)
+    with sched.OptimizationArchive(tmp_path / "split_eta.sqlite", wall_ms_fn=clk.wall_ms) as arch:
+        for i in range(6):
+            arch.record_event({
+                "type": "finish", "ts_ms": 100_000 + i * 2000, "actor": "operator",
+                "target": {"kind": "image", "work_id": f"i{i}", "recipe": {"model": "h3image", "width": 1152, "height": 1152, "steps": 6}},
+                "metrics": {"status": "success", "render_s": 0.9, "est_err_s": 0.0},
+            })
+        for i, err in enumerate((8.0, 12.0, 16.0)):
+            arch.record_event({
+                "type": "finish", "ts_ms": 150_000 + i * 10000, "actor": "operator",
+                "target": {"kind": "video", "work_id": f"v{i}", "recipe": {"model": "minimax_h3", "mode": "fl2va", "width": 1280, "height": 704, "frames": 73, "steps": 10}},
+                "metrics": {"status": "success", "render_s": 80.0, "est_err_s": err},
+            })
+        ins = arch.insights(days=7, now_ms=200_000)
+        assert ins["est_median_abs_err_image_s"] == 0.0
+        assert ins["est_median_abs_err_video_s"] == 12.0
+
+    # 2. Frame-scaled cold-start video ETA when 73f is cached and 243f has no exact match yet
+    s = sched.FairQueueScheduler(kind="video", clock=clk, wall_ms_fn=clk.wall_ms, hw_sampler=lambda: None)
+    r73 = {"model": "minimax_h3", "mode": "fl2va", "width": 1280, "height": 704, "frames": 73, "steps": 10}
+    r243 = {"model": "minimax_h3", "mode": "fl2va", "width": 1280, "height": 704, "frames": 243, "steps": 10}
+    s._record_recipe_duration_locked(r73, 76.5)
+    est_cold = s.estimate_for_recipe(r243)
+    assert est_cold is not None and 200.0 <= est_cold <= 250.0, f"expected ~226.7s, got {est_cold}"
+
+    # Once exact 243f is observed, exact match wins over scaling
+    s._record_recipe_duration_locked(r243, 192.0)
+    assert s.estimate_for_recipe(r243) == 192.0
+
+
+def test_full_card_capture_autolock_archive_last_trusted_ip_sync_wait_and_est_s(tmp_path: Path) -> None:
+    """Full card capture: auto lock/refcnt tracking, durable archive Last, trusted LAN IP attribution, sync waiting visibility, pre-done est_s, friend backlog."""
+    import http.server
+    import inspect
+    import h3_video_api as vapi  # noqa: E402
+    from tt_minimax_h3 import queue_gate as qg  # noqa: E402
+
+    # 1. Trusted LAN IP attribution (zero hardcoded private IPs; configured via env/arg)
+    trusted = sched.parse_trusted_ips("198.51.100.10, 198.51.100.11")
+    assert sched.resolve_caller_attribution(
+        uid=None, my_uid=1000, tenant_uids={}, client_ip="198.51.100.10", trusted_ips=trusted
+    ) == ("operator", "studio-lan")
+    assert sched.resolve_caller_attribution(
+        uid=None, my_uid=1000, tenant_uids={}, client_ip="198.51.100.10", trusted_ips=trusted,
+        hdr_tenant="friend", hdr_source="studio",
+    ) == ("friend", "studio")
+    # Untrusted IP cannot spoof tenant
+    assert sched.resolve_caller_attribution(
+        uid=None, my_uid=1000, tenant_uids={}, client_ip="203.0.113.9", trusted_ips=trusted,
+        hdr_tenant="operator",
+    ) == ("remote", "lan-client")
+
+    # 2. Durable OptimizationArchive.recent_tasks() survives when :8199 is down
+    clk = _FakeClock()
+    arch_p = tmp_path / "archive.sqlite"
+    with sched.OptimizationArchive(arch_p, wall_ms_fn=clk.wall_ms) as arch:
+        arch.record_event({
+            "type": "finish", "ts_ms": 1700000100000, "actor": "operator",
+            "target": {"kind": "image", "work_id": "img-arch-1", "source": "studio", "summary": "image 2048x2048 6st", "recipe": {"model": "h3image", "width": 2048, "height": 2048, "steps": 6}},
+            "metrics": {"status": "success", "render_s": 2.9, "queue_wait_s": 0.1},
+        })
+        rows = arch.recent_tasks(limit=10)
+        assert len(rows) == 1 and rows[0]["work_id"] == "img-arch-1" and rows[0]["owner"] == "operator" and rows[0]["kind"] == "image"
+
+    # 3. Auto card-activity tracking: detects unregistered h3_stack.lock -> visible in external_tasks -> logs finish on unlock
+    lock_p = tmp_path / "h3_stack.lock"
+    cfg = vapi.GatewayConfig(
+        host="127.0.0.1", port=0, comfy_url="http://127.0.0.1:9",
+        comfy_input_dir=tmp_path, comfy_output_dir=tmp_path,
+        ready_file=tmp_path / "h6.ready", image_backend_url="http://127.0.0.1:9",
+        stack_lock_file=lock_p, scheduler_log_path=tmp_path / "gw.jsonl",
+    )
+    coord = vapi._SchedulerCoordinator(cfg)
+    try:
+        # Seed archive with an image job while :8199 is unreachable -> get_unified_queue must STILL return it in recent_tasks!
+        coord.telemetry.archive.record_event({
+            "type": "finish", "ts_ms": int(time.time() * 1000) - 5000, "actor": "operator",
+            "target": {"kind": "image", "work_id": "img-offline-1", "source": "studio", "summary": "image 2048x2048 6st"},
+            "metrics": {"status": "success", "render_s": 3.1},
+        })
+        lock_p.write_text(json.dumps({"locked": True, "reason": "h3-seedvr2-tp4-profile"}), encoding="utf-8")
+        coord._observe_unregistered_card_activity(refcnt=6, active_stack="unknown")
+        snap = coord.external_tasks.snapshot()
+        assert any(t["name"] == "h3-seedvr2-tp4-profile" and t["state"] == "running" and t["source"] == "card-lock" for t in snap)
+
+        # Explicit registration while lock is held dismisses auto-card-* without writing a duplicate finish
+        coord.external_tasks.register("explicit-lora-1", name="Explicit LoRA", tenant="operator", resumable=True)
+        coord._observe_unregistered_card_activity(refcnt=6, active_stack="unknown")
+        snap_exp = coord.external_tasks.snapshot()
+        assert not any(t["task_id"].startswith("auto-card-") for t in snap_exp)
+        coord.external_tasks.set_state("explicit-lora-1", "done", progress="done")
+
+        # Re-detect lock after explicit finishes, then unlock + refcnt=0 -> auto-completes and appears in archive!
+        coord._observe_unregistered_card_activity(refcnt=6, active_stack="unknown")
+        assert any(t["name"] == "h3-seedvr2-tp4-profile" and t["state"] == "running" for t in coord.external_tasks.snapshot())
+        lock_p.unlink()
+        coord._observe_unregistered_card_activity(refcnt=0, active_stack="h3image")
+        tasks_now = coord.telemetry.archive.recent_tasks(limit=20)
+        assert any(r["summary"] == "h3-seedvr2-tp4-profile" and r["kind"] == "external" for r in tasks_now)
+        assert any(r["work_id"] == "img-offline-1" for r in tasks_now)
+        assert "h6_server_fast.py" in vapi.KNOWN_INFERENCE_PROC_NAMES
+    finally:
+        coord.close()
+
+    # 4. queue_gate._wrapped_task_done computes est_s BEFORE _orig_task_done (never self-contaminates est_s == render_s)
+    qg_src = inspect.getsource(qg.ComfyQueueGate.install)
+    assert qg_src.index("self._sched_mod.run_seconds") < qg_src.index("self._orig_task_done(")
+
+    # 5. _AsyncImageJobStore tracks waiting sync requests in scheduler_snapshot()["waiting"]
+    img_src = (TOOLS_DIR / "h3_image_engine.py").read_text(encoding="utf-8")
+    assert "self._sync_waiting: dict[str, Any] = {}" in img_src
+    assert "self._sync_waiting[sync_id] = w" in img_src
+    assert "list(self._sync_waiting.values())" in img_src
+
+    # 6. Friend ComfyUI pending backlog (:8196) surfaces in get_unified_queue()["waiting"]
+    class _FakeFriendComfy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path == "/api/queue":
+                body = json.dumps({
+                    "queue_running": [],
+                    "queue_pending": [[1, "fp-1", {"1": {"class_type": "TTMiniMaxH3GenerateRemote", "inputs": {"prompt": "red car driving", "mode": "fl2va"}}}, {"create_time": 1700000000000}]],
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    fsrv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeFriendComfy)
+    threading.Thread(target=fsrv.serve_forever, daemon=True).start()
+    cfg_f = vapi.GatewayConfig(
+        host="127.0.0.1", port=0, comfy_url="http://127.0.0.1:9",
+        comfy_input_dir=tmp_path, comfy_output_dir=tmp_path,
+        ready_file=tmp_path / "h6.ready", image_backend_url="http://127.0.0.1:9",
+        friend_comfy_url=f"http://127.0.0.1:{fsrv.server_address[1]}",
+        scheduler_log_path=tmp_path / "gwf.jsonl",
+    )
+    coord_f = vapi._SchedulerCoordinator(cfg_f)
+    try:
+        fp = coord_f._friend_comfy_pending()
+        assert len(fp) == 1 and fp[0]["owner"] == "friend" and fp[0]["source"] == "friend-queue" and fp[0]["work_id"] == "fp-1"
+    finally:
+        coord_f.close()
+        fsrv.shutdown()
+        fsrv.server_close()
+
+
+def test_deep_telemetry_errors_stages_external_recipes_and_hw_spread(tmp_path: Path) -> None:
+    """Upgrade A1: failure error capture, stage timings, per-tool external recipes + clean ETA, per-card spread/DRAM/EDAC."""
+    import sqlite3
+
+    # 1. Error classifier covers common fleet failure modes
+    assert sched.classify_error("failed", "CUDA/TT-Metal out of memory allocating tensor") == "oom"
+    assert sched.classify_error("error", "Request timed out after 900s") == "timeout"
+    assert sched.classify_error("expired", "Heartbeat expired (SeedVR2)") == "heartbeat_expired"
+    assert sched.classify_error("failed", "failed to acquire h3-stack lock") == "stack_locked"
+    assert sched.classify_error("failed", "PCIe ARC message failed on device 3") == "hardware"
+    assert sched.classify_error("error", "ValueError: invalid width 123") == "invalid_input"
+    assert sched.classify_error("cancelled", "user cancelled") == "cancelled"
+    assert sched.classify_error("failed", "unexpected exit code 1") == "runtime_error"
+
+    # 2. Passive card spread + fake EDAC reader
+    fake_tt = tmp_path / "tt_sysfs"
+    for idx, (tc_mc, pw_uw) in enumerate(((62100, 58_000_000), (86400, 74_000_000))):
+        hw = fake_tt / f"tenstorrent!{idx}" / "device" / "hwmon" / "hwmon0"
+        hw.mkdir(parents=True)
+        (fake_tt / f"tenstorrent!{idx}" / "tt_aiclk").write_text("1000\n", encoding="utf-8")
+        (hw / "temp1_input").write_text(f"{tc_mc}\n", encoding="utf-8")
+        (hw / "power1_input").write_text(f"{pw_uw}\n", encoding="utf-8")
+    snap = sched.sample_tt_cards_passive(fake_tt)
+    assert snap is not None
+    assert snap["max_temp_c"] == 86.4
+    assert snap["min_temp_c"] == 62.1
+    assert snap["temp_spread_c"] == 24.3
+    assert snap["card_temps"] == {"tenstorrent!0": 62.1, "tenstorrent!1": 86.4}
+
+    fake_edac = tmp_path / "edac"
+    (fake_edac / "mc0").mkdir(parents=True)
+    (fake_edac / "mc0" / "ce_count").write_text("100\n", encoding="utf-8")
+    (fake_edac / "mc0" / "ue_count").write_text("0\n", encoding="utf-8")
+    assert sched.read_edac_counts(fake_edac) == (100, 0)
+
+    # 3. Additive SQLite migration on a legacy pre-upgrade archive.sqlite
+    arch_p = tmp_path / "archive.sqlite"
+    legacy = sqlite3.connect(arch_p)
+    legacy.execute(
+        "CREATE TABLE job_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, kind TEXT NOT NULL, tenant TEXT NOT NULL, status TEXT NOT NULL, render_s REAL)"
+    )
+    legacy.execute("INSERT INTO job_runs (ts_ms, kind, tenant, status, render_s) VALUES (1700000000000, 'video', 'operator', 'success', 75.0)")
+    legacy.commit()
+    legacy.close()
+
+    clk = _FakeClock()
+    edac_seq = iter([(100, 0), (102, 0), (102, 0), (102, 1)])
+    hw_seq = iter([
+        {"max_temp_c": 65.0, "min_temp_c": 60.0, "temp_spread_c": 5.0, "hottest_card": "tenstorrent!1", "total_power_w": 180.0, "card_temps": {"tenstorrent!0": 60.0, "tenstorrent!1": 65.0}},
+        {"max_temp_c": 86.4, "min_temp_c": 62.1, "temp_spread_c": 24.3, "hottest_card": "tenstorrent!1", "total_power_w": 260.0, "card_temps": {"tenstorrent!0": 62.1, "tenstorrent!1": 86.4}},
+        {"max_temp_c": 70.0, "min_temp_c": 64.0, "temp_spread_c": 6.0, "hottest_card": "tenstorrent!1", "total_power_w": 210.0, "card_temps": {"tenstorrent!0": 64.0, "tenstorrent!1": 70.0}},
+        {"max_temp_c": 72.0, "min_temp_c": 65.0, "temp_spread_c": 7.0, "hottest_card": "tenstorrent!1", "total_power_w": 220.0, "card_temps": {"tenstorrent!0": 65.0, "tenstorrent!1": 72.0}},
+    ])
+    tel = sched.TelemetryLog(tmp_path / "events.jsonl", wall_ms_fn=clk.wall_ms, archive_path=arch_p)
+    try:
+        s = sched.FairQueueScheduler(
+            kind="video",
+            clock=clk,
+            wall_ms_fn=clk.wall_ms,
+            telemetry=tel,
+            hw_sampler=lambda: next(hw_seq, None),
+            edac_sampler=lambda: next(edac_seq, None),
+        )
+        # Clean successful video with stage breakdown + DRAM + EDAC CE delta=2 + spread=24.3C
+        rec_v = {"model": "minimax_h3", "mode": "ref2va", "width": 1280, "height": 704, "frames": 243, "steps": 10}
+        s.note_enqueued("v-ok", tenant="operator", source="comfy-ui", summary="ref2va 243f 1280x704", recipe=rec_v)
+        s.note_direct_dispatch(sched.QueuedWork(work_id="v-ok", kind="video", tenant="operator", seq=1))
+        clk.advance(200.0)
+        s.note_finished(
+            "v-ok",
+            status="success",
+            est_s=195.0,
+            stages={"qwen_s": 8.0, "dit_s": 160.0, "vae_s": 24.0, "io_s": 8.0},
+            dram_free_mib=9120.5,
+        )
+
+        # Failed 5s video with OOM error must NOT pollute est_median_abs_err_video_s or avg_render_s!
+        s.note_enqueued("v-fail", tenant="friend", source="friend-ui", summary="ref2va 243f 1280x704", recipe=rec_v)
+        s.note_direct_dispatch(sched.QueuedWork(work_id="v-fail", kind="video", tenant="friend", seq=2))
+        clk.advance(5.0)
+        s.note_finished(
+            "v-fail",
+            status="error",
+            est_s=200.0,
+            error="RuntimeError: out of memory in VAE decode",
+            dram_free_mib=1024.0,
+        )
+
+        # External SeedVR2 failure + card-lock success + expired heartbeat preserve source & error
+        ext = sched.ExternalTaskRegistry(clock=clk, wall_ms_fn=clk.wall_ms, telemetry=tel)
+        ext.register("sv-1", name="SeedVR2 seedvr2-7b tp4-resident (4 clips)", tenant="operator", source="seedvr2")
+        clk.advance(90.0)
+        ext.set_state("sv-1", "failed", progress="TP4 resident DiT failed (rc=137)", error="SeedVR2JobError: TP4 resident DiT failed (rc=137)", stages={"dit_s": 70.0, "vae_s": 15.0})
+
+        ext.register("auto-card-1", name="lora-train", tenant="operator", source="card-lock", resumable=False)
+        clk.advance(120.0)
+        ext.set_state("auto-card-1", "done", progress="Finished")
+
+        ext.register("sv-exp", name="Wave3 Sweep", tenant="operator", source="seedvr2", heartbeat_ttl_s=60.0)
+        clk.advance(65.0)
+        ext.snapshot()  # triggers expiration
+
+        # Check Last (recent_tasks) includes error_category, error_summary, stages, peak_temp_c, temp_spread_c, edac deltas
+        last_rows = tel.archive.recent_tasks(limit=20)
+        by_id = {r["work_id"]: r for r in last_rows}
+        assert by_id["v-ok"]["stages"] == {"qwen_s": 8.0, "dit_s": 160.0, "vae_s": 24.0, "io_s": 8.0}
+        assert by_id["v-ok"]["peak_temp_c"] == 86.4
+        assert by_id["v-ok"]["temp_spread_c"] == 24.3
+        assert by_id["v-ok"]["dram_free_mib"] == 9120.5
+        assert by_id["v-ok"]["edac_ce_delta"] == 2
+        assert by_id["v-fail"]["error_category"] == "oom"
+        assert "out of memory" in (by_id["v-fail"]["error_summary"] or "")
+        assert by_id["v-fail"]["edac_ue_delta"] == 1
+        assert by_id["sv-1"]["error_category"] == "runtime_error"
+        assert "rc=137" in (by_id["sv-1"]["error_summary"] or "")
+        assert by_id["sv-exp"]["source"] == "seedvr2"
+        assert by_id["sv-exp"]["error_category"] == "heartbeat_expired"
+
+        # Check Insights
+        ins = tel.archive.insights(days=7, now_ms=clk.wall_ms())
+        # Clean ETA: only v-ok (|200 - 195| = 5.0s), NOT v-fail (|5 - 200| = 195.0s)!
+        assert ins["est_median_abs_err_video_s"] == 5.0
+        # Per-tool external models separated
+        assert "external:seedvr2" in ins["by_model"]
+        assert "external:card-lock" in ins["by_model"]
+        # Stage breakdown + bottleneck present
+        assert ins["stage_breakdown"]["video"]["bottleneck"] == "dit"
+        assert ins["by_model"]["minimax_h3"]["stages"]["bottleneck"] == "dit"
+        # Error breakdown present
+        assert ins["errors"]["by_category"]["oom"] == 1
+        assert ins["errors"]["by_category"]["heartbeat_expired"] == 1
+        assert len(ins["errors"]["recent"]) >= 3
+        # Per-card thermal spread + DRAM + EDAC present
+        th = ins["thermal"]
+        assert th["max_spread_c"] == 24.3
+        assert th["per_card_max_temp_c"]["tenstorrent!1"] == 86.4
+        assert th["per_card_max_temp_c"]["tenstorrent!0"] == 65.0
+        assert th["min_dram_free_mib"] == 1024.0
+        assert th["edac_ce_delta_total"] == 2
+        assert th["edac_ue_delta_total"] == 1
+    finally:
+        tel.close()
+
+    # 4. Emitters wired across queue_gate, h3_image_engine, h3_flux3_tp4, h3_seedvr2_job
+    qg_path = TOOLS_DIR / "tt_minimax_h3" / "queue_gate.py"
+    if not qg_path.is_file():
+        qg_path = TOOLS_DIR.parent / "comfyui" / "tt_minimax_h3" / "queue_gate.py"
+    qg_txt = qg_path.read_text(encoding="utf-8")
+    assert "read_h6_stage_counters" in qg_txt
+    assert "execution_error" in qg_txt
+    assert "set_timing(" in (TOOLS_DIR / "h3_image_engine.py").read_text(encoding="utf-8")
+    if (TOOLS_DIR / "h3_flux3_tp4.py").is_file():
+        assert "f_stages" in (TOOLS_DIR / "h3_flux3_tp4.py").read_text(encoding="utf-8")
+    if (TOOLS_DIR / "h3_seedvr2_job.py").is_file():
+        assert "final_err" in (TOOLS_DIR / "h3_seedvr2_job.py").read_text(encoding="utf-8")
+
+
+
+def test_paufine_keepalive_ext_peaks_243f_eta_and_quiet_disconnect(tmp_path: Path, capsys) -> None:
+    """24h paufine: passive card-lock keepalive/auto-complete, continuous ext peaks+EDAC, 243f ETA fallback, quiet HTTP disconnect, h3-stack scheduler path."""
+    import h3_video_api as vapi
+
+    clk = _FakeClock()
+    tel = sched.TelemetryLog(tmp_path / "events.jsonl", wall_ms_fn=clk.wall_ms, archive_path=tmp_path / "archive.sqlite")
+    hw_state: dict[str, Any] = {
+        "hw": {
+            "max_temp_c": 48.0, "min_temp_c": 44.0, "temp_spread_c": 4.0,
+            "hottest_card": "tenstorrent!3", "total_power_w": 120.0,
+            "card_temps": {"tenstorrent!0": 44.0, "tenstorrent!3": 48.0},
+        },
+        "edac": (1000, 0),
+    }
+    try:
+        ext = sched.ExternalTaskRegistry(
+            clock=clk,
+            wall_ms_fn=clk.wall_ms,
+            telemetry=tel,
+            hw_sampler=lambda: dict(hw_state["hw"]),
+            edac_sampler=lambda: hw_state["edac"],
+        )
+        # 1. Continuous peak thermal + EDAC delta on explicit task (register cool -> mid-run hot -> finish cool)
+        ext.register("sv-peak-1", name="SeedVR2 4 clips", tenant="operator", source="seedvr2", heartbeat_ttl_s=120.0)
+        clk.advance(60.0)
+        hw_state["hw"] = {
+            "max_temp_c": 76.4, "min_temp_c": 58.2, "temp_spread_c": 18.2,
+            "hottest_card": "tenstorrent!3", "total_power_w": 210.0,
+            "card_temps": {"tenstorrent!0": 58.2, "tenstorrent!3": 76.4},
+        }
+        ext.heartbeat("sv-peak-1", progress="clip 2/4")
+        clk.advance(60.0)
+        hw_state["hw"] = {
+            "max_temp_c": 54.0, "min_temp_c": 49.0, "temp_spread_c": 5.0,
+            "hottest_card": "tenstorrent!2", "total_power_w": 130.0,
+            "card_temps": {"tenstorrent!0": 49.0, "tenstorrent!2": 54.0, "tenstorrent!3": 53.0},
+        }
+        hw_state["edac"] = (1003, 1)
+        ext.set_state("sv-peak-1", "done", progress="4/4 done")
+
+        # 2. Passive keepalive past 120s TTL while h3_stack.lock is held, then clean auto-complete after release grace
+        hw_state["hw"] = {
+            "max_temp_c": 66.5, "min_temp_c": 51.0, "temp_spread_c": 15.5,
+            "hottest_card": "tenstorrent!3", "total_power_w": 188.0,
+            "card_temps": {"tenstorrent!0": 51.0, "tenstorrent!3": 66.5},
+        }
+        hw_state["edac"] = (1010, 1)
+        ext.register("w5-prof-101", name="w5-prof-101", tenant="operator", source="seedvr2", heartbeat_ttl_s=120.0)
+        for _ in range(3):
+            clk.advance(60.0)  # 180s total > 120s TTL!
+            ext.observe_card_activity(cards_held=True, lock_reason="w5-prof", hw_sample=dict(hw_state["hw"]))
+        # Must still be running (zero false heartbeat_expired!)
+        assert any(t["task_id"] == "w5-prof-101" and t["state"] == "running" for t in ext.snapshot())
+        # Cards release -> within grace period still running so clean set_state can arrive
+        ext.observe_card_activity(cards_held=False, lock_reason=None, hw_sample=dict(hw_state["hw"]))
+        clk.advance(5.0)
+        ext.observe_card_activity(cards_held=False, lock_reason=None, hw_sample=dict(hw_state["hw"]))
+        assert any(t["task_id"] == "w5-prof-101" and t["state"] == "running" for t in ext.snapshot())
+        # Past release grace (15s) -> auto-completes cleanly with active render_s=180.0 (not 197s!)
+        hw_state["edac"] = (1012, 1)
+        clk.advance(12.0)
+        ext.observe_card_activity(cards_held=False, lock_reason=None, hw_sample=dict(hw_state["hw"]))
+        assert not any(t["task_id"] == "w5-prof-101" for t in ext.snapshot())
+
+        # 3. Sequential scripts where A omits set_state and B takes a new lock -> A completes cleanly, B stays alive
+        ext.register("w5-profA-1", name="w5-profA-1", tenant="operator", source="seedvr2", heartbeat_ttl_s=120.0)
+        clk.advance(40.0)
+        ext.observe_card_activity(cards_held=True, lock_reason="w5-profA", hw_sample=dict(hw_state["hw"]))
+        clk.advance(40.0)
+        ext.register("w5-profB-2", name="w5-profB-2", tenant="operator", source="seedvr2", heartbeat_ttl_s=120.0)
+        ext.observe_card_activity(cards_held=True, lock_reason="w5-profB", hw_sample=dict(hw_state["hw"]))
+        clk.advance(16.0)
+        ext.observe_card_activity(cards_held=True, lock_reason="w5-profB", hw_sample=dict(hw_state["hw"]))
+        snap_ab = ext.snapshot()
+        assert not any(t["task_id"] == "w5-profA-1" for t in snap_ab)
+        assert any(t["task_id"] == "w5-profB-2" and t["state"] == "running" for t in snap_ab)
+        ext.set_state("w5-profB-2", "done", progress="ok")
+
+        # 4. True crash (never held cards) still expires with heartbeat_expired
+        ext.register("crash-no-lock", name="Crash Before Lock", tenant="operator", source="seedvr2", heartbeat_ttl_s=60.0)
+        clk.advance(65.0)
+        ext.observe_card_activity(cards_held=False, lock_reason=None, hw_sample=None)
+
+        import sqlite3
+        by_id = {r["work_id"]: r for r in tel.archive.recent_tasks(limit=20)}
+        assert by_id["sv-peak-1"]["status"] == "done"
+        assert by_id["sv-peak-1"]["peak_temp_c"] == 76.4
+        assert by_id["sv-peak-1"]["temp_spread_c"] == 18.2
+        assert by_id["sv-peak-1"]["edac_ce_delta"] == 3
+        assert by_id["sv-peak-1"]["edac_ue_delta"] == 1
+        with contextlib.closing(sqlite3.connect(tmp_path / "archive.sqlite")) as _sc:
+            hc, pw = _sc.execute("SELECT hottest_card, peak_power_w FROM job_runs WHERE work_id = 'sv-peak-1'").fetchone()
+        assert hc == "tenstorrent!3" and pw == 210.0
+
+        assert by_id["w5-prof-101"]["status"] == "done"
+        assert by_id["w5-prof-101"].get("error_category") is None
+        assert by_id["w5-prof-101"]["render_s"] == 180.0
+        assert by_id["w5-prof-101"]["peak_temp_c"] == 66.5
+        assert by_id["w5-prof-101"]["edac_ce_delta"] == 2
+
+        assert by_id["w5-profA-1"]["status"] == "done"
+        assert by_id["w5-profA-1"].get("error_category") is None
+        assert by_id["crash-no-lock"]["status"] == "expired"
+        assert by_id["crash-no-lock"]["error_category"] == "heartbeat_expired"
+
+        # 5. Cold-start 243f video ETA: steps=10 matches archived steps=None 243f (~310s) before cross-frame scaling
+        fq = sched.FairQueueScheduler(kind="video", clock=clk, wall_ms_fn=clk.wall_ms, telemetry=tel)
+        for dur in (310.3, 308.7, 334.0):
+            fq._record_recipe_duration_locked(
+                {"model": "minimax_h3", "mode": "ref2va", "width": 1280, "height": 704, "frames": 243},
+                dur,
+            )
+        fq._record_recipe_duration_locked(
+            {"model": "minimax_h3", "mode": "fl2va", "width": 1280, "height": 704, "frames": 141, "steps": 10},
+            59.4,
+        )
+        est_243 = fq.estimate_for_recipe(
+            {"model": "minimax_h3", "mode": "ref2va", "width": 1280, "height": 704, "frames": 243, "steps": 10}
+        )
+        assert est_243 == 310.3, f"Expected 310.3s from archived 243f steps=None bucket, got {est_243}"
+
+        # Step scaling when both cached and target steps are explicit on same frames
+        fq_st = sched.FairQueueScheduler(kind="video", clock=clk, wall_ms_fn=clk.wall_ms, telemetry=tel)
+        fq_st._record_recipe_duration_locked(
+            {"model": "minimax_h3", "mode": "ref2va", "width": 1280, "height": 704, "frames": 73, "steps": 10},
+            65.0,
+        )
+        est_16st = fq_st.estimate_for_recipe(
+            {"model": "minimax_h3", "mode": "ref2va", "width": 1280, "height": 704, "frames": 73, "steps": 16}
+        )
+        assert est_16st is not None and 85.0 <= est_16st <= 110.0, f"Expected scaled 16st ETA, got {est_16st}"
+        est_cold_243 = fq_st.estimate_for_recipe(
+            {"model": "minimax_h3", "mode": "ref2va", "width": 1280, "height": 704, "frames": 243, "steps": 10}
+        )
+        assert est_cold_243 is not None and est_cold_243 >= 160.0, f"Expected frame-scaled 243f ETA, got {est_cold_243}"
+    finally:
+        tel.close()
+
+    # 6. Coordinator end-to-end keepalive: explicit task holding h3_stack.lock stays alive past TTL with zero auto-card duplicate
+    lock_p = tmp_path / "coord_lock.json"
+    cfg_c = vapi.GatewayConfig(
+        host="127.0.0.1", port=0, comfy_url="http://127.0.0.1:9",
+        comfy_input_dir=tmp_path, comfy_output_dir=tmp_path,
+        ready_file=tmp_path / "h6.ready", image_backend_url="http://127.0.0.1:9",
+        stack_lock_file=lock_p, scheduler_log_path=tmp_path / "coord_events.jsonl",
+    )
+    coord = vapi._SchedulerCoordinator(cfg_c)
+    try:
+        clk_c = _FakeClock()
+        coord._external._clock = clk_c
+        coord._external._wall_ms = clk_c.wall_ms
+        coord.external_tasks.register("w5-live-1", name="w5-live-1", tenant="operator", source="seedvr2", heartbeat_ttl_s=60.0)
+        lock_p.write_text(json.dumps({"locked": True, "reason": "w5-live"}), encoding="utf-8")
+        for _ in range(3):
+            clk_c.advance(30.0)  # 90s > 60s TTL
+            coord._observe_unregistered_card_activity(refcnt=6, active_stack="unknown")
+        snap_live = coord.external_tasks.snapshot()
+        assert len(snap_live) == 1 and snap_live[0]["task_id"] == "w5-live-1"
+        lock_p.unlink()
+        coord._observe_unregistered_card_activity(refcnt=0, active_stack="h3image")
+        clk_c.advance(20.0)
+        coord._observe_unregistered_card_activity(refcnt=0, active_stack="h3image")
+        assert coord.external_tasks.snapshot() == []
+        arch_c = {r["work_id"]: r for r in coord.telemetry.archive.recent_tasks(limit=10)}
+        assert arch_c["w5-live-1"]["status"] == "done"
+        assert not any(k.startswith("auto-card-") for k in arch_c)
+    finally:
+        coord.close()
+
+    # 7. _ReusableThreadingHTTPServer.handle_error silences benign disconnects, keeps real exceptions
+    srv = vapi._ReusableThreadingHTTPServer(("127.0.0.1", 0), vapi.http.server.BaseHTTPRequestHandler)
+    try:
+        capsys.readouterr()
+        for benign in (BrokenPipeError("pipe"), ConnectionResetError(104, "reset")):
+            try:
+                raise benign
+            except OSError:
+                srv.handle_error(None, ("127.0.0.1", 12345))
+        err_quiet = capsys.readouterr().err
+        assert err_quiet == "", f"Benign disconnect leaked stderr: {err_quiet!r}"
+
+        try:
+            raise ValueError("real handler bug")
+        except ValueError:
+            srv.handle_error(None, ("127.0.0.1", 12345))
+        err_real = capsys.readouterr().err
+        assert "ValueError: real handler bug" in err_real
+    finally:
+        srv.server_close()
+
+    # 8. h3-stack verify-deploy compares tt_minimax_h3/h3_queue_scheduler.py and rejects stale top-level custom_nodes/h3_queue_scheduler.py
+    import struct as _st
+    import subprocess
+    h3_stack_bin = TOOLS_DIR / "h3-stack"
+    if not h3_stack_bin.is_file():
+        h3_stack_bin = TOOLS_DIR.parent / "scripts" / "h3-stack.sh"
+    h3_dir = tmp_path / "h3_d"
+    comfy_dir = tmp_path / "comfy_d"
+    friend_dir = tmp_path / "friend_d"
+    for d in (
+        h3_dir,
+        comfy_dir / "custom_nodes" / "tt_minimax_h3" / "remote_workflows",
+        comfy_dir / "input",
+        friend_dir / "custom_nodes" / "tt_minimax_h3" / "example_workflows",
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+    for fn in ("h3_3card_nodes.py", "h6_nodes.py"):
+        (h3_dir / fn).write_text("# ok\n", encoding="utf-8")
+        (comfy_dir / "custom_nodes" / fn).write_text("# ok\n", encoding="utf-8")
+    (h3_dir / "h3_fast_media.abi3.so").write_bytes(b"ELF")
+    for fn in ("nodes.py", "__init__.py"):
+        (comfy_dir / "custom_nodes" / "tt_minimax_h3" / fn).write_text("# ok\n", encoding="utf-8")
+        (friend_dir / "custom_nodes" / "tt_minimax_h3" / fn).write_text("# ok\n", encoding="utf-8")
+    (h3_dir / "h3_queue_scheduler.py").write_text("# sched\n", encoding="utf-8")
+    (comfy_dir / "custom_nodes" / "tt_minimax_h3" / "h3_queue_scheduler.py").write_text("# sched\n", encoding="utf-8")
+    rwf = json.dumps({"nodes": [{"id": 1, "type": "TTMiniMaxH3GenerateRemote"}]})
+    (comfy_dir / "custom_nodes" / "tt_minimax_h3" / "remote_workflows" / "04-Remote.json").write_text(rwf, encoding="utf-8")
+    (friend_dir / "custom_nodes" / "tt_minimax_h3" / "example_workflows" / "04-Remote.json").write_text(rwf, encoding="utf-8")
+    (comfy_dir / "input" / "bakeoff_ok.png").write_bytes(b"\x89PNG\r\n\x1a\n" + _st.pack(">I4sII", 13, b"IHDR", 1280, 704))
+    env = dict(os.environ, H3_DIR=str(h3_dir), H3_COMFY_DIR=str(comfy_dir), H3_REMOTE_CLIENT_DIR=str(friend_dir))
+    r_clean = subprocess.run([str(h3_stack_bin), "verify-deploy", "--json"], env=env, capture_output=True, text=True, timeout=15)
+    assert r_clean.returncode == 0, f"Expected verify-deploy PASS with tt_minimax_h3/h3_queue_scheduler.py:\n{r_clean.stdout}"
+    # Inject stale top-level custom_nodes/h3_queue_scheduler.py -> must FAIL!
+    (comfy_dir / "custom_nodes" / "h3_queue_scheduler.py").write_text("# sched\n", encoding="utf-8")
+    r_stale = subprocess.run([str(h3_stack_bin), "verify-deploy", "--json"], env=env, capture_output=True, text=True, timeout=15)
+    assert r_stale.returncode != 0, f"Expected verify-deploy FAIL on stale top-level h3_queue_scheduler.py:\n{r_stale.stdout}"
+
+
+def test_all_model_classify_graph_delegation_and_model_exposure(tmp_path: Path) -> None:
+    """Wave A: 14-node GRAPH_NODE_SPECS, COMBO labels, auto/size_preset dims, delegation dedup, and model exposure."""
+    # 1. TT-USDU-Video paired with StackLoader (as built by h3_video_api) classifies as tt_usdu_video, inherits frames, non-delegated
+    g_vusdu = {
+        "1": {
+            "class_type": "TTMiniMaxH3StackLoader",
+            "inputs": {
+                "mode": "fl2va — Image / Text",
+                "canvas": "Custom",
+                "custom_width": 1024,
+                "custom_height": 576,
+                "duration": "Custom",
+                "custom_frames": 73,
+            },
+        },
+        "2": {"class_type": "LoadVideo", "inputs": {"file": "clip.mp4"}},
+        "3": {
+            "class_type": "TTMiniMaxH3VideoUltimateUpscale",
+            "inputs": {
+                "resolution_preset": "2K Widescreen 16:9 (1920x1056)",
+                "width": 1920,
+                "height": 1056,
+                "steps": 5,
+                "prompt": "crisp cinema detail",
+            },
+        },
+    }
+    c_vusdu = sched.classify_graph(g_vusdu)
+    assert c_vusdu["model"] == "tt_usdu_video"
+    assert c_vusdu["delegated"] is False
+    rec_vusdu = sched.extract_graph_recipe(g_vusdu)
+    assert rec_vusdu["model"] == "tt_usdu_video"
+    assert rec_vusdu["mode"] == "video_usdu"
+    assert rec_vusdu["width"] == 1920 and rec_vusdu["height"] == 1056
+    assert rec_vusdu["frames"] == 73 and rec_vusdu["steps"] == 5
+
+    # auto_1_5x preset must NOT fall through to widget default 1920x1056
+    g_vusdu_auto = {
+        "2": {"class_type": "LoadVideo", "inputs": {"file": "clip.mp4"}},
+        "3": {
+            "class_type": "TTMiniMaxH3VideoUltimateUpscale",
+            "inputs": {
+                "resolution_preset": "Auto 1.5x Match Aspect (Zero Crop · Recommended)",
+                "width": 1920,
+                "height": 1056,
+                "steps": 5,
+            },
+        },
+    }
+    rec_auto = sched.extract_graph_recipe(g_vusdu_auto)
+    assert rec_auto["model"] == "tt_usdu_video"
+    assert "width" not in rec_auto and "height" not in rec_auto
+    sum_auto, _ = sched.extract_graph_task_info(g_vusdu_auto)
+    assert sum_auto is not None and "LoadVideo" not in sum_auto
+
+    # 2. SeedVR2 single & batch: seedvr2_7b delegates; real COMBO label tt_usdu_video does NOT delegate; blank backend safe
+    g_sv2 = {
+        "1": {"class_type": "LoadVideo", "inputs": {"file": "shot.mp4"}},
+        "2": {"class_type": "TTMiniMaxH3SeedVR2Upscale", "inputs": {"resolution_preset": "2K Widescreen 16:9 (1920x1056)"}},
+    }
+    c_sv2 = sched.classify_graph(g_sv2)
+    assert c_sv2["model"] == "seedvr2_7b" and c_sv2["delegated"] is True
+    s_sv2, _ = sched.extract_graph_task_info(g_sv2)
+    assert s_sv2 is not None and "LoadVideo" not in s_sv2
+
+    g_batch_vusdu = {
+        "1": {
+            "class_type": "TTMiniMaxH3SeedVR2BatchUpscale",
+            "inputs": {"backend": "tt_usdu_video — TT-USDU Fast 2K (Zero Service Stop)"},
+        }
+    }
+    c_bv = sched.classify_graph(g_batch_vusdu)
+    assert c_bv["model"] == "tt_usdu_video" and c_bv["delegated"] is False
+
+    g_batch_sv2 = {
+        "1": {
+            "class_type": "TTMiniMaxH3SeedVR2BatchUpscale",
+            "inputs": {"backend": "seedvr2_7b — SeedVR2-7B Hero 2K (Best Quality)"},
+        }
+    }
+    c_bs = sched.classify_graph(g_batch_sv2)
+    assert c_bs["model"] == "seedvr2_7b" and c_bs["delegated"] is True
+
+    g_batch_blank = {"1": {"class_type": "TTMiniMaxH3SeedVR2BatchUpscale", "inputs": {"backend": "   "}}}
+    assert sched.classify_graph(g_batch_blank)["model"] == "seedvr2_7b"
+
+    # 3. H3-Image size_preset parsing (leading 2048x2048 and Auto), USDU stills, FLUX3/PUP local vs remote, MASTER non-delegated
+    g_img = {
+        "1": {
+            "class_type": "TTMiniMaxH3ImageGenerate",
+            "inputs": {"size_preset": "2048x2048 · 4 MP Square (1:1 · ~2s) [Default]", "width": 1024, "height": 1024},
+        }
+    }
+    c_img = sched.classify_graph(g_img)
+    assert c_img["model"] == "h3image" and c_img["delegated"] is True
+    rec_img = sched.extract_graph_recipe(g_img)
+    assert rec_img["width"] == 2048 and rec_img["height"] == 2048
+
+    g_img_auto = {
+        "1": {
+            "class_type": "TTMiniMaxH3ImageGenerate",
+            "inputs": {"size_preset": "Auto (Match Ref 1 Aspect)", "width": 2048, "height": 2048},
+        }
+    }
+    rec_ia = sched.extract_graph_recipe(g_img_auto)
+    assert "width" not in rec_ia and "height" not in rec_ia
+
+    g_usdu_stills = {"1": {"class_type": "LoadImage", "inputs": {}}, "2": {"class_type": "TTMiniMaxH3UltimateUpscale", "inputs": {}}}
+    c_us = sched.classify_graph(g_usdu_stills)
+    assert c_us["model"] == "tt_usdu_stills" and c_us["delegated"] is True
+
+    g_flux_local = {"1": {"class_type": "TTFlux3Generate", "inputs": {"server_url": "http://127.0.0.1:8199"}}}
+    assert sched.classify_graph(g_flux_local)["model"] == "flux3"
+    assert sched.classify_graph(g_flux_local)["delegated"] is True
+
+    g_flux_rem = {"1": {"class_type": "TTFlux3Generate", "inputs": {"server_url": "http://203.0.113.11:8199"}}}
+    assert sched.classify_graph(g_flux_rem)["model"] == "flux3_remote"
+    assert sched.classify_graph(g_flux_rem)["delegated"] is False
+
+    g_pup_local = {"1": {"class_type": "TTFlux3UpsamplePrompt", "inputs": {"server_url": "http://127.0.0.1:8199"}}}
+    assert sched.classify_graph(g_pup_local)["model"] == "flux3_pup"
+    assert sched.classify_graph(g_pup_local)["delegated"] is True
+
+    g_pup_rem = {"1": {"class_type": "TTFlux3UpsamplePrompt", "inputs": {"server_url": "http://203.0.113.11:8199"}}}
+    assert sched.classify_graph(g_pup_rem)["model"] == "flux3_pup_remote"
+    assert sched.classify_graph(g_pup_rem)["delegated"] is False
+
+    g_master = {
+        "1": {"class_type": "TTMiniMaxH3ImageGenerate", "inputs": {"size_preset": "2048x2048 · 4 MP"}},
+        "2": {"class_type": "TTMiniMaxH3StackLoader", "inputs": {"mode": "fl2va — Image / Text", "custom_frames": 73}},
+    }
+    c_m = sched.classify_graph(g_master)
+    assert c_m["model"] == "minimax_h3" and c_m["delegated"] is False
+
+    g_sw = {"1": {"class_type": "TTMiniMaxH3StackSwitch", "inputs": {"target_stack": "flux3"}}}
+    assert sched.classify_graph(g_sw)["model"] == "stack_switch"
+    assert sched.classify_graph(g_sw)["delegated"] is True
+
+    # 4. Delegated proxy ok finishes skip archive & recent_tasks, while errors are kept; model exposed in view/recent_tasks/ExternalTask/insights
+    clk = _FakeClock()
+    tel = sched.TelemetryLog(tmp_path / "events.jsonl", wall_ms_fn=clk.wall_ms)
+    try:
+        s = sched.FairQueueScheduler(kind="video", clock=clk, wall_ms_fn=clk.wall_ms, telemetry=tel, hw_sampler=lambda: None)
+        s.note_enqueued("p_ok", tenant="operator", source="comfy-ui", summary="seedvr2_7b", recipe={"model": "seedvr2_7b"})
+        w_ok = sched.QueuedWork(work_id="p_ok", kind="video", tenant="operator", seq=s.seq_for("p_ok"))
+        # view() exposes model on waiting & now (and falls back to classify_graph when recipe absent)
+        v_wait = s.view([w_ok], [], {}, clk.wall_ms())
+        assert v_wait["waiting"][0]["model"] == "seedvr2_7b"
+        v_fb = s.view([sched.QueuedWork(work_id="fb1", kind="video", tenant="operator", seq=99)], [], {}, clk.wall_ms(), graphs_by_id={"fb1": g_vusdu})
+        assert v_fb["waiting"][0]["model"] == "tt_usdu_video"
+
+        s.pick_next([w_ok], [])
+        v_now = s.view([], [w_ok], {}, clk.wall_ms())
+        assert v_now["now"]["model"] == "seedvr2_7b"
+        clk.advance(120.0)
+        s.note_finished("p_ok", status="success", delegated=True)
+
+        # Delegated proxy error MUST still be recorded
+        s.note_enqueued("p_err", tenant="operator", source="comfy-ui", summary="seedvr2_7b", recipe={"model": "seedvr2_7b"})
+        w_err = sched.QueuedWork(work_id="p_err", kind="video", tenant="operator", seq=s.seq_for("p_err"))
+        s.pick_next([w_err], [])
+        clk.advance(3.0)
+        s.note_finished("p_err", status="error", error="boom", delegated=True)
+
+        # ExternalTask with explicit model across set_state, _expire_locked, observe_card_activity
+        ext = sched.ExternalTaskRegistry(clock=clk, wall_ms_fn=clk.wall_ms, telemetry=tel, hw_sampler=lambda: None, edac_sampler=lambda: None, release_grace_s=5.0)
+        reg = ext.register("sv2-1", name="SeedVR2 7B", tenant="friend", source="seedvr2", model="seedvr2_7b")
+        assert reg["model"] == "seedvr2_7b"
+        clk.advance(60.0)
+        ext.set_state("sv2-1", "done", progress="ok")
+
+        ext.register("lora-1", name="LoRA R4", tenant="operator", source="h3_lora_train", model="h3_lora_train", heartbeat_ttl_s=30.0)
+        ext.observe_card_activity(cards_held=True, lock_reason="lora")
+        clk.advance(10.0)
+        ext.observe_card_activity(cards_held=False)
+        clk.advance(6.0)
+        ext.observe_card_activity(cards_held=False)  # auto-completes via observe_card_activity
+
+        ext.register("sv3-exp", name="SeedVR2 3B", tenant="operator", source="seedvr2", model="seedvr2_3b", heartbeat_ttl_s=15.0)
+        clk.advance(20.0)
+        ext.snapshot()  # expires via _expire_locked
+
+        # Invalid model tag rejected
+        with pytest.raises(sched.BadSchedulerInputError):
+            ext.register("bad-m", name="Bad", tenant="operator", model="bad model with spaces!")
+
+        arch_rows = {r["work_id"]: r for r in tel.archive.recent_tasks(limit=20)}
+        tel_rows = {r["work_id"]: r for r in tel.recent_tasks(limit=20, now_ms=clk.wall_ms())}
+        assert "p_ok" not in arch_rows and "p_ok" not in tel_rows
+        assert "p_err" in arch_rows and arch_rows["p_err"]["model"] == "seedvr2_7b"
+        assert arch_rows["sv2-1"]["model"] == "seedvr2_7b"
+        assert tel_rows["sv2-1"]["model"] == "seedvr2_7b"
+        assert arch_rows["lora-1"]["model"] == "h3_lora_train"
+        assert arch_rows["sv3-exp"]["model"] == "seedvr2_3b"
+
+        ins = tel.archive.insights(days=7, now_ms=clk.wall_ms())
+        assert "seedvr2_7b" in ins["by_model"]
+        assert "h3_lora_train" in ins["by_model"]
+        assert "seedvr2_3b" in ins["by_model"]
+        assert "external:seedvr2" not in ins["by_model"]
+
+        # Queue gate passes delegated=True for proxy graphs on finish
+        class _FakePQ:
+            def __init__(self) -> None:
+                self.mutex = threading.Lock()
+                self.not_empty = threading.Condition(self.mutex)
+                self.queue: list[Any] = []
+                self.currently_running: dict[int, Any] = {}
+                self.task_counter = 1
+                self.history: dict[str, Any] = {}
+            def put(self, it: Any) -> None:
+                with self.not_empty:
+                    self.queue.append(it)
+                    self.not_empty.notify_all()
+            def get(self, timeout: float | None = None) -> Any:
+                return None
+            def task_done(self, item_id: Any, hist: Any, st: Any, process_item: Any = None) -> None:
+                with self.mutex:
+                    self.currently_running.pop(item_id, None)
+
+        import tt_minimax_h3.queue_gate as qg
+        pq = _FakePQ()
+        gate = qg.install_on_queue(pq, clock=clk, wall_ms_fn=clk.wall_ms, telemetry=tel)
+        assert gate is not None
+        pq.put((1.0, "gate_proxy_1", g_sv2, {}))
+        got = pq.get(timeout=0.1)
+        assert got is not None
+        clk.advance(50.0)
+        pq.task_done(got[1], {}, {"status_str": "success"})
+        assert "gate_proxy_1" not in {r["work_id"] for r in tel.archive.recent_tasks(limit=30)}
+    finally:
+        tel.close()
+
+
+def test_saudit_vuln2_vuln6_malformed_port_and_post_close_archive(tmp_path: Path) -> None:
+    """/saudit VULN-2 + VULN-6: malformed server_url port never crashes classify_graph; TelemetryLog/Archive.close() never reopens SQLite."""
+    # VULN-2: out-of-range and non-numeric port must NOT raise ValueError
+    for bad_u in ("http://127.0.0.1:99999", "http://localhost:abc", "http://[::1]:bad"):
+        g = {"1": {"class_type": "TTFlux3Generate", "inputs": {"server_url": bad_u}}}
+        c = sched.classify_graph(g)
+        assert c["model"] == "flux3"
+
+    # VULN-6: after tel.close(), subsequent record()/record_event() must NOT re-open archive._conn
+    tel = sched.TelemetryLog(tmp_path / "closed_events.jsonl")
+    arch = tel.archive
+    assert arch is not None
+    tel.close()
+    assert arch._conn is None
+    tel.record("finish", actor="operator", target={"work_id": "late1", "kind": "image", "model": "h3image"}, metrics={"status": "done", "render_s": 1.0})
+    assert arch._conn is None, "VULN-6: TelemetryLog.record() re-opened archive.sqlite after close()!"
+    arch.record_event({"type": "finish", "actor": "operator", "target": {"work_id": "late2", "kind": "image", "model": "h3image"}, "metrics": {"status": "done", "render_s": 1.0}})
+    assert arch._conn is None, "VULN-6: OptimizationArchive.record_event() re-opened archive.sqlite after close()!"
+
+
+def test_wave3_scheduler_client_close_handoff_atomic_and_lora_graph(tmp_path: Path, monkeypatch) -> None:
+    """Wave 3 #45/#46/#47: SchedulerTaskClient HTTPError close, CardServiceHandoff atomic 0o644/symlink/rollback, LoRA settings_key & summary/recipe."""
+    import io
+    import stat
+    import urllib.error
+
+    # 1. #45: SchedulerTaskClient._post closes HTTPError socket and returns None
+    closed: list[bool] = []
+
+    class _TrackedFP(io.BytesIO):
+        def close(self) -> None:
+            closed.append(True)
+            super().close()
+
+    held_err = urllib.error.HTTPError("http://127.0.0.1:8197/scheduler/tasks/register", 400, "Bad", {}, _TrackedFP(b"bad"))
+    monkeypatch.setattr(
+        sched.urllib.request,
+        "urlopen",
+        lambda _req, timeout=5: (_ for _ in ()).throw(held_err),
+    )
+    cli = sched.SchedulerTaskClient("http://127.0.0.1:8197", task_id="t-w3", name="W3", owner_token_file=tmp_path / "no.tok")
+    assert cli.register() is False
+    assert closed == [True] and (held_err.fp is None or held_err.fp.closed)
+    monkeypatch.undo()
+
+    # 2. #46: CardServiceHandoff restores lock with 0o644 even under strict umask, refuses symlink target, and rolls back lock on systemctl start failure
+    lock_p = tmp_path / "h3_stack.lock"
+    orig_bytes = json.dumps({"locked": True, "reason": "lora-w3"}).encode("utf-8")
+    lock_p.write_bytes(orig_bytes)
+
+    # 2a. systemctl start fails (rc=1) -> lock MUST be restored immediately with 0o644!
+    old_umask = os.umask(0o077)
+    try:
+        h_fail = sched.CardServiceHandoff(
+            stack="h3image",
+            lock_file=lock_p,
+            refcnt_fn=lambda: 0,
+            run_cmd=lambda _argv: 1,
+            sleep_fn=lambda _s: None,
+        )
+        assert h_fail.on_pause_hand_to_inference() is False
+        assert lock_p.is_file() and lock_p.read_bytes() == orig_bytes
+        assert stat.S_IMODE(lock_p.lstat().st_mode) == 0o644
+
+        # 2b. Successful pause -> resume restores 0o644 under umask 0o077
+        h_ok = sched.CardServiceHandoff(
+            stack="h3image",
+            lock_file=lock_p,
+            refcnt_fn=lambda: 0,
+            run_cmd=lambda _argv: 0,
+            sleep_fn=lambda _s: None,
+        )
+        assert h_ok.on_pause_hand_to_inference() is True
+        assert not lock_p.exists()
+        assert h_ok.on_resume_reclaim_cards() is True
+        assert lock_p.is_file() and lock_p.read_bytes() == orig_bytes
+        assert stat.S_IMODE(lock_p.lstat().st_mode) == 0o644
+
+        # 2c. Symlink planted at lock_p before resume -> refused, target untouched, zero leftover tmp files
+        victim = tmp_path / "victim.txt"
+        victim.write_text("KEEP", encoding="utf-8")
+        h_sym = sched.CardServiceHandoff(
+            stack="h3image",
+            lock_file=lock_p,
+            refcnt_fn=lambda: 0,
+            run_cmd=lambda _argv: 0,
+            sleep_fn=lambda _s: None,
+        )
+        assert h_sym.on_pause_hand_to_inference() is True
+        lock_p.symlink_to(victim)
+        assert h_sym.on_resume_reclaim_cards() is True
+        assert victim.read_text(encoding="utf-8") == "KEEP"
+        assert lock_p.is_symlink()
+        assert not list(tmp_path.glob(".h3_stack.lock.tmp_*"))
+    finally:
+        os.umask(old_umask)
+
+    # 3. #47: LoRA settings_key parity (legacy == "" == "none" == "None (Main Model)") and summary/recipe surfacing for real LoRA
+    base_loader = {"mode": "fl2va", "profile": "bfp8_sparse", "custom_width": 1280, "custom_height": 704, "custom_frames": 73}
+    g_legacy = {"1": {"class_type": "TTMiniMaxH3StackLoader", "inputs": dict(base_loader)}}
+    g_empty = {"1": {"class_type": "TTMiniMaxH3StackLoader", "inputs": {**base_loader, "lora_name": "", "lora_scale": 1.0}}}
+    g_none = {"1": {"class_type": "TTMiniMaxH3StackLoader", "inputs": {**base_loader, "lora_name": "none", "lora_scale": 0.5}}}
+    g_main = {"1": {"class_type": "TTMiniMaxH3StackLoader", "inputs": {**base_loader, "lora_name": "None (Main Model)", "lora_scale": 1.0}}}
+    g_lora = {"1": {"class_type": "TTMiniMaxH3StackLoader", "inputs": {**base_loader, "lora_name": "char1", "lora_scale": 0.8}}}
+
+    k_leg = sched.settings_key(g_legacy)
+    assert sched.settings_key(g_empty) == k_leg
+    assert sched.settings_key(g_none) == k_leg
+    assert sched.settings_key(g_main) == k_leg
+    assert sched.settings_key(g_lora) != k_leg
+
+    for g_nolora in (g_legacy, g_empty, g_none, g_main):
+        summ_n, _ = sched.extract_graph_task_info(g_nolora)
+        rec_n = sched.extract_graph_recipe(g_nolora)
+        assert summ_n is not None and "lora:" not in summ_n
+        assert "lora" not in rec_n
+
+    summ_l, _ = sched.extract_graph_task_info(g_lora)
+    rec_l = sched.extract_graph_recipe(g_lora)
+    assert summ_l is not None and "lora:char1" in summ_l
+    assert rec_l.get("lora") == "char1"
+
 

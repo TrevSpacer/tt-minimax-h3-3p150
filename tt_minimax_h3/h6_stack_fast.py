@@ -21,6 +21,8 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import concurrent.futures
+import ctypes
+import gc
 import hashlib
 import json
 import math
@@ -143,6 +145,167 @@ SP_CCL_LARGE_RELEASE_ROWS = 32_768
 MOD_DEV_CACHE_MAX = 2
 ADALN_IN_DIM = 8
 SWAP_TIMING_ROUND_DIGITS = 3
+MAX_LORA_HOST_BUNDLES = 3
+LORA_MERGE_CHUNK_BLOCKS = 4
+LORA_SCALE_MIN = -4.0
+LORA_SCALE_MAX = 4.0
+LORA_SCALE_ROUND_DIGITS = 6
+
+
+def _max_lora_host_bundles() -> int:
+    """Resolve host-RAM LoRA LRU slot cap from H3_MAX_LORA_HOST_BUNDLES (clamped >= 1)."""
+    raw = os.environ.get("H3_MAX_LORA_HOST_BUNDLES")
+    if raw is None or not str(raw).strip():
+        return MAX_LORA_HOST_BUNDLES
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        return MAX_LORA_HOST_BUNDLES
+    return max(1, val)
+
+
+def _trim_host_ram() -> None:
+    """Reclaim Python cycles and ask glibc malloc to return freed arenas to the OS."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def prepare_lora_cpu_weights(
+    ckpt_path: str,
+    lora_path: str,
+    lora_scale: float,
+    *,
+    nblocks: int,
+    tp: int,
+    hc: int,
+    hd_c: int,
+    ffn_c: int,
+    use_halfsplit_rope: bool,
+    include_lofi: bool,
+    lofi_range: tuple[int, int],
+    want_tr: bool,
+    block_start: int = 0,
+    block_end: int | None = None,
+) -> dict[str, Any]:
+    """Run CPU-only TurboLoRA merge outside dev_lock for blocks [block_start, block_end) (default all blocks)."""
+    import h18_lora_merge as _h18
+
+    if isinstance(lora_scale, bool) or not isinstance(lora_scale, (int, float)):
+        raise ValueError(f"lora_scale must be a finite float in [{LORA_SCALE_MIN}, {LORA_SCALE_MAX}], got {lora_scale!r}")
+    scale_f = float(lora_scale)
+    if not math.isfinite(scale_f) or scale_f < LORA_SCALE_MIN or scale_f > LORA_SCALE_MAX:
+        raise ValueError(f"lora_scale must be finite in [{LORA_SCALE_MIN}, {LORA_SCALE_MAX}], got {lora_scale!r}")
+
+    n_tot = int(nblocks)
+    b_start = max(0, int(block_start))
+    b_end = n_tot if block_end is None else min(n_tot, int(block_end))
+    if b_start > b_end:
+        raise ValueError(f"Invalid LoRA block range [{b_start}, {b_end}) for nblocks={n_tot}")
+
+    perm = rope_channel_permutation(HDIM, ROT)
+    if use_halfsplit_rope:
+        perm = perm[halfsplit_head_perm(HDIM)]
+    lofi_start, lofi_end = int(lofi_range[0]), int(lofi_range[1])
+
+    st_base = SafetensorsMmap(ckpt_path)
+    try:
+        with _h18.SafeHeader(ckpt_path) as ckpt_hdr, _h18.TurboLoRA(lora_path, scale_f, target=ckpt_hdr) as lora_obj:
+            def _merged(full_key: str, precomputed_delta: torch.Tensor | None = None) -> torch.Tensor:
+                base_w = st_base.get(full_key)
+                delta = precomputed_delta if precomputed_delta is not None else lora_obj.delta_for(full_key)
+                if delta is None:
+                    return base_w
+                delta.add_(base_w)
+                return delta.to(torch.bfloat16)
+
+            blocks_cpu: list[dict[str, list[torch.Tensor]]] = []
+            for i in range(b_start, b_end):
+                pref = f"blocks.{i}."
+                wq, wk, wv = _merged(pref + "attn.qkv_proj.weight").split(INNER, dim=0)
+                wq_p = wq.view(HEADS, HDIM, HID).index_select(1, perm).reshape(INNER, HID)
+                wk_p = wk.view(HEADS, HDIM, HID).index_select(1, perm).reshape(INNER, HID)
+                qkv_parts = [
+                    torch.cat([wq_p[c * hd_c : (c + 1) * hd_c], wk_p[c * hd_c : (c + 1) * hd_c], wv[c * hd_c : (c + 1) * hd_c]], dim=0).t().contiguous()
+                    for c in range(tp)
+                ]
+                wo = _merged(pref + "attn.out_proj.weight")
+                out_parts = [wo[:, c * hd_c : (c + 1) * hd_c].t().contiguous() for c in range(tp)]
+                wg, wu = _merged(pref + "mlp.fc1.weight").split(FFN, dim=0)
+                fc1_parts = [
+                    prepare_for_fused_swiglu(
+                        torch.cat([wg[c * ffn_c : (c + 1) * ffn_c], wu[c * ffn_c : (c + 1) * ffn_c]], dim=0).t().contiguous(),
+                        ndev=1,
+                        gate_is_first=True,
+                    )
+                    for c in range(tp)
+                ]
+                wf2 = _merged(pref + "mlp.fc2.weight")
+                fc2_parts = [wf2[:, c * ffn_c : (c + 1) * ffn_c].t().contiguous() for c in range(tp)]
+                entry: dict[str, list[torch.Tensor]] = {
+                    "qkv": qkv_parts,
+                    "out": out_parts,
+                    "fc1": fc1_parts,
+                    "fc2": fc2_parts,
+                }
+                if include_lofi and lofi_start <= i <= lofi_end:
+                    # Cast back to BF16 before staging (~1.1 GiB less transient host RAM across 31 LoFi blocks)
+                    wo_l = (wo.float() * LOFI_SDPA_SCALE_COMP).to(torch.bfloat16)
+                    entry["out_lofi"] = [wo_l[:, c * hd_c : (c + 1) * hd_c].t().contiguous() for c in range(tp)]
+                blocks_cpu.append(entry)
+
+            tr_blocks_cpu: list[dict[str, list[torch.Tensor]]] = []
+            if want_tr and b_end >= n_tot:
+                # Single-pass TokenRefiner delta check: compute each delta ONCE and skip all-zero padded refiner blocks!
+                tr_suffixes = ("attn.qkv_proj.weight", "attn.out_proj.weight", "mlp.fc1.weight", "mlp.fc2.weight")
+                tr_deltas: dict[str, torch.Tensor] = {}
+                tr_has_nonzero = False
+                for bi in range(TOKEN_REFINER_NUM_LAYERS):
+                    for sfx in tr_suffixes:
+                        fkey = f"token_refiner.blocks.{bi}.{sfx}"
+                        if fkey in lora_obj.plan:
+                            d_tr = lora_obj.delta_for(fkey)
+                            if d_tr is not None:
+                                tr_deltas[fkey] = d_tr
+                                if not tr_has_nonzero and bool((d_tr != 0).any()):
+                                    tr_has_nonzero = True
+                if tr_has_nonzero:
+                    for bi in range(TOKEN_REFINER_NUM_LAYERS):
+                        pref = f"token_refiner.blocks.{bi}."
+                        wq, wk, wv = _merged(pref + "attn.qkv_proj.weight", tr_deltas.pop(pref + "attn.qkv_proj.weight", None)).split(INNER, dim=0)
+                        qkv_p = [
+                            torch.cat([wq[c * hd_c : (c + 1) * hd_c], wk[c * hd_c : (c + 1) * hd_c], wv[c * hd_c : (c + 1) * hd_c]], dim=0).t().contiguous()
+                            for c in range(tp)
+                        ]
+                        wo = _merged(pref + "attn.out_proj.weight", tr_deltas.pop(pref + "attn.out_proj.weight", None))
+                        out_p = [wo[:, c * hd_c : (c + 1) * hd_c].t().contiguous() for c in range(tp)]
+                        wg, wu = _merged(pref + "mlp.fc1.weight", tr_deltas.pop(pref + "mlp.fc1.weight", None)).split(FFN, dim=0)
+                        fc1_p = [
+                            prepare_for_fused_swiglu(
+                                torch.cat([wg[c * ffn_c : (c + 1) * ffn_c], wu[c * ffn_c : (c + 1) * ffn_c]], dim=0).t().contiguous(),
+                                ndev=1,
+                                gate_is_first=True,
+                            )
+                            for c in range(tp)
+                        ]
+                        wf2 = _merged(pref + "mlp.fc2.weight", tr_deltas.pop(pref + "mlp.fc2.weight", None))
+                        fc2_p = [wf2[:, c * ffn_c : (c + 1) * ffn_c].t().contiguous() for c in range(tp)]
+                        tr_blocks_cpu.append({"qkv": qkv_p, "out": out_p, "fc1": fc1_p, "fc2": fc2_p})
+                tr_deltas.clear()
+
+            return {
+                "block_start": b_start,
+                "block_end": b_end,
+                "blocks": blocks_cpu,
+                "tr_blocks": tr_blocks_cpu,
+                "rank": int(lora_obj.rank),
+                "n_modules": int(lora_obj.n_modules),
+                "include_lofi": bool(include_lofi),
+            }
+    finally:
+        st_base.close()
 
 
 def _evict_sp_ccl_cache(
@@ -849,6 +1012,11 @@ class H3FastStack:
         self.tr_w = {}
         self._host_swap_w = {}
         self._ckpt_host_bundles = {}
+        self._lora_host_bundles = OrderedDict()
+        self._active_lora_id = ""
+        self._active_lora_path = ""
+        self._active_lora_scale = 1.0
+        self._active_lora_key = None
         self.st = None
         self.bh_kernels = None
         self.tmat_tt = None
@@ -1408,16 +1576,40 @@ class H3FastStack:
             return False
         if not wc.validate_cache_dir(cdir, self.ckpt, expected_files=files, sig=sig):
             return False
+        include_lofi = bool(sig["include_lofi"])
+        load_order: list[str] = []
+        for i in range(self.nblocks):
+            for k in ("n1", "n2", "qn", "kn", "qn32", "kn32", "qkv", "out", "fc1", "fc2"):
+                load_order.append(f"b{i}_{k}.tensorbin")
+            if include_lofi and self.lofi_sdpa_start <= i <= self.lofi_sdpa_end:
+                load_order.append(f"b{i}_out_lofi.tensorbin")
+        if self.oc_level != "off":
+            load_order.extend(["oc_nw.tensorbin", "oc_wcat.tensorbin"])
+            if self.pdd_steps > 1:
+                load_order.extend(f"oc_vw_pdd_{k}.tensorbin" for k in range(self.pdd_steps))
+                load_order.extend(f"oc_vb_pdd_{k}.tensorbin" for k in range(self.pdd_steps))
+            else:
+                load_order.extend(["oc_vw.tensorbin", "oc_vb.tensorbin"])
+            if self.audio_enabled:
+                load_order.extend(["oc_aw.tensorbin", "oc_ab.tensorbin"])
+        if want_tr:
+            for bi in range(TOKEN_REFINER_NUM_LAYERS):
+                for k in ("n1", "n2", "qn", "kn", "qkv", "out", "fc1", "fc2"):
+                    load_order.append(f"tr_b{bi}_{k}.tensorbin")
+            load_order.extend(["tr_cond_w.tensorbin", "tr_cond_b.tensorbin", "tr_final_n.tensorbin"])
+
         loaded: list = []
+        ld_idx = [0]
 
         def _ld(fname: str):
+            wc.fadvise_tensor_window(cdir, load_order, ld_idx[0])
+            ld_idx[0] += 1
             t = ttnn.load_tensor(str(wc.safe_tensor_path(cdir, fname)), device=self.mesh)
             loaded.append(t)
             return t
 
         try:
             self._apply_host_side_weights(self._load_host_side_weights_from_st(self.st))
-            include_lofi = bool(sig["include_lofi"])
             for i in range(self.nblocks):
                 blk = {k: _ld(f"b{i}_{k}.tensorbin") for k in ("n1", "n2", "qn", "kn", "qn32", "kn32", "qkv", "out", "fc1", "fc2")}
                 if include_lofi and self.lofi_sdpa_start <= i <= self.lofi_sdpa_end:
@@ -1905,7 +2097,7 @@ class H3FastStack:
         alt_real = os.path.realpath(alt_path)
         if not os.path.isfile(alt_real):
             raise FileNotFoundError(f"Alternate checkpoint not found: {alt_path}")
-        if cur_real not in self._ckpt_host_bundles:
+        if cur_real not in self._ckpt_host_bundles and not getattr(self, "_active_lora_path", ""):
             self._ckpt_host_bundles[cur_real] = self._snapshot_active_bundle()
         if alt_real != cur_real and alt_real not in self._ckpt_host_bundles:
             self._ckpt_host_bundles[alt_real] = self._build_host_bundle_from_ckpt(alt_real)
@@ -2027,48 +2219,8 @@ class H3FastStack:
             "elapsed_s": round(time.perf_counter() - t0, SWAP_TIMING_ROUND_DIGITS),
         }
 
-    def switch_ckpt(self, alt_path: str) -> dict:
-        """In-place DMA hot-swap between compatible checkpoints (fl2va <-> ref2va) with 0 device reallocations."""
-        if self.lora is not None:
-            raise ValueError("Cannot hot-swap checkpoint while --lora is active")
-        cur_real = os.path.realpath(self.ckpt)
-        alt_real = os.path.realpath(alt_path)
-        if not os.path.isfile(alt_real):
-            raise FileNotFoundError(f"Target checkpoint not found: {alt_path}")
-        if alt_real == cur_real:
-            return {
-                "ok": True,
-                "previous": cur_real,
-                "ckpt": alt_real,
-                "cached_bundle": True,
-                "cold_bundle_load_s": 0.0,
-                "swap_s": 0.0,
-            }
-
-        bundles = self._ckpt_host_bundles
-        if cur_real not in bundles:
-            bundles[cur_real] = self._snapshot_active_bundle()
-
-        cached_hit = alt_real in bundles
-        if cached_hit:
-            # Verify cached bundle covers EVERY live device key (e.g. out_lofi loaded after earlier snapshot!)
-            cand_b = bundles[alt_real]
-            missing_k = any(
-                k not in cand_b["W"][i]
-                for i, blk_dev in enumerate(self.W)
-                for k in blk_dev
-            )
-            if missing_k:
-                cached_hit = False
-                bundles.pop(alt_real, None)
-        t_cold = 0.0
-        if not cached_hit:
-            t_b0 = time.perf_counter()
-            bundles[alt_real] = self._build_host_bundle_from_ckpt(alt_real)
-            t_cold = time.perf_counter() - t_b0
-
-        target = bundles[alt_real]
-        # Pre-flight completeness check BEFORE touching live device memory (never silently skip a key!)
+    def _validate_bundle_compat(self, target: dict) -> None:
+        """Pre-flight completeness check BEFORE touching live device memory (never silently skip a key)."""
         if len(target.get("W", [])) != len(self.W):
             raise RuntimeError(f"Hot-swap bundle block count {len(target.get('W', []))} != {len(self.W)}")
         for i, blk_dev in enumerate(self.W):
@@ -2102,65 +2254,85 @@ class H3FastStack:
                 for k in tb_dev:
                     if k not in h_tr_blks[bi]:
                         raise RuntimeError(f"Hot-swap bundle missing tr_w block {bi} key {k!r}")
-        t_sw0 = time.perf_counter()
-        self.release_traces()
-        ttnn.synchronize_device(self.mesh)
 
-        def _dma_bundle_to_device(bundle: dict) -> None:
-            for i, blk_dev in enumerate(self.W):
-                blk_h = bundle["W"][i]
-                for k, dev_t in blk_dev.items():
-                    ttnn.copy_host_to_device_tensor(blk_h[k], dev_t)
-            if self.oc_level != "off" and self.oc_dev:
-                oc_h = bundle["oc_dev"]
+    def _dma_bundle_to_device(self, bundle: dict, *, prev_bundle: dict | None = None) -> None:
+        """In-place host -> device DMA across resident tensors (0 reallocs; skips unchanged shared objects when prev_bundle given)."""
+        prev_w = prev_bundle.get("W") if isinstance(prev_bundle, dict) else None
+        for i, blk_dev in enumerate(self.W):
+            blk_h = bundle["W"][i]
+            p_blk = prev_w[i] if (prev_w is not None and i < len(prev_w)) else None
+            for k, dev_t in blk_dev.items():
+                src_t = blk_h[k]
+                if p_blk is not None and p_blk.get(k) is src_t:
+                    continue
+                ttnn.copy_host_to_device_tensor(src_t, dev_t)
+        if self.oc_level != "off" and self.oc_dev:
+            oc_h = bundle["oc_dev"]
+            p_oc = prev_bundle.get("oc_dev") if isinstance(prev_bundle, dict) else None
+            if p_oc is not oc_h:
                 for k, dev_v in self.oc_dev.items():
                     if k in ("vw_pdd", "vb_pdd"):
+                        p_list = p_oc.get(k) if isinstance(p_oc, dict) else None
                         for j, dev_t in enumerate(dev_v):
-                            ttnn.copy_host_to_device_tensor(oc_h[k][j], dev_t)
+                            src_t = oc_h[k][j]
+                            if p_list is not None and j < len(p_list) and p_list[j] is src_t:
+                                continue
+                            ttnn.copy_host_to_device_tensor(src_t, dev_t)
                     elif k in ("vw", "vb") and "vw_pdd" in self.oc_dev:
                         continue
                     else:
-                        ttnn.copy_host_to_device_tensor(oc_h[k], dev_v)
-            if self.tr_w:
-                tr_h = bundle["tr_w"]
+                        src_t = oc_h[k]
+                        if isinstance(p_oc, dict) and p_oc.get(k) is src_t:
+                            continue
+                        ttnn.copy_host_to_device_tensor(src_t, dev_v)
+        if self.tr_w:
+            tr_h = bundle["tr_w"]
+            p_tr = prev_bundle.get("tr_w") if isinstance(prev_bundle, dict) else None
+            if p_tr is not tr_h:
                 for k in ("cond_w", "cond_b", "final_n"):
                     if k in self.tr_w:
-                        ttnn.copy_host_to_device_tensor(tr_h[k], self.tr_w[k])
+                        src_t = tr_h[k]
+                        if isinstance(p_tr, dict) and p_tr.get(k) is src_t:
+                            continue
+                        ttnn.copy_host_to_device_tensor(src_t, self.tr_w[k])
+                p_tr_blks = p_tr.get("blocks") if isinstance(p_tr, dict) else None
                 for bi, tb_dev in enumerate(self.tr_w.get("blocks", [])):
                     tb_h = tr_h["blocks"][bi]
+                    p_tb = p_tr_blks[bi] if (p_tr_blks is not None and bi < len(p_tr_blks)) else None
+                    if p_tb is tb_h:
+                        continue
                     for k, dev_t in tb_dev.items():
-                        ttnn.copy_host_to_device_tensor(tb_h[k], dev_t)
-            ttnn.synchronize_device(self.mesh)
+                        src_t = tb_h[k]
+                        if isinstance(p_tb, dict) and p_tb.get(k) is src_t:
+                            continue
+                        ttnn.copy_host_to_device_tensor(src_t, dev_t)
+        ttnn.synchronize_device(self.mesh)
 
-        # In-place host -> device DMA across all resident tensors (0 device allocations, 0 DRAM fragmentation).
-        # Mark _ckpt_dirty before touching device memory and attempt rollback on mid-DMA failure so half-swapped
-        # Franken-weights can never silently run.
-        self._ckpt_dirty = True
-        try:
-            _dma_bundle_to_device(target)
-        except BaseException as dma_exc:
-            cur_bundle = bundles.get(cur_real)
-            if cur_bundle is not None:
-                try:
-                    _dma_bundle_to_device(cur_bundle)
-                    self._ckpt_dirty = False
-                except Exception as rb_exc:
-                    raise RuntimeError(
-                        f"switch_ckpt DMA failed ({dma_exc}) AND rollback to {os.path.basename(cur_real)} failed ({rb_exc})"
-                    ) from dma_exc
-            raise
-
+    def _commit_swapped_bundle(
+        self,
+        target: dict,
+        *,
+        new_ckpt: str | None = None,
+        lora_id: str = "",
+        lora_path: str = "",
+        lora_scale: float = 1.0,
+        lora_key: Any = None,
+    ) -> None:
+        """Commit swapped host bundle state, sync Mode B _host_swap_w, and invalidate weight-dependent caches."""
         if (not getattr(self, "_blocks_on_device", True)) or bool(getattr(self, "_host_swap_w", None)):
             self._host_swap_w = [
                 {k: blk_h[k] for k in SWAP_BLOCK_WEIGHT_KEYS if k in blk_h}
                 for blk_h in target["W"]
             ]
-
-        # Atomic host-side swap + invalidate weight-dependent device caches (keep _ctx_cache, CCL bufs, ProgramCache!)
-        self._apply_host_side_weights(target)
-        self.ckpt = alt_real
+        if new_ckpt is not None:
+            self._apply_host_side_weights(target)
+            self.ckpt = new_ckpt
+            self._reopen_st(new_ckpt)
+        self._active_lora_id = str(lora_id or "")
+        self._active_lora_path = str(lora_path or "")
+        self._active_lora_scale = float(lora_scale) if self._active_lora_path else 1.0
+        self._active_lora_key = lora_key if self._active_lora_path else None
         self._ckpt_dirty = False
-        self._reopen_st(alt_real)
         self._free_route_cache()
         for cache_attr in ("_mod_dev_cache", "_mod_rm_dev_cache", "_txt_sp_cache"):
             cd = getattr(self, cache_attr, None)
@@ -2172,6 +2344,369 @@ class H3FastStack:
         if hasattr(self, "_magcache_slots"):
             self._magcache_slots.clear()
 
+    def _bundle_covers_live_keys(self, cand_b: dict) -> bool:
+        if len(cand_b.get("W", [])) != len(self.W):
+            return False
+        return not any(
+            k not in cand_b["W"][i]
+            for i, blk_dev in enumerate(self.W)
+            for k in blk_dev
+        )
+
+    def convert_lora_cpu_chunk(
+        self,
+        cpu_chunk: dict,
+        donor_bundle: dict,
+        w_host: list[dict],
+        *,
+        include_lofi: bool,
+    ) -> dict | None:
+        """Convert one chunk of CPU-merged LoRA blocks into host shards under dev_lock, freeing CPU tensors immediately."""
+        b_start = int(cpu_chunk.get("block_start", 0))
+        cpu_blocks = cpu_chunk["blocks"]
+        for rel_i, cpu_blk in enumerate(cpu_blocks):
+            blk_idx = b_start + rel_i
+            blk_prev = donor_bundle["W"][blk_idx]
+            # Share ONLY non-LoRA-targetable norm tensors; EVERY LoRA-targetable linear comes from clean ckpt + delta
+            blk_h = {k: v for k, v in blk_prev.items() if k not in ("qkv", "out", "out_lofi", "fc1", "fc2")}
+            blk_h["qkv"] = self._to_host_shard(cpu_blk["qkv"], self.w_dt)
+            blk_h["out"] = self._to_host_shard(cpu_blk["out"], self.w_dt)
+            blk_h["fc1"] = self._to_host_shard(cpu_blk["fc1"], self.w_dt)
+            blk_h["fc2"] = self._to_host_shard(cpu_blk["fc2"], self.w_dt)
+            if include_lofi and "out_lofi" in cpu_blk:
+                blk_h["out_lofi"] = self._to_host_shard(cpu_blk["out_lofi"], self.w_dt)
+            w_host.append(blk_h)
+            cpu_blocks[rel_i] = None
+
+        tr_host: dict | None = None
+        if self.tr_w and int(cpu_chunk.get("block_end", self.nblocks)) >= self.nblocks:
+            prev_tr = donor_bundle["tr_w"]
+            cpu_tr_blks = cpu_chunk.get("tr_blocks") or []
+            if not cpu_tr_blks:
+                tr_host = prev_tr
+            else:
+                tr_blocks = []
+                for bi, prev_tb in enumerate(prev_tr.get("blocks", [])):
+                    cpu_tb = cpu_tr_blks[bi]
+                    tb_h = {k: v for k, v in prev_tb.items() if k not in ("qkv", "out", "fc1", "fc2")}
+                    tb_h["qkv"] = self._to_host_shard(cpu_tb["qkv"], ttnn.bfloat16)
+                    tb_h["out"] = self._to_host_shard(cpu_tb["out"], ttnn.bfloat16)
+                    tb_h["fc1"] = self._to_host_shard(cpu_tb["fc1"], ttnn.bfloat16)
+                    tb_h["fc2"] = self._to_host_shard(cpu_tb["fc2"], ttnn.bfloat16)
+                    tr_blocks.append(tb_h)
+                    cpu_tr_blks[bi] = None
+                tr_host = {
+                    "cond_w": prev_tr["cond_w"],
+                    "cond_b": prev_tr["cond_b"],
+                    "final_n": prev_tr["final_n"],
+                    "blocks": tr_blocks,
+                }
+        ttnn.synchronize_device(self.mesh)
+        return tr_host
+
+    def _build_lora_host_bundle(
+        self,
+        lora_real: str,
+        lora_scale: float,
+        prev_bundle: dict,
+        *,
+        premerged_cpu: dict | None = None,
+    ) -> dict:
+        """Convert CPU-merged LoRA weights into a host bundle (streams LORA_MERGE_CHUNK_BLOCKS at a time when premerged_cpu is None)."""
+        include_lofi = bool(getattr(self, "_out_lofi_loaded", False))
+        w_host: list[dict] = []
+        tr_host: dict = {}
+        if premerged_cpu is not None:
+            tr_res = self.convert_lora_cpu_chunk(premerged_cpu, prev_bundle, w_host, include_lofi=include_lofi)
+            if tr_res is not None:
+                tr_host = tr_res
+        else:
+            ckpt_real = os.path.realpath(self.ckpt)
+            use_hs = bool(getattr(self, "use_halfsplit_rope", False))
+            lofi_rng = (int(getattr(self, "lofi_sdpa_start", 0)), int(getattr(self, "lofi_sdpa_end", -1)))
+            for b0 in range(0, self.nblocks, LORA_MERGE_CHUNK_BLOCKS):
+                b1 = min(self.nblocks, b0 + LORA_MERGE_CHUNK_BLOCKS)
+                chunk = prepare_lora_cpu_weights(
+                    ckpt_real,
+                    lora_real,
+                    lora_scale,
+                    nblocks=self.nblocks,
+                    tp=self.tp,
+                    hc=self.hc,
+                    hd_c=self.hd_c,
+                    ffn_c=self.ffn_c,
+                    use_halfsplit_rope=use_hs,
+                    include_lofi=include_lofi,
+                    lofi_range=lofi_rng,
+                    want_tr=bool(self.tr_w),
+                    block_start=b0,
+                    block_end=b1,
+                )
+                tr_res = self.convert_lora_cpu_chunk(chunk, prev_bundle, w_host, include_lofi=include_lofi)
+                if tr_res is not None:
+                    tr_host = tr_res
+                del chunk
+        out_bundle = dict(prev_bundle)
+        out_bundle["W"] = w_host
+        out_bundle["tr_w"] = tr_host
+        out_bundle["_materialized"] = True
+        _trim_host_ram()
+        return out_bundle
+
+    def set_lora(
+        self,
+        lora_path: str = "",
+        lora_scale: float = 1.0,
+        *,
+        lora_id: str = "",
+        premerged_cpu: dict | None = None,
+        prebuilt_bundle: dict | None = None,
+    ) -> dict:
+        """Runtime in-place DMA LoRA hot-swap (Main <-> Project LoRA) with bounded host RAM LRU and 0 MiB extra DRAM."""
+        if getattr(self, "lora", None) is not None:
+            raise ValueError("Cannot runtime-swap LoRA while static CLI --lora is active")
+        if isinstance(lora_scale, bool) or not isinstance(lora_scale, (int, float)):
+            raise ValueError(f"lora_scale must be finite in [{LORA_SCALE_MIN}, {LORA_SCALE_MAX}], got {lora_scale!r}")
+        scale_f = float(lora_scale)
+        if not math.isfinite(scale_f) or scale_f < LORA_SCALE_MIN or scale_f > LORA_SCALE_MAX:
+            raise ValueError(f"lora_scale must be finite in [{LORA_SCALE_MIN}, {LORA_SCALE_MAX}], got {lora_scale!r}")
+
+        cur_real = os.path.realpath(self.ckpt)
+        bundles = getattr(self, "_ckpt_host_bundles", None)
+        if bundles is None:
+            bundles = {}
+            self._ckpt_host_bundles = bundles
+        lora_lru = getattr(self, "_lora_host_bundles", None)
+        if lora_lru is None:
+            lora_lru = OrderedDict()
+            self._lora_host_bundles = lora_lru
+
+        prev_lora_id = str(getattr(self, "_active_lora_id", "") or "")
+        prev_lora_path = str(getattr(self, "_active_lora_path", "") or "")
+        prev_lora_key = getattr(self, "_active_lora_key", None)
+
+        want_path = str(lora_path or "").strip()
+        want_id = str(lora_id or "").strip()
+        # Validate file existence even when scale == 0.0, then shortcut zero-scale LoRA straight to clean Main
+        if want_path:
+            lora_real_chk = os.path.realpath(want_path)
+            if not os.path.isfile(lora_real_chk):
+                raise FileNotFoundError(f"LoRA file not found: {lora_path}")
+            if scale_f == 0.0:
+                want_path = ""
+                want_id = ""
+                scale_f = 1.0
+
+        if not want_path:
+            if not prev_lora_path:
+                return {
+                    "ok": True,
+                    "previous": "",
+                    "active_lora": "",
+                    "active_lora_scale": 1.0,
+                    "cached_bundle": True,
+                    "swap_s": 0.0,
+                }
+            # Returning to clean Main model: NEVER snapshot active LoRA weights into _ckpt_host_bundles[cur_real]!
+            prev_bundle = lora_lru.get(prev_lora_key) if prev_lora_key is not None else None
+            if prev_bundle is None or not self._bundle_covers_live_keys(prev_bundle):
+                prev_bundle = self._snapshot_active_bundle()
+            cached_hit = cur_real in bundles and self._bundle_covers_live_keys(bundles[cur_real])
+            t_cold = 0.0
+            if not cached_hit:
+                bundles.pop(cur_real, None)
+                t_b0 = time.perf_counter()
+                bundles[cur_real] = self._build_host_bundle_from_ckpt(cur_real)
+                t_cold = time.perf_counter() - t_b0
+            target = bundles[cur_real]
+            target_key = None
+            target_path = ""
+            target_id = ""
+            target_scale = 1.0
+        else:
+            lora_real = os.path.realpath(want_path)
+            st = os.stat(lora_real)
+            target_key = (
+                cur_real,
+                lora_real,
+                int(st.st_size),
+                int(st.st_mtime_ns),
+                round(scale_f, LORA_SCALE_ROUND_DIGITS),
+            )
+            if prev_lora_path == lora_real and prev_lora_key == target_key:
+                self._active_lora_id = want_id or prev_lora_id
+                if target_key in lora_lru:
+                    lora_lru.move_to_end(target_key)
+                return {
+                    "ok": True,
+                    "previous": prev_lora_id,
+                    "active_lora": self._active_lora_id,
+                    "active_lora_scale": scale_f,
+                    "cached_bundle": True,
+                    "swap_s": 0.0,
+                }
+
+            # Capture prev_bundle BEFORE any LRU eviction; NEVER poison _ckpt_host_bundles with LoRA weights
+            if not prev_lora_path:
+                if cur_real not in bundles or not self._bundle_covers_live_keys(bundles[cur_real]):
+                    bundles[cur_real] = self._snapshot_active_bundle()
+                prev_bundle = bundles[cur_real]
+            else:
+                prev_bundle = lora_lru.get(prev_lora_key) if prev_lora_key is not None else None
+                if prev_bundle is None or not self._bundle_covers_live_keys(prev_bundle):
+                    prev_bundle = self._snapshot_active_bundle()
+
+            cached_hit = target_key in lora_lru and self._bundle_covers_live_keys(lora_lru[target_key])
+            t_cold = 0.0
+            if cached_hit:
+                lora_lru.move_to_end(target_key)
+                target = lora_lru[target_key]
+            else:
+                lora_lru.pop(target_key, None)
+                max_slots = _max_lora_host_bundles()
+                evicted = False
+                # Pre-evict oldest LRU entries while protecting prev_lora_key for rollback
+                while len(lora_lru) >= max_slots:
+                    evict_k = next((k for k in lora_lru.keys() if k != prev_lora_key), None)
+                    if evict_k is None:
+                        break
+                    lora_lru.pop(evict_k, None)
+                    evicted = True
+                if evicted:
+                    _trim_host_ram()
+                t_b0 = time.perf_counter()
+                if prebuilt_bundle is not None and self._bundle_covers_live_keys(prebuilt_bundle):
+                    target = prebuilt_bundle
+                else:
+                    donor_bundle = bundles.get(cur_real) if (cur_real in bundles and self._bundle_covers_live_keys(bundles[cur_real])) else prev_bundle
+                    target = self._build_lora_host_bundle(lora_real, scale_f, donor_bundle, premerged_cpu=premerged_cpu)
+                t_cold = time.perf_counter() - t_b0
+                lora_lru[target_key] = target
+                lora_lru.move_to_end(target_key)
+            target_path = lora_real
+            target_id = want_id or os.path.basename(lora_real)
+            target_scale = scale_f
+
+        self._validate_bundle_compat(target)
+        t_sw0 = time.perf_counter()
+        self.release_traces()
+        ttnn.synchronize_device(self.mesh)
+        dma_prev = prev_bundle if (prev_bundle is not None and not getattr(self, "_ckpt_dirty", False)) else None
+        self._ckpt_dirty = True
+        try:
+            self._dma_bundle_to_device(target, prev_bundle=dma_prev)
+        except BaseException as dma_exc:
+            if target_key is not None and not cached_hit:
+                lora_lru.pop(target_key, None)
+            if prev_bundle is not None:
+                try:
+                    self._dma_bundle_to_device(prev_bundle, prev_bundle=None)
+                    self._ckpt_dirty = False
+                except Exception as rb_exc:
+                    raise RuntimeError(
+                        f"set_lora DMA failed ({dma_exc}) AND rollback to {prev_lora_id or 'main'} failed ({rb_exc})"
+                    ) from dma_exc
+            raise
+
+        self._commit_swapped_bundle(
+            target,
+            new_ckpt=None,
+            lora_id=target_id,
+            lora_path=target_path,
+            lora_scale=target_scale,
+            lora_key=target_key,
+        )
+        if target_key is not None and target_key in lora_lru:
+            lora_lru.move_to_end(target_key)
+        t_swap = time.perf_counter() - t_sw0
+        return {
+            "ok": True,
+            "previous": prev_lora_id,
+            "active_lora": self._active_lora_id,
+            "active_lora_scale": self._active_lora_scale,
+            "cached_bundle": cached_hit,
+            "cold_bundle_load_s": round(t_cold, SWAP_TIMING_ROUND_DIGITS),
+            "swap_s": round(t_swap, SWAP_TIMING_ROUND_DIGITS),
+        }
+
+    def switch_ckpt(self, alt_path: str) -> dict:
+        """In-place DMA hot-swap between compatible checkpoints (fl2va <-> ref2va) with 0 device reallocations."""
+        if self.lora is not None:
+            raise ValueError("Cannot hot-swap checkpoint while --lora is active")
+        cur_real = os.path.realpath(self.ckpt)
+        alt_real = os.path.realpath(alt_path)
+        if not os.path.isfile(alt_real):
+            raise FileNotFoundError(f"Target checkpoint not found: {alt_path}")
+        if alt_real == cur_real:
+            return {
+                "ok": True,
+                "previous": cur_real,
+                "ckpt": alt_real,
+                "cached_bundle": True,
+                "cold_bundle_load_s": 0.0,
+                "swap_s": 0.0,
+            }
+
+        bundles = self._ckpt_host_bundles
+        active_lora_path = str(getattr(self, "_active_lora_path", "") or "")
+        active_lora_key = getattr(self, "_active_lora_key", None)
+        lora_lru = getattr(self, "_lora_host_bundles", None)
+        if cur_real not in bundles and not active_lora_path:
+            bundles[cur_real] = self._snapshot_active_bundle()
+
+        cached_hit = alt_real in bundles
+        if cached_hit and not self._bundle_covers_live_keys(bundles[alt_real]):
+            cached_hit = False
+            bundles.pop(alt_real, None)
+        t_cold = 0.0
+        if not cached_hit:
+            t_b0 = time.perf_counter()
+            bundles[alt_real] = self._build_host_bundle_from_ckpt(alt_real)
+            t_cold = time.perf_counter() - t_b0
+
+        target = bundles[alt_real]
+        self._validate_bundle_compat(target)
+        t_sw0 = time.perf_counter()
+        self.release_traces()
+        ttnn.synchronize_device(self.mesh)
+
+        self._ckpt_dirty = True
+        try:
+            self._dma_bundle_to_device(target)
+        except BaseException as dma_exc:
+            rb_bundle = None
+            rb_is_main_fallback = False
+            if active_lora_path and lora_lru is not None and active_lora_key is not None:
+                cand = lora_lru.get(active_lora_key)
+                if cand is not None and self._bundle_covers_live_keys(cand):
+                    rb_bundle = cand
+            if rb_bundle is None:
+                rb_bundle = bundles.get(cur_real)
+                if active_lora_path and rb_bundle is not None:
+                    rb_is_main_fallback = True
+            if rb_bundle is not None:
+                try:
+                    self._dma_bundle_to_device(rb_bundle)
+                    self._ckpt_dirty = False
+                    if rb_is_main_fallback:
+                        self._active_lora_id = ""
+                        self._active_lora_path = ""
+                        self._active_lora_scale = 1.0
+                        self._active_lora_key = None
+                except Exception as rb_exc:
+                    raise RuntimeError(
+                        f"switch_ckpt DMA failed ({dma_exc}) AND rollback to {os.path.basename(cur_real)} failed ({rb_exc})"
+                    ) from dma_exc
+            raise
+
+        self._commit_swapped_bundle(
+            target,
+            new_ckpt=alt_real,
+            lora_id="",
+            lora_path="",
+            lora_scale=1.0,
+            lora_key=None,
+        )
         t_swap = time.perf_counter() - t_sw0
         return {
             "ok": True,
@@ -2528,15 +3063,39 @@ class H3FastStack:
         t0 = time.perf_counter()
         tp, hd_c = self.tp, self.hd_c
         n_loaded = 0
-        for i in range(self.nblocks):
-            if self.lofi_sdpa_start <= i <= self.lofi_sdpa_end:
-                wo = self._w_getter(f"blocks.{i}.")("attn.out_proj.weight").float() * LOFI_SDPA_SCALE_COMP
-                out_parts = [wo[:, c * hd_c : (c + 1) * hd_c].t().contiguous() for c in range(tp)]
-                self.W[i]["out_lofi"] = self._shard(out_parts, self.w_dt)
-                n_loaded += 1
+        active_rt_lora = getattr(self, "_active_lora_path", "")
+        active_rt_scale = float(getattr(self, "_active_lora_scale", 1.0))
+        rt_lora_ctx = None
+        rt_hdr_ctx = None
+        try:
+            if self.lora is None and active_rt_lora:
+                import h18_lora_merge as _h18
+
+                rt_hdr_ctx = _h18.SafeHeader(self.ckpt)
+                rt_lora_ctx = _h18.TurboLoRA(active_rt_lora, active_rt_scale, target=rt_hdr_ctx)
+            for i in range(self.nblocks):
+                if self.lofi_sdpa_start <= i <= self.lofi_sdpa_end:
+                    if rt_lora_ctx is not None:
+                        full_k = f"blocks.{i}.attn.out_proj.weight"
+                        base_w = self.st.get(full_k).float()
+                        delta = rt_lora_ctx.delta_for(full_k)
+                        wo_merged = (base_w + delta).to(torch.bfloat16).float() if delta is not None else base_w
+                        wo = wo_merged * LOFI_SDPA_SCALE_COMP
+                    else:
+                        wo = self._w_getter(f"blocks.{i}.")("attn.out_proj.weight").float() * LOFI_SDPA_SCALE_COMP
+                    out_parts = [wo[:, c * hd_c : (c + 1) * hd_c].t().contiguous() for c in range(tp)]
+                    self.W[i]["out_lofi"] = self._shard(out_parts, self.w_dt)
+                    n_loaded += 1
+        finally:
+            if rt_lora_ctx is not None:
+                rt_lora_ctx.close()
+            if rt_hdr_ctx is not None:
+                rt_hdr_ctx.close()
         self._out_lofi_loaded = True
         if hasattr(self, "_ckpt_host_bundles"):
             self._ckpt_host_bundles.clear()
+        if hasattr(self, "_lora_host_bundles"):
+            self._lora_host_bundles.clear()
         if self.verbose:
             print(
                 f"  [h3-fast] loaded {n_loaded} scale-compensated ({LOFI_SDPA_SCALE_COMP}x) out_lofi weights "
@@ -5559,6 +6118,8 @@ class H3FastStack:
         self._host_swap_w.clear()
         if hasattr(self, "_ckpt_host_bundles"):
             self._ckpt_host_bundles.clear()
+        if hasattr(self, "_lora_host_bundles"):
+            self._lora_host_bundles.clear()
         if self.tr_w:
             for k in ("cond_w", "cond_b", "final_n"):
                 if k in self.tr_w:

@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -297,7 +298,10 @@ def test_http_gateway_end_to_end_and_cleanup(tmp_path) -> None:
         )
         with pytest.raises(urllib.error.HTTPError) as exc_info:
             urllib.request.urlopen(bad, timeout=5)
-        assert exc_info.value.code == HTTP_BAD_REQ
+        try:
+            assert exc_info.value.code == HTTP_BAD_REQ
+        finally:
+            exc_info.value.close()
     finally:
         gw.shutdown()
         gw.server_close()
@@ -942,7 +946,10 @@ def test_floor10_async_jobs_progress_result_and_safe_cancel(tmp_path) -> None:
         # Invalid job_id rejected (CWE-22 / format check)
         with pytest.raises(urllib.error.HTTPError) as exc_bad:
             urllib.request.urlopen(f"{base}/jobs/..%2Fetc", timeout=5)
-        assert exc_bad.value.code in (400, 404)
+        try:
+            assert exc_bad.value.code in (400, 404)
+        finally:
+            exc_bad.value.close()
 
         # Submit async job (success path)
         fake_state["hold_event"].set()
@@ -1391,7 +1398,10 @@ def test_stack_switch_api_guards_auth_cooldown_and_cli_lock(tmp_path: Path) -> N
             with urllib.request.urlopen(req, timeout=10) as r:
                 return r.status, json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            return exc.code, json.loads(exc.read().decode("utf-8"))
+            try:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+            finally:
+                exc.close()
 
     try:
         # 1. GET /stack & GET /metrics reflect active stack and busy flags
@@ -1687,7 +1697,9 @@ def test_h3_stack_check_cards_passive_cli(tmp_path: Path) -> None:
     (hw / "fan1_input").write_text("4067\n", encoding="utf-8")
 
     env = dict(os.environ)
-    env["H3_DIR"] = str(TOOLS_DIR)
+    env["H3_DIR"] = str(tmp_path)
+    env["H3_STACK_OP_FLOCK"] = str(tmp_path / ".h3_stack_op.flock")
+    env["PYTHONPATH"] = f"{TOOLS_DIR}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(TOOLS_DIR)
     env["H3_SYSFS_TT_DIR"] = str(sysfs)
     env["H3_HEARTBEAT_SAMPLE_S"] = "0"
     env["H3_EDAC_GLOB"] = str(tmp_path / "no_edac")
@@ -2375,3 +2387,1005 @@ def test_rush_turns_and_insights_http_endpoints(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_wave_a_video_api_model_tracking_pending_seedvr2_and_external_stack_guard(tmp_path, monkeypatch):
+    """Wave A: video_usdu auto_1_5x summary, /scheduler/tasks/register model, pending SeedVR2 queue, external stack guard."""
+    import os
+    # 1. video_usdu with auto_1_5x (width=0, height=0) formats preset instead of '0x0'
+    captured_extra: dict = {}
+
+    def _fake_post(url, payload, timeout_s):
+        if url.endswith("/api/prompt"):
+            captured_extra.update(payload.get("extra_data") or {})
+            return {"prompt_id": "pid-vusdu-1"}
+        return {}
+
+    out_fname = f"{api.TEMP_PREFIX}out.mp4"
+
+    def _fake_get(url, timeout_s):
+        if "/api/history/" in url:
+            return {
+                "pid-vusdu-1": {
+                    "status": {"completed": True, "status_str": "success"},
+                    "outputs": {"11": {"videos": [{"filename": out_fname, "subfolder": ""}]}},
+                }
+            }
+        return {"queue_running": [], "queue_pending": []}
+
+    cfg_u = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url="http://127.0.0.1:9",
+        image_backend_url="http://127.0.0.1:9",
+        comfy_input_dir=tmp_path / "in_u",
+        comfy_output_dir=tmp_path / "out_u",
+        ready_file=tmp_path / "h6.ready",
+        scheduler_log_path=tmp_path / "sched_u" / "events.jsonl",
+    )
+    cfg_u.comfy_input_dir.mkdir(parents=True)
+    cfg_u.comfy_output_dir.mkdir(parents=True)
+    (cfg_u.comfy_output_dir / out_fname).write_bytes(b"\x00\x00\x00\x18ftypmp42FAKE")
+    monkeypatch.setattr(api, "_http_post_json", _fake_post)
+    monkeypatch.setattr(api, "_http_get_json", _fake_get)
+    req_u = api.validate_generate_payload({
+        "mode": "video_usdu",
+        "positive_prompt": "crisp detail",
+        "resolution_preset": "auto_1_5x",
+        "length": 141,
+        "source_video_b64": base64.b64encode(b"\x00\x00\x00\x18ftypmp42SRC").decode("ascii"),
+    })
+    api._run_comfy_attempt(cfg_u, req_u, {"source_video": "src.mp4"}, "jobu1", 42, 0)
+    assert "0x0" not in captured_extra[api._sched.H3_SUMMARY_KEY]
+    assert "auto_1_5x" in captured_extra[api._sched.H3_SUMMARY_KEY]
+
+    # 2. Gateway: /scheduler/tasks/register validates & persists model; pending seedvr2_7b shows in /queue and dedupes;
+    #    _StackSwitchManager rejects switch on explicit external task while keeping exact busy keys & owner lock override
+    tok_p = tmp_path / "owner.token"
+    tok_p.write_text("0123456789abcdef0123456789abcdef\n", encoding="utf-8")
+    os.chmod(tok_p, 0o600)
+    sw_calls: list[tuple[str, bool]] = []
+    cur_stack = ["h3image"]
+
+    def _fake_switch(target: str, force: bool, _timeout_s: float) -> tuple[bool, str]:
+        sw_calls.append((target, force))
+        cur_stack[0] = target
+        return True, "ok"
+
+    ready_p = tmp_path / "h6.ready"
+    ready_p.write_text("ready\n", encoding="utf-8")
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url="http://127.0.0.1:9",
+        image_backend_url="http://127.0.0.1:9",
+        comfy_input_dir=tmp_path / "in",
+        comfy_output_dir=tmp_path / "out",
+        ready_file=ready_p,
+        stack_lock_file=tmp_path / "h3_stack.lock",
+        owner_token_file=tok_p,
+        scheduler_log_path=tmp_path / "sched" / "events.jsonl",
+        stack_switch_fn=_fake_switch,
+    )
+    cfg.comfy_input_dir.mkdir(parents=True)
+    cfg.comfy_output_dir.mkdir(parents=True)
+    srv = api.create_gateway_server(cfg)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        def _req(method: str, path: str, body=None, headers=None):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            hdrs = dict(headers or {})
+            data = None
+            if body is not None:
+                data = json.dumps(body).encode("utf-8")
+                hdrs["Content-Type"] = "application/json"
+            c.request(method, path, body=data, headers=hdrs)
+            r = c.getresponse()
+            raw = r.read().decode("utf-8")
+            c.close()
+            return r.status, json.loads(raw)
+
+        # Invalid model on /scheduler/tasks/register -> 400
+        sc_bad, _ = _req("POST", "/scheduler/tasks/register", {"task_id": "tbad", "name": "Bad", "model": "bad model!"})
+        assert sc_bad == 400
+
+        # Valid model on /scheduler/tasks/register -> persisted & blocks /stack with 409
+        sc_ok, r_ok = _req("POST", "/scheduler/tasks/register", {
+            "task_id": "seedvr2-abcd1234",
+            "name": "SeedVR2-7B 2K",
+            "tenant": "friend",
+            "source": "seedvr2",
+            "model": "seedvr2_7b",
+        })
+        assert sc_ok == 200 and r_ok["task"]["model"] == "seedvr2_7b"
+
+        # Stack status busy keys remain exact
+        monkeypatch.setattr(api, "_probe_image_backend_state", lambda _u: (cur_stack[0], cur_stack[0], False, False))
+        st_code, st_obj = _req("GET", "/stack")
+        assert st_code == 200
+        assert st_obj["busy"] == {"comfy_main": False, "video_api": False, "port_8199": False}
+
+        # Explicit external task blocks stack switch even with owner token!
+        sw_code, sw_body = _req(
+            "POST",
+            "/stack",
+            {"stack": "flux3"},
+            headers={api.OWNER_TOKEN_HEADER: "0123456789abcdef0123456789abcdef"},
+        )
+        assert sw_code == 409, sw_body
+        assert sw_calls == []
+
+        # Pending seedvr2_7b jobs in _AsyncJobStore: deduped when matching task_id is active, surfaced when not
+        with srv.job_store._lock:
+            srv.job_store._jobs["abcd1234"] = {
+                "job_id": "abcd1234",
+                "mode": "seedvr2_7b",
+                "owner": "friend",
+                "source": "friend-ui",
+                "summary": "seedvr2_7b 73f auto_1_5x",
+                "status": "queued",
+                "stage": "Waiting for Cards",
+                "created_ms": 1700000000000,
+                "created_at": time.monotonic(),
+            }
+            srv.job_store._jobs["ef567890"] = {
+                "job_id": "ef567890",
+                "mode": "seedvr2_7b",
+                "owner": "operator",
+                "source": "video-api",
+                "summary": "seedvr2_7b 73f 1920x1056",
+                "status": "queued",
+                "stage": "Waiting for Active SeedVR2 Job",
+                "created_ms": 1700000001000,
+                "created_at": time.monotonic(),
+            }
+        sc_q, q_obj = _req("GET", "/queue")
+        assert sc_q == 200
+        w_ids = [w["work_id"] for w in q_obj["waiting"]]
+        assert "seedvr2-ef567890" in w_ids
+        assert "seedvr2-abcd1234" not in w_ids  # deduped because external_tasks already holds seedvr2-abcd1234
+        pend_row = next(w for w in q_obj["waiting"] if w["work_id"] == "seedvr2-ef567890")
+        assert pend_row["model"] == "seedvr2_7b" and pend_row["owner"] == "operator"
+
+        # Finish explicit task + test owner_authed lock override still bypasses auto-card-* card-lock
+        _req("POST", "/scheduler/tasks/seedvr2-abcd1234/state", {"state": "done"})
+        with srv.job_store._lock:
+            srv.job_store._jobs.clear()
+        cfg.stack_lock_file.write_text(json.dumps({"locked": True, "reason": "manual-pin"}), encoding="utf-8")
+        srv.scheduler_coord.external_tasks.register("auto-card-12345678", name="manual-pin", source="card-lock", resumable=False)
+        # Non-owner still gets 423 (lock precedes external check)
+        sc_423, _ = _req("POST", "/stack", {"stack": "flux3"})
+        assert sc_423 == 423
+        # Owner-authed bypasses auto-card-* card-lock
+        sc_ov, _ = _req(
+            "POST",
+            "/stack",
+            {"stack": "flux3"},
+            headers={api.OWNER_TOKEN_HEADER: "0123456789abcdef0123456789abcdef"},
+        )
+        assert sc_ov == 200 and sw_calls == [("flux3", True)]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_wave_c_h3_stack_check_comfy_idle_blocks_on_external_task_and_qwen_busy(tmp_path: Path) -> None:
+    """Wave C: h3-stack check_comfy_idle exits 3 on running /scheduler/tasks or busy :8198 Qwen, and passes when idle."""
+    import http.server
+    import os
+    import subprocess
+
+    state = {"tasks": [{"task_id": "sv2-1", "state": "running"}], "qwen_busy": False}
+
+    class _Mock(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path == "/scheduler/tasks":
+                payload = {"ok": True, "tasks": state["tasks"]}
+            elif self.path == "/health":
+                payload = {"ok": True, "busy": state["qwen_busy"]}
+            else:
+                payload = {"ok": True}
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Mock)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    h3_stack = TOOLS_DIR / "h3-stack"
+    if not h3_stack.is_file():
+        h3_stack = TOOLS_DIR.parent / "scripts" / "h3-stack.sh"
+    shm_d = tmp_path / "shm"
+    shm_d.mkdir()
+    (tmp_path / "comfy" / "input").mkdir(parents=True)
+    (tmp_path / "h3").mkdir(parents=True)
+    env = dict(os.environ)
+    env.update({
+        "H3_SHM_DIR": str(shm_d),
+        "H3_COMFY_DIR": str(tmp_path / "comfy"),
+        "H3_DIR": str(tmp_path / "h3"),
+        "H3_COMFY_URL": "http://127.0.0.1:1",
+        "H3_VIDEO_METRICS_URL": "http://127.0.0.1:1",
+        "H3_IMAGE_HEALTH_URL": "http://127.0.0.1:1",
+        "H3_IMAGE_METRICS_URL": "http://127.0.0.1:1",
+        "H3_VIDEO_TASKS_URL": f"http://127.0.0.1:{port}/scheduler/tasks",
+        "H3_QWEN_HEALTH_URL": f"http://127.0.0.1:{port}/health",
+    })
+    try:
+        # 1. Running external task blocks clean-tmp --apply with exit 3
+        r1 = subprocess.run([str(h3_stack), "clean-tmp", "--apply"], env=env, capture_output=True, text=True, timeout=15)
+        assert r1.returncode == 3, r1.stderr
+
+        # 2. Idle external tasks + busy Qwen :8198 blocks with exit 3
+        state["tasks"] = [{"task_id": "sv2-1", "state": "done"}]
+        state["qwen_busy"] = True
+        r2 = subprocess.run([str(h3_stack), "clean-tmp", "--apply"], env=env, capture_output=True, text=True, timeout=15)
+        assert r2.returncode == 3, r2.stderr
+
+        # 3. Both idle -> exits 0
+        state["qwen_busy"] = False
+        r3 = subprocess.run([str(h3_stack), "clean-tmp", "--apply"], env=env, capture_output=True, text=True, timeout=15)
+        assert r3.returncode == 0, r3.stderr
+
+        # /saudit VULN-8: trailing-slash H3_VIDEO_METRICS_URL derives /scheduler/tasks cleanly and 404 never crashes _is_refused
+        env_v8 = dict(env)
+        env_v8.pop("H3_VIDEO_TASKS_URL", None)
+        env_v8["H3_VIDEO_METRICS_URL"] = f"http://127.0.0.1:{port}/metrics/"
+        state["tasks"] = [{"task_id": "sv2-v8", "state": "running"}]
+        r4 = subprocess.run([str(h3_stack), "clean-tmp", "--apply"], env=env_v8, capture_output=True, text=True, timeout=15)
+        assert r4.returncode == 3, f"expected rc=3 on running task via derived URL, got {r4.returncode}: {r4.stderr}"
+        assert "AttributeError" not in r4.stderr
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)
+
+
+def test_saudit_vuln1_paused_seedvr2_resumes_despite_waiting_sibling(tmp_path: Path, monkeypatch) -> None:
+    """/saudit VULN-1: paused seedvr2_7b heartbeat must NOT deadlock on synthetic waiting kind='external' sibling."""
+    import http.client
+
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url="http://127.0.0.1:1",
+        image_backend_url="http://127.0.0.1:1",
+        comfy_input_dir=tmp_path / "in",
+        comfy_output_dir=tmp_path / "out",
+        ready_file=tmp_path / "h6.ready",
+        stack_lock_file=tmp_path / "h3_stack.lock",
+        scheduler_log_path=tmp_path / "sched" / "events.jsonl",
+    )
+    cfg.comfy_input_dir.mkdir(parents=True)
+    cfg.comfy_output_dir.mkdir(parents=True)
+    monkeypatch.setattr(api, "_http_get_json", lambda *_a, **_k: {"queue_running": [], "queue_pending": []})
+    monkeypatch.setattr(api, "_probe_image_backend_state", lambda _u: ("h3image", "h3image", False, False))
+    srv = api.create_gateway_server(cfg)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        def _post(path: str, body: dict):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("POST", path, body=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"})
+            r = c.getresponse()
+            raw = r.read().decode("utf-8")
+            c.close()
+            return r.status, json.loads(raw)
+
+        sc1, _ = _post("/scheduler/tasks/register", {
+            "task_id": "seedvr2-job1", "name": "SeedVR2 Job 1", "tenant": "friend", "source": "seedvr2", "model": "seedvr2_7b", "resumable": True,
+        })
+        assert sc1 == 200
+        sc2, _ = _post("/scheduler/tasks/seedvr2-job1/state", {"state": "paused", "progress": "paused for video"})
+        assert sc2 == 200
+
+        # Sibling seedvr2_7b job waiting behind job1's _SEEDVR2_EXEC_LOCK
+        with srv.job_store._lock:
+            srv.job_store._jobs["job2"] = {
+                "job_id": "job2", "mode": "seedvr2_7b", "owner": "operator", "source": "video-api",
+                "summary": "seedvr2_7b 73f", "status": "queued", "stage": "Waiting for Active SeedVR2 Job",
+                "created_ms": 1700000001000, "created_at": time.monotonic(),
+            }
+        sc_hb, hb = _post("/scheduler/tasks/seedvr2-job1/heartbeat", {"progress": "paused"})
+        assert sc_hb == 200
+        assert hb.get("action") == "resume", f"VULN-1 AB-BA deadlock: {hb}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)
+
+
+def test_phase3_video_api_lora_catalog_validation_idempotency_and_graph(tmp_path: Path, monkeypatch) -> None:
+    """Phase 3: GET/HEAD /v1/loras + /loras (no raw host paths, TORCH_MAPS=0), strict HTTP 400 validation, slim_req/att_req/digest, build_comfy_graph."""
+    import base64
+    import http.client
+
+    lora_dir = tmp_path / "loras"
+    lora_dir.mkdir()
+    (lora_dir / "char1.safetensors").write_bytes(b"0" * 1024)
+    outside = tmp_path / "outside.safetensors"
+    outside.write_bytes(b"secret")
+    (lora_dir / "escape.safetensors").symlink_to(outside)
+
+    ready_p = tmp_path / "h6.ready"
+    ready_p.write_text(json.dumps({"ckpt": "/fake/fl2va.safetensors", "profile": "bfp8_sparse", "active_lora": "char1", "active_lora_scale": 0.9}), encoding="utf-8")
+
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url="http://127.0.0.1:1",
+        image_backend_url="http://127.0.0.1:1",
+        comfy_input_dir=tmp_path / "in",
+        comfy_output_dir=tmp_path / "out",
+        ready_file=ready_p,
+        stack_lock_file=tmp_path / "h3_stack.lock",
+        scheduler_log_path=tmp_path / "sched" / "events.jsonl",
+        lora_dirs=(lora_dir,),
+    )
+    cfg.comfy_input_dir.mkdir(parents=True)
+    cfg.comfy_output_dir.mkdir(parents=True)
+
+    # 1. GET & HEAD /v1/loras and /loras return logical IDs only (zero host paths, zero symlink escape)
+    srv = api.create_gateway_server(cfg)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        for route in ("/v1/loras", "/loras"):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("GET", route)
+            r = c.getresponse()
+            body = r.read().decode("utf-8")
+            c.close()
+            assert r.status == 200
+            data = json.loads(body)
+            assert data["ok"] is True
+            assert data["active_lora"] == "char1" and data["active_lora_scale"] == pytest.approx(0.9)
+            assert str(tmp_path) not in body
+            ids = [x["id"] for x in data["loras"]]
+            assert any("char1" in x for x in ids)
+            assert not any("escape" in x for x in ids)
+
+            ch = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            ch.request("HEAD", route)
+            rh = ch.getresponse()
+            rh.read()
+            ch.close()
+            assert rh.status == 200
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)
+
+    # 2. validate_generate_payload: normalize "None (Main Model)" -> "", strict HTTP 400 on bad scale / non-string / traversal / upscaler LoRA
+    base_pl = {"mode": "t2va", "positive_prompt": "hello"}
+    req_main = api.validate_generate_payload({**base_pl, "lora_name": "None (Main Model)", "lora_scale": 0.5})
+    assert req_main.lora_name == "" and req_main.lora_scale == 1.0
+
+    req_lora = api.validate_generate_payload({**base_pl, "lora_name": "char1", "lora_scale": 0.8})
+    assert req_lora.lora_name == "char1" and req_lora.lora_scale == pytest.approx(0.8)
+
+    for bad_sc in (True, False, "abc", float("nan"), float("inf"), -4.1, 4.1):
+        with pytest.raises(api.BadRequestError):
+            api.validate_generate_payload({**base_pl, "lora_name": "char1", "lora_scale": bad_sc})
+    for bad_name in (123, "../escape", "/abs/path.safetensors", "bad\x00id"):
+        with pytest.raises(api.BadRequestError):
+            api.validate_generate_payload({**base_pl, "lora_name": bad_name})
+
+    # Upscalers refuse non-empty lora_name, allow "None (Main Model)"
+    fake_mp4_b64 = base64.b64encode(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64).decode("ascii")
+    for up_mode in ("video_usdu", "seedvr2_7b"):
+        up_base = {"mode": up_mode, "source_video_b64": fake_mp4_b64, "positive_prompt": "sharp detail"}
+        ok_up = api.validate_generate_payload({**up_base, "lora_name": "None (Main Model)"})
+        assert ok_up.lora_name == ""
+        with pytest.raises(api.BadRequestError):
+            api.validate_generate_payload({**up_base, "lora_name": "char1"})
+
+    # 3. _request_idempotency_digest distinguishes lora_name and lora_scale; _stage_request_media preserves them
+    req_lora2 = api.validate_generate_payload({**base_pl, "lora_name": "char1", "lora_scale": 0.5})
+    assert api._request_idempotency_digest(req_lora) != api._request_idempotency_digest(req_main)
+    assert api._request_idempotency_digest(req_lora) != api._request_idempotency_digest(req_lora2)
+    _sp, _sn, slim = api._stage_request_inputs(cfg.comfy_input_dir, "jobtest1", req_lora)
+    assert slim.lora_name == "char1" and slim.lora_scale == pytest.approx(0.8)
+
+    # 4. build_comfy_graph threads lora_name/lora_scale on generation and resets video_usdu to Main
+    g_gen = api.build_comfy_graph(req_lora, {}, "out_gen", True)
+    assert g_gen["1"]["inputs"]["lora_name"] == "char1"
+    assert g_gen["1"]["inputs"]["lora_scale"] == pytest.approx(0.8)
+    g_main = api.build_comfy_graph(req_main, {}, "out_main", True)
+    assert g_main["1"]["inputs"]["lora_name"] == api.DEFAULT_LORA_NONE_LABEL
+    assert g_main["1"]["inputs"]["lora_scale"] == 1.0
+    req_vusdu = api.validate_generate_payload({"mode": "video_usdu", "source_video_b64": fake_mp4_b64, "positive_prompt": "sharp detail"})
+    g_vusdu = api.build_comfy_graph(req_vusdu, {"source_video": "src.mp4"}, "out_v", True)
+    assert g_vusdu["1"]["inputs"]["lora_name"] == api.DEFAULT_LORA_NONE_LABEL
+    assert g_vusdu["1"]["inputs"]["lora_scale"] == 1.0
+
+
+def test_saudit_vuln5_lora_ready_null_scale_and_dot_empty_segments(tmp_path: Path) -> None:
+    """VULN-5 Repro: null/corrupt active_lora_scale in h6.ready must not 500 GET /v1/loras or /health; empty/dot segments rejected."""
+    ready_p = tmp_path / "h6.ready"
+    ready_p.write_text(json.dumps({"active_lora": "char1", "active_lora_scale": None}), encoding="utf-8")
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url="http://127.0.0.1:1",
+        comfy_input_dir=tmp_path / "in",
+        comfy_output_dir=tmp_path / "out",
+        ready_file=ready_p,
+        lora_dirs=(tmp_path / "empty_loras",),
+    )
+    cat = api.discover_loras_catalog(cfg)
+    assert cat["ok"] is True and cat["active_lora_scale"] == api.DEFAULT_LORA_SCALE
+
+    # Non-dict JSON in h6.ready must also degrade safely instead of AttributeError
+    ready_p.write_text("[]", encoding="utf-8")
+    cat2 = api.discover_loras_catalog(cfg)
+    assert cat2["ok"] is True and cat2["active_lora"] == "" and cat2["active_lora_scale"] == api.DEFAULT_LORA_SCALE
+
+    # Malformed slash/dot segments rejected at ingress
+    base_pl = {"mode": "t2va", "positive_prompt": "hello"}
+    for bad_seg in ("proj//a", "proj/./a", "proj/a/", "./char1"):
+        with pytest.raises(api.BadRequestError):
+            api.validate_generate_payload({**base_pl, "lora_name": bad_seg})
+
+
+def test_wave3_http_error_close_gate_extra_args_retry_and_subproc_cleanup(tmp_path: Path, monkeypatch) -> None:
+    """Wave 3 #33/#35/#42/#43: HTTPError socket close, gate extra_args, _run_comfy_attempt 4xx/cancel/cap, subprocess finally cleanup."""
+    import builtins
+    import io
+
+    # 1. #33: _http_get_json closes HTTPError fp in finally:
+    closed_flags: list[bool] = []
+
+    class _TrackedFP(io.BytesIO):
+        def close(self) -> None:
+            closed_flags.append(True)
+            super().close()
+
+    def _raise_http_404(_url, timeout=5):
+        raise urllib.error.HTTPError("http://127.0.0.1/x", 404, "Not Found", {}, _TrackedFP(b"nope"))
+
+    monkeypatch.setattr(api.urllib.request, "urlopen", _raise_http_404)
+    with pytest.raises(urllib.error.HTTPError) as ei:
+        api._http_get_json("http://127.0.0.1/x", 1.0)
+    assert ei.value.code == 404 and closed_flags == [True]
+
+    # 2. #35: _run_gate_script_json passes extra_args & _default_gate_eval_mp4 forwards flexible_audio flags on ImportError
+    seen_gate_calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def _fake_gate_subproc(script_name: str, mp4_path: Path, *, cancel_event=None, extra_args=()):
+        seen_gate_calls.append((script_name, tuple(extra_args)))
+        if script_name == "h3_frame_gate.py":
+            return {"passed": True, "max_p16": 0.1, "max_p8": 0.1, "failures": []}
+        return {"passed": True, "failures": []}
+
+    real_import = builtins.__import__
+
+    def _block_gate_imports(name, *a, **kw):
+        if name in ("h3_frame_gate", "h3_audio_gate"):
+            raise ImportError(f"blocked {name}")
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setattr(api, "_run_gate_script_json", _fake_gate_subproc)
+    monkeypatch.setattr(api, "_probe_mp4_audio_stream", lambda _p: (True, 48000))
+    monkeypatch.setattr(builtins, "__import__", _block_gate_imports)
+    res_flex = api._default_gate_eval_mp4(FAKE_MP4, flexible_audio=True)
+    assert res_flex["passed"] is True
+    assert ("h3_audio_gate.py", ("--no-require-stereo", "--expected-sr", "48000")) in seen_gate_calls
+    seen_gate_calls.clear()
+    monkeypatch.setattr(api, "_probe_mp4_audio_stream", lambda _p: (True, None))
+    api._default_gate_eval_mp4(FAKE_MP4, flexible_audio=True)
+    assert ("h3_audio_gate.py", ("--no-require-stereo",)) in seen_gate_calls
+    monkeypatch.undo()
+
+    # 3. #43: _run_gate_script_json & _run_stack_script_subprocess kill/reap & close stdout/stderr in finally on BaseException
+    class _StubPipe:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    subproc_events: list[str] = []
+
+    class _StubPopen:
+        def __init__(self, cmd, **kw) -> None:
+            self.pid = 999999
+            self.returncode = None
+            self.stdout = _StubPipe()
+            self.stderr = _StubPipe()
+            self._alive = True
+            self.cmd = list(cmd)
+            subproc_events.append(f"spawn:{self.cmd[-1]}")
+
+        def poll(self):
+            return None if self._alive else -9
+
+        def kill(self) -> None:
+            self._alive = False
+            subproc_events.append("kill")
+
+        def wait(self, timeout=None):
+            self._alive = False
+            subproc_events.append("wait")
+            return -9
+
+        def communicate(self, timeout=None):
+            if self._alive:
+                raise KeyboardInterrupt("simulated interrupt")
+            return "", ""
+
+    created_procs: list[_StubPopen] = []
+
+    def _make_stub_popen(cmd, **kw):
+        p = _StubPopen(cmd, **kw)
+        created_procs.append(p)
+        return p
+
+    monkeypatch.setattr(api.subprocess, "Popen", _make_stub_popen)
+    monkeypatch.setattr(api.os, "killpg", lambda _pid, _sig: (_ for _ in ()).throw(OSError("no pg")))
+    mp4_dummy = tmp_path / "c.mp4"
+    mp4_dummy.write_bytes(FAKE_MP4)
+    with pytest.raises(KeyboardInterrupt):
+        api._run_gate_script_json(
+            "h3_audio_gate.py",
+            mp4_dummy,
+            cancel_event=threading.Event(),
+            extra_args=("--no-require-stereo",),
+        )
+    assert created_procs[-1].cmd[-1] == "--no-require-stereo"
+    assert created_procs[-1].stdout.closed and created_procs[-1].stderr.closed
+    assert "kill" in subproc_events
+
+    fake_stack = tmp_path / "fake-h3-stack"
+    fake_stack.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    cfg_st = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url="http://127.0.0.1:1",
+        comfy_input_dir=tmp_path,
+        comfy_output_dir=tmp_path,
+        ready_file=tmp_path / "h6.ready",
+        stack_script=fake_stack,
+    )
+    subproc_events.clear()
+    with pytest.raises(KeyboardInterrupt):
+        api._run_stack_script_subprocess(cfg_st, "flux3", False)
+    assert created_procs[-1].stdout.closed and created_procs[-1].stderr.closed
+    assert "kill" in subproc_events
+    monkeypatch.undo()
+
+    # 4. #42 + #33(/api/view): deterministic 4xx breaks immediately, cancel_event honored in q_check_failed, retry capped by render_budget_s
+    q_mode = {"kind": "404"}
+    q_hits = {"n": 0}
+    cancel_ev = threading.Event()
+
+    class _MockComfy42(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            if n > 0:
+                self.rfile.read(n)
+            if self.path == "/api/prompt":
+                raw = json.dumps({"prompt_id": "p42"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            if self.path == "/api/queue":
+                q_hits["n"] += 1
+                if q_mode["kind"] == "404":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if q_mode["kind"] == "cancel":
+                    cancel_ev.set()
+                    self.send_response(503)
+                    self.end_headers()
+                    return
+                self.send_response(503)
+                self.end_headers()
+                return
+            if self.path.startswith("/api/history/"):
+                if q_mode["kind"] == "view_404":
+                    raw = json.dumps({
+                        "p42": {
+                            "status": {"status_str": "success"},
+                            "outputs": {"11": {"videos": [{"filename": "_h3api_missing.mp4", "subfolder": "", "type": "temp"}]}},
+                        }
+                    }).encode("utf-8")
+                else:
+                    raw = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockComfy42)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        in_d, out_d = tmp_path / "in42", tmp_path / "out42"
+        in_d.mkdir()
+        out_d.mkdir()
+        cfg42 = api.GatewayConfig(
+            host="127.0.0.1",
+            port=0,
+            comfy_url=f"http://127.0.0.1:{srv.server_address[1]}",
+            comfy_input_dir=in_d,
+            comfy_output_dir=out_d,
+            ready_file=tmp_path / "h6.ready",
+            poll_interval_s=0.01,
+            job_timeout_s=0.15,
+            queue_wait_timeout_s=60.0,
+        )
+        req42 = api.validate_generate_payload({"mode": "t2va", "positive_prompt": "sky", "length": 5, "quality_gate": False})
+        # 4a. Deterministic 404 on /api/queue stops on first probe (< 0.5s, NOT 20s!; <=2 includes _cancel_comfy_prompt)
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError):
+            api._run_comfy_attempt(cfg42, req42, {}, "job42a", 1, 0, deadline=time.perf_counter(), render_budget_override_s=1.0)
+        assert (time.monotonic() - t0) < 0.8 and q_hits["n"] <= 2
+
+        # 4b. cancel_event checked inside q_check_failed retry loop on 503
+        q_mode["kind"] = "cancel"
+        q_hits["n"] = 0
+        cancel_ev.clear()
+        t1 = time.monotonic()
+        with pytest.raises(api._JobCancelledError):
+            api._run_comfy_attempt(cfg42, req42, {}, "job42b", 1, 0, cancel_event=cancel_ev, deadline=time.perf_counter(), render_budget_override_s=1.0)
+        assert (time.monotonic() - t1) < 0.8
+
+        # 4c. Transient 503 retry window capped by min(HISTORY_POLL_MAX_RETRY_S, render_budget_s) (~1.0s, NOT 20s!)
+        q_mode["kind"] = "503"
+        t2 = time.monotonic()
+        with pytest.raises(TimeoutError):
+            api._run_comfy_attempt(cfg42, req42, {}, "job42c", 1, 0, deadline=time.perf_counter(), render_budget_override_s=1.0)
+        dt_503 = time.monotonic() - t2
+        assert 0.8 <= dt_503 < 3.0, f"Expected ~1.0s capped retry window, got {dt_503:.2f}s"
+
+        # 4d. #33: /api/view fallback closes HTTPError cleanly on 404
+        q_mode["kind"] = "view_404"
+        with pytest.raises(urllib.error.HTTPError) as ev_err:
+            api._run_comfy_attempt(cfg42, req42, {}, "job42d", 1, 0, render_budget_override_s=2.0)
+        assert ev_err.value.code == 404 and (ev_err.value.fp is None or ev_err.value.fp.closed)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)
+
+
+def test_wave3_lora_propagation_catalog_filter_and_safe_ready_reader(tmp_path: Path, monkeypatch) -> None:
+    """Wave 3 #36/#37/#38: active_lora in metrics/hardware_snapshot, job lora_name/scale, catalog filter, safe O_NOFOLLOW|O_NONBLOCK ready reader."""
+    import os
+
+    lora_dir = tmp_path / "loras"
+    lora_dir.mkdir()
+    (lora_dir / "valid_lora.safetensors").write_bytes(b"X" * 512)
+    (lora_dir / "empty_zero.safetensors").write_bytes(b"")
+    (lora_dir / "bad name with spaces.safetensors").write_bytes(b"X" * 512)
+    (lora_dir / ".hidden_lora.safetensors").write_bytes(b"X" * 512)
+    (lora_dir / "-leading_dash.safetensors").write_bytes(b"X" * 512)
+
+    ready_p = tmp_path / "h6.ready"
+    ready_p.write_text(
+        json.dumps({"ckpt": "/fake/fl2va.safetensors", "profile": "bfp8_sparse", "active_lora": "valid_lora", "active_lora_scale": 0.75}),
+        encoding="utf-8",
+    )
+    in_d, out_d = tmp_path / "in", tmp_path / "out"
+    in_d.mkdir()
+    out_d.mkdir()
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url="http://127.0.0.1:1",
+        image_backend_url="http://127.0.0.1:1",
+        comfy_input_dir=in_d,
+        comfy_output_dir=out_d,
+        ready_file=ready_p,
+        scheduler_log_path=tmp_path / "events.jsonl",
+        lora_dirs=(lora_dir,),
+    )
+
+    # #37: discover_loras_catalog skips invalid SAFE_LORA_ID_RE names and 0-byte files
+    cat = api.discover_loras_catalog(cfg)
+    assert [x["id"] for x in cat["loras"]] == ["valid_lora"]
+
+    # #36: get_metrics_info & hardware_snapshot propagate active_lora + active_lora_scale
+    js = api._AsyncJobStore(cfg)
+    coord = api._SchedulerCoordinator(cfg)
+    try:
+        met = api.get_metrics_info(cfg, js)
+        assert met["active_lora"] == "valid_lora" and met["active_lora_scale"] == pytest.approx(0.75)
+        hw = coord.hardware_snapshot(hw_sample={})
+        assert hw["active_lora"] == "valid_lora" and hw["active_lora_scale"] == pytest.approx(0.75)
+
+        # #36: execute_generate metrics dicts include lora_name/lora_scale across no-gate, gate-pass, gate-fail
+        monkeypatch.setattr(api, "_run_comfy_attempt", lambda *a, **kw: FAKE_MP4)
+        req_ng = api.validate_generate_payload(
+            {"mode": "t2va", "positive_prompt": "hi", "length": 5, "quality_gate": False, "lora_name": "valid_lora", "lora_scale": 0.65}
+        )
+        _, m_ng = api.execute_generate(cfg, req_ng)
+        assert m_ng["lora_name"] == "valid_lora" and m_ng["lora_scale"] == pytest.approx(0.65)
+
+        cfg_gp = api.GatewayConfig(
+            host="127.0.0.1", port=0, comfy_url="http://127.0.0.1:1", comfy_input_dir=in_d, comfy_output_dir=out_d,
+            ready_file=ready_p, gate_eval_fn=lambda _b: {"passed": True, "max_p16": 0.1, "max_p8": 0.1, "failures": []},
+        )
+        req_g = api.validate_generate_payload(
+            {"mode": "t2va", "positive_prompt": "hi", "length": 5, "quality_gate": True, "max_retries": 0, "lora_name": "valid_lora", "lora_scale": 0.55}
+        )
+        _, m_gp = api.execute_generate(cfg_gp, req_g)
+        assert m_gp["lora_name"] == "valid_lora" and m_gp["lora_scale"] == pytest.approx(0.55)
+
+        cfg_gf = api.GatewayConfig(
+            host="127.0.0.1", port=0, comfy_url="http://127.0.0.1:1", comfy_input_dir=in_d, comfy_output_dir=out_d,
+            ready_file=ready_p, gate_eval_fn=lambda _b: {"passed": False, "max_p16": 9.9, "max_p8": 1.0, "failures": ["p16"]},
+        )
+        _, m_gf = api.execute_generate(cfg_gf, req_g)
+        assert m_gf["lora_name"] == "valid_lora" and m_gf["lora_scale"] == pytest.approx(0.55)
+
+        # #36: _AsyncJobStore stores & surfaces lora_name/lora_scale in status
+        jid, init_st = js.submit(req_ng)
+        assert init_st["lora_name"] == "valid_lora" and init_st["lora_scale"] == pytest.approx(0.65)
+        st_now = js.status(jid)
+        assert st_now is not None and st_now["lora_name"] == "valid_lora" and st_now["lora_scale"] == pytest.approx(0.65)
+
+        # #38: _read_ready_dict & coord._read_ready_json reject symlink, FIFO (non-blocking!), and >65536B file
+        secret_f = tmp_path / "secret.json"
+        secret_f.write_text(json.dumps({"active_lora": "leaked"}), encoding="utf-8")
+        ready_p.unlink()
+        ready_p.symlink_to(secret_f)
+        assert api._read_ready_dict(ready_p) == {}
+        assert coord._read_ready_json() == (None, {})
+        ready_p.unlink()
+
+        os.mkfifo(ready_p)
+        t_fifo = time.monotonic()
+        assert api._read_ready_dict(ready_p) == {}
+        assert coord._read_ready_json() == (None, {})
+        assert (time.monotonic() - t_fifo) < 1.0
+        ready_p.unlink()
+
+        ready_p.write_text(json.dumps({"pad": "A" * 70000}), encoding="utf-8")
+        assert api._read_ready_dict(ready_p) == {}
+        assert coord._read_ready_json() == (None, {})
+    finally:
+        js.close()
+        coord.close()
+
+
+def test_wave3_framing_register_head_parity_and_partial_clear(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wave 3 #39/#40/#41/#44: cancel/DELETE framing, register bool/str checks, HEAD parity, partial clear priority_stack guard."""
+    import http.client
+    import socket
+
+    # Isolate /queue ETag parity from live Blackhole P150 hwmon temp jitter when running
+    monkeypatch.setattr(api._sched, "sample_tt_cards_passive", lambda: {})
+
+    in_d, out_d = tmp_path / "in", tmp_path / "out"
+    in_d.mkdir()
+    out_d.mkdir()
+    ready_p = tmp_path / "h6.ready"
+    ready_p.write_text(json.dumps({"ckpt": "/fake/fl2va.safetensors", "profile": "bfp8_sparse"}), encoding="utf-8")
+
+    # Minimal mock ComfyUI returning empty queue & 404 on scheduler POST so fallback_sched handles priority stack cleanly
+    class _StubComfy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path == "/api/queue":
+                raw = json.dumps({"queue_running": [], "queue_pending": []}).encode("utf-8")
+            elif self.path.startswith("/api/history"):
+                raw = b"{}"
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            if n > 0:
+                self.rfile.read(n)
+            self.send_response(404)
+            self.end_headers()
+
+    comfy_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StubComfy)
+    comfy_th = threading.Thread(target=comfy_srv.serve_forever, daemon=True)
+    comfy_th.start()
+
+    cfg = api.GatewayConfig(
+        host="127.0.0.1",
+        port=0,
+        comfy_url=f"http://127.0.0.1:{comfy_srv.server_address[1]}",
+        image_backend_url="http://127.0.0.1:1",
+        comfy_input_dir=in_d,
+        comfy_output_dir=out_d,
+        ready_file=ready_p,
+        owner_token_file=tmp_path / "owner.token",
+        scheduler_log_path=tmp_path / "events.jsonl",
+    )
+    api.ensure_owner_token_file(cfg.owner_token_file)
+    gw = api.create_gateway_server(cfg)
+    gw_port = gw.server_address[1]
+    gw_th = threading.Thread(target=gw.serve_forever, daemon=True)
+    gw_th.start()
+
+    def _raw_http(raw_req: bytes) -> tuple[int, dict[str, str], bytes]:
+        with socket.create_connection(("127.0.0.1", gw_port), timeout=5) as s:
+            s.sendall(raw_req)
+            s.shutdown(socket.SHUT_WR)
+            chunks: list[bytes] = []
+            while True:
+                b = s.recv(4096)
+                if not b:
+                    break
+                chunks.append(b)
+        resp = b"".join(chunks)
+        head, _, body = resp.partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        status = int(lines[0].split()[1])
+        hdrs = {k.strip().lower(): v.strip() for ln in lines[1:] if ":" in ln for k, v in [ln.split(":", 1)]}
+        return status, hdrs, body
+
+    def _req(method: str, path: str, body: dict | None = None, hdrs: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
+        c = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5)
+        try:
+            h = dict(hdrs or {})
+            data = None
+            if body is not None:
+                data = json.dumps(body).encode("utf-8")
+                h["Content-Type"] = "application/json"
+            c.request(method, path, body=data, headers=h)
+            r = c.getresponse()
+            return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+        finally:
+            c.close()
+
+    try:
+        # #39: POST /jobs/{id}/cancel and DELETE /jobs/{id} reject TE (400+close), bad CL (400+close), >65536 (413+close), truncated read closes
+        for method, path in (("POST", "/jobs/abcdef012345/cancel"), ("DELETE", "/jobs/abcdef012345")):
+            sc_te, h_te, _ = _raw_http(
+                f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".encode()
+            )
+            assert sc_te == 400 and h_te.get("connection", "").lower() == "close"
+
+            sc_cl, h_cl, _ = _raw_http(
+                f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -5\r\n\r\n".encode()
+            )
+            assert sc_cl == 400 and h_cl.get("connection", "").lower() == "close"
+
+            too_big = api.CANCEL_DRAIN_MAX_BYTES + 1
+            sc_big, h_big, _ = _raw_http(
+                f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {too_big}\r\n\r\n".encode()
+            )
+            assert sc_big == 413 and h_big.get("connection", "").lower() == "close"
+
+            # Truncated body read must set close_connection = True and emit Connection: close
+            sc_tr, h_tr, _ = _raw_http(
+                f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 20\r\n\r\nabc".encode()
+            )
+            assert sc_tr == 404 and h_tr.get("connection", "").lower() == "close"
+            # Normal complete body keeps keep-alive open (no Connection: close)
+            sc_ok_b, h_ok_b, _ = _raw_http(
+                f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{{}}".encode()
+            )
+            assert sc_ok_b == 404 and h_ok_b.get("connection", "").lower() != "close"
+
+        # #40: POST /scheduler/tasks/register bool flag parsing + str type checks
+        sc_rf, _, b_rf = _req("POST", "/scheduler/tasks/register", {"task_id": "t-bool", "name": "NoRes", "resumable": "false"})
+        assert sc_rf == 200 and json.loads(b_rf)["task"]["resumable"] is False
+        for bad_pl in (
+            {"task_id": "t-b1", "resumable": "maybe"},
+            {"task_id": 123, "name": "x"},
+            {"task_id": "t-b2", "name": 456},
+            {"task_id": "t-b3", "name": "x", "tenant": ["op"]},
+            {"task_id": "t-b4", "name": "x", "progress": {"p": 1}},
+        ):
+            sc_bad, _, _ = _req("POST", "/scheduler/tasks/register", bad_pl)
+            assert sc_bad == 400, f"expected 400 for {bad_pl}, got {sc_bad}"
+
+        # Mark t-bool done before HEAD /queue ETag parity so live heartbeat_age_s cannot cross a 0.1s tick between GET and HEAD
+        sc_drf, _, _ = _req("POST", "/scheduler/tasks/t-bool/state", {"state": "done"})
+        assert sc_drf == 200
+
+        # #41: HEAD parity for /queue (+ETag/304), /jobs, /jobs/{id}, /scheduler/tasks
+        sc_gq, h_gq, b_gq = _req("GET", "/queue")
+        sc_hq, h_hq, b_hq = _req("HEAD", "/queue")
+        assert sc_gq == 200 and sc_hq == 200 and b_hq == b""
+        assert h_hq.get("etag") == h_gq.get("etag") and int(h_hq["content-length"]) == len(b_gq)
+        sc_hq304, h_hq304, b_hq304 = _req("HEAD", "/queue", hdrs={"If-None-Match": h_gq["etag"]})
+        assert sc_hq304 == 304 and b_hq304 == b"" and h_hq304.get("etag") == h_gq["etag"]
+
+        for route in ("/jobs", "/scheduler/tasks"):
+            sg, _, bg = _req("GET", route)
+            sh, hh, bh = _req("HEAD", route)
+            assert sg == 200 and sh == 200 and bh == b"" and int(hh["content-length"]) == len(bg)
+
+        sh_nf, _, bh_nf = _req("HEAD", "/jobs/abcdef012345")
+        assert sh_nf == 404 and bh_nf == b""
+        sh_bad, _, bh_bad = _req("HEAD", "/jobs/bad..id")
+        assert sh_bad == 400 and bh_bad == b""
+
+        # Seed a job record to verify HEAD /jobs/{id} 200 parity
+        with gw.job_store._lock:
+            gw.job_store._jobs["abcdef012345"] = {
+                "job_id": "abcdef012345", "mode": "t2va", "owner": "operator", "source": "video-api",
+                "summary": "t2va", "batch_id": None, "created_ms": 1, "status": "done", "step": 1,
+                "max_steps": 1, "stage": "Done", "attempt": 1, "max_attempts": 1, "prompt_id": None,
+                "created_at": time.monotonic(), "started_at": None, "denoise_started_at": None,
+                "denoise_base_step": 0, "finished_at": time.monotonic(), "error": None, "error_code": None,
+                "metrics": {"ok": True}, "mp4_bytes": None, "mp4_path": None, "mp4_size": 0,
+                "idempotency_digest": None, "version": 1, "cancel_event": threading.Event(),
+                "lora_name": "", "lora_scale": 1.0,
+            }
+        sg_j, _, bg_j = _req("GET", "/jobs/abcdef012345")
+        sh_j, hh_j, bh_j = _req("HEAD", "/jobs/abcdef012345")
+        assert sg_j == 200 and sh_j == 200 and bh_j == b"" and int(hh_j["content-length"]) == len(bg_j)
+
+        # #44: partial priority clear must NOT unpause external task while another priority order remains on priority_stack
+        sc_reg, _, _ = _req("POST", "/scheduler/tasks/register", {"task_id": "ext-w3", "name": "Train", "resumable": True})
+        assert sc_reg == 200
+        sc_p1, _, b_p1 = _req("POST", "/queue/turns", {"action": "priority", "target_tenant": "operator", "mode": "full"})
+        assert sc_p1 == 200
+        oid1 = json.loads(b_p1)["priority_stack"][0]["order_id"]
+        sc_p2, _, b_p2 = _req("POST", "/queue/turns", {"action": "priority", "target_tenant": "friend", "mode": "full"})
+        assert sc_p2 == 200
+        pstack2 = json.loads(b_p2)["priority_stack"]
+        assert len(pstack2) == 2
+        oid2 = next(o["order_id"] for o in pstack2 if o["order_id"] != oid1)
+
+        # Clear ONLY oid1 -> oid2 still active -> ext-w3 MUST remain pause_requested=True!
+        sc_c1, _, b_c1 = _req("POST", "/queue/turns", {"action": "clear", "order_id": oid1})
+        assert sc_c1 == 200
+        q_c1 = json.loads(b_c1)
+        assert len(q_c1["priority_stack"]) == 1
+        ext_c1 = next(t for t in q_c1["external_tasks"] if t["task_id"] == "ext-w3")
+        assert ext_c1["pause_requested"] is True
+
+        # Clear remaining oid2 -> priority_stack now empty -> ext-w3 pause_requested cleared to False!
+        sc_c2, _, b_c2 = _req("POST", "/queue/turns", {"action": "clear", "order_id": oid2})
+        assert sc_c2 == 200
+        q_c2 = json.loads(b_c2)
+        assert q_c2["priority_stack"] == []
+        ext_c2 = next(t for t in q_c2["external_tasks"] if t["task_id"] == "ext-w3")
+        assert ext_c2["pause_requested"] is False
+    finally:
+        gw.shutdown()
+        gw.server_close()
+        gw_th.join(timeout=3.0)
+        comfy_srv.shutdown()
+        comfy_srv.server_close()
+        comfy_th.join(timeout=3.0)
+
+
+
+

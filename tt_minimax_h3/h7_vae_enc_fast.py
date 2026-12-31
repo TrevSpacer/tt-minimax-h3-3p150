@@ -42,6 +42,16 @@ H3_SHORTCUT_K1_BLOCKINGS = {
 }
 register_conv3d_configs(H3_SHORTCUT_K1_BLOCKINGS)
 
+# Blackhole P150 Wave 5 stride-1 3x3x3 resnet M-block overrides for 17f video encoder (keeps strided downsamplers L1-safe!)
+CONV3D_KERNEL3 = (3, 3, 3)
+CONV3D_STRIDE1 = (1, 1, 1)
+H3_ENC17_RESNET_BLOCKINGS: dict[tuple[int, int], tuple[int, int, int]] = {
+    (128, 128): (6, 8, 8),
+    (256, 256): (3, 8, 8),
+    (512, 512): (5, 4, 8),
+    (1024, 1024): (5, 8, 8),
+}
+
 TILE_HW = 256
 IMAGE_FRAMES = 1
 IMAGE_BATCH_FRAMES = 8
@@ -85,6 +95,82 @@ def _translate_comfy_encoder_state(raw_sd: dict[str, torch.Tensor]) -> dict[str,
             continue
         out[k] = v.float()
     return prepare_encoder_state(out)
+
+
+def _iter_tt_submodules(root: Any) -> list[Any]:
+    """Walk tt_dit Module/ModuleList/dict graph without touching upstream models/tt_dit code."""
+    seen: set[int] = set()
+    out: list[Any] = []
+
+    def _visit(obj: Any) -> None:
+        if torch.is_tensor(obj) or isinstance(obj, getattr(ttnn, "Tensor", ())):
+            return
+        oid = id(obj)
+        if oid in seen:
+            return
+        seen.add(oid)
+        out.append(obj)
+        if isinstance(obj, dict):
+            for val in obj.values():
+                _visit(val)
+            return
+        if isinstance(obj, (list, tuple)):
+            for item in obj:
+                _visit(item)
+            return
+        if hasattr(obj, "__iter__") and not isinstance(obj, (str, bytes)):
+            try:
+                for item in obj:
+                    _visit(item)
+            except TypeError:
+                pass
+        if hasattr(obj, "__dict__"):
+            for val in vars(obj).values():
+                if hasattr(val, "__dict__") or isinstance(val, (list, tuple, dict)):
+                    _visit(val)
+
+    _visit(root)
+    return out
+
+
+def _optimize_encoder_convs(enc: MiniMaxH3Encoder3d, mesh: ttnn.MeshDevice, *, num_frames: int) -> int:
+    """Enable Blackhole packer_l1_acc=True on all encoder convs and stride-1 3x3x3 resnet T-blockings on 17f clips."""
+    if os.environ.get("H7_ENC_WAVE5_OPT", "1").strip().lower() in ("0", "false", "no", "off"):
+        return 0
+    ck_l1 = ttnn.init_device_compute_kernel_config(
+        mesh.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi2,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=True,
+    )
+    updated = 0
+    apply_resnet_17f = int(num_frames) == VIDEO_CLIP_FRAMES
+    for mod in _iter_tt_submodules(enc):
+        if not (hasattr(mod, "conv_config") and hasattr(mod, "compute_kernel_config")):
+            continue
+        mod.compute_kernel_config = ck_l1
+        updated += 1
+        if not apply_resnet_17f:
+            continue
+        if tuple(getattr(mod, "kernel_size", ())) != CONV3D_KERNEL3 or tuple(getattr(mod, "stride", ())) != CONV3D_STRIDE1:
+            continue
+        key = (int(getattr(mod, "in_channels", 0)), int(getattr(mod, "out_channels", 0)))
+        blk = H3_ENC17_RESNET_BLOCKINGS.get(key)
+        if blk is None:
+            continue
+        cur = mod.conv_config
+        mod.conv_config = ttnn.Conv3dConfig(
+            weights_dtype=cur.weights_dtype,
+            output_layout=cur.output_layout,
+            T_out_block=blk[0],
+            H_out_block=blk[1],
+            W_out_block=blk[2],
+            C_out_block=cur.C_out_block,
+            C_in_block=cur.C_in_block,
+            compute_with_storage_grid_size=cur.compute_with_storage_grid_size,
+        )
+    return updated
 
 
 class H3FastVAEEncoder:
@@ -158,7 +244,7 @@ class H3FastVAEEncoder:
             print(f"[h7-enc-fast] resident DP={self.ndev} Video VAE Encoder ({modes}) in {self.load_s:.2f}s", flush=True)
 
     def _build(self, *, num_frames: int, temporal_taps: int) -> MiniMaxH3Encoder3d:
-        return MiniMaxH3Encoder3d(
+        enc = MiniMaxH3Encoder3d(
             num_frames=num_frames,
             height=TILE_HW,
             width=TILE_HW,
@@ -175,6 +261,8 @@ class H3FastVAEEncoder:
             ccl_manager=None,
             pixel_norm=None,
         )
+        _optimize_encoder_convs(enc, self.mesh, num_frames=num_frames)
+        return enc
 
     def _pick_encoder(self, num_frames: int, height: int, width: int) -> MiniMaxH3Encoder3d:
         if height != TILE_HW or width != TILE_HW:

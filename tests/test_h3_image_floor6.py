@@ -10,7 +10,8 @@ import types
 from pathlib import Path
 
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = REPO_ROOT / "tt_minimax_h3"
@@ -1225,7 +1226,10 @@ def test_floor10_image_http_batch_n_seeds_and_bounds() -> None:
         )
         with pytest.raises(urllib.error.HTTPError) as exc_e:
             urllib.request.urlopen(req_bad, timeout=5)
-        assert exc_e.value.code == 400
+        try:
+            assert exc_e.value.code == 400
+        finally:
+            exc_e.value.close()
     finally:
         srv.shutdown()
         srv.server_close()
@@ -1459,7 +1463,10 @@ def test_floor11_image_async_jobs_progress_cancel_overlapped_png_and_metrics() -
         assert st2["status"] == "cancelled" and cancel_seen[0] is True
         with pytest.raises(urllib.error.HTTPError) as exc_gone:
             urllib.request.urlopen(f"{base}/v1/images/jobs/{jid2}/result", timeout=5)
-        assert exc_gone.value.code == 410
+        try:
+            assert exc_gone.value.code == 410
+        finally:
+            exc_gone.value.close()
     finally:
         ieng.encode_png_fast = orig_encode
         srv.shutdown()
@@ -2244,10 +2251,220 @@ def test_floor17_image_engine_pil_exif_async_store_and_openai_compat(tmp_path: P
     )
     assert req_oai["steps"] == 6 and len(req_oai["ref_imgs"]) == 2
 
+
+def test_wave_b_image_engine_usdu_model_unified_pick_next_and_cancel(tmp_path: Path, monkeypatch) -> None:
+    """Wave B: tt_usdu_stills model allowlist, unified single-pick_next sync/async dispatch, single-point cancel, zero ResourceWarning."""
+    import contextlib as _cl
+    import http.client as _hc
+    import json as _json
+    import threading as _th
+    import time as _t
+    import h3_queue_scheduler as _sched
+
+    ie = _load_mod_with_stubs("_h3_img_wave_b", TOOLS_DIR / "h3_image_engine.py")
+    assert not hasattr(ie._AsyncImageJobStore, "_wait_sync_slot_locked"), "Duplicated sync scheduler must be deleted"
+
+    # 1. Model parsing & allowlist (JSON + multipart + non-string rejection + OpenAI alias fallback)
+    req_usdu = ie._parse_image_http_request(
+        "application/json",
+        _json.dumps({"prompt": "sharpen", "model": "tt-usdu-stills"}).encode("utf-8"),
+        "/v1/images/generations",
+    )
+    assert req_usdu["model"] == "tt_usdu_stills"
+    req_oai_m = ie._parse_image_http_request(
+        "application/json",
+        _json.dumps({"prompt": "portrait", "model": "minimax-h3-image"}).encode("utf-8"),
+        "/v1/images/generations",
+    )
+    assert req_oai_m["model"] == "h3image"
+    with pytest.raises(ValueError):
+        ie._parse_image_http_request(
+            "application/json",
+            _json.dumps({"prompt": "bad", "model": 12345}).encode("utf-8"),
+            "/v1/images/generations",
+        )
+    bd = "----H3WaveB"
+    mp_body = (
+        f"--{bd}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nhello\r\n"
+        f"--{bd}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ntt_usdu_stills\r\n"
+        f"--{bd}--\r\n"
+    ).encode("utf-8")
+    req_mp = ie._parse_image_http_request(f"multipart/form-data; boundary={bd}", mp_body, "/v1/images/generations")
+    assert req_mp["model"] == "tt_usdu_stills"
+
+    # 2. Unified single-pick_next dispatch: priority sync waiter beats non-priority async job, FIFO respected,
+    #    cancel_if_present produces exactly ONE cancelled archive row & 409 on sync waiter, server_close closes cleanly
+    tel_path = tmp_path / "img_events.jsonl"
+    monkeypatch.setenv("H3_IMAGE_EVENTS_LOG", str(tel_path))
+    order: list[str] = []
+    gate_ev = _th.Event()
+
+    class _FakeImgEng:
+        pdd_sigmas = [1.0, 0.0]
+        _stats = {"requests": 0, "last_s": 0.1}
+        _ref_latent_lru: dict = {}
+
+        def generate(self, prompt, **_kw):
+            order.append(prompt)
+            if prompt == "hold_first":
+                gate_ev.wait(timeout=5.0)
+            return b"\x89PNG\r\n\x1a\nFAKE", {"total_s": 0.05, "out_size": "512x512", "dit_s": 0.04, "vae_s": 0.01}
+
+    tel = _sched.TelemetryLog(tel_path)
+    store = ie._AsyncImageJobStore(_FakeImgEng(), lambda: _cl.nullcontext(), telemetry=tel)
+    try:
+        # Hold cards via active sync run, push priority for friend, queue operator async + friend sync + operator sync to cancel
+        started_1 = _th.Event()
+        done_1 = _th.Event()
+
+        def _run_first() -> None:
+            with store.track_sync_run({"prompt": "hold_first", "steps": 1, "batch_n": 1, "model": "tt_usdu_stills"}, tenant="operator"):
+                started_1.set()
+                gate_ev.wait(timeout=5.0)
+            done_1.set()
+
+        t1 = _th.Thread(target=_run_first, daemon=True)
+        t1.start()
+        assert started_1.wait(timeout=2.0)
+
+        # Running sync job cannot be cancelled (raises SchedulerError)
+        snap_r = store.scheduler_snapshot()
+        assert snap_r["now"] is not None and snap_r["now"]["model"] == "tt_usdu_stills"
+        run_wid = snap_r["now"]["work_id"]
+        with pytest.raises(_sched.SchedulerError):
+            store.cancel_if_present(run_wid, actor="operator")
+
+        # Push priority for friend while hold_first is running; submit operator async, friend sync, and operator sync (to cancel)
+        store.scheduler.push_priority("friend", target_tenant="friend", mode="cap", cap=1)
+        a_req = ie._parse_image_http_request("application/json", _json.dumps({"prompt": "op_async", "steps": 1}).encode("utf-8"), "/v1/images/jobs")
+        store.submit(a_req, tenant="operator", source="image-api")
+
+        sync_friend_done = _th.Event()
+        def _run_friend_sync() -> None:
+            with store.track_sync_run({"prompt": "friend_sync", "steps": 1, "batch_n": 1, "atomic_group": "usdu_1"}, tenant="friend"):
+                order.append("friend_sync")
+            sync_friend_done.set()
+
+        tf = _th.Thread(target=_run_friend_sync, daemon=True)
+        tf.start()
+
+        cancel_err: list[str] = []
+        def _run_cancel_sync() -> None:
+            try:
+                with store.track_sync_run({"prompt": "op_cancel_sync", "steps": 1, "batch_n": 1}, tenant="operator"):
+                    order.append("op_cancel_sync_should_not_run")
+            except ie.ImageJobCancelledError as exc:
+                cancel_err.append(str(exc))
+
+        tc = _th.Thread(target=_run_cancel_sync, daemon=True)
+        tc.start()
+
+        # Wait until both sync waiters appear in waiting
+        deadline = _t.monotonic() + 2.0
+        cancel_wid = None
+        while _t.monotonic() < deadline:
+            snap_w = store.scheduler_snapshot()
+            w_by_prev = {w.get("prompt_preview"): w["work_id"] for w in snap_w["waiting"]}
+            if "friend_sync" in w_by_prev and "op_cancel_sync" in w_by_prev:
+                cancel_wid = w_by_prev["op_cancel_sync"]
+                break
+            _t.sleep(0.01)
+        assert cancel_wid is not None
+
+        res_c = store.cancel_if_present(cancel_wid, actor="operator")
+        assert res_c["outcome"] == "deleted_pending"
+        tc.join(timeout=2.0)
+        assert len(cancel_err) == 1
+
+        # Release hold_first -> friend_sync MUST run BEFORE op_async!
+        gate_ev.set()
+        assert done_1.wait(timeout=3.0)
+        assert sync_friend_done.wait(timeout=3.0)
+        deadline2 = _t.monotonic() + 3.0
+        while _t.monotonic() < deadline2 and "op_async" not in order:
+            _t.sleep(0.01)
+        assert order.index("friend_sync") < order.index("op_async"), f"Priority sync stolen by async: {order}"
+
+        # Exactly ONE cancelled archive row for cancel_wid & tt_usdu_stills recorded in archive
+        rows = [r for r in tel.archive.recent_tasks(limit=20) if r["work_id"] == cancel_wid]
+        assert len(rows) == 1 and rows[0]["status"] == "cancelled"
+        ins = tel.archive.insights(days=7)
+        assert "tt_usdu_stills" in ins["by_model"]
+    finally:
+        store.close()
+
+    # 3. _ReusableImageHTTPServer.server_close() closes job_store without ResourceWarning
+    srv, th = ie.start_image_http_background(_FakeImgEng(), "127.0.0.1", 0, _th.Lock())
+    try:
+        c = _hc.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+        c.request("GET", "/health")
+        r = c.getresponse()
+        r.read()
+        c.close()
+        assert r.status == 200
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)
+
     with pytest.raises(ValueError):
         ie._parse_image_http_request(
             "application/json",
             _json.dumps({"prompt": "test", "images": ["!!!not_valid_base64!!!"]}).encode("utf-8"),
             "/v1/images/edits",
         )
+
+
+def test_saudit_vuln5_image_metrics_and_health_count_sync_waiting(tmp_path: Path, monkeypatch) -> None:
+    """/saudit VULN-5: metrics_snapshot() and /health queue_depth must include _sync_waiting and _sync_running."""
+    import contextlib as _cl
+    import http.client as _hc
+    import json as _json
+    import threading as _th
+    import time as _t
+
+    ie = _load_mod_with_stubs("_h3_img_saudit_v5", TOOLS_DIR / "h3_image_engine.py")
+    tel_p = tmp_path / "v5_events.jsonl"
+    monkeypatch.setenv("H3_IMAGE_EVENTS_LOG", str(tel_p))
+
+    class _EngV5:
+        pdd_sigmas = [1.0, 0.0]
+        _stats = {"requests": 0, "last_s": 0.1}
+        _ref_latent_lru: dict = {}
+
+        def generate(self, *_a, **_k):
+            return b"\x89PNG\r\n\x1a\n", {"total_s": 0.05, "out_size": "512x512"}
+
+    srv, th = ie.start_image_http_background(_EngV5(), "127.0.0.1", 0, _th.Lock())
+    port = srv.server_address[1]
+    try:
+        # Hold all dispatch so a sync waiter sits in _sync_waiting
+        srv.job_store.scheduler.set_external_hold(30.0, mode="all", reason="test", actor="operator")
+        done = _th.Event()
+
+        def _waiter():
+            try:
+                with srv.job_store.track_sync_run({"prompt": "held", "steps": 1, "batch_n": 1, "model": "tt_usdu_stills"}, tenant="operator"):
+                    pass
+            except Exception:
+                pass
+            done.set()
+
+        wt = _th.Thread(target=_waiter, daemon=True)
+        wt.start()
+        deadline = _t.monotonic() + 2.0
+        while _t.monotonic() < deadline and srv.job_store.scheduler_snapshot()["waiting_total"] < 1:
+            _t.sleep(0.01)
+        assert srv.job_store.scheduler_snapshot()["waiting_total"] == 1
+        assert srv.job_store.metrics_snapshot()["queue_depth"] >= 1
+        c = _hc.HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request("GET", "/health")
+        r = c.getresponse()
+        h_obj = _json.loads(r.read().decode("utf-8"))
+        c.close()
+        assert h_obj.get("queue_depth", 0) >= 1, f"VULN-5: /health blind to queued sync job: {h_obj}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)
 

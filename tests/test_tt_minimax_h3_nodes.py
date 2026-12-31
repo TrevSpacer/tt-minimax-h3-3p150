@@ -2156,12 +2156,15 @@ def test_floor16_h3_stack_embedded_python_and_metal_cache_prune(tmp_path):
     (comfy_dir / "input").mkdir(parents=True)
     uv_dir = tmp_path / "uv"
     uv_dir.mkdir()
+    dp_dir = tmp_path / "seedvr2_dp"
+    dp_dir.mkdir()
 
     env = dict(
         os.environ,
         H3_DIR=str(h3_dir),
         H3_COMFY_DIR=str(comfy_dir),
         H3_METAL_CACHE_DIR=str(metal_dir),
+        H3_SEEDVR2_DP_CACHE_DIR=str(dp_dir),
         H3_UV_CACHE_DIR=str(uv_dir),
         H3_STACK_OP_FLOCK=str(lock_file),
         H3_METAL_CACHE_MAX_AGE_DAYS="3",
@@ -2725,6 +2728,10 @@ def test_floor20_lora_combo_validate_is_changed_and_queue_gate_cancel_none_retur
     out = gate.cancel_if_present("p_pend", actor="trev")
     assert out["outcome"] == "deleted_pending"
     assert nf_calls == [("p_pend", "cancelled")]
+
+    import tt_minimax_h3 as pkg
+    assert getattr(pkg, "WEB_DIRECTORY", None) == "./web"
+    assert "WEB_DIRECTORY" in getattr(pkg, "__all__", [])
 
 
 

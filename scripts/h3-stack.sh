@@ -9,7 +9,8 @@
 #   - status        : show active stack, lock state, h6.ready, :8198/:8199 health (--deep adds passive sysfs PCIe/AER/therm_trip/fan/EDAC, live stats RPC, /metrics)
 #   - check-cards   : 100% passive card fault/red-light check (therm_trip, heartbeat, PCIe, AER, fan, temp, EDAC; --auto-reset safely resets when idle)
 #   - reset-cards   : idle-guarded graceful stop -> refcnt==0 -> tt-reset-all [--dmc] -> restart active stack
-#   - cache            : inspect h3_tt_weights/ + h3_ref_nvme/ sizes (pass --prune-stale / --prune-metal-cache)
+#   - cache            : inspect h3_tt_weights/ + h3_ref_nvme/ + tt-metal-cache/ sizes (pass --prune-stale / --prune-dormant / --prune-metal-cache)
+#   - maintain         : idle-safe weekly hygiene (clean-tmp + stale/metal cache prune + verify-deploy; pass --apply --idle-only --json)
 #   - verify-deploy    : deterministically check byte parity across local & remote ComfyUI nodes/templates + precision drop-in + anchor dimensions
 #   - sync-remote-client : dry-run (default) or --apply atomic sync of allow-listed remote nodes & templates to remote-client
 #   - clean-tmp        : inspect expired /tmp/h3_stream_*.mp4 & _h3api_* temp orphans (dry-run by default; pass --apply when idle)
@@ -41,6 +42,7 @@ IMAGE_HEALTH_URL="${H3_IMAGE_HEALTH_URL:-http://127.0.0.1:8199/health}"
 IMAGE_METRICS_URL="${H3_IMAGE_METRICS_URL:-http://127.0.0.1:8199/metrics}"
 EDAC_CE_STATE_FILE="${H3_EDAC_CE_STATE_FILE:-${H3_DIR}/.h3_edac_ce_state.json}"
 METAL_CACHE_DIR="${H3_METAL_CACHE_DIR:-${HOME}/.cache/tt-metal-cache}"
+SEEDVR2_DP_CACHE_DIR="${H3_SEEDVR2_DP_CACHE_DIR:-${HOME}/.cache/h3_seedvr2_dp}"
 UV_CACHE_DIR="${H3_UV_CACHE_DIR:-${HOME}/.cache/uv}"
 METAL_CACHE_MAX_AGE_DAYS="${H3_METAL_CACHE_MAX_AGE_DAYS:-3}"
 METAL_CACHE_MAX_GIB="${H3_METAL_CACHE_MAX_GIB:-20}"
@@ -342,6 +344,7 @@ show_status() {
     "$EDAC_SYSFS_DIR" "$AER_BASELINE_FILE" "$EDAC_CE_STATE_FILE" "$SOCK" "$PRECISION_DROPIN_FILE" \
     "$LORA_DIRS" <<'PY'
 import glob, json, os, socket, stat, struct, sys, time, urllib.request
+from pathlib import Path
 (
     s_flux, s_img, refcnt, lock_file, ready_file,
     qwen_url, img_health_url, vid_metrics_url, img_metrics_url,
@@ -479,6 +482,26 @@ lora_summary = {
     "available_count": _count_available_loras(lora_dirs_raw),
 }
 
+thermal_summary = None
+if h3_dir and h3_dir not in sys.path:
+    sys.path.insert(0, h3_dir)
+try:
+    import h3_queue_scheduler as _qsched
+    _tsnap = _qsched.sample_tt_cards_passive(Path(sysfs_dir))
+    if isinstance(_tsnap, dict) and _tsnap:
+        thermal_summary = {
+            "max_temp_c": _tsnap.get("max_temp_c"),
+            "min_temp_c": _tsnap.get("min_temp_c"),
+            "temp_spread_c": _tsnap.get("temp_spread_c"),
+            "temp_spread_warn": bool(_tsnap.get("temp_spread_warn", False)),
+            "over_warn_cards": list(_tsnap.get("over_warn_cards") or ()),
+            "over_crit_cards": list(_tsnap.get("over_crit_cards") or ()),
+            "total_power_w": _tsnap.get("total_power_w"),
+            "cards": list(_tsnap.get("cards") or ()),
+        }
+except Exception:
+    thermal_summary = None
+
 out = {
     "services": {"flux3": s_flux, "h3image": s_img},
     "lock": lock_state,
@@ -488,6 +511,7 @@ out = {
     "precision": precision_summary,
     "precision_dropin": dropin_info,
     "lora": lora_summary,
+    "thermal": thermal_summary,
     "qwen_health": _get_json(qwen_url),
     "image_health": img_health,
 }
@@ -608,6 +632,21 @@ lr_act = lr.get("active_lora") or "none"
 lr_sc = lr.get("active_lora_scale")
 lr_sc_s = f" (scale={lr_sc})" if (lr.get("active_lora") and lr_sc is not None) else ""
 print(f"lora         -> active={lr_act}{lr_sc_s} available={lr.get('available_count', 0)}")
+th = d.get("thermal")
+if isinstance(th, dict):
+    ow = th.get("over_warn_cards") or []
+    oc = th.get("over_crit_cards") or []
+    sp_warn = bool(th.get("temp_spread_warn"))
+    if ow or oc or sp_warn:
+        c_desc = ", ".join(
+            f"{c.get('dev')}({c.get('type') or '?'},{c.get('temp_c')}C,fan={c.get('fan_rpm') if c.get('fan_rpm') is not None else 'passive'})"
+            for c in (th.get("cards") or [])
+        )
+        lvl = "CRIT" if oc else "WARN"
+        print(
+            f"thermal      -> {lvl} max={th.get('max_temp_c')}C spread={th.get('temp_spread_c')}C "
+            f"power={th.get('total_power_w')}W [{c_desc}]"
+        )
 if "cards" in d:
     print("--- deep passive hwmon, PCIe/AER, fan RPM & EDAC (baseline-aware 2-sample, zero tt-smi) ---")
     cards = d["cards"]
@@ -901,44 +940,60 @@ PYEOF
 }
 
 cmd_cache() {
-  local prune="0" prune_metal="0" as_json="0"
+  local prune="0" prune_dormant="0" prune_metal="0" as_json="0"
   shift || true
   for arg in "$@"; do
     case "$arg" in
       --prune-stale) prune="1" ;;
+      --prune-dormant) prune_dormant="1" ;;
       --prune-metal-cache) prune_metal="1" ;;
       --force) FLAG="--force" ;;
       --json) as_json="1" ;;
       "") ;;
-      *) echo "ERROR: unknown cache flag '$arg' (want --prune-stale|--prune-metal-cache|--force|--json)" >&2; exit 2 ;;
+      *) echo "ERROR: unknown cache flag '$arg' (want --prune-stale|--prune-dormant|--prune-metal-cache|--force|--json)" >&2; exit 2 ;;
     esac
   done
-  if [ "$prune" = "1" ] || [ "$prune_metal" = "1" ]; then
+  if [ "$prune" = "1" ] || [ "$prune_dormant" = "1" ] || [ "$prune_metal" = "1" ]; then
     acquire_stack_op_lock
+    if [ "$prune_dormant" = "1" ]; then
+      check_stack_lock
+    fi
     check_comfy_idle
   fi
-  python3 - "$H3_DIR" "$prune" "$prune_metal" "$as_json" "$METAL_CACHE_DIR" "$UV_CACHE_DIR" "${COMFY_DIR}/input" "$METAL_CACHE_MAX_AGE_DAYS" "$METAL_CACHE_MAX_GIB" "$READY" <<'PY'
-import fnmatch, json, math, os, shutil, stat, sys, time
+  python3 - "$H3_DIR" "$prune" "$prune_dormant" "$prune_metal" "$as_json" "$METAL_CACHE_DIR" "$UV_CACHE_DIR" "${COMFY_DIR}/input" "$METAL_CACHE_MAX_AGE_DAYS" "$METAL_CACHE_MAX_GIB" "$READY" "$SEEDVR2_DP_CACHE_DIR" <<'PY'
+import fnmatch, inspect, json, math, os, re, shutil, stat, sys, time
 sys.path.insert(0, sys.argv[1])
 import h3_weight_cache as wc
 prune = sys.argv[2] == "1"
-prune_metal = sys.argv[3] == "1"
-as_json = sys.argv[4] == "1"
-metal_dir, uv_dir, comfy_in = sys.argv[5], sys.argv[6], sys.argv[7]
-ready_file = sys.argv[10]
+prune_dormant = sys.argv[3] == "1"
+prune_metal = sys.argv[4] == "1"
+as_json = sys.argv[5] == "1"
+metal_dir, uv_dir, comfy_in = sys.argv[6], sys.argv[7], sys.argv[8]
+ready_file = sys.argv[11]
+seedvr2_dp_dir = sys.argv[12]
 try:
-    max_age_days = float(sys.argv[8])
-    max_gib = float(sys.argv[9])
+    max_age_days = float(sys.argv[9])
+    max_gib = float(sys.argv[10])
 except ValueError as exc:
     print(f"ERROR: invalid metal cache limit: {exc}", file=sys.stderr)
     sys.exit(2)
 if not math.isfinite(max_age_days) or max_age_days < 0.0:
-    print(f"ERROR: H3_METAL_CACHE_MAX_AGE_DAYS must be finite >= 0, got {sys.argv[8]!r}", file=sys.stderr)
+    print(f"ERROR: H3_METAL_CACHE_MAX_AGE_DAYS must be finite >= 0, got {sys.argv[9]!r}", file=sys.stderr)
     sys.exit(2)
 if not math.isfinite(max_gib) or max_gib < 0.0:
-    print(f"ERROR: H3_METAL_CACHE_MAX_GIB must be finite >= 0, got {sys.argv[9]!r}", file=sys.stderr)
+    print(f"ERROR: H3_METAL_CACHE_MAX_GIB must be finite >= 0, got {sys.argv[10]!r}", file=sys.stderr)
     sys.exit(2)
-rep = wc.inspect_and_prune_weight_caches(prune_stale=prune)
+
+_wc_params = inspect.signature(wc.inspect_and_prune_weight_caches).parameters
+if prune_dormant and "prune_dormant" not in _wc_params:
+    print("ERROR: h3_weight_cache.inspect_and_prune_weight_caches does not support prune_dormant", file=sys.stderr)
+    sys.exit(2)
+_wc_kwargs = {"prune_stale": prune}
+if "ready_file" in _wc_params:
+    _wc_kwargs["ready_file"] = ready_file
+if "prune_dormant" in _wc_params:
+    _wc_kwargs["prune_dormant"] = prune_dormant
+rep = wc.inspect_and_prune_weight_caches(**_wc_kwargs)
 
 def _tree_bytes_and_mtime(root):
     total = 0
@@ -946,11 +1001,6 @@ def _tree_bytes_and_mtime(root):
     newest = 0.0
     if not os.path.isdir(root) or os.path.islink(root):
         return 0, 0, 0.0
-    try:
-        rst = os.lstat(root)
-        newest = max(float(rst.st_mtime), float(rst.st_atime))
-    except OSError:
-        newest = 0.0
     for dp, _dn, fns in os.walk(root, followlinks=False):
         for fn in fns:
             fp = os.path.join(dp, fn)
@@ -964,29 +1014,53 @@ def _tree_bytes_and_mtime(root):
                         newest = mt
             except OSError:
                 pass
+    if count == 0:
+        try:
+            rst = os.lstat(root)
+            newest = max(float(rst.st_mtime), float(rst.st_atime))
+        except OSError:
+            newest = 0.0
     return total, count, newest
 
 def _tree_bytes(root):
     total, count, _newest = _tree_bytes_and_mtime(root)
     return total, count
 
-metal_pruned_dirs = 0
-metal_reclaimed_bytes = 0
-metal_prunable_entries = 0
-metal_prunable_bytes = 0
-if os.path.isdir(metal_dir) and not os.path.islink(metal_dir):
-    now_s = time.time()
-    cutoff = now_s - max_age_days * 86400.0
-    protect_cutoff = now_s - 3600.0
+def _is_owned_dir(path, uid):
     try:
-        if ready_file and os.path.isfile(ready_file):
-            rmt = float(os.lstat(ready_file).st_mtime)
-            if rmt <= now_s:
-                protect_cutoff = min(protect_cutoff, rmt - 600.0)
+        st = os.lstat(path)
     except OSError:
-        pass
-    my_uid = os.getuid()
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == uid
+
+now_s = time.time()
+cutoff = now_s - max_age_days * 86400.0
+protect_cutoff = now_s - 3600.0
+try:
+    if ready_file and os.path.isfile(ready_file):
+        rmt = float(os.lstat(ready_file).st_mtime)
+        if rmt <= now_s:
+            protect_cutoff = min(protect_cutoff, rmt - 600.0)
+except OSError:
+    pass
+my_uid = os.getuid()
+_LEGACY_BUILD_RE = re.compile(r"^tt-metal-cache(?:[0-9]+)?$")
+_DP_CARD_RE = re.compile(r"^c[0-9]+$")
+
+def _scan_and_prune_metal_root(root_dir, *, do_prune, apply_budget):
+    pruned_dirs = 0
+    reclaimed_bytes = 0
+    prunable_entries = 0
+    prunable_bytes = 0
+    if not _is_owned_dir(root_dir, my_uid):
+        return {
+            "root": root_dir, "bytes": 0, "files": 0,
+            "prunable_entries": 0, "prunable_bytes": 0,
+            "pruned_entries": 0, "reclaimed_bytes": 0,
+        }
+    root_real = os.path.realpath(root_dir)
     candidates = []
+
     def _collect_cands(cur_dir, depth):
         try:
             names = sorted(os.listdir(cur_dir))
@@ -1019,24 +1093,39 @@ if os.path.isdir(metal_dir) and not os.path.islink(metal_dir):
         sz, _cnt, newest = _tree_bytes_and_mtime(cur_dir)
         candidates.append((newest, sz, cur_dir, True, os.path.dirname(cur_dir)))
 
-    for top in sorted(os.listdir(metal_dir)):
-        top_p = os.path.join(metal_dir, top)
-        try:
-            tst = os.lstat(top_p)
-        except OSError:
+    for top in sorted(os.listdir(root_real)):
+        top_p = os.path.join(root_real, top)
+        if not _is_owned_dir(top_p, my_uid):
             continue
-        if not stat.S_ISDIR(tst.st_mode) or tst.st_uid != my_uid:
-            continue
-        _collect_cands(top_p, 0)
+        if _LEGACY_BUILD_RE.fullmatch(top):
+            sz, _cnt, newest = _tree_bytes_and_mtime(top_p)
+            candidates.append((newest, sz, top_p, True, root_real))
+        else:
+            _collect_cands(top_p, 0)
 
     def _delete_cand(entry):
         _mt, sz, path_c, is_dir, parent_c = entry
+        if os.path.islink(path_c):
+            return None
+        try:
+            cst = os.lstat(path_c)
+        except OSError:
+            return None
+        if cst.st_uid != my_uid:
+            return None
+        if is_dir and not stat.S_ISDIR(cst.st_mode):
+            return None
+        if (not is_dir) and not stat.S_ISREG(cst.st_mode):
+            return None
+        cand_real = os.path.realpath(path_c)
+        if cand_real != os.path.abspath(path_c) or cand_real == root_real or not cand_real.startswith(root_real + os.sep):
+            return None
         try:
             if is_dir:
                 shutil.rmtree(path_c)
             else:
                 os.unlink(path_c)
-            if parent_c != metal_dir and os.path.dirname(parent_c) != metal_dir:
+            if parent_c != root_real and os.path.dirname(parent_c) != root_real and not os.path.islink(parent_c):
                 try:
                     if not os.listdir(parent_c):
                         os.rmdir(parent_c)
@@ -1054,7 +1143,7 @@ if os.path.isdir(metal_dir) and not os.path.islink(metal_dir):
         else:
             remaining.append(cand)
 
-    if max_gib > 0.0:
+    if apply_budget and max_gib > 0.0:
         budget_b = int(max_gib * (1024 ** 3))
         rem_bytes = sum(c[1] for c in remaining)
         if rem_bytes > budget_b:
@@ -1066,17 +1155,17 @@ if os.path.isdir(metal_dir) and not os.path.islink(metal_dir):
                 to_prune.append(cand)
                 rem_bytes -= cand[1]
 
-    metal_prunable_entries = len(to_prune)
-    metal_prunable_bytes = sum(c[1] for c in to_prune)
+    prunable_entries = len(to_prune)
+    prunable_bytes = sum(c[1] for c in to_prune)
 
-    if prune_metal:
+    if do_prune:
         for cand in to_prune:
             reclaimed = _delete_cand(cand)
             if reclaimed is not None:
-                metal_pruned_dirs += 1
-                metal_reclaimed_bytes += reclaimed
-        for top in sorted(os.listdir(metal_dir)):
-            top_p = os.path.join(metal_dir, top)
+                pruned_dirs += 1
+                reclaimed_bytes += reclaimed
+        for top in sorted(os.listdir(root_real)):
+            top_p = os.path.join(root_real, top)
             try:
                 tst = os.lstat(top_p)
                 if stat.S_ISDIR(tst.st_mode) and tst.st_uid == my_uid and not os.listdir(top_p):
@@ -1084,7 +1173,72 @@ if os.path.isdir(metal_dir) and not os.path.islink(metal_dir):
             except OSError:
                 pass
 
-metal_bytes, metal_files = _tree_bytes(metal_dir)
+    cur_bytes, cur_files = _tree_bytes(root_real)
+    return {
+        "root": root_dir, "bytes": cur_bytes, "files": cur_files,
+        "prunable_entries": prunable_entries, "prunable_bytes": prunable_bytes,
+        "pruned_entries": pruned_dirs, "reclaimed_bytes": reclaimed_bytes,
+    }
+
+primary_metal = _scan_and_prune_metal_root(metal_dir, do_prune=prune_metal, apply_budget=True)
+
+dp_metal_reports = []
+if seedvr2_dp_dir and _is_owned_dir(seedvr2_dp_dir, my_uid):
+    dp_real = os.path.realpath(seedvr2_dp_dir)
+    for cname in sorted(os.listdir(dp_real)):
+        if not _DP_CARD_RE.fullmatch(cname):
+            continue
+        c_dir = os.path.join(dp_real, cname)
+        if not _is_owned_dir(c_dir, my_uid):
+            continue
+        c_cache = os.path.join(c_dir, ".cache")
+        if not _is_owned_dir(c_cache, my_uid):
+            continue
+        c_metal = os.path.join(c_cache, "tt-metal-cache")
+        has_metal = _is_owned_dir(c_metal, my_uid)
+        entry = (
+            _scan_and_prune_metal_root(c_metal, do_prune=prune_metal, apply_budget=True)
+            if has_metal
+            else {
+                "root": c_metal, "bytes": 0, "files": 0,
+                "prunable_entries": 0, "prunable_bytes": 0,
+                "pruned_entries": 0, "reclaimed_bytes": 0,
+            }
+        )
+        entry["card"] = cname
+        # Also prune aged legacy sibling dirs cN/.cache/tt-metal-cache[0-9]+ (never cN/.cache/tt-metal-cache or bh kernels)
+        sib_prunable = 0
+        sib_prunable_b = 0
+        sib_pruned = 0
+        sib_reclaimed = 0
+        c_cache_real = os.path.realpath(c_cache)
+        for sib in sorted(os.listdir(c_cache_real)):
+            if sib == "tt-metal-cache" or not re.fullmatch(r"tt-metal-cache[0-9]+", sib):
+                continue
+            sib_p = os.path.join(c_cache_real, sib)
+            if os.path.islink(sib_p) or not _is_owned_dir(sib_p, my_uid):
+                continue
+            sib_real = os.path.realpath(sib_p)
+            if sib_real != os.path.abspath(sib_p) or not sib_real.startswith(c_cache_real + os.sep):
+                continue
+            sz, _cnt, newest = _tree_bytes_and_mtime(sib_p)
+            if newest < cutoff and newest < protect_cutoff:
+                sib_prunable += 1
+                sib_prunable_b += sz
+                if prune_metal and not os.path.islink(sib_p) and _is_owned_dir(sib_p, my_uid):
+                    try:
+                        shutil.rmtree(sib_p)
+                        sib_pruned += 1
+                        sib_reclaimed += sz
+                    except OSError:
+                        pass
+        entry["prunable_entries"] += sib_prunable
+        entry["prunable_bytes"] += sib_prunable_b
+        entry["pruned_entries"] += sib_pruned
+        entry["reclaimed_bytes"] += sib_reclaimed
+        if has_metal or sib_prunable > 0 or sib_pruned > 0:
+            dp_metal_reports.append(entry)
+
 uv_bytes, uv_files = _tree_bytes(uv_dir)
 anchor_pats = ("bakeoff_*.png", "h3anchor_*.png", "c4_flux3_harbour_anchor.png", "c6_cand2_deck_clean_s12712.png", "rope_closeup_cand3_s303.png")
 non_anchor_bytes = 0
@@ -1102,12 +1256,13 @@ if os.path.isdir(comfy_in) and not os.path.islink(comfy_in):
         except OSError:
             pass
 
-rep["weight_dir_count"] = len(rep.get("active_weight_dirs") or ()) + len(rep.get("stale_weight_dirs") or ())
-rep["tt_metal_cache"] = {
-    "root": metal_dir, "bytes": metal_bytes, "files": metal_files,
-    "prunable_entries": metal_prunable_entries, "prunable_bytes": metal_prunable_bytes,
-    "pruned_entries": metal_pruned_dirs, "reclaimed_bytes": metal_reclaimed_bytes,
-}
+rep["weight_dir_count"] = (
+    len(rep.get("active_weight_dirs") or ())
+    + len(rep.get("dormant_weight_dirs") or ())
+    + len(rep.get("stale_weight_dirs") or ())
+)
+rep["tt_metal_cache"] = primary_metal
+rep["seedvr2_dp_metal_caches"] = dp_metal_reports
 rep["uv_cache"] = {"root": uv_dir, "bytes": uv_bytes, "files": uv_files}
 rep["comfy_input_non_anchors"] = {"root": comfy_in, "bytes": non_anchor_bytes, "files": non_anchor_count}
 
@@ -1117,9 +1272,17 @@ if as_json:
 
 gib = 1024 ** 3
 mib = 1024 ** 2
-print(f"Weight cache ({rep['weight_root']}): {rep['weight_bytes'] / gib:.2f} GiB across {len(rep['active_weight_dirs'])} active + {len(rep['stale_weight_dirs'])} stale dir(s)")
+dormant_list = rep.get("dormant_weight_dirs") or []
+pruned_dormant = set(rep.get("pruned_dormant_dirs") or ())
+print(
+    f"Weight cache ({rep['weight_root']}): {rep['weight_bytes'] / gib:.2f} GiB across "
+    f"{len(rep['active_weight_dirs'])} active + {len(dormant_list)} dormant + {len(rep['stale_weight_dirs'])} stale dir(s)"
+)
 for d in rep["active_weight_dirs"]:
     print(f"  [ACTIVE] {d['name']} ({d['bytes'] / gib:.2f} GiB) -> {d['source_real']}")
+for d in dormant_list:
+    tag = "PRUNED-DORMANT" if d["name"] in pruned_dormant else "DORMANT(opt-in --prune-dormant)"
+    print(f"  [{tag}] {d['name']} ({d['bytes'] / gib:.2f} GiB, {d['reason']}) -> {d['source_real']}")
 for d in rep["stale_weight_dirs"]:
     tag = "PRUNED" if d["name"] in rep["pruned_weight_dirs"] else "STALE(dry-run)"
     print(f"  [{tag}] {d['name']} ({d['bytes'] / gib:.2f} GiB, {d['reason']}) -> {d['source_real']}")
@@ -1128,10 +1291,20 @@ print(f"Ref NVMe cache ({rn['root']}): {rn['bytes'] / mib:.1f} MiB across {rn['e
 for ns, info in sorted(rn["by_namespace"].items()):
     print(f"  [{ns}] {info['entries']} entries, {info['bytes'] / mib:.1f} MiB")
 print(
-    f"tt-metal-cache ({metal_dir}): {metal_bytes / gib:.2f} GiB ({metal_files} files; "
-    f"prunable={metal_prunable_entries}/{metal_prunable_bytes / gib:.2f} GiB, "
-    f"pruned={metal_pruned_dirs}, reclaimed={metal_reclaimed_bytes / gib:.2f} GiB)"
+    f"tt-metal-cache ({primary_metal['root']}): {primary_metal['bytes'] / gib:.2f} GiB ({primary_metal['files']} files; "
+    f"prunable={primary_metal['prunable_entries']}/{primary_metal['prunable_bytes'] / gib:.2f} GiB, "
+    f"pruned={primary_metal['pruned_entries']}, reclaimed={primary_metal['reclaimed_bytes'] / gib:.2f} GiB)"
 )
+if dp_metal_reports:
+    dp_b = sum(e["bytes"] for e in dp_metal_reports)
+    dp_pb = sum(e["prunable_bytes"] for e in dp_metal_reports)
+    dp_pe = sum(e["prunable_entries"] for e in dp_metal_reports)
+    dp_pd = sum(e["pruned_entries"] for e in dp_metal_reports)
+    dp_rb = sum(e["reclaimed_bytes"] for e in dp_metal_reports)
+    print(
+        f"seedvr2_dp metal caches ({len(dp_metal_reports)} cards, CoW-shared): {dp_b / gib:.2f} GiB logical "
+        f"(prunable={dp_pe}/{dp_pb / gib:.2f} GiB, pruned={dp_pd}, reclaimed={dp_rb / gib:.2f} GiB logical)"
+    )
 print(f"uv cache ({uv_dir}): {uv_bytes / gib:.2f} GiB ({uv_files} files)")
 print(f"comfy/input non-anchors ({comfy_in}): {non_anchor_bytes / mib:.1f} MiB ({non_anchor_count} files)")
 PY
@@ -1192,6 +1365,18 @@ cmd_verify_deploy() {
   if [ -f "${COMFY_DIR}/custom_nodes/h3_queue_scheduler.py" ]; then
     _record_chk "FAIL" "stale_custom_nodes_h3_queue_scheduler" "stale top-level ${COMFY_DIR}/custom_nodes/h3_queue_scheduler.py causes ComfyUI boot skip warning (canonical: tt_minimax_h3/h3_queue_scheduler.py)"
     fail=1
+  fi
+  if [ "$H3_DIR" = "./tt_minimax_h3" ] || [ -f "${H3_DIR}/h3_control_ui.py" ] || [ -f "${COMFY_DIR}/custom_nodes/tt_minimax_h3/h3_control_ui.py" ]; then
+    _cmp_pair "${H3_DIR}/h3_control_ui.py" "${COMFY_DIR}/custom_nodes/tt_minimax_h3/h3_control_ui.py" "tt_minimax_h3/h3_control_ui.py"
+    _cmp_pair "${COMFY_DIR}/custom_nodes/tt_minimax_h3/h3_control_ui.py" "${FRIEND_DIR}/custom_nodes/tt_minimax_h3/h3_control_ui.py" "remote-client/tt_minimax_h3/h3_control_ui.py"
+  fi
+  if [ -f "${COMFY_DIR}/custom_nodes/h3_control_ui.py" ]; then
+    _record_chk "FAIL" "stale_custom_nodes_h3_control_ui" "stale top-level ${COMFY_DIR}/custom_nodes/h3_control_ui.py (canonical: tt_minimax_h3/h3_control_ui.py)"
+    fail=1
+  fi
+  if [ "$H3_DIR" = "./tt_minimax_h3" ] || [ -f "${H3_DIR}/tt_minimax_h3/web/tt_h3_control.js" ] || [ -f "${COMFY_DIR}/custom_nodes/tt_minimax_h3/web/tt_h3_control.js" ]; then
+    _cmp_pair "${H3_DIR}/tt_minimax_h3/web/tt_h3_control.js" "${COMFY_DIR}/custom_nodes/tt_minimax_h3/web/tt_h3_control.js" "h3_dir/tt_minimax_h3/web/tt_h3_control.js"
+    _cmp_pair "${COMFY_DIR}/custom_nodes/tt_minimax_h3/web/tt_h3_control.js" "${FRIEND_DIR}/custom_nodes/tt_minimax_h3/web/tt_h3_control.js" "remote-client/tt_minimax_h3/web/tt_h3_control.js"
   fi
   if [ -f "${H3_DIR}/tt_minimax_h3/nodes.py" ]; then
     _cmp_pair "${H3_DIR}/tt_minimax_h3/nodes.py" "${COMFY_DIR}/custom_nodes/tt_minimax_h3/nodes.py" "h3_dir/tt_minimax_h3/nodes.py"
@@ -1613,7 +1798,7 @@ cmd_sync_remote_client() {
   fi
   local -a pairs=()
   local f bn
-  for bn in nodes.py __init__.py queue_gate.py; do
+  for bn in nodes.py __init__.py queue_gate.py h3_control_ui.py web/tt_h3_control.js; do
     if [ -f "${src_pack}/${bn}" ]; then
       pairs+=("${src_pack}/${bn}|${dst_pack}/${bn}")
     fi
@@ -1841,6 +2026,124 @@ if as_json:
     }, indent=2, sort_keys=True))
 else:
     print(f"[h3-stack] clean-tmp ({mode}): matched={found}, removed={removed}, bytes_reclaimed={bytes_reclaimed} B")
+PY
+}
+
+cmd_maintain() {
+  local apply="0" idle_only="0" as_json="0" force="0"
+  shift || true
+  for arg in "$@"; do
+    case "$arg" in
+      --apply) apply="1" ;;
+      --idle-only) idle_only="1" ;;
+      --json) as_json="1" ;;
+      --force) force="1" ;;
+      "") ;;
+      *) echo "ERROR: unknown maintain flag '$arg' (want --apply|--idle-only|--json|--force)" >&2; exit 2 ;;
+    esac
+  done
+  if [ "$force" = "1" ]; then
+    FLAG="--force"
+  else
+    FLAG=""
+  fi
+  if [ "$apply" = "1" ]; then
+    if [ "$idle_only" = "1" ]; then
+      mkdir -p "$(dirname "$STACK_OP_FLOCK")" 2>/dev/null || true
+      if [ -L "$STACK_OP_FLOCK" ]; then
+        echo "ERROR: refusing symlink lock file: $STACK_OP_FLOCK" >&2
+        exit 4
+      fi
+      if [ "$OP_LOCK_HELD" != "1" ]; then
+        exec 9>>"$STACK_OP_FLOCK"
+        if ! flock -n 9; then
+          if [ "$as_json" = "1" ]; then
+            echo '{"ok": true, "mode": "applied", "skipped": "lock_held"}'
+          else
+            echo "[h3-stack] maintain skipped: another operation holds $STACK_OP_FLOCK"
+          fi
+          return 0
+        fi
+        OP_LOCK_HELD="1"
+      fi
+      if ! ( check_stack_lock ) >/dev/null 2>&1 || ! ( check_comfy_idle ) >/dev/null 2>&1; then
+        if [ "$as_json" = "1" ]; then
+          echo '{"ok": true, "mode": "applied", "skipped": "busy_or_locked"}'
+        else
+          echo "[h3-stack] maintain skipped: stack locked or cards busy"
+        fi
+        return 0
+      fi
+    else
+      acquire_stack_op_lock
+      check_stack_lock
+      check_comfy_idle
+    fi
+  fi
+
+  local tmp_out="" tmp_rc=0 cache_out="" cache_rc=0 vd_out="" vd_rc=0
+  if [ "$apply" = "1" ]; then
+    tmp_out="$(cmd_clean_tmp clean-tmp --apply --json)" || tmp_rc=$?
+    if [ "$idle_only" = "1" ] && [ "$tmp_rc" -eq 3 ]; then
+      if [ "$as_json" = "1" ]; then
+        echo '{"ok": true, "mode": "applied", "skipped": "busy_or_locked"}'
+      else
+        echo "[h3-stack] maintain skipped mid-run: cards became busy"
+      fi
+      return 0
+    fi
+    cache_out="$(cmd_cache cache --prune-stale --prune-metal-cache --json)" || cache_rc=$?
+    if [ "$idle_only" = "1" ] && [ "$cache_rc" -eq 3 ]; then
+      if [ "$as_json" = "1" ]; then
+        echo '{"ok": true, "mode": "applied", "skipped": "busy_or_locked"}'
+      else
+        echo "[h3-stack] maintain skipped mid-run: cards became busy"
+      fi
+      return 0
+    fi
+  else
+    tmp_out="$(cmd_clean_tmp clean-tmp --json)" || tmp_rc=$?
+    cache_out="$(cmd_cache cache --json)" || cache_rc=$?
+  fi
+  vd_out="$(cmd_verify_deploy verify-deploy --json)" || vd_rc=$?
+
+  python3 - "$apply" "$as_json" "$tmp_rc" "$tmp_out" "$cache_rc" "$cache_out" "$vd_rc" "$vd_out" <<'PY'
+import json, sys
+apply = sys.argv[1] == "1"
+as_json = sys.argv[2] == "1"
+tmp_rc, tmp_raw = int(sys.argv[3]), sys.argv[4]
+cache_rc, cache_raw = int(sys.argv[5]), sys.argv[6]
+vd_rc, vd_raw = int(sys.argv[7]), sys.argv[8]
+
+def _parse_json(raw, rc):
+    try:
+        return json.loads(raw)
+    except Exception:
+        return {"ok": rc == 0, "rc": rc, "raw": raw.strip()[:512]}
+
+clean_tmp = _parse_json(tmp_raw, tmp_rc)
+cache_rep = _parse_json(cache_raw, cache_rc)
+vd_rep = _parse_json(vd_raw, vd_rc)
+ok = (tmp_rc == 0) and (cache_rc == 0) and (vd_rc == 0) and bool(vd_rep.get("ok", vd_rc == 0))
+out = {
+    "ok": ok,
+    "mode": "applied" if apply else "dry-run",
+    "clean_tmp": clean_tmp,
+    "cache": cache_rep,
+    "verify_deploy": vd_rep,
+    "rcs": {"clean_tmp": tmp_rc, "cache": cache_rc, "verify_deploy": vd_rc},
+}
+if as_json:
+    print(json.dumps(out, indent=2, sort_keys=True))
+else:
+    mc = cache_rep.get("tt_metal_cache") if isinstance(cache_rep, dict) else {}
+    print(
+        f"[h3-stack] maintain ({out['mode']}): ok={ok} "
+        f"clean_tmp(removed={clean_tmp.get('removed', 0)}) "
+        f"metal_cache(pruned={mc.get('pruned_entries', 0)}, reclaimed={mc.get('reclaimed_bytes', 0)} B) "
+        f"verify_deploy(ok={vd_rep.get('ok')})"
+    )
+sys.exit(0 if ok else 1)
 PY
 }
 
@@ -2220,11 +2523,14 @@ case "$CMD" in
   clean-tmp)
     cmd_clean_tmp "$@"
     ;;
+  maintain)
+    cmd_maintain "$@"
+    ;;
   -h|--help)
-    echo "Usage: $(basename "$0") {flux3|h3image|lock [reason]|unlock|status|check-cards|reset-cards|cache|verify-deploy|sync-remote-client|clean-tmp} [--force|--deep|--json|--auto-reset|--dmc|--prune-stale|--prune-metal-cache|--apply]"
+    echo "Usage: $(basename "$0") {flux3|h3image|lock [reason]|unlock|status|check-cards|reset-cards|cache|maintain|verify-deploy|sync-remote-client|clean-tmp} [--force|--deep|--json|--auto-reset|--dmc|--prune-stale|--prune-dormant|--prune-metal-cache|--apply|--idle-only]"
     ;;
   *)
-    echo "ERROR: unknown command '$CMD' (want flux3|h3image|lock|unlock|status|check-cards|reset-cards|cache|verify-deploy|sync-remote-client|clean-tmp)" >&2
+    echo "ERROR: unknown command '$CMD' (want flux3|h3image|lock|unlock|status|check-cards|reset-cards|cache|maintain|verify-deploy|sync-remote-client|clean-tmp)" >&2
     exit 2
     ;;
 esac

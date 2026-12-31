@@ -3387,5 +3387,324 @@ def test_wave3_framing_register_head_parity_and_partial_clear(tmp_path: Path, mo
         comfy_th.join(timeout=3.0)
 
 
+def test_track4_dormant_weight_cache_classification_and_flux3_failsafe(tmp_path: Path) -> None:
+    """Track 4: dormant flatbuffer classification + explicit --prune-dormant, fail-safe on flux3 null profile or missing ready_file."""
+    import os
+    import h3_weight_cache as wc  # noqa: E402
+
+    w_root = tmp_path / "weights"
+    ref_root = tmp_path / "ref"
+    w_root.mkdir()
+    ref_root.mkdir()
+    src_vid = tmp_path / "fl2va.safetensors"
+    src_img = tmp_path / "img.safetensors"
+    src_vvae = tmp_path / "vvae.safetensors"
+    src_ivae = tmp_path / "ivae.safetensors"
+    src_qwen = tmp_path / "qwen.safetensors"
+    for p in (src_vid, src_img, src_vvae, src_ivae, src_qwen):
+        p.write_bytes(b"X" * 64)
+
+    def _mk_cache_dir(name: str, src: Path, sig: dict, *, complete: bool = True) -> Path:
+        d = w_root / name
+        d.mkdir()
+        tb = d / "t0.tensorbin"
+        tb.write_bytes(b"D" * 128)
+        sst = os.stat(src)
+        manifest = {
+            "schema_version": wc.CACHE_SCHEMA_VERSION,
+            "complete": complete,
+            "source_real": str(src),
+            "source_size": int(sst.st_size),
+            "source_mtime_ns": int(sst.st_mtime_ns),
+            "sig": sig,
+            "files": {"t0.tensorbin": 128},
+        }
+        (d / wc.MANIFEST_FILENAME).write_text(json.dumps(manifest), encoding="utf-8")
+        return d
+
+    d_vid_bfp8 = _mk_cache_dir("dit_vid_bfp8", src_vid, {"audio_enabled": True, "w_dt": "DataType.BFLOAT8_B", "halfsplit_rope": True})
+    d_vid_bf16 = _mk_cache_dir("dit_vid_bf16", src_vid, {"audio_enabled": True, "w_dt": "DataType.BFLOAT16", "halfsplit_rope": True})
+    d_img_bfp8 = _mk_cache_dir("dit_img_bfp8", src_img, {"audio_enabled": False, "w_dt": "DataType.BFLOAT8_B", "halfsplit_rope": True})
+    d_img_bf16 = _mk_cache_dir("dit_img_bf16", src_img, {"audio_enabled": False, "w_dt": "DataType.BFLOAT16", "halfsplit_rope": True})
+    d_vvae_lo = _mk_cache_dir("vae_dec_vid_lo", src_vvae, {"is_image_2d": False, "hi_prec": False})
+    d_vvae_hi = _mk_cache_dir("vae_dec_vid_hi", src_vvae, {"is_image_2d": False, "hi_prec": True})
+    d_ivae_hi = _mk_cache_dir("vae_dec_img_hi", src_ivae, {"is_image_2d": True, "hi_prec": True})
+    d_ivae_lo = _mk_cache_dir("vae_dec_img_lo", src_ivae, {"is_image_2d": True, "hi_prec": False})
+    d_qwen = _mk_cache_dir("qwen3vl_live", src_qwen, {"lm_weight_dtype": "DataType.BFLOAT8_B"})
+    # In-progress incomplete dir (fresh mtime) must NEVER be classified dormant
+    d_inprog = _mk_cache_dir("dit_inprog_bf16", src_vid, {"audio_enabled": True, "w_dt": "DataType.BFLOAT16", "halfsplit_rope": True}, complete=False)
+
+    # 1. Missing ready_file -> fail safe (0 dormant, nothing pruned even with prune_dormant=True)
+    rep_none = wc.inspect_and_prune_weight_caches(w_root, ref_root, ready_file=tmp_path / "absent.ready", prune_dormant=True)
+    assert rep_none["dormant_weight_dirs"] == []
+    assert rep_none["pruned_dormant_dirs"] == []
+    assert d_vid_bf16.is_dir() and d_img_bf16.is_dir()
+
+    # 2. flux3 stack (image_profile=None, image_vae_hi_prec=None) -> image caches MUST stay active (never falsely pruned!)
+    flux_ready = tmp_path / "flux.ready"
+    flux_ready.write_text(
+        json.dumps({"profile": "bfp8_sparse", "image_profile": None, "video_vae_hi_prec": False, "image_vae_hi_prec": None}),
+        encoding="utf-8",
+    )
+    rep_flux = wc.inspect_and_prune_weight_caches(w_root, ref_root, ready_file=flux_ready, prune_dormant=False)
+    flux_dormant = {d["name"] for d in rep_flux["dormant_weight_dirs"]}
+    assert flux_dormant == {"dit_vid_bf16", "vae_dec_vid_hi"}
+    assert "dit_img_bf16" not in flux_dormant and "vae_dec_img_lo" not in flux_dormant
+    assert "dit_inprog_bf16" not in flux_dormant
+
+    # 3. h3image stack dry-run -> identifies all 4 dormant dirs; keeps qwen3vl, active bfp8/vae, and in-progress dir
+    h3_ready = tmp_path / "h6.ready"
+    h3_ready.write_text(
+        json.dumps({"profile": "bfp8_sparse", "image_profile": "pristine", "video_vae_hi_prec": False, "image_vae_hi_prec": True}),
+        encoding="utf-8",
+    )
+    rep_dry = wc.inspect_and_prune_weight_caches(w_root, ref_root, ready_file=h3_ready, prune_dormant=False)
+    dorm_names = {d["name"] for d in rep_dry["dormant_weight_dirs"]}
+    assert dorm_names == {"dit_vid_bf16", "dit_img_bf16", "vae_dec_vid_hi", "vae_dec_img_lo"}
+    assert rep_dry["pruned_dormant_dirs"] == []
+    assert rep_dry["reclaimed_dormant_bytes"] == 0
+    assert d_vid_bf16.is_dir()
+
+    # 4. Symlink ready_file -> refused (fail safe: 0 dormant)
+    sym_ready = tmp_path / "sym.ready"
+    sym_ready.symlink_to(h3_ready)
+    rep_sym = wc.inspect_and_prune_weight_caches(w_root, ref_root, ready_file=sym_ready, prune_dormant=True)
+    assert rep_sym["dormant_weight_dirs"] == []
+    assert d_vid_bf16.is_dir()
+
+    # 5. Explicit prune_dormant=True -> removes only the 4 dormant dirs and accounts reclaimed bytes
+    rep_pruned = wc.inspect_and_prune_weight_caches(w_root, ref_root, ready_file=h3_ready, prune_dormant=True)
+    assert set(rep_pruned["pruned_dormant_dirs"]) == {"dit_vid_bf16", "dit_img_bf16", "vae_dec_vid_hi", "vae_dec_img_lo"}
+    assert rep_pruned["reclaimed_dormant_bytes"] >= 4 * 128
+    assert not d_vid_bf16.exists() and not d_img_bf16.exists() and not d_vvae_hi.exists() and not d_ivae_lo.exists()
+    assert d_vid_bfp8.is_dir() and d_img_bfp8.is_dir() and d_vvae_lo.is_dir() and d_ivae_hi.is_dir() and d_qwen.is_dir() and d_inprog.is_dir()
+
+
+def test_track4_h3_stack_cow_metal_prune_dormant_and_maintain_idle_only(tmp_path: Path) -> None:
+    """Track 4: h3-stack cache --prune-dormant + CoW-safe seedvr2_dp metal prune + idle-safe maintain subcommand."""
+    import os
+    import shutil
+    import subprocess
+    h3_stack = Path(__file__).resolve().parent / "h3-stack"
+    if not h3_stack.is_file():
+        h3_stack = Path(__file__).resolve().parent.parent / "scripts" / "h3-stack.sh"
+    assert h3_stack.is_file()
+
+    h3_dir = tmp_path / "h3_3card"
+    comfy_dir = tmp_path / "comfy"
+    friend_dir = tmp_path / "remote-client"
+    w_root = tmp_path / "weights"
+    ref_root = tmp_path / "ref"
+    metal_dir = tmp_path / "metal"
+    dp_dir = tmp_path / "seedvr2_dp"
+    uv_dir = tmp_path / "uv"
+    shm_dir = tmp_path / "shm"
+    for d in (
+        h3_dir / "tt_minimax_h3" / "web",
+        comfy_dir / "input",
+        comfy_dir / "custom_nodes" / "tt_minimax_h3" / "web",
+        friend_dir / "custom_nodes" / "tt_minimax_h3" / "web",
+        w_root,
+        ref_root,
+        metal_dir,
+        dp_dir,
+        uv_dir,
+        shm_dir,
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Copy real h3_weight_cache.py into H3_DIR
+    wc_src = Path(__file__).resolve().parent / "h3_weight_cache.py"
+    if not wc_src.is_file():
+        wc_src = Path(__file__).resolve().parent.parent / "tt_minimax_h3" / "h3_weight_cache.py"
+    shutil.copy2(wc_src, h3_dir / "h3_weight_cache.py")
+
+    # Minimal verify-deploy parity files including h3_control_ui.py + web/tt_h3_control.js
+    for fn in ("h3_3card_nodes.py", "h6_nodes.py"):
+        (h3_dir / fn).write_text("# ok\n", encoding="utf-8")
+        (comfy_dir / "custom_nodes" / fn).write_text("# ok\n", encoding="utf-8")
+    for fn in ("nodes.py", "__init__.py", "queue_gate.py"):
+        (h3_dir / "tt_minimax_h3" / fn).write_text("# ok\n", encoding="utf-8")
+        (comfy_dir / "custom_nodes" / "tt_minimax_h3" / fn).write_text("# ok\n", encoding="utf-8")
+        (friend_dir / "custom_nodes" / "tt_minimax_h3" / fn).write_text("# ok\n", encoding="utf-8")
+    (h3_dir / "h3_control_ui.py").write_text("# ui\n", encoding="utf-8")
+    (comfy_dir / "custom_nodes" / "tt_minimax_h3" / "h3_control_ui.py").write_text("# ui\n", encoding="utf-8")
+    (friend_dir / "custom_nodes" / "tt_minimax_h3" / "h3_control_ui.py").write_text("# ui\n", encoding="utf-8")
+    (h3_dir / "tt_minimax_h3" / "web" / "tt_h3_control.js").write_text("// js\n", encoding="utf-8")
+    (comfy_dir / "custom_nodes" / "tt_minimax_h3" / "web" / "tt_h3_control.js").write_text("// js\n", encoding="utf-8")
+    (friend_dir / "custom_nodes" / "tt_minimax_h3" / "web" / "tt_h3_control.js").write_text("// js\n", encoding="utf-8")
+    (h3_dir / "h3_fast_media.abi3.so").write_bytes(b"\x7fELF")
+    (comfy_dir / "custom_nodes" / "tt_minimax_h3" / "remote_workflows").mkdir(parents=True, exist_ok=True)
+    (friend_dir / "custom_nodes" / "tt_minimax_h3" / "example_workflows").mkdir(parents=True, exist_ok=True)
+    _wf = json.dumps({"nodes": [{"type": "TTMiniMaxH3GenerateRemote"}]})
+    (comfy_dir / "custom_nodes" / "tt_minimax_h3" / "remote_workflows" / "04-remote.json").write_text(_wf, encoding="utf-8")
+    (friend_dir / "custom_nodes" / "tt_minimax_h3" / "example_workflows" / "04-remote.json").write_text(_wf, encoding="utf-8")
+    # Minimal 1280x704 PNG IHDR header for verify-deploy anchor check
+    import struct as _st
+    _png_hdr = b"\x89PNG\r\n\x1a\n" + _st.pack(">I4sIIBBBBB", 13, b"IHDR", 1280, 704, 8, 2, 0, 0, 0) + b"\x00\x00\x00\x00"
+    (comfy_dir / "input" / "h3anchor_test.png").write_bytes(_png_hdr)
+
+    # Seed aged + fresh metal cache dirs across primary AND seedvr2_dp/c0 + legacy sibling + bh kernels
+    old_t = time.time() - 5 * 86400
+    prim_old = metal_dir / "9306" / "kernels" / "op_old" / "h1"
+    prim_old.mkdir(parents=True)
+    (prim_old / "a.elf").write_bytes(b"A" * 2048)
+    os.utime(prim_old / "a.elf", (old_t, old_t))
+    os.utime(prim_old, (old_t, old_t))
+
+    c0_mc = dp_dir / "c0" / ".cache" / "tt-metal-cache"
+    c0_old = c0_mc / "9306" / "kernels" / "op_old" / "h1"
+    c0_fresh = c0_mc / "9306" / "kernels" / "op_new" / "h2"
+    c0_legacy = c0_mc / "tt-metal-cache9306" / "kernels" / "k1"
+    c0_sib_legacy = dp_dir / "c0" / ".cache" / "tt-metal-cache9306"
+    c0_bh = dp_dir / "c0" / ".cache" / "h3_seedvr2_bh_kernels_v1"
+    for p in (c0_old, c0_fresh, c0_legacy, c0_sib_legacy, c0_bh):
+        p.mkdir(parents=True)
+    (c0_old / "a.elf").write_bytes(b"C" * 3072)
+    (c0_fresh / "b.elf").write_bytes(b"F" * 1024)
+    (c0_legacy / "old.elf").write_bytes(b"L" * 4096)
+    (c0_sib_legacy / "sib.elf").write_bytes(b"S" * 1024)
+    (c0_bh / "k.cpp").write_bytes(b"K" * 512)
+    for aged in (c0_old / "a.elf", c0_old, c0_legacy / "old.elf", c0_legacy, c0_sib_legacy / "sib.elf", c0_sib_legacy, c0_bh / "k.cpp", c0_bh):
+        os.utime(aged, (old_t, old_t))
+
+    # Ready file + 1 active & 1 dormant weight dir
+    src_ckpt = tmp_path / "fl2va.safetensors"
+    src_ckpt.write_bytes(b"W" * 32)
+    sst = os.stat(src_ckpt)
+    for nm, wdt in (("dit_act", "DataType.BFLOAT8_B"), ("dit_dorm", "DataType.BFLOAT16")):
+        wd = w_root / nm
+        wd.mkdir()
+        (wd / "w.tensorbin").write_bytes(b"Z" * 256)
+        (wd / "manifest.json").write_text(
+            json.dumps({
+                "schema_version": 1, "complete": True, "source_real": str(src_ckpt),
+                "source_size": int(sst.st_size), "source_mtime_ns": int(sst.st_mtime_ns),
+                "sig": {"audio_enabled": True, "w_dt": wdt, "halfsplit_rope": True},
+                "files": {"w.tensorbin": 256},
+            }),
+            encoding="utf-8",
+        )
+    ready_p = h3_dir / "h6.ready"
+    ready_p.write_text(json.dumps({"profile": "bfp8_sparse", "image_profile": "pristine", "video_vae_hi_prec": False, "image_vae_hi_prec": True}), encoding="utf-8")
+
+    # Aged temp orphan for maintain -> clean-tmp
+    stale_orphan = comfy_dir / "input" / "_h3api_stale_test.png"
+    stale_orphan.write_bytes(b"P" * 512)
+    os.utime(stale_orphan, (old_t, old_t))
+
+    lock_file = h3_dir / "h3_stack.lock"
+    op_flock = h3_dir / ".h3_stack_op.flock"
+    base_env = dict(
+        os.environ,
+        H3_DIR=str(h3_dir),
+        H3_COMFY_DIR=str(comfy_dir),
+        H3_REMOTE_CLIENT_DIR=str(friend_dir),
+        H3_SHM_DIR=str(shm_dir),
+        H3_READY_FILE=str(ready_p),
+        H3_STACK_LOCK_FILE=str(lock_file),
+        H3_STACK_OP_FLOCK=str(op_flock),
+        H3_WEIGHT_CACHE_DIR=str(w_root),
+        H3_REF_NVME_CACHE_DIR=str(ref_root),
+        H3_METAL_CACHE_DIR=str(metal_dir),
+        H3_SEEDVR2_DP_CACHE_DIR=str(dp_dir),
+        H3_UV_CACHE_DIR=str(uv_dir),
+        H3_METAL_CACHE_MAX_AGE_DAYS="3",
+        H3_METAL_CACHE_MAX_GIB="20",
+        H3_CKPT_BIN="",
+        H3_PRECISION_DROPIN_FILE="",
+    )
+
+    # 1. maintain --apply --idle-only skips cleanly (exit 0) when stack lock is active!
+    lock_file.write_text(json.dumps({"locked": True, "reason": "training"}), encoding="utf-8")
+    r_skip = subprocess.run([str(h3_stack), "maintain", "--apply", "--idle-only", "--json"], env=base_env, capture_output=True, text=True, timeout=20)
+    assert r_skip.returncode == 0, f"stderr={r_skip.stderr}\nstdout={r_skip.stdout}"
+    d_skip = json.loads(r_skip.stdout)
+    assert d_skip["ok"] is True and d_skip.get("skipped") == "busy_or_locked"
+    assert stale_orphan.exists() and (w_root / "dit_dorm").is_dir()
+    lock_file.unlink()
+
+    # 2. maintain --apply --idle-only --force runs clean-tmp + metal prune (incl c0) + verify-deploy, NEVER prunes dormant weights!
+    r_maint = subprocess.run([str(h3_stack), "maintain", "--apply", "--idle-only", "--force", "--json"], env=base_env, capture_output=True, text=True, timeout=20)
+    assert r_maint.returncode == 0, f"stderr={r_maint.stderr}\nstdout={r_maint.stdout}"
+    d_maint = json.loads(r_maint.stdout)
+    assert d_maint["ok"] is True and not d_maint.get("skipped")
+    assert d_maint["clean_tmp"]["removed"] == 1
+    assert not stale_orphan.exists()
+    assert not prim_old.exists() and not c0_old.exists() and not c0_legacy.exists() and not c0_sib_legacy.exists()
+    assert c0_fresh.is_dir() and c0_bh.is_dir() and (c0_bh / "k.cpp").is_file() and c0_mc.is_dir()
+    assert (w_root / "dit_dorm").is_dir()  # maintain NEVER prunes dormant weights!
+    assert d_maint["verify_deploy"]["ok"] is True
+
+    # 3. Explicit cache --prune-dormant removes dit_dorm while keeping dit_act
+    r_dorm = subprocess.run([str(h3_stack), "cache", "--prune-dormant", "--force", "--json"], env=base_env, capture_output=True, text=True, timeout=20)
+    assert r_dorm.returncode == 0, f"stderr={r_dorm.stderr}\nstdout={r_dorm.stdout}"
+    d_dorm = json.loads(r_dorm.stdout)
+    assert d_dorm["pruned_dormant_dirs"] == ["dit_dorm"]
+    assert d_dorm["weight_dir_count"] == 2
+    assert not (w_root / "dit_dorm").exists() and (w_root / "dit_act").is_dir()
+
+
+def test_saudit_metal_cache_delete_cand_no_symlink_target_destruction(tmp_path: Path) -> None:
+    """/saudit VULN-2: h3-stack cmd_cache _delete_cand must refuse symlinks before realpath and never pass cand_real to shutil.rmtree."""
+    import os
+    import subprocess
+
+    h3_stack = Path(__file__).resolve().parent / "h3-stack"
+    if not h3_stack.is_file():
+        h3_stack = Path(__file__).resolve().parent.parent / "scripts" / "h3-stack.sh"
+    assert h3_stack.is_file()
+    wc_dir = Path(__file__).resolve().parent
+    if not (wc_dir / "h3_weight_cache.py").is_file():
+        wc_dir = Path(__file__).resolve().parent.parent / "tt_minimax_h3"
+    assert (wc_dir / "h3_weight_cache.py").is_file()
+    src = h3_stack.read_text(encoding="utf-8")
+    # Static + behavioral proof: _delete_cand must reject os.path.islink(path_c) before realpath and never pass cand_real to shutil.rmtree/os.unlink
+    assert "shutil.rmtree(cand_real)" not in src
+    assert "os.unlink(cand_real)" not in src
+    assert "os.path.islink(path_c)" in src
+
+    # Behavioral proof: a symlinked aged sibling inside seedvr2_dp/c0/.cache pointing to a fresh protected dir MUST NOT destroy the target
+    dp_dir = tmp_path / "seedvr2_dp"
+    c0_cache = dp_dir / "c0" / ".cache"
+    c0_mc = c0_cache / "tt-metal-cache"
+    fresh_tgt = c0_mc / "hash_fresh" / "k1"
+    fresh_tgt.mkdir(parents=True)
+    (fresh_tgt / "keep.elf").write_bytes(b"K" * 128)
+    sym_sib = c0_cache / "tt-metal-cache9999"
+    sym_sib.symlink_to(fresh_tgt)
+    # Also verify orphan legacy sibling when c1/.cache/tt-metal-cache is absent IS still pruned when aged & owned
+    c1_cache = dp_dir / "c1" / ".cache"
+    c1_sib = c1_cache / "tt-metal-cache7777"
+    c1_sib.mkdir(parents=True)
+    (c1_sib / "old.elf").write_bytes(b"O" * 128)
+    old_ts = time.time() - (7 * 86400.0)
+    os.utime(c1_sib / "old.elf", (old_ts, old_ts))
+    os.utime(c1_sib, (old_ts, old_ts))
+
+    env = dict(os.environ)
+    env.update(
+        {
+            "H3_DIR": str(wc_dir),
+            "H3_WEIGHT_CACHE_DIR": str(tmp_path / "w"),
+            "H3_REF_NVME_CACHE_DIR": str(tmp_path / "ref"),
+            "H3_METAL_CACHE_DIR": str(tmp_path / "metal"),
+            "H3_SEEDVR2_DP_CACHE_DIR": str(dp_dir),
+            "H3_UV_CACHE_DIR": str(tmp_path / "uv"),
+            "H3_COMFY_DIR": str(tmp_path / "comfy"),
+            "H3_READY_FILE": str(tmp_path / "missing.ready"),
+            "H3_STACK_OP_FLOCK": str(tmp_path / "op.flock"),
+            "H3_STACK_LOCK_FILE": str(tmp_path / "stack.lock"),
+            "H3_METAL_CACHE_MAX_AGE_DAYS": "3",
+        }
+    )
+    r = subprocess.run([str(h3_stack), "cache", "--prune-metal-cache", "--force", "--json"], env=env, capture_output=True, text=True, timeout=20)
+    assert r.returncode == 0, f"stderr={r.stderr}\nstdout={r.stdout}"
+    assert (fresh_tgt / "keep.elf").is_file()
+    assert sym_sib.is_symlink()
+    assert not c1_sib.exists()
+
+
+
 
 

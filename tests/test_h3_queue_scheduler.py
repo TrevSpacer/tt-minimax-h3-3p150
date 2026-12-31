@@ -2890,3 +2890,170 @@ def test_wave3_scheduler_client_close_handoff_atomic_and_lora_graph(tmp_path: Pa
     assert rec_l.get("lora") == "char1"
 
 
+def test_track2_recipe_profile_refs_tiers_eta_and_legacy_insights(tmp_path: Path) -> None:
+    """Track 2: profile/refs/tier-steps extraction, profile SQLite migration, short-frame deprioritization, no cross-model overall_s, legacy insights backfill, passive fan/pcie/cooling."""
+    # 1. TTMiniMaxH3GenerateRemote mode -> model routing (video_usdu & seedvr2_7b) + refs excluding ref_image_size
+    g_vusdu = {
+        "1": {
+            "class_type": "TTMiniMaxH3GenerateRemote",
+            "inputs": {"mode": "video_usdu", "profile": "bfp8_sparse", "width": 1024, "height": 576, "length": 141, "ref_image_size": "match"},
+        }
+    }
+    assert sched.classify_graph(g_vusdu)["model"] == "tt_usdu_video"
+    r_vusdu = sched.extract_graph_recipe(g_vusdu)
+    assert r_vusdu["model"] == "tt_usdu_video" and r_vusdu["mode"] == "video_usdu"
+    assert r_vusdu.get("profile") == "bfp8_sparse"
+    assert "refs" not in r_vusdu  # ref_image_size MUST NOT be counted as a ref!
+
+    g_sv2_rem = {"1": {"class_type": "TTMiniMaxH3GenerateRemote", "inputs": {"mode": "seedvr2_7b"}}}
+    c_sv2 = sched.classify_graph(g_sv2_rem)
+    assert c_sv2["model"] == "seedvr2_7b" and c_sv2["delegated"] is True
+
+    # 2. MiniMaxH3ReferenceToVideo Pos+Neg max dedup (no double count!) + named tier steps + profile extraction
+    g_ref2va = {
+        "1": {"class_type": "TTMiniMaxH3StackLoader", "inputs": {"mode": "ref2va — Multi-Ref", "profile": "pristine_hifi4 — HiFi4", "custom_width": 1280, "custom_height": 704, "custom_frames": 141}},
+        "2": {"class_type": "TTMiniMaxH3CinemaSampler", "inputs": {"tier": "fast48_pristine"}},
+        "3": {
+            "class_type": "MiniMaxH3ReferenceToVideo",
+            "inputs": {
+                "ref_image_size": "match",
+                "ref_images.ref_image_0": ["10", 0],
+                "ref_images.ref_image_1": ["11", 0],
+                "ref_videos.ref_video_0": ["12", 0],
+                "ref_audios.ref_audio_0": ["13", 0],
+            },
+        },
+        "4": {
+            "class_type": "MiniMaxH3ReferenceToVideo",
+            "inputs": {
+                "ref_image_size": "match",
+                "ref_images.ref_image_0": ["10", 0],
+                "ref_images.ref_image_1": ["11", 0],
+                "ref_videos.ref_video_0": ["12", 0],
+                "ref_audios.ref_audio_0": ["13", 0],
+            },
+        },
+    }
+    rec_r2v = sched.extract_graph_recipe(g_ref2va)
+    assert rec_r2v["profile"] == "pristine_hifi4"
+    assert rec_r2v["steps"] == 10
+    assert rec_r2v["refs"] == 4  # max(4, 4), NOT 8 and NOT 5!
+
+    # Named tier alias steps (cinema_16_extreme -> 16, smart12_cinema -> 12, final -> 16)
+    for tier_lbl, exp_st in (("cinema_16_extreme", 16), ("smart12_cinema", 12), ("final", 16), ("option_a", 12)):
+        g_t = {
+            "1": {"class_type": "TTMiniMaxH3StackLoader", "inputs": {"mode": "fl2va", "profile": "bfp8_sparse_hi"}},
+            "2": {"class_type": "TTMiniMaxH3CinemaSampler", "inputs": {"tier": tier_lbl}},
+        }
+        rt = sched.extract_graph_recipe(g_t)
+        assert rt["steps"] == exp_st and rt["profile"] == "bfp8_sparse_hi"
+
+    # 3. Profile separation in SQLite archive + warm-seed + short-frame deprioritization + no cross-model overall_s
+    clk = _FakeClock(1000.0)
+    db_p = tmp_path / "profile_eta.sqlite"
+    with sched.OptimizationArchive(db_p, wall_ms_fn=clk.wall_ms) as arch:
+        arch.record_event({
+            "type": "finish", "ts_ms": 100_000, "actor": "operator",
+            "target": {"kind": "video", "work_id": "w_bfp8", "recipe": {"model": "minimax_h3", "mode": "fl2va", "profile": "bfp8_sparse", "width": 1280, "height": 704, "frames": 73, "steps": 10}},
+            "metrics": {"status": "success", "render_s": 40.8},
+        })
+        arch.record_event({
+            "type": "finish", "ts_ms": 105_000, "actor": "operator",
+            "target": {"kind": "video", "work_id": "w_hifi4", "recipe": {"model": "minimax_h3", "mode": "fl2va", "profile": "pristine_hifi4", "width": 1280, "height": 704, "frames": 73, "steps": 10}},
+            "metrics": {"status": "success", "render_s": 62.8},
+        })
+        arch.record_event({
+            "type": "finish", "ts_ms": 110_000, "actor": "operator",
+            "target": {"kind": "video", "work_id": "w_tiny", "recipe": {"model": "minimax_h3", "mode": "fl2va", "profile": "pristine_hifi4", "width": 1280, "height": 704, "frames": 5, "steps": 10}},
+            "metrics": {"status": "success", "render_s": 6.7},
+        })
+        # Pre-PR #150 legacy rows (model IS NULL, plus misattributed video_usdu, plus external:seedvr2 untouched)
+        arch.record_event({
+            "type": "finish", "ts_ms": 115_000, "actor": "operator",
+            "target": {"kind": "video", "work_id": "leg_vusdu", "source": "friend-ui", "summary": "video_usdu 141f 0x0", "recipe": {"model": "minimax_h3", "mode": "fl2va"}},
+            "metrics": {"status": "success", "render_s": 43.2},
+        })
+        arch.record_event({
+            "type": "finish", "ts_ms": 116_000, "actor": "operator",
+            "target": {"kind": "video", "work_id": "leg_sv2", "source": "comfy-ui", "summary": "ComfyUI (TTMiniMaxH3SeedVR2BatchUpscale)"},
+            "metrics": {"status": "success", "render_s": 135.0},
+        })
+        arch.record_event({
+            "type": "finish", "ts_ms": 117_000, "actor": "operator",
+            "target": {"kind": "video", "work_id": "leg_load", "source": "comfy-ui", "summary": "ComfyUI (LoadVideo)"},
+            "metrics": {"status": "success", "render_s": 120.0},
+        })
+        arch.record_event({
+            "type": "external_task_done", "ts_ms": 118_000, "actor": "operator",
+            "target": {"kind": "external", "task_id": "sv2-ext", "source": "seedvr2"},
+            "metrics": {"status": "done", "render_s": 90.0},
+        })
+
+        seeded = arch.recent_recipe_durations("video")
+        assert any(r.get("profile") == "pristine_hifi4" for r, _ in seeded)
+        ins = arch.insights(days=7, now_ms=200_000)
+        assert "tt_usdu_video" in ins["by_model"]
+        assert "seedvr2_7b" in ins["by_model"]
+        assert "comfy_other" in ins["by_model"]
+        assert "external:seedvr2" in ins["by_model"]  # external rows NEVER rewritten!
+        assert "video" not in ins["by_model"]
+
+    s = sched.FairQueueScheduler(kind="video", clock=clk, wall_ms_fn=clk.wall_ms, hw_sampler=lambda: None)
+    for rec_item, r_s in seeded:
+        s._record_recipe_duration_locked(rec_item, r_s)
+    assert s.estimate_for_recipe({"model": "minimax_h3", "mode": "fl2va", "profile": "bfp8_sparse", "width": 1280, "height": 704, "frames": 73, "steps": 10}) == 40.8
+    assert s.estimate_for_recipe({"model": "minimax_h3", "mode": "fl2va", "profile": "pristine_hifi4", "width": 1280, "height": 704, "frames": 73, "steps": 10}) == 62.8
+    # Short-frame 5f clip (matching profile pristine_hifi4) MUST NOT outrank 73f when scaling to 243f!
+    est_243 = s.estimate_for_recipe({"model": "minimax_h3", "mode": "fl2va", "profile": "pristine_hifi4", "width": 1280, "height": 704, "frames": 243, "steps": 10})
+    assert est_243 is not None and 150.0 <= est_243 <= 220.0, f"short-frame poisoned 243f est: {est_243}"
+
+    # FairQueueScheduler.view() must NOT fall back to cross-model overall_s when model is known (e.g. tt_usdu_video)
+    s.note_enqueued("w_u", tenant="operator", recipe={"model": "tt_usdu_video", "mode": "video_usdu", "frames": 73})
+    w_u = sched.QueuedWork(work_id="w_u", kind="video", tenant="operator", batch_id=None, seq=1)
+    hist_other = {
+        "old1": {
+            "prompt": [0, "old1", {"1": {"class_type": "OtherNode", "inputs": {}}}, {}],
+            "status": {
+                "status_str": "success",
+                "messages": [["execution_start", {"timestamp": 1000}], ["execution_success", {"timestamp": 186_000}]],
+            },
+        }
+    }
+    v = s.view(pending=[], running=[w_u], history=hist_other, now_ms=1_000_000)
+    assert v["now"]["est_s"] is None
+
+    # 4. read_h6_stage_counters qwen_total_s + passive fan_rpm / pcie_link / cooling / temp_spread_warn
+    st_f = tmp_path / "h6_server_stats.json"
+    st_f.write_text(json.dumps({"uptime_s": 50.0, "total_dit_s": 20.0, "vae_total_s": 5.0, "vae_enc_total_s": 1.0, "qwen_total_s": 3.4}), encoding="utf-8")
+    cnt = sched.read_h6_stage_counters(st_f)
+    assert cnt is not None and cnt["qwen_total_s"] == 3.4
+
+    sys_root = tmp_path / "sys_tt"
+    c0_hw = sys_root / "tenstorrent!0" / "device" / "hwmon" / "hwmon1"
+    c1_hw = sys_root / "tenstorrent!1" / "device" / "hwmon" / "hwmon2"
+    c0_hw.mkdir(parents=True)
+    c1_hw.mkdir(parents=True)
+    (sys_root / "tenstorrent!0" / "tt_card_type").write_text("p150a\n", encoding="utf-8")
+    (sys_root / "tenstorrent!0" / "device" / "current_link_speed").write_text("16.0 GT/s PCIe\n", encoding="utf-8")
+    (sys_root / "tenstorrent!0" / "device" / "current_link_width").write_text("16\n", encoding="utf-8")
+    (c0_hw / "temp1_input").write_text("46000\n", encoding="utf-8")
+    (c0_hw / "power1_input").write_text("40000000\n", encoding="utf-8")
+    (c0_hw / "fan1_input").write_text("4067\n", encoding="utf-8")
+
+    (sys_root / "tenstorrent!1" / "tt_card_type").write_text("p150b\n", encoding="utf-8")
+    (sys_root / "tenstorrent!1" / "device" / "current_link_speed").write_text("16.0 GT/s PCIe\n", encoding="utf-8")
+    (sys_root / "tenstorrent!1" / "device" / "current_link_width").write_text("16\n", encoding="utf-8")
+    (c1_hw / "temp1_input").write_text("58000\n", encoding="utf-8")
+    (c1_hw / "power1_input").write_text("45000000\n", encoding="utf-8")
+
+    snap = sched.sample_tt_cards_passive(sys_root)
+    assert snap is not None and snap["temp_spread_warn"] is True
+    by_dev = {c["dev"]: c for c in snap["cards"]}
+    assert by_dev["tenstorrent!0"]["fan_rpm"] == 4067
+    assert by_dev["tenstorrent!0"]["cooling"] == "active_fan"
+    assert by_dev["tenstorrent!0"]["pcie_link"] == "16.0 GT/s PCIe x16"
+    assert by_dev["tenstorrent!1"]["fan_rpm"] is None
+    assert by_dev["tenstorrent!1"]["cooling"] == "passive_chassis"
+
+
+

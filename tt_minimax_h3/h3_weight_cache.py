@@ -1302,6 +1302,73 @@ def _source_mount_available(source_real: str) -> bool:
     return p.parent.is_dir()
 
 
+BF16_LIVE_PROFILES = frozenset({"pristine_bf16", "pristine_bf16_hifi4"})
+KNOWN_WEIGHT_DTYPES = frozenset({"DataType.BFLOAT16", "DataType.BFLOAT8_B"})
+
+
+def _read_live_ready_state(ready_file: str | Path | None, my_uid: int) -> dict[str, Any] | None:
+    """Safely read h6.ready JSON (O_NOFOLLOW | O_NONBLOCK, regular file, same UID, <= MANIFEST_MAX_BYTES)."""
+    if ready_file is None:
+        return None
+    rpath = Path(os.path.expanduser(str(ready_file)))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(str(rpath), flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid or st.st_size <= 0 or st.st_size > MANIFEST_MAX_BYTES:
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            obj = json.load(fh)
+        return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _classify_dormant_weight_dir(
+    name: str,
+    sig: dict[str, Any] | None,
+    live_ready: dict[str, Any] | None,
+) -> str | None:
+    """Return dormant reason when a valid active flatbuffer mismatches the live stack config, else None (fail-safe)."""
+    if live_ready is None or not isinstance(sig, dict):
+        return None
+    if name.startswith("dit_"):
+        w_dt = sig.get("w_dt")
+        if not isinstance(w_dt, str) or w_dt not in KNOWN_WEIGHT_DTYPES:
+            return None
+        raw_audio_en = sig.get("audio_enabled")
+        if raw_audio_en is not None and not isinstance(raw_audio_en, bool):
+            return None
+        audio_en = True if raw_audio_en is None else raw_audio_en
+        live_prof = live_ready.get("profile") if audio_en else live_ready.get("image_profile")
+        if not isinstance(live_prof, str) or not live_prof.strip():
+            return None
+        expected_dt = "DataType.BFLOAT16" if live_prof.strip() in BF16_LIVE_PROFILES else "DataType.BFLOAT8_B"
+        if w_dt != expected_dt:
+            return f"dormant_dtype:{w_dt}"
+        return None
+    if name.startswith("vae_dec_"):
+        hi_prec = sig.get("hi_prec")
+        is_image_2d = sig.get("is_image_2d")
+        if not isinstance(hi_prec, bool) or not isinstance(is_image_2d, bool):
+            return None
+        live_hi = live_ready.get("image_vae_hi_prec") if is_image_2d else live_ready.get("video_vae_hi_prec")
+        if not isinstance(live_hi, bool):
+            return None
+        if hi_prec != live_hi:
+            return f"dormant_vae_hi_prec:{hi_prec}"
+        return None
+    return None
+
+
 def inspect_and_prune_weight_caches(
     weight_root: str | Path | None = None,
     ref_root: str | Path | None = None,
@@ -1310,17 +1377,23 @@ def inspect_and_prune_weight_caches(
     prune_obsolete_formats: bool = True,
     ttnn_version: str | None = None,
     stale_partial_min_age_s: float = STALE_PARTIAL_MIN_AGE_S,
+    ready_file: str | Path | None = None,
+    prune_dormant: bool = False,
 ) -> dict[str, Any]:
-    """Inspect h3_tt_weights/ + h3_ref_nvme/ and optionally remove stale flatbuffer dirs whose source ckpt changed."""
+    """Inspect h3_tt_weights/ + h3_ref_nvme/ and optionally remove stale or explicitly dormant flatbuffer dirs."""
     w_root = Path(os.path.expanduser(str(weight_root))) if weight_root is not None else get_weight_cache_root()
     ref_summary = summarize_ref_nvme_cache(ref_root)
     active_dirs: list[dict[str, Any]] = []
+    dormant_dirs: list[dict[str, Any]] = []
     stale_dirs: list[dict[str, Any]] = []
     pruned_dirs: list[str] = []
+    pruned_dormant_dirs: list[str] = []
+    reclaimed_dormant_bytes = 0
     pruned_tmp_files = 0
     weight_total_bytes = 0
     my_uid = os.getuid()
     now_s = time.time()
+    live_ready = _read_live_ready_state(ready_file, my_uid)
 
     def _reap_stale_manifest_tmps(cdir: Path) -> int:
         reaped = 0
@@ -1369,6 +1442,7 @@ def inspect_and_prune_weight_caches(
             is_stale = False
             reason = "active"
             source_real = None
+            parsed_sig: dict[str, Any] | None = None
             fd = -1
             try:
                 flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -1391,6 +1465,7 @@ def inspect_and_prune_weight_caches(
                         exp_sz = manifest.get("source_size")
                         exp_mt = manifest.get("source_mtime_ns")
                         sig = manifest.get("sig") if isinstance(manifest.get("sig"), dict) else {}
+                        parsed_sig = sig
                         man_ttnn = (sig.get("ttnn_ver") or sig.get("ttnn")) if isinstance(sig, dict) else None
                         files_map = manifest.get("files")
                         if manifest.get("schema_version") != CACHE_SCHEMA_VERSION:
@@ -1482,11 +1557,21 @@ def inspect_and_prune_weight_caches(
                     except OSError:
                         pass
 
-            info = {"name": child.name, "bytes": sz, "source_real": source_real, "reason": reason}
+            dormant_reason = (
+                _classify_dormant_weight_dir(child.name, parsed_sig, live_ready)
+                if (not is_stale and reason == "active")
+                else None
+            )
+            info = {"name": child.name, "bytes": sz, "source_real": source_real, "reason": dormant_reason or reason}
             if is_stale:
                 stale_dirs.append(info)
                 if prune_stale and _safe_rmtree_flat_cache_dir(w_real, child, my_uid):
                     pruned_dirs.append(child.name)
+            elif dormant_reason is not None:
+                dormant_dirs.append(info)
+                if prune_dormant and _safe_rmtree_flat_cache_dir(w_real, child, my_uid):
+                    pruned_dormant_dirs.append(child.name)
+                    reclaimed_dormant_bytes += sz
             else:
                 if prune_stale:
                     pruned_tmp_files += _reap_stale_manifest_tmps(child)
@@ -1496,8 +1581,11 @@ def inspect_and_prune_weight_caches(
         "weight_root": str(w_root),
         "weight_bytes": weight_total_bytes,
         "active_weight_dirs": active_dirs,
+        "dormant_weight_dirs": dormant_dirs,
         "stale_weight_dirs": stale_dirs,
         "pruned_weight_dirs": pruned_dirs,
+        "pruned_dormant_dirs": pruned_dormant_dirs,
+        "reclaimed_dormant_bytes": reclaimed_dormant_bytes,
         "pruned_tmp_files": pruned_tmp_files,
         "ref_nvme": ref_summary,
     }

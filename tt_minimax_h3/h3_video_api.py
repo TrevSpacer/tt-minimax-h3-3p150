@@ -3718,6 +3718,9 @@ def get_metrics_info(
     pcie, nvme = _passive_pcie_and_nvme_telemetry()
     stats = _read_server_stats_snapshot(cfg.ready_file)
     st_info = stack_manager.get_stack_status() if stack_manager is not None else None
+    cards_snap = _sched.sample_tt_cards_passive()
+    edac_pair = _sched.read_edac_counts()
+    edac_ce_val = edac_pair[0] if edac_pair is not None else None
     out: dict[str, Any] = {
         "ok": h["ok"],
         "service": "h3-video-api",
@@ -3738,7 +3741,12 @@ def get_metrics_info(
         "alt_ckpt_materialized": h["alt_ckpt_materialized"],
         "alt_ckpt_materialize_s": h["alt_ckpt_materialize_s"],
         "warmup_elapsed_s": h["warmup_elapsed_s"],
-        "max_temp_c": _passive_max_bh_temp_c(),
+        "max_temp_c": (
+            cards_snap.get("max_temp_c")
+            if (isinstance(cards_snap, dict) and cards_snap.get("max_temp_c") is not None)
+            else _passive_max_bh_temp_c()
+        ),
+        "edac_ce": edac_ce_val,
         "edac_ue": _passive_edac_ue_total(),
         **pcie,
         "nvme_cache": nvme,
@@ -3751,6 +3759,13 @@ def get_metrics_info(
         "queue_pending": h["queue_pending"],
         **jm,
     }
+    if isinstance(cards_snap, dict) and cards_snap:
+        out["cards"] = list(cards_snap.get("cards") or ())
+        out["temp_spread_c"] = cards_snap.get("temp_spread_c")
+        out["temp_spread_warn"] = bool(cards_snap.get("temp_spread_warn", False))
+        out["total_power_w"] = cards_snap.get("total_power_w")
+        out["over_warn_cards"] = list(cards_snap.get("over_warn_cards") or ())
+        out["over_crit_cards"] = list(cards_snap.get("over_crit_cards") or ())
     if st_info is not None:
         out["active_stack"] = st_info["active_stack"]
         out["image_backend"] = st_info["image_backend"]
@@ -6265,9 +6280,33 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
             info["scheduler"] = sched_coord.metrics_summary()
             return info
 
+        def _send_control_ui(self, *, head_only: bool = False) -> None:
+            try:
+                import h3_control_ui as _ui
+            except ImportError as exc:
+                self._send_json(HTTP_SERVICE_UNAVAILABLE, {"ok": False, "error": f"Control Room UI unavailable: {exc}"}, head_only=head_only)
+                return
+            uid, _role = self._caller_uid_and_role()
+            ui_role = "operator" if (uid is not None and uid == os.getuid()) else "friend"
+            raw, hdrs = _ui.render_control_room_page(api_base="", role=ui_role)
+            try:
+                self.send_response(HTTP_OK)
+                for hk, hv in hdrs.items():
+                    self.send_header(hk, hv)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(raw)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+                self.close_connection = True
+
         def do_HEAD(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
             req_path = parsed.path
+            if req_path == "/ui":
+                self._send_control_ui(head_only=True)
+                return
             if req_path == "/health":
                 info = get_health_info(cfg)
                 self._send_json(HTTP_OK if info["ok"] else HTTP_BAD_GATEWAY, info, head_only=True)
@@ -6331,6 +6370,9 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
         def do_GET(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
             req_path = parsed.path
+            if req_path == "/ui":
+                self._send_control_ui(head_only=False)
+                return
             if req_path == "/health":
                 info = get_health_info(cfg)
                 self._send_json(HTTP_OK if info["ok"] else HTTP_BAD_GATEWAY, info)

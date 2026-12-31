@@ -48,6 +48,7 @@ MIN_RUSH_RATIO = 1
 MAX_RUSH_RATIO = 20
 CARD_TEMP_WARN_C = 86.0
 CARD_TEMP_CRIT_C = 90.0
+CARD_TEMP_SPREAD_WARN_C = 10.0
 OFFBUS_TEMP_MC_THRESHOLD = 60_000_000
 MIN_VALID_TEMP_MC = -40_000
 OFFBUS_AICLK_THRESHOLD = 4_000_000_000
@@ -92,6 +93,7 @@ JOB_RUNS_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("idle_gap_s", "REAL"),
     ("model", "TEXT"),
     ("mode", "TEXT"),
+    ("profile", "TEXT"),
     ("width", "INTEGER"),
     ("height", "INTEGER"),
     ("frames", "INTEGER"),
@@ -176,6 +178,38 @@ LOCAL_IMAGE_PORT = 8199
 MAX_RECIPE_ETA_KEYS = 256
 REF_TIER_SMALL_MAX = 4
 ETA_VIDEO_FIXED_OVERHEAD_S = 12.0
+ETA_SHORT_FRAME_MIN_F = 60
+ETA_LONG_FRAME_THRESHOLD = 141
+PROFILE_VALID_KEYS = frozenset(
+    {
+        "bfp8_sparse",
+        "bfp8_sparse_hi",
+        "bfp8_fast",
+        "bfp8_turbo",
+        "pristine",
+        "pristine_hifi4",
+        "pristine_bf16",
+        "pristine_bf16_hifi4",
+    }
+)
+TIER_DEFAULT_STEPS: dict[str, int] = {
+    "fast48_pristine": 10,
+    "smart12_cinema": 12,
+    "sub90_cinema_v3": 10,
+    "sub90_exact_action": 10,
+    "fast_guided_12": 12,
+    "cinema_16_extreme": 16,
+    "fast_daily_unguided": 10,
+    "ref2va_5f_lookdev": 10,
+    "final_16_full": 16,
+    "draft": 10,
+    "default": 10,
+    "option_a": 12,
+    "final": 16,
+    "balanced": 12,
+    "preview": 6,
+}
+REF_INPUT_KEY_RE = re.compile(r"^(?:ref_(?:images|videos|audios)\.)?ref_(?:image|video|audio)_\d+$")
 ARCHIVE_RECIPE_SEED_LIMIT = 200
 SWITCH_DEDUP_WINDOW_S = 30.0
 SCHEDULER_CLIENT_TIMEOUT_S = 5.0
@@ -542,6 +576,18 @@ def _resolve_graph_node(cls: str, inputs: dict[str, Any]) -> tuple[str, int, boo
     model = spec.model
     mode_def = spec.mode_default
     delegated = spec.delegates_to is not None
+    if cls == "TTMiniMaxH3GenerateRemote":
+        raw_m = inputs.get("mode")
+        m_tokens = str(raw_m or "").strip().split()
+        m_tok0 = m_tokens[0].lower() if m_tokens else ""
+        if m_tok0 == "video_usdu":
+            model = "tt_usdu_video"
+            mode_def = "video_usdu"
+            delegated = False
+        elif m_tok0 == "seedvr2_7b":
+            model = "seedvr2_7b"
+            mode_def = "seedvr2_7b"
+            delegated = True
     if spec.delegates_to == "dynamic:batch_backend":
         raw_b = inputs.get("backend")
         tokens = str(raw_b or "").strip().split()
@@ -712,12 +758,97 @@ def normalize_model_name(raw: Any) -> str | None:
     return GRAPH_NODE_MODEL_NAMES.get(s, s)
 
 
+TIER_KEY_V2_PARTS = 9
+TIER_KEY_LEGACY_MIN_PARTS = 6
+LEGACY_SUMMARY_MODEL_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("tt_usdu_video", ("video_usdu", "ttminimaxh3videoultimateupscale")),
+    ("seedvr2_7b", ("seedvr2_7b", "ttminimaxh3seedvr2")),
+    ("tt_usdu_stills", ("tt_usdu_stills", "ttminimaxh3ultimateupscale")),
+    ("minimax_h3", ("fl2va", "ref2va", "t2va", "ttminimaxh3stackloader", "ttminimaxh3generateremote")),
+    ("h3image", ("h3image", "ttminimaxh3imagegenerate")),
+)
+
+
+def _infer_legacy_model(
+    kind_low: str,
+    model: Any,
+    source: Any,
+    mode: Any,
+    summary: Any,
+) -> str:
+    """Resolve canonical non-external model name, backfilling pre-PR #150 NULL/misattributed rows on read."""
+    norm_m = normalize_model_name(model)
+    sum_low = str(summary or "").strip().lower()
+    mode_low = str(mode or "").strip().lower()
+    src_low = str(source or "").strip().lower()
+    if norm_m == "minimax_h3":
+        if sum_low.startswith("video_usdu") or mode_low == "video_usdu":
+            return "tt_usdu_video"
+        if sum_low.startswith("seedvr2_7b") or mode_low == "seedvr2_7b":
+            return "seedvr2_7b"
+        return norm_m
+    if norm_m:
+        return norm_m
+    for canon_m, needles in LEGACY_SUMMARY_MODEL_RULES:
+        if any(nd in sum_low or nd == mode_low for nd in needles):
+            return canon_m
+    if src_low == "image-api" or kind_low == "image":
+        return "h3image"
+    if src_low == "seedvr2":
+        return "seedvr2_7b"
+    if sum_low.startswith("comfyui ("):
+        return "comfy_other"
+    return str(kind_low or "unknown")
+
+
+def _normalize_profile_tag(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    tokens = raw.strip().split()
+    if not tokens:
+        return None
+    tok0 = tokens[0].lower()
+    if tok0 in PROFILE_VALID_KEYS:
+        return tok0
+    return None
+
+
+def _tier_steps_from_label(tier: Any) -> int | None:
+    if not isinstance(tier, str) or not tier.strip():
+        return None
+    m_st = TIER_STEPS_RE.search(tier)
+    if m_st:
+        return int(m_st.group(1))
+    tokens = tier.strip().split()
+    tok0 = tokens[0].lower() if tokens else ""
+    if tok0 in TIER_DEFAULT_STEPS:
+        return TIER_DEFAULT_STEPS[tok0]
+    low = tier.strip().lower()
+    for k, st_n in TIER_DEFAULT_STEPS.items():
+        if k in low:
+            return st_n
+    return None
+
+
+def _count_ref_inputs(inputs: dict[str, Any]) -> int:
+    cnt = 0
+    for k, v in inputs.items():
+        if not isinstance(k, str) or not REF_INPUT_KEY_RE.fullmatch(k):
+            continue
+        if isinstance(v, list) and len(v) >= 2:
+            cnt += 1
+        elif isinstance(v, str) and v.strip():
+            cnt += 1
+    return cnt
+
+
 def recipe_eta_keys(recipe: dict[str, Any] | None) -> tuple[str, str] | None:
     """Return (exact_key, coarse_refs_tier_key) for recipe-based duration lookup."""
     if not isinstance(recipe, dict) or not recipe:
         return None
     model = normalize_model_name(recipe.get("model")) or "unknown"
     mode = str(recipe.get("mode") or "").strip().lower()
+    prof = _normalize_profile_tag(recipe.get("profile")) or "default"
     w, h = _pos_int(recipe.get("width")), _pos_int(recipe.get("height"))
     dim = f"{w}x{h}" if (w is not None and h is not None) else "auto"
     frames = _pos_int(recipe.get("frames"))
@@ -728,13 +859,13 @@ def recipe_eta_keys(recipe: dict[str, Any] | None) -> tuple[str, str] | None:
     refs = int(raw_refs) if isinstance(raw_refs, int) and not isinstance(raw_refs, bool) and raw_refs >= 0 else 0
     batch_n = _pos_int(recipe.get("batch_n")) or 1
     refs_tier = "0" if refs == 0 else ("small" if refs <= REF_TIER_SMALL_MAX else "many")
-    exact_k = f"exact|{model}|{mode}|{dim}|{fr_s}|{st_s}|r{refs}|x{batch_n}"
-    coarse_k = f"tier|{model}|{mode}|{dim}|{fr_s}|{st_s}|rt_{refs_tier}|x{batch_n}"
+    exact_k = f"exact|{model}|{mode}|{prof}|{dim}|{fr_s}|{st_s}|r{refs}|x{batch_n}"
+    coarse_k = f"tier|{model}|{mode}|{prof}|{dim}|{fr_s}|{st_s}|rt_{refs_tier}|x{batch_n}"
     return exact_k, coarse_k
 
 
 def extract_graph_recipe(graph: Any) -> dict[str, Any]:
-    """Extract compact workload recipe (model, mode, width, height, frames, steps) from a ComfyUI graph."""
+    """Extract compact workload recipe (model, mode, profile, width, height, frames, steps, refs) from a ComfyUI graph."""
     if not isinstance(graph, dict):
         return {}
     cls_info = classify_graph(graph)
@@ -744,9 +875,14 @@ def extract_graph_recipe(graph: Any) -> dict[str, Any]:
         p_in = cls_info["primary_inputs"]
         mode = p_in.get("mode")
         if isinstance(mode, str) and mode.strip():
-            recipe["mode"] = clean_text(mode.split()[0], MAX_RECIPE_TAG_CHARS)
+            m_toks = mode.strip().split()
+            if m_toks:
+                recipe["mode"] = clean_text(m_toks[0], MAX_RECIPE_TAG_CHARS)
         elif cls_info.get("mode_default"):
             recipe["mode"] = clean_text(str(cls_info["mode_default"]), MAX_RECIPE_TAG_CHARS)
+        p_prof = _normalize_profile_tag(p_in.get("profile"))
+        if p_prof is not None:
+            recipe["profile"] = p_prof
         w, h, frames = _extract_graph_dims_frames(p_in)
         if frames is not None:
             recipe["frames"] = frames
@@ -758,24 +894,43 @@ def extract_graph_recipe(graph: Any) -> dict[str, Any]:
             if sv is not None:
                 recipe["steps"] = sv
                 break
+        if "steps" not in recipe:
+            t_st = _tier_steps_from_label(p_in.get("tier"))
+            if t_st is not None:
+                recipe["steps"] = t_st
         p_lora = _active_lora_tag(p_in)
         if p_lora is not None:
             recipe["lora"] = p_lora
 
+    max_ref_node_cnt = 0
+    rem_ref_cnt = 0
     for node in graph.values():
         if not isinstance(node, dict):
             continue
         cls = str(node.get("class_type") or "")
         inputs = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
-        if cls == "TTMiniMaxH3StackLoader":
+        if cls == "TTMiniMaxH3ProfileSwitch":
+            sw_prof = _normalize_profile_tag(inputs.get("profile"))
+            if sw_prof is not None:
+                recipe["profile"] = sw_prof
+        elif cls == "TTMiniMaxH3StackLoader":
             if "frames" not in recipe:
                 _, _, sf = _extract_graph_dims_frames(inputs)
                 if sf is not None:
                     recipe["frames"] = sf
+            if "profile" not in recipe:
+                s_prof = _normalize_profile_tag(inputs.get("profile"))
+                if s_prof is not None:
+                    recipe["profile"] = s_prof
             if "lora" not in recipe:
                 s_lora = _active_lora_tag(inputs)
                 if s_lora is not None:
                     recipe["lora"] = s_lora
+        elif cls == "TTMiniMaxH3VideoUltimateUpscale":
+            if "profile" not in recipe:
+                u_prof = _normalize_profile_tag(inputs.get("profile"))
+                if u_prof is not None:
+                    recipe["profile"] = u_prof
         elif cls == "TTMiniMaxH3CinemaSampler":
             if "steps" not in recipe:
                 for sk in ("steps_override", "steps"):
@@ -785,12 +940,25 @@ def extract_graph_recipe(graph: Any) -> dict[str, Any]:
                         break
             tier = inputs.get("tier")
             if isinstance(tier, str) and tier.strip():
-                if "tier" not in recipe:
-                    recipe["tier"] = clean_text(tier.split()[0], MAX_RECIPE_TAG_CHARS)
+                t_toks = tier.strip().split()
+                if "tier" not in recipe and t_toks:
+                    recipe["tier"] = clean_text(t_toks[0], MAX_RECIPE_TAG_CHARS)
                 if "steps" not in recipe:
-                    m_st = TIER_STEPS_RE.search(tier)
-                    if m_st:
-                        recipe["steps"] = int(m_st.group(1))
+                    t_st = _tier_steps_from_label(tier)
+                    if t_st is not None:
+                        recipe["steps"] = t_st
+        elif cls == "MiniMaxH3ReferenceToVideo":
+            max_ref_node_cnt = max(max_ref_node_cnt, _count_ref_inputs(inputs))
+        elif cls == "TTMiniMaxH3GenerateRemote":
+            rem_ref_cnt = max(rem_ref_cnt, _count_ref_inputs(inputs))
+            if "steps" not in recipe:
+                t_st = _tier_steps_from_label(inputs.get("tier"))
+                if t_st is not None:
+                    recipe["steps"] = t_st
+
+    eff_refs = max(max_ref_node_cnt, rem_ref_cnt)
+    if eff_refs > 0 and "refs" not in recipe:
+        recipe["refs"] = eff_refs
     return recipe
 
 
@@ -828,8 +996,19 @@ def sample_tt_cards_passive(sysfs_root: Path = DEFAULT_TT_SYSFS_ROOT) -> dict[st
             continue
         temp_c: float | None = None
         power_w: float | None = None
+        fan_rpm: int | None = None
         aiclk_mhz: int | None = None
         card_type = _read_sysfs_str(d / "tt_card_type") or ""
+        raw_speed = _read_sysfs_str(d / "device" / "current_link_speed")
+        raw_width = _read_sysfs_str(d / "device" / "current_link_width")
+        if raw_speed and raw_width:
+            pcie_link: str | None = f"{raw_speed} x{raw_width}"
+        elif raw_speed:
+            pcie_link = raw_speed
+        elif raw_width:
+            pcie_link = f"x{raw_width}"
+        else:
+            pcie_link = None
         raw_clk = _read_sysfs_int(d / "tt_aiclk")
         if raw_clk is not None:
             if raw_clk >= OFFBUS_AICLK_THRESHOLD or raw_clk < 0:
@@ -856,16 +1035,27 @@ def sample_tt_cards_passive(sysfs_root: Path = DEFAULT_TT_SYSFS_ROOT) -> dict[st
                     break
                 if raw_p >= 0:
                     power_w = round(raw_p / MICROWATTS_PER_W, 1)
+            raw_f = _read_sysfs_int(hw / "fan1_input")
+            if raw_f is not None and raw_f >= 0:
+                fan_rpm = raw_f
             break
         if off_bus:
             continue
         if temp_c is None and power_w is None and aiclk_mhz is None:
             continue
+        cooling = (
+            "active_fan"
+            if fan_rpm is not None
+            else ("passive_chassis" if card_type.lower().startswith("p150b") else "unknown")
+        )
         cards.append({
             "dev": d.name,
             "type": card_type,
             "temp_c": temp_c,
             "power_w": power_w,
+            "fan_rpm": fan_rpm,
+            "cooling": cooling,
+            "pcie_link": pcie_link,
             "aiclk_mhz": aiclk_mhz,
         })
     if not cards:
@@ -875,12 +1065,14 @@ def sample_tt_cards_passive(sysfs_root: Path = DEFAULT_TT_SYSFS_ROOT) -> dict[st
     max_temp_c, hottest_card = max(temps, key=lambda x: x[0]) if temps else (None, None)
     min_temp_c = min((t for t, _ in temps), default=None)
     temp_spread_c = round(max_temp_c - min_temp_c, 1) if (max_temp_c is not None and min_temp_c is not None) else None
+    temp_spread_warn = bool(temp_spread_c is not None and temp_spread_c >= CARD_TEMP_SPREAD_WARN_C)
     card_temps = {c["dev"]: c["temp_c"] for c in cards if c["temp_c"] is not None}
     return {
         "cards": cards,
         "max_temp_c": max_temp_c,
         "min_temp_c": min_temp_c,
         "temp_spread_c": temp_spread_c,
+        "temp_spread_warn": temp_spread_warn,
         "card_temps": card_temps,
         "hottest_card": hottest_card,
         "total_power_w": round(sum(powers), 1) if powers else None,
@@ -953,18 +1145,18 @@ def read_ready_dram_free_mib(ready_file: Path | None = None) -> float | None:
 
 
 def read_h6_stage_counters(stats_file: Path | None = None) -> dict[str, float] | None:
-    """Passively read cumulative DiT/VAE stage counters from h6_server_stats.json."""
+    """Passively read cumulative DiT/VAE/Qwen stage counters from h6_server_stats.json."""
     sp = stats_file if stats_file is not None else Path(os.environ.get("H3_STATS_FILE", str(DEFAULT_H6_STATS_FILE_PATH)))
     try:
         obj = json.loads(Path(sp).read_text(encoding="utf-8"))
         if not isinstance(obj, dict):
             return None
         out: dict[str, float] = {}
-        for k in ("uptime_s", "total_dit_s", "vae_total_s", "vae_enc_total_s"):
+        for k in ("uptime_s", "total_dit_s", "vae_total_s", "vae_enc_total_s", "qwen_total_s"):
             v = obj.get(k)
             if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and float(v) >= 0.0:
                 out[k] = float(v)
-        return out if "total_dit_s" in out else None
+        return out if ("total_dit_s" in out or "qwen_total_s" in out) else None
     except (OSError, json.JSONDecodeError):
         return None
 
@@ -1718,12 +1910,12 @@ class OptimizationArchive:
                         INSERT INTO job_runs (
                             ts_ms, created_ms, work_id, kind, tenant, source, batch_id, status,
                             wait_s, render_s, est_s, est_err_s, idle_gap_s,
-                            model, mode, width, height, frames, steps, refs, batch_n,
+                            model, mode, profile, width, height, frames, steps, refs, batch_n,
                             peak_temp_c, peak_power_w, hot_warn, hot_crit, hottest_card, summary,
                             error_category, error_summary,
                             stage_qwen_s, stage_dit_s, stage_vae_s, stage_io_s,
                             temp_spread_c, card_temps_json, dram_free_mib, edac_ce_delta, edac_ue_delta
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             ts_ms,
@@ -1741,6 +1933,7 @@ class OptimizationArchive:
                             self._finite_float(met.get("idle_gap_s"), nonneg=True),
                             eff_model,
                             clean_text(rec.get("mode"), MAX_RECIPE_TAG_CHARS),
+                            _normalize_profile_tag(rec.get("profile")),
                             rec.get("width"),
                             rec.get("height"),
                             rec.get("frames"),
@@ -1788,7 +1981,7 @@ class OptimizationArchive:
             try:
                 rows = conn.execute(
                     """
-                    SELECT model, mode, width, height, frames, steps, refs, batch_n, summary, render_s
+                    SELECT model, mode, profile, width, height, frames, steps, refs, batch_n, summary, render_s
                     FROM job_runs
                     WHERE kind = ? AND lower(status) IN ('success', 'done') AND render_s > 0 AND model IS NOT NULL
                     ORDER BY ts_ms DESC, id DESC
@@ -1800,13 +1993,16 @@ class OptimizationArchive:
                 self._close_conn_locked()
                 return []
         out: list[tuple[dict[str, Any], float]] = []
-        for model, mode, w, h, fr, st, refs, bn, summ, r_s in reversed(rows):
+        for model, mode, prof, w, h, fr, st, refs, bn, summ, r_s in reversed(rows):
             rf = self._finite_float(r_s, nonneg=True)
             if rf is None or rf <= 0.0:
                 continue
             rec: dict[str, Any] = {"model": normalize_model_name(model) or str(model)}
             if isinstance(mode, str) and mode.strip():
                 rec["mode"] = mode.strip()
+            norm_p = _normalize_profile_tag(prof)
+            if norm_p is not None:
+                rec["profile"] = norm_p
             if isinstance(w, int) and w > 0 and isinstance(h, int) and h > 0:
                 rec["width"], rec["height"] = w, h
             if isinstance(fr, int) and fr > 0:
@@ -2002,7 +2198,7 @@ class OptimizationArchive:
                                 src_clean = str(source).strip() if isinstance(source, str) and source.strip() else ""
                                 m_key = f"external:{src_clean}" if src_clean else (norm_m or "external")
                         else:
-                            m_key = normalize_model_name(model) or str(kind or "unknown")
+                            m_key = _infer_legacy_model(k_low, model, source, mode, summary)
                         mb = by_model_raw.setdefault(
                             m_key,
                             {"jobs": 0, "ok_jobs": 0, "ok_busy_s": 0.0, "busy_s": 0.0, "max_temp_c": None, "st_sums": {}, "st_cnts": {}},
@@ -2943,6 +3139,7 @@ class FairQueueScheduler:
             return None
         model = normalize_model_name(recipe.get("model")) or "unknown"
         mode = str(recipe.get("mode") or "").strip().lower()
+        target_prof = _normalize_profile_tag(recipe.get("profile")) or "default"
         w, h = _pos_int(recipe.get("width")), _pos_int(recipe.get("height"))
         dim = f"{w}x{h}" if (w is not None and h is not None) else "auto"
         target_frames = _pos_int(recipe.get("frames"))
@@ -2967,23 +3164,30 @@ class FairQueueScheduler:
                 ratio *= float(target_steps) / float(ref_st)
             return round(max(1.0, overhead + compute * ratio), ROUND_S_DIGITS)
 
-        best_same_frame_mode: tuple[tuple[int, int, int], float, int | None] | None = None
-        best_same_frame_any: tuple[tuple[int, int, int], float, int | None] | None = None
-        best_scaled_mode: tuple[tuple[int, int], int, float, int | None] | None = None
-        best_scaled_any: tuple[tuple[int, int], int, float, int | None] | None = None
+        best_same_frame_mode: tuple[tuple[int, int, int, int], float, int | None] | None = None
+        best_same_frame_any: tuple[tuple[int, int, int, int], float, int | None] | None = None
+        best_scaled_mode: tuple[tuple[int, int, int, int], int, float, int | None] | None = None
+        best_scaled_any: tuple[tuple[int, int, int, int], int, float, int | None] | None = None
 
         for dk, vals in dur_snap.items():
             if not vals or not dk.startswith("tier|"):
                 continue
             parts = dk.split("|")
-            if len(parts) < 6 or parts[1] != model or parts[3] != dim:
+            if len(parts) >= TIER_KEY_V2_PARTS:
+                _pfx, dk_model, dk_mode, dk_prof, dk_dim, fr_tok, dk_st_tok, dk_rt, dk_batch = parts[:TIER_KEY_V2_PARTS]
+            elif len(parts) >= TIER_KEY_LEGACY_MIN_PARTS:
+                _pfx, dk_model, dk_mode, dk_dim, fr_tok, dk_st_tok = parts[:TIER_KEY_LEGACY_MIN_PARTS]
+                dk_prof = "default"
+                tail = parts[TIER_KEY_LEGACY_MIN_PARTS:]
+                dk_rt = tail[0] if len(tail) >= 1 else ""
+                dk_batch = tail[1] if len(tail) >= 2 else batch_tok
+            else:
                 continue
-            if len(parts) >= 8 and parts[7] != batch_tok:
+            if dk_model != model or dk_dim != dim or dk_batch != batch_tok:
                 continue
-            dk_mode, fr_tok, dk_st_tok = parts[2], parts[4], parts[5]
-            dk_rt = parts[6] if len(parts) >= 7 else ""
             ref_st = _parse_steps(dk_st_tok)
             med_s = float(statistics.median(vals))
+            prof_pen = 0 if dk_prof == target_prof else 1
 
             if fr_tok == target_fr_tok:
                 rt_pen = 0 if dk_rt == refs_tier_tok else 1
@@ -2994,7 +3198,7 @@ class FairQueueScheduler:
                 else:
                     st_pen = 2
                     st_dist = abs((ref_st or 0) - target_steps)
-                rank = (rt_pen, st_pen, st_dist)
+                rank = (prof_pen, rt_pen, st_pen, st_dist)
                 if dk_mode == mode:
                     if best_same_frame_mode is None or rank < best_same_frame_mode[0]:
                         best_same_frame_mode = (rank, med_s, ref_st)
@@ -3011,7 +3215,8 @@ class FairQueueScheduler:
             if ref_f <= 0:
                 continue
             st_mismatch = 0 if (st_s == "any" or dk_st_tok == st_s or dk_st_tok == "any") else 1
-            f_rank = (st_mismatch, abs(ref_f - target_frames))
+            short_pen = 1 if (target_frames >= ETA_LONG_FRAME_THRESHOLD and ref_f < ETA_SHORT_FRAME_MIN_F) else 0
+            f_rank = (short_pen, prof_pen, st_mismatch, abs(ref_f - target_frames))
             if dk_mode == mode:
                 if best_scaled_mode is None or f_rank < best_scaled_mode[0]:
                     best_scaled_mode = (f_rank, ref_f, med_s, ref_st)
@@ -3853,6 +4058,15 @@ class FairQueueScheduler:
             recipes_snap = {wid: dict(r) for wid, r in self._work_recipe.items()}
             recipe_dur_snap = {k: tuple(dq) for k, dq in self._recipe_durations.items() if dq}
 
+        def _model_for(wid: str) -> str | None:
+            rec_m = recipes_snap.get(wid)
+            if isinstance(rec_m, dict) and rec_m.get("model"):
+                return normalize_model_name(rec_m.get("model"))
+            g = graphs.get(wid)
+            if g is not None:
+                return classify_graph(g).get("model")
+            return None
+
         def _est(wid: str) -> float | None:
             g = graphs.get(wid)
             if g is not None:
@@ -3862,15 +4076,8 @@ class FairQueueScheduler:
             r_est = self._estimate_from_recipe_snap(recipes_snap.get(wid), recipe_dur_snap)
             if r_est is not None:
                 return r_est
-            return overall_s
-
-        def _model_for(wid: str) -> str | None:
-            rec_m = recipes_snap.get(wid)
-            if isinstance(rec_m, dict) and rec_m.get("model"):
-                return normalize_model_name(rec_m.get("model"))
-            g = graphs.get(wid)
-            if g is not None:
-                return classify_graph(g).get("model")
+            if _model_for(wid) is None:
+                return overall_s
             return None
 
         now_info: dict[str, Any] | None = None

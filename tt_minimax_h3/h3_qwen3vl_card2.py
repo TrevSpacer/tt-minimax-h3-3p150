@@ -4338,9 +4338,15 @@ def _build_qwen_http_server(
     prio: int = 0,
 ) -> ThreadingHTTPServer:
     """Create a thread-safe Qwen3-VL HTTP server sharing device_lock (zero signal overrides)."""
+    ROUND_TOTAL_S_DIGITS = 3
     vit_cpu_lock = threading.Lock()
     cached_dram: list[dict[str, float]] = [dram_mib(enc.device)]
-    stats = {"requests": 0, "last_s": 0.0, "boot_ts": time.time()}
+    stats = {"requests": 0, "last_s": 0.0, "total_s": 0.0, "boot_ts": time.time()}
+    qwen_stats_lock = threading.Lock()
+
+    def _qwen_stats_snapshot() -> dict[str, Any]:
+        with qwen_stats_lock:
+            return dict(stats)
     qwen_tracker = _QwenStandaloneTracker()
 
     def _dev_ctx():
@@ -4405,6 +4411,7 @@ def _build_qwen_http_server(
                     vc_hits = getattr(enc, "_vit_cache_hits", 0)
                     vc_misses = getattr(enc, "_vit_cache_misses", 0)
                     vc_nvme_hits = getattr(enc, "_vit_nvme_hits", 0)
+                q_snap = _qwen_stats_snapshot()
                 self._send_json(
                     HTTP_OK,
                     {
@@ -4420,8 +4427,9 @@ def _build_qwen_http_server(
                         "bf16_layers": sorted(enc.bf16_layers),
                         "load_s": round(enc.load_s, 2),
                         "dram": dict(cached_dram[0]),
-                        "requests": stats["requests"],
-                        "last_s": stats["last_s"],
+                        "requests": q_snap["requests"],
+                        "last_s": q_snap["last_s"],
+                        "total_s": round(float(q_snap["total_s"]), ROUND_TOTAL_S_DIGITS),
                         "vit_cache_entries": vc_entries,
                         "vit_cache_hits": vc_hits,
                         "vit_cache_misses": vc_misses,
@@ -4661,8 +4669,16 @@ def _build_qwen_http_server(
                             _precomputed_seq=precomp, _host_plan=host_plan,
                             _have_cond_hash=have_cond_hdr,
                         )
-                        stats["requests"] += 1
-                        stats["last_s"] = res["total_s"]
+                        enc_s_raw = res.get("total_s")
+                        enc_s = (
+                            float(enc_s_raw)
+                            if (isinstance(enc_s_raw, (int, float)) and not isinstance(enc_s_raw, bool) and math.isfinite(float(enc_s_raw)) and float(enc_s_raw) >= 0.0)
+                            else 0.0
+                        )
+                        with qwen_stats_lock:
+                            stats["requests"] += 1
+                            stats["last_s"] = enc_s
+                            stats["total_s"] += enc_s
                     except KeyError as kexc:
                         if kexc.args and kexc.args[0] == "vit_cache_miss":
                             self._send_json(HTTP_CONFLICT, {"ok": False, "error": "vit_cache_miss"})
@@ -4720,6 +4736,7 @@ def _build_qwen_http_server(
 
     srv = _ReusableQwenHTTPServer((host, port), Handler)
     srv.job_store = qwen_tracker  # type: ignore[attr-defined]
+    srv.qwen_stats_snapshot = _qwen_stats_snapshot  # type: ignore[attr-defined]
     return srv
 
 

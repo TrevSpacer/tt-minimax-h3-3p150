@@ -10,6 +10,8 @@ from .nodes import (
     REMOTE_NODE_KEYS,
 )
 
+WEB_DIRECTORY = "./web"
+
 _HAS_LOCAL_CARD_NODES = (Path(__file__).resolve().parent.parent / "h3_3card_nodes.py").is_file()
 
 if _HAS_LOCAL_CARD_NODES:
@@ -24,5 +26,11 @@ if _HAS_LOCAL_CARD_NODES:
 else:
     NODE_CLASS_MAPPINGS = {k: _ALL_NODES[k] for k in REMOTE_NODE_KEYS}
     NODE_DISPLAY_NAME_MAPPINGS = {k: _ALL_DISPLAY[k] for k in REMOTE_NODE_KEYS}
+    try:
+        from . import queue_gate as _queue_gate
 
-__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
+        _queue_gate.install_colleague_ui_if_available()
+    except Exception as _exc:
+        print(f"[tt_minimax_h3] WARN colleague control room init skipped ({_exc})", flush=True)
+
+__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]

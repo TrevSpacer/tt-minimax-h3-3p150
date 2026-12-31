@@ -70,6 +70,7 @@ WARMUP_IMG_16REF_S = 33217
 WARMUP_VID_141F_S = 39488
 WARMUP_VID_REF2VA_141F_S = 54016
 STATS_SNAPSHOT_INTERVAL_S = 60.0
+STATS_SNAPSHOT_ACTIVE_INTERVAL_S = 2.0
 WARMUP_ROUND_DIGITS = 2
 DEFAULT_QWEN3VL_HOST = "127.0.0.1"
 DEFAULT_QWEN3VL_PORT = 8198
@@ -1175,7 +1176,17 @@ def main() -> None:
     load_s = 0.0
     ready_info: dict[str, Any] = {}
     last_stats_write = 0.0
-    last_stats_sig: tuple[int, int, int, int] = (-1, -1, -1, -1)
+    last_stats_sig: tuple[int, int, int, int, int] = (-1, -1, -1, -1, -1)
+
+    def _qwen_stats_pair() -> tuple[int, float]:
+        if qwen_srv is not None and hasattr(qwen_srv, "qwen_stats_snapshot"):
+            try:
+                qs = qwen_srv.qwen_stats_snapshot()
+                if isinstance(qs, dict):
+                    return int(qs.get("requests", 0) or 0), float(qs.get("total_s", 0.0) or 0.0)
+            except Exception:
+                pass
+        return 0, 0.0
 
     def _runtime_stats_snapshot(*, dram_free: float | None = None, include_seam: bool = False) -> dict[str, Any]:
         with stats_lock:
@@ -1189,6 +1200,7 @@ def main() -> None:
             cur_sw = ckpt_swaps
             cur_load_s = load_s
             seam_copy = list(seam) if include_seam else None
+        q_reqs, q_tot_s = _qwen_stats_pair()
         mean_step = round(cur_dit_s / cur_steps, ROUND_SUMMARY_DIGITS) if cur_steps else None
         out: dict[str, Any] = {
             "ok": True,
@@ -1212,6 +1224,8 @@ def main() -> None:
             "vae_total_s": round(cur_vs, ROUND_SUMMARY_DIGITS),
             "vae_enc_tiles": cur_et,
             "vae_enc_total_s": round(cur_es, ROUND_SUMMARY_DIGITS),
+            "qwen_requests": q_reqs,
+            "qwen_total_s": round(q_tot_s, ROUND_SUMMARY_DIGITS),
             "total_lock_wait_s": round(cur_lw, ROUND_SUMMARY_DIGITS),
             "ckpt_swaps": cur_sw,
             "load_s": round(cur_load_s, WARMUP_ROUND_DIGITS),
@@ -1222,6 +1236,19 @@ def main() -> None:
         if seam_copy is not None:
             out["seam"] = seam_copy
         return out
+
+    def _maybe_flush_stats(*, force: bool = False, min_interval_s: float = STATS_SNAPSHOT_ACTIVE_INTERVAL_S) -> None:
+        nonlocal last_stats_write, last_stats_sig
+        now_mono = time.monotonic()
+        q_reqs, _ = _qwen_stats_pair()
+        cur_sig = (steps, v_tiles, e_tiles, ckpt_swaps, q_reqs)
+        if cur_sig != last_stats_sig and (force or (now_mono - last_stats_write) >= min_interval_s):
+            try:
+                _atomic_write_json(a.stats, _runtime_stats_snapshot(include_seam=False))
+                last_stats_write = now_mono
+                last_stats_sig = cur_sig
+            except OSError as exc:
+                print(f"[h6-fast] WARN: stats snapshot write failed ({exc})", flush=True)
     try:
         if not a.no_vae:
             print(f"[h6-fast] loading 36-block DP={a.tp} Video VAE Decoder from {a.vae_ckpt} ...", flush=True)
@@ -1544,15 +1571,7 @@ def main() -> None:
         while not _poll_control():
             events = sel.select(timeout=SOCKET_TIMEOUT_S)
             if not events:
-                now_mono = time.monotonic()
-                cur_sig = (steps, v_tiles, e_tiles, ckpt_swaps)
-                if cur_sig != last_stats_sig and (now_mono - last_stats_write) >= STATS_SNAPSHOT_INTERVAL_S:
-                    try:
-                        _atomic_write_json(a.stats, _runtime_stats_snapshot(include_seam=False))
-                        last_stats_write = now_mono
-                        last_stats_sig = cur_sig
-                    except OSError as exc:
-                        print(f"[h6-fast] WARN: idle stats snapshot write failed ({exc})", flush=True)
+                _maybe_flush_stats(force=False, min_interval_s=STATS_SNAPSHOT_ACTIVE_INTERVAL_S)
                 continue
             for key, _mask in events:
                 if key.data == "accept":
@@ -1713,6 +1732,7 @@ def main() -> None:
                             f"{len(blob) / GIB_DIV:.3f} GiB in {n_out / GIB_DIV:.3f} GiB out",
                             flush=True,
                         )
+                        _maybe_flush_stats(force=False)
                     elif op == "vae":
                         if vae is None:
                             _send(conn, {"ok": False, "error": "server started with --no-vae"})
@@ -1734,6 +1754,7 @@ def main() -> None:
                             _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, {"x": out})
                         else:
                             _send(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, _blob_of({"x": out}))
+                        _maybe_flush_stats(force=False)
                     elif op == "vae_batch":
                         if vae is None:
                             _send(conn, {"ok": False, "error": "server started with --no-vae"})
@@ -1847,6 +1868,7 @@ def main() -> None:
                         else:
                             _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s, "n": n_t}, {"o_packed": out_packed})
                             del out_packed, shm_acq
+                        _maybe_flush_stats(force=True)
                     elif op == "vae_encode_batch":
                         if vae_enc is None:
                             _send(conn, {"ok": False, "error": "server started without VAE encoder"})
@@ -1895,6 +1917,7 @@ def main() -> None:
                             )
                         else:
                             _send(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, _blob_of({"moments": moments}))
+                        _maybe_flush_stats(force=False)
                     elif op == "refine_text":
                         if not eng.tr_w:
                             _send(conn, {"ok": False, "error": "card token_refiner not loaded"})

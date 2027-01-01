@@ -28,7 +28,6 @@ import json
 import math
 import mmap
 import os
-import struct
 import sys
 import time
 
@@ -48,6 +47,7 @@ from models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3 import (
 from models.tt_dit.utils.mochi import get_rot_transformation_mat
 from models.tt_dit.utils.tensor import prepare_for_fused_swiglu
 import h3_bh_kernels as _bhk
+import h3_safetensors_mmap as _st_mmap
 from h3_bh_kernels import (
     H3BlackholeKernels,
     SPARSE_ADAPTIVE_DELTA_LOGIT,
@@ -64,9 +64,7 @@ adaptive_delta_logit_for_plan = getattr(
 )
 
 SPARSE_Q_BLK_TILES = int(getattr(_bhk, "SPARSE_Q_BLK_TILES", 8))
-SPARSE_Q_BLK_TILES_TP4 = int(getattr(_bhk, "SPARSE_Q_BLK_TILES_TP4", 8))
 SPARSE_GROUP_MAX = int(getattr(_bhk, "SPARSE_GROUP_MAX", 1))
-SPARSE_GROUP_MAX_TP4 = int(getattr(_bhk, "SPARSE_GROUP_MAX_TP4", 1))
 SPARSE_GROUP_MIN_SEQ = int(getattr(_bhk, "SPARSE_GROUP_MIN_SEQ", 24000))
 
 # Model geometry (MiniMax H3 fl2va / ref2va 20.11B)
@@ -427,7 +425,6 @@ SPARSE_MAX_CHUNKS = 1024
 SPARSE_DEFAULT_BOOKENDS = 2
 SPARSE_LONG_SEQ_INNER_MIN_S = 36000
 SPARSE_LONG_SEQ_INNER_K = 64
-SPARSE_LONG_INNER_ADAPT_MIN_K = 44
 H3_QKV_HS_HGRP = 7
 TXT_SP_CACHE_MAX = 4
 TXT_HASH_DIGEST_BYTES = 16
@@ -437,16 +434,6 @@ SPARSE_DENSE_EARLY_MIN_TARGET_VID = 50000
 SPARSE_DENSE_EARLY_SIGMA = 0.80
 SPARSE_DEFAULT_ROUTE_REUSE_STRIDE = 1
 ROUTE_CACHE_MAX_SLOTS = 2
-MAGCACHE_SIGMA_LO = 0.25
-MAGCACHE_SIGMA_HI = 0.85
-MAGCACHE_REL_IN_MAX = 0.22
-MAGCACHE_ERR_BUDGET = 0.40
-MAGCACHE_MAX_CONSEC_SKIPS = 1
-MAGCACHE_MAX_TOTAL_SKIPS = 4
-MAGCACHE_TAYLOR_DAMP = 0.5
-MAGCACHE_MAX_SLOTS = 2
-MAGCACHE_EPS = 1e-6
-MAGCACHE_SIGMA_STEP_EPS = 1e-6
 SPARSE_HD_SEQ_THRESH = 24000
 SPARSE_FRAME_STRIDE_HD = (3, 4)
 SPARSE_FRAME_STRIDE_SD = (1, 2)
@@ -652,65 +639,12 @@ def oncard_pack(kinds: list[tuple[int, int, str]], v: torch.Tensor, a: torch.Ten
 ENV_SDPA_LOFI_RANGE = "H6_SDPA_LOFI_RANGE"
 
 
-SAFETENSORS_MAX_HEADER_BYTES = 100 * 1024 * 1024
+SAFETENSORS_MAX_HEADER_BYTES = _st_mmap.SAFETENSORS_MAX_HEADER_BYTES
 
 
-class SafetensorsMmap:
+class SafetensorsMmap(_st_mmap.SafetensorsMmap):
     def __init__(self, path: str) -> None:
-        self.path = path
-        self.f = None
-        self.mm = None
-        try:
-            self.f = open(path, "rb")
-            file_size = os.fstat(self.f.fileno()).st_size
-            hdr_raw = self.f.read(ST_HDR_BYTES)
-            if len(hdr_raw) != ST_HDR_BYTES:
-                raise ValueError(f"truncated safetensors header in {path}")
-            n = struct.unpack("<Q", hdr_raw)[0]
-            if n == 0 or n > SAFETENSORS_MAX_HEADER_BYTES or (ST_HDR_BYTES + n) > file_size:
-                raise ValueError(f"invalid safetensors header size {n} (file_size={file_size}) in {path}")
-            hdr_bytes = self.f.read(n)
-            if len(hdr_bytes) != n:
-                raise ValueError(f"truncated safetensors header payload in {path}")
-            self.h = json.loads(hdr_bytes)
-            self.d0 = ST_HDR_BYTES + n
-            self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_COPY)
-        except BaseException:
-            self.close()
-            raise
-
-    def get(self, key: str) -> torch.Tensor:
-        e = self.h[key]
-        a, b = int(e["data_offsets"][0]), int(e["data_offsets"][1])
-        dt = _DTYPE_MAP[e["dtype"]]
-        shape = e["shape"]
-        if not isinstance(shape, (list, tuple)) or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape):
-            raise ValueError(f"Invalid safetensors shape {shape!r} for {key!r}")
-        elem_size = torch.empty((), dtype=dt).element_size()
-        expected_bytes = math.prod(shape) * elem_size
-        if a < 0 or b < a or (self.d0 + b) > len(self.mm) or (b - a) != expected_bytes:
-            raise ValueError(
-                f"Invalid safetensors slice [{a}:{b}] (expected={expected_bytes}, d0={self.d0}, len={len(self.mm)}) for {key!r}"
-            )
-        if b == a:
-            return torch.empty(shape, dtype=dt)
-        numel = (b - a) // elem_size
-        return torch.frombuffer(self.mm, dtype=dt, count=numel, offset=self.d0 + a).reshape(shape)
-
-    def has(self, key: str) -> bool:
-        return key in self.h
-
-    def close(self) -> None:
-        mm = getattr(self, "mm", None)
-        fh = getattr(self, "f", None)
-        try:
-            if mm is not None:
-                mm.close()
-                self.mm = None
-        finally:
-            if fh is not None:
-                self.f = None
-                fh.close()
+        super().__init__(path, clone=False, access=mmap.ACCESS_COPY, strict_close=True)
 
 
 def _parse_lofi_sdpa_range() -> tuple[int, int]:
@@ -741,100 +675,6 @@ def _parse_sparse_bookends() -> int:
     if val < 1 or val > 4:
         raise ValueError(f"H6_SPARSE_BOOKENDS must be in [1, 4], got {val}")
     return val
-
-
-def _parse_sparse_bookend_k() -> int:
-    """Opt-in high-K sparse SDPA on outer bookend blocks (H6_SPARSE_BOOKEND_K=96..112; 0 = dense bookends)."""
-    raw = (os.environ.get("H6_SPARSE_BOOKEND_K") or "").strip()
-    if not raw or raw == "0":
-        return 0
-    val = int(raw)
-    if val < SPARSE_SDPA_MIN_K or val > SPARSE_SDPA_MAX_K:
-        raise ValueError(
-            f"H6_SPARSE_BOOKEND_K must be 0 or in [{SPARSE_SDPA_MIN_K}, {SPARSE_SDPA_MAX_K}], got {val}"
-        )
-    return val
-
-
-def _resolve_sparse_bookend_k(explicit_k: int | None, seq_len: int, audio_enabled: bool) -> int:
-    """Resolve outer bookend K: strictly opt-in via H6_SPARSE_BOOKEND_K (0 = 100% dense bookends by default)."""
-    _ = (seq_len, audio_enabled)
-    return int(explicit_k) if explicit_k is not None else 0
-
-
-def magcache_should_skip(st: dict, sigma_v: float | None, v_in: torch.Tensor) -> bool:
-    """Opt-in MagCache gate (middle steps [0.25, 0.85] only; resets on new clip or shape change)."""
-    if sigma_v is None:
-        return False
-    prev_s = st.get("prev_sigma")
-    prev_v = st.get("prev_v_in")
-    if prev_s is None or prev_v is None:
-        return False
-    sv = float(sigma_v)
-    if sv >= float(prev_s) - MAGCACHE_SIGMA_STEP_EPS or tuple(prev_v.shape) != tuple(v_in.shape):
-        st.clear()
-        return False
-    if sv < MAGCACHE_SIGMA_LO or sv > MAGCACHE_SIGMA_HI:
-        return False
-    if int(st.get("consec_skips", 0)) >= MAGCACHE_MAX_CONSEC_SKIPS:
-        return False
-    if int(st.get("total_skips", 0)) >= MAGCACHE_MAX_TOTAL_SKIPS:
-        return False
-    denom = float(prev_v.float().norm()) + MAGCACHE_EPS
-    rel_in = float((v_in.float() - prev_v.float()).norm()) / denom
-    err_next = float(st.get("err_acc", 0.0)) + rel_in
-    if rel_in > MAGCACHE_REL_IN_MAX or err_next > MAGCACHE_ERR_BUDGET:
-        return False
-    st["_pending_rel_in"] = rel_in
-    return True
-
-
-def magcache_record(
-    st: dict,
-    sigma_v: float,
-    v_in: torch.Tensor,
-    v_out: torch.Tensor,
-    a_out: torch.Tensor,
-) -> None:
-    """Record a computed DiT step into per-branch MagCache state."""
-    sv = float(sigma_v)
-    prev_s = st.get("prev_sigma")
-    if prev_s is not None and (sv >= float(prev_s) - MAGCACHE_SIGMA_STEP_EPS):
-        st.clear()
-    if st.get("prev_v_out") is not None and st.get("prev_sigma") is not None:
-        st["prev2_sigma"] = st["prev_sigma"]
-        st["prev2_v_out"] = st["prev_v_out"]
-        st["prev2_a_out"] = st["prev_a_out"]
-    st["prev_sigma"] = sv
-    st["prev_v_in"] = v_in.detach().float().clone()
-    st["prev_v_out"] = v_out.detach().float().clone()
-    st["prev_a_out"] = a_out.detach().float().clone()
-    st["consec_skips"] = 0
-    st["err_acc"] = 0.0
-    st.pop("_pending_rel_in", None)
-
-
-def magcache_predict(st: dict, sigma_v: float) -> tuple[torch.Tensor, torch.Tensor]:
-    """Damped Taylor-1 velocity extrapolation from the last 1-2 computed DiT steps."""
-    sv = float(sigma_v)
-    v1 = st["prev_v_out"]
-    a1 = st["prev_a_out"]
-    s1 = float(st["prev_sigma"])
-    v0 = st.get("prev2_v_out")
-    a0 = st.get("prev2_a_out")
-    s0 = st.get("prev2_sigma")
-    if v0 is not None and a0 is not None and s0 is not None and abs(s1 - float(s0)) > MAGCACHE_SIGMA_STEP_EPS:
-        ratio = max(-1.0, min(1.0, (sv - s1) / (s1 - float(s0)))) * MAGCACHE_TAYLOR_DAMP
-        vp = (v1 + ratio * (v1 - v0)).contiguous()
-        ap = (a1 + ratio * (a1 - a0)).contiguous()
-    else:
-        vp = v1.clone().contiguous()
-        ap = a1.clone().contiguous()
-    st["consec_skips"] = int(st.get("consec_skips", 0)) + 1
-    st["total_skips"] = int(st.get("total_skips", 0)) + 1
-    st["err_acc"] = float(st.get("err_acc", 0.0)) + float(st.get("_pending_rel_in", 0.0))
-    st.pop("_pending_rel_in", None)
-    return vp, ap
 
 
 def _parse_route_reuse_stride() -> int:
@@ -1141,12 +981,6 @@ class H3FastStack:
         self.lofi_sdpa_start, self.lofi_sdpa_end = _parse_lofi_sdpa_range()
         self.sparse_k_override = _parse_sparse_k()
         self.sparse_bookends = _parse_sparse_bookends()
-        _bk_raw = (os.environ.get("H6_SPARSE_BOOKEND_K") or "").strip()
-        self.sparse_bookend_k = _parse_sparse_bookend_k()
-        self.sparse_bookend_k_explicit: int | None = self.sparse_bookend_k if _bk_raw else None
-        self.magcache_enabled = os.environ.get("H6_MAGCACHE", "0").strip() == "1"
-        self.last_step_magcache_skip = False
-        self._magcache_slots: OrderedDict[tuple, dict] = OrderedDict()
         _inner_k_env = (os.environ.get("H6_SPARSE_LONG_INNER_K") or "").strip()
         self.sparse_long_inner_k = int(_inner_k_env) if _inner_k_env else SPARSE_LONG_SEQ_INNER_K
         _inner_min_env = (os.environ.get("H6_SPARSE_LONG_INNER_MIN_S") or "").strip()
@@ -1156,16 +990,13 @@ class H3FastStack:
         self.sparse_dense_min_s = _parse_sparse_dense_min_s()
         self.last_step_dense_early = False
         self.adaptive_k_enabled = os.environ.get("H6_ADAPTIVE_K", "1").strip() != "0"
-        self.use_fused_qkv_nrs = os.environ.get("H6_FUSED_QKV_NRS", "1").strip() != "0"
         self.use_halfsplit_rope = bool(
-            self.use_fused_qkv_nrs
-            and self.bh_kernels is not None
+            self.bh_kernels is not None
             and halfsplit_head_perm is not None
             and to_halfsplit_rope is not None
             and os.environ.get("H6_HALFSPLIT_ROPE", "1").strip() != "0"
         )
         self.qkv_hgrp = H3_QKV_HS_HGRP if (self.hc % H3_QKV_HS_HGRP) == 0 else 1
-        self.use_sparse_sq512 = os.environ.get("H6_SPARSE_SQ512", "1").strip() != "0"
         self.use_hbw_ag = (self.tp == 4) and (os.environ.get("H6_HBW_AG", "1").strip() != "0")
         self.use_fast_rs = (
             self.tp == 4
@@ -1253,7 +1084,6 @@ class H3FastStack:
             if self.tp >= D2H_POOL_MIN_TP
             else None
         )
-        self.sparse_inner_adapt = os.environ.get("H6_SPARSE_INNER_ADAPTIVE_BK", "0").strip() != "0"
 
         # Resident block weights + host-side AdaLN & static norm vectors (for folding into dynamic norm tables)
         self.W: list[dict[str, ttnn.Tensor]] = []
@@ -2341,8 +2171,6 @@ class H3FastStack:
                     if t is not None:
                         ttnn.deallocate(t)
                 cd.clear()
-        if hasattr(self, "_magcache_slots"):
-            self._magcache_slots.clear()
 
     def _bundle_covers_live_keys(self, cand_b: dict) -> bool:
         if len(cand_b.get("W", [])) != len(self.W):
@@ -3019,7 +2847,6 @@ class H3FastStack:
             return
         kinds_match = self.oc_kinds if (self.oc_kinds and self.oc_kinds[-1][1] == self.S) else None
         meta_match = self.oc_ref_meta if kinds_match is not None else None
-        use_tp4_geom = self.use_sparse_sq512 and self.tp >= 4 and self.S >= SPARSE_GROUP_MIN_SEQ
         self.sparse_plan = build_multiref_route_plan(
             self.S,
             self.S_pad,
@@ -3028,8 +2855,8 @@ class H3FastStack:
             ref_meta=meta_match,
             k_override=self.sparse_k_override,
             is_hi=(self.profile == "bfp8_sparse_hi"),
-            sq_blk_tiles=SPARSE_Q_BLK_TILES_TP4 if use_tp4_geom else SPARSE_Q_BLK_TILES,
-            group_max=SPARSE_GROUP_MAX_TP4 if use_tp4_geom else SPARSE_GROUP_MAX,
+            sq_blk_tiles=SPARSE_Q_BLK_TILES,
+            group_max=SPARSE_GROUP_MAX,
             tp4_fast=(self.tp >= 4 and self.S >= SPARSE_GROUP_MIN_SEQ),
             image_mode=(not self.audio_enabled),
         )
@@ -4523,11 +4350,6 @@ class H3FastStack:
         )
         sp_blk_start = self.sparse_bookends
         sp_blk_end = self.nblocks - 1 - self.sparse_bookends
-        eff_bookend_k = _resolve_sparse_bookend_k(
-            getattr(self, "sparse_bookend_k_explicit", self.sparse_bookend_k if self.sparse_bookend_k > 0 else None),
-            S,
-            self.audio_enabled,
-        )
         use_long_inner_bk = (
             use_sparse_profile
             and self.profile == "bfp8_sparse"
@@ -4543,7 +4365,7 @@ class H3FastStack:
         refresh_routes = False
         active_routes: dict[int, ttnn.Tensor] = self._route_cache
         if use_sparse_profile and self.route_reuse_stride > 1:
-            rc_key = (self._sig, self.S, self.S_pad, self.profile, k_early, k_mid, len(plan["segs"]), eff_bookend_k)
+            rc_key = (self._sig, self.S, self.S_pad, self.profile, k_early, k_mid, len(plan["segs"]))
             slot = self._route_caches.get(rc_key)
             if slot is None:
                 while len(self._route_caches) >= ROUTE_CACHE_MAX_SLOTS:
@@ -4666,17 +4488,9 @@ class H3FastStack:
                 c_fc2 = self.cfg_fc2_lofi if use_lofi_mm else c_fc2_hi
                 use_lofi_sdpa = turbo and (self.lofi_sdpa_start <= i <= self.lofi_sdpa_end) and ("out_lofi" in w)
                 is_long_inner_bk = use_long_inner_bk and (i == 1 or i == self.nblocks - 2)
-                is_hi_k_bookend = (
-                    use_sparse_profile
-                    and eff_bookend_k > 0
-                    and (i < sp_blk_start or i > sp_blk_end)
-                    and (not is_long_inner_bk)
-                    and eff_bookend_k < n_k_chunks
-                )
                 use_sparse_blk = (
                     (use_sparse_profile and (sp_blk_start <= i <= sp_blk_end))
                     or is_long_inner_bk
-                    or is_hi_k_bookend
                 )
                 keep_s_pad = use_lofi_sdpa or use_sparse_blk
                 ck_sdpa = self.ck_lofi if use_lofi_sdpa else self.ck_hifi2
@@ -4685,15 +4499,10 @@ class H3FastStack:
                 # 1. AG (BFP8); dense bookends skip 02_slice_S by letting qkv_nrs_bfp8 emit out_seq_len=S_tile!
                 hf_pad = self._all_gather_sp(h)
                 ttnn.deallocate(h); h = None
-                skip_bookend_slice = (not keep_s_pad) and S_pad > S_tile and self.use_fused_qkv_nrs
-                if (not keep_s_pad) and (not skip_bookend_slice) and S_pad > S_tile:
-                    hf = ttnn.slice(hf_pad, (0, 0, 0, 0), (1, 1, S_tile, HID))
-                    self._release_ag(hf_pad); hf_pad = None
-                    cos_use, sin_use = self.cos_tt, self.sin_tt
-                else:
-                    hf = hf_pad
-                    hf_pad = None
-                    cos_use, sin_use = (self.cos_pad_tt, self.sin_pad_tt) if keep_s_pad else (self.cos_tt, self.sin_tt)
+                skip_bookend_slice = (not keep_s_pad) and S_pad > S_tile
+                hf = hf_pad
+                hf_pad = None
+                cos_use, sin_use = (self.cos_pad_tt, self.sin_pad_tt) if keep_s_pad else (self.cos_tt, self.sin_tt)
 
                 # 2. QKV split3 (BF16 preserves audio/video PCC=1.0) + fused Q/K norm+RoPE -> BFP8 + V split
                 q_1, k_1, v_1 = ttnn.experimental.minimal_matmul_split(
@@ -4701,57 +4510,29 @@ class H3FastStack:
                     dtype=ttnn.bfloat16, compute_kernel_config=ck_mm,
                 )
                 self._release_ag(hf); hf = None
-                if self.use_fused_qkv_nrs:
-                    if getattr(self, "use_halfsplit_rope", False):
-                        q, k, v = bh.qkv_nrs_halfsplit_bfp8(
-                            q_1, k_1, v_1, w["qn32"], w["kn32"], cos_use, sin_use, self.hc,
-                            out_dtype=qkv_dt, kv_dtype=qkv_dt,
-                            out_seq_len=S_tile if skip_bookend_slice else None,
-                            hgrp=self.qkv_hgrp,
-                        )
-                    else:
-                        if qkv_dt == ttnn.bfloat16:
-                            raise ValueError(
-                                "H6_PRISTINE_BF16_QKV=1 requires H6_HALFSPLIT_ROPE=1 (legacy qkv_nrs_bfp8 emits BFP8 only)"
-                            )
-                        q, k, v = bh.qkv_nrs_bfp8(
-                            q_1, k_1, v_1, w["qn32"], w["kn32"], cos_use, sin_use, self.tmat_tt, self.hc,
-                            out_seq_len=S_tile if skip_bookend_slice else None,
-                        )
-                    ttnn.deallocate(q_1); q_1 = None
-                    ttnn.deallocate(k_1); k_1 = None
-                    ttnn.deallocate(v_1); v_1 = None
+                if getattr(self, "use_halfsplit_rope", False):
+                    q, k, v = bh.qkv_nrs_halfsplit_bfp8(
+                        q_1, k_1, v_1, w["qn32"], w["kn32"], cos_use, sin_use, self.hc,
+                        out_dtype=qkv_dt, kv_dtype=qkv_dt,
+                        out_seq_len=S_tile if skip_bookend_slice else None,
+                        hgrp=self.qkv_hgrp,
+                    )
                 else:
-                    q = ttnn.experimental.dit_fused_distributed_rmsnorm(
-                        q_1, None, self.mesh, [],
-                        topology=ttnn.Topology.Linear, epsilon=EPS, weight=w["qn"],
-                        num_heads_per_device=self.hc, per_head_norm=True,
-                        transformation_mat=self.tmat_tt, rope_cos=cos_use, rope_sin=sin_use,
-                        dtype=qkv_dt, compute_kernel_config=self.ck_hifi4,
-                    )
-                    k = ttnn.experimental.dit_fused_distributed_rmsnorm(
-                        k_1, None, self.mesh, [],
-                        topology=ttnn.Topology.Linear, epsilon=EPS, weight=w["kn"],
-                        num_heads_per_device=self.hc, per_head_norm=True,
-                        transformation_mat=self.tmat_tt, rope_cos=cos_use, rope_sin=sin_use,
-                        dtype=qkv_dt, compute_kernel_config=self.ck_hifi4,
-                    )
-                    ttnn.deallocate(q_1); q_1 = None
-                    ttnn.deallocate(k_1); k_1 = None
                     if qkv_dt == ttnn.bfloat16:
-                        v, _, _ = ttnn.experimental.nlp_create_qkv_heads(
-                            v_1, num_heads=self.hc, num_kv_heads=0, transpose_k_heads=False,
-                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        raise ValueError(
+                            "H6_PRISTINE_BF16_QKV=1 requires H6_HALFSPLIT_ROPE=1 (legacy qkv_nrs_bfp8 emits BFP8 only)"
                         )
-                    else:
-                        v = bh.v_split_bfp8(v_1, self.hc)
-                    ttnn.deallocate(v_1); v_1 = None
+                    q, k, v = bh.qkv_nrs_bfp8(
+                        q_1, k_1, v_1, w["qn32"], w["kn32"], cos_use, sin_use, self.tmat_tt, self.hc,
+                        out_seq_len=S_tile if skip_bookend_slice else None,
+                    )
+                ttnn.deallocate(q_1); q_1 = None
+                ttnn.deallocate(k_1); k_1 = None
+                ttnn.deallocate(v_1); v_1 = None
 
                 # 3. Attention: crisp Sq=256 Sk=256 multi-ref sparse HiFi2 SDPA, 64-aligned LoFi SDPA, or dense HiFi2
                 if use_sparse_blk:
-                    if is_hi_k_bookend:
-                        blk_k = min(eff_bookend_k, n_k_chunks - 1)
-                    elif is_long_inner_bk:
+                    if is_long_inner_bk:
                         blk_k = max(k_early, min(self.sparse_long_inner_k, n_k_chunks - 1))
                     elif (
                         self.profile == "bfp8_sparse"
@@ -4764,14 +4545,11 @@ class H3FastStack:
                     use_adapt_blk = (
                         self.audio_enabled
                         and self.adaptive_k_enabled
-                        and (not is_hi_k_bookend)
-                        and ((not is_long_inner_bk) or getattr(self, "sparse_inner_adapt", True))
+                        and (not is_long_inner_bk)
                         and self.profile == "bfp8_sparse"
                         and self.sparse_k_override is None
                     )
-                    if use_adapt_blk and is_long_inner_bk:
-                        ak_min = min(blk_k, SPARSE_LONG_INNER_ADAPT_MIN_K)
-                    elif use_adapt_blk and self.adaptive_k_min_override is not None:
+                    if use_adapt_blk and self.adaptive_k_min_override is not None:
                         ak_min = min(blk_k, self.adaptive_k_min_override)
                     elif use_adapt_blk:
                         ak_min = adaptive_k_min_for_plan(plan, blk_k)
@@ -5319,24 +5097,6 @@ class H3FastStack:
             raise ValueError(f"oncard: octx covers {self.oc_kinds[-1][1]} rows, ctx S={S}")
 
         t0 = time.perf_counter()
-        self.last_step_magcache_skip = False
-        mc_slot: dict | None = None
-        if self.audio_enabled and io_mode == "both" and getattr(self, "magcache_enabled", False) and sigma_v is not None:
-            mc_key = (self._sig, S)
-            mc_slots = getattr(self, "_magcache_slots", None)
-            if mc_slots is not None:
-                mc_slot = mc_slots.get(mc_key)
-                if mc_slot is None:
-                    while len(mc_slots) >= MAGCACHE_MAX_SLOTS:
-                        mc_slots.popitem(last=False)
-                    mc_slot = {}
-                    mc_slots[mc_key] = mc_slot
-                else:
-                    mc_slots.move_to_end(mc_key)
-                if magcache_should_skip(mc_slot, sigma_v, d["v"]):
-                    v_pred, a_pred = magcache_predict(mc_slot, sigma_v)
-                    self.last_step_magcache_skip = True
-                    return {"v": v_pred, "a": a_pred}
         t_emb = d["t_emb"]
         if io_mode == "both":
             t_rows = self.oc_kinds[0][1]
@@ -5504,8 +5264,6 @@ class H3FastStack:
         if not self.audio_enabled:
             return {"v": v_out}
         assert a_out is not None
-        if mc_slot is not None and sigma_v is not None:
-            magcache_record(mc_slot, sigma_v, d["v"], v_out, a_out)
         return {"v": v_out, "a": a_out}
 
     def _get_or_upload_txt_sp(self, txt_t: torch.Tensor, txt_key: str | None) -> tuple[ttnn.Tensor, bool]:

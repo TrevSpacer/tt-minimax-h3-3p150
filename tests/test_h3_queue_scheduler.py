@@ -490,7 +490,19 @@ def test_public_sync_audit_covers_scheduler_and_zero_private_hits() -> None:
         assert req_src in mapped_srcs, f"Missing from CORE_SYNC_MAP: {req_src}"
 
     dst_by_src = dict(audit.CORE_SYNC_MAP)
-    for src_rel in ("h3_queue_scheduler.py", "tt_minimax_h3/queue_gate.py", "test_h3_queue_scheduler.py", "h3_video_api.py", "h3_image_engine.py"):
+    for src_rel in (
+        "h3_queue_scheduler.py",
+        "tt_minimax_h3/queue_gate.py",
+        "test_h3_queue_scheduler.py",
+        "h3_video_api.py",
+        "h3_image_engine.py",
+        "h3_image_codec.py",
+        "h3_image_http.py",
+        "h3_upscale.py",
+        "h3_upscale_fusion.py",
+        "h3_upscale_seedvr2_scripts.py",
+        "h3_upscale_usdu.py",
+    ):
         src_p = TOOLS_DIR / src_rel
         clean = audit.sanitize_public_text(src_p.read_text(encoding="utf-8"), dst_by_src[src_rel])
         assert audit.SPDX_LINE in "\n".join(clean.splitlines()[: audit.HEADER_CHECK_LINES])
@@ -2103,7 +2115,10 @@ def test_full_card_capture_autolock_archive_last_trusted_ip_sync_wait_and_est_s(
     assert qg_src.index("self._sched_mod.run_seconds") < qg_src.index("self._orig_task_done(")
 
     # 5. _AsyncImageJobStore tracks waiting sync requests in scheduler_snapshot()["waiting"]
-    img_src = (TOOLS_DIR / "h3_image_engine.py").read_text(encoding="utf-8")
+    img_src = (
+        (TOOLS_DIR / "h3_image_engine.py").read_text(encoding="utf-8")
+        + (TOOLS_DIR / "h3_image_http.py").read_text(encoding="utf-8")
+    )
     assert "self._sync_waiting: dict[str, Any] = {}" in img_src
     assert "self._sync_waiting[sync_id] = w" in img_src
     assert "list(self._sync_waiting.values())" in img_src
@@ -2297,7 +2312,11 @@ def test_deep_telemetry_errors_stages_external_recipes_and_hw_spread(tmp_path: P
     qg_txt = qg_path.read_text(encoding="utf-8")
     assert "read_h6_stage_counters" in qg_txt
     assert "execution_error" in qg_txt
-    assert "set_timing(" in (TOOLS_DIR / "h3_image_engine.py").read_text(encoding="utf-8")
+    img_all_src = (
+        (TOOLS_DIR / "h3_image_engine.py").read_text(encoding="utf-8")
+        + (TOOLS_DIR / "h3_image_http.py").read_text(encoding="utf-8")
+    )
+    assert "set_timing(" in img_all_src
     if (TOOLS_DIR / "h3_flux3_tp4.py").is_file():
         assert "f_stages" in (TOOLS_DIR / "h3_flux3_tp4.py").read_text(encoding="utf-8")
     if (TOOLS_DIR / "h3_seedvr2_job.py").is_file():

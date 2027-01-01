@@ -28,6 +28,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+import h3_core_io as _core_io  # noqa: E402
 import h3_weight_cache as wc  # noqa: E402
 
 # ---- SeedVR2-7B & K4 Ring Silicon Constants (Rule 2a) --------------------------------------------
@@ -210,16 +211,7 @@ def validate_output_paths(out_path: str | Path) -> tuple[Path, Path]:
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp_{os.getpid()}_{threading.get_ident()}")
-    if tmp.is_symlink():
-        raise SeedVR2TP4Error(f"refusing symlink temp path: {tmp}")
-    try:
-        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    _core_io.write_json_atomic(path, payload, indent=2, mkdir=True, fsync=True)
 
 
 def atomic_save_torch(torch_mod: Any, obj: Any, path: Path) -> None:

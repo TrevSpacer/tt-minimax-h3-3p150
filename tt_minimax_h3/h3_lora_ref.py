@@ -34,16 +34,19 @@ import json
 import math
 import mmap
 import os
-import struct
 import sys
 import threading
 import time
 import warnings
 
+_LORA_REF_TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _LORA_REF_TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _LORA_REF_TOOLS_DIR)
 sys.path.insert(0, os.path.expanduser("~/comfy"))
 import torch  # noqa: E402
 import torch.nn as nn  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
+from h3_safetensors_mmap import SafetensorsMmap as _BaseSafetensorsMmap  # noqa: E402
 
 SITES = ("qkv", "out", "fc1", "fc2")
 _SITE_PATH = {"qkv": ("attn", "qkv_proj"), "out": ("attn", "out_proj"), "fc1": ("mlp", "fc1"), "fc2": ("mlp", "fc2")}
@@ -287,55 +290,17 @@ def video_loss(out, target):
 
 
 # --------------------------------------------------------------------------------------------- real checkpoint (mmap, zero-copy)
-class MmapST:
+class MmapST(_BaseSafetensorsMmap):
     """Read-only safetensors view.  `get(k)` is a ZERO-COPY tensor on a private file mapping (page cache, not anon RSS)."""
 
     def __init__(self, path):
-        self.path = path
-        self.mm = None
-        self.f = open(path, "rb")
-        try:
-            n = struct.unpack("<Q", self.f.read(_SAFEHEADER_LEN_BYTES))[0]
-            self.h = json.loads(self.f.read(n))
-            self.d0 = _SAFEHEADER_LEN_BYTES + n
-            self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_COPY)
-        except BaseException:
-            self.close()
-            raise
-
-    def close(self):
-        mm = getattr(self, "mm", None)
-        if mm is not None:
-            self.mm = None
-            try:
-                mm.close()
-            except BufferError:
-                pass
-        f = getattr(self, "f", None)
-        if f is not None:
-            self.f = None
-            f.close()
+        super().__init__(path, clone=False, access=mmap.ACCESS_COPY, strict_close=False)
 
     def __enter__(self):
-        return self
+        return super().__enter__()
 
     def __exit__(self, *exc):
-        self.close()
-        return False
-
-    def keys(self):
-        return [k for k in self.h if k != "__metadata__"]
-
-    def meta_tensor(self, k):
-        e = self.h[k]
-        return torch.empty(e["shape"], dtype=_TDT[e["dtype"]], device="meta")
-
-    def get(self, k):
-        e = self.h[k]
-        a, b = e["data_offsets"]
-        dt = _TDT[e["dtype"]]
-        n = (b - a) // torch.empty((), dtype=dt).element_size()
-        return torch.frombuffer(self.mm, dtype=dt, count=n, offset=self.d0 + a).reshape(e["shape"])
+        return super().__exit__(*exc)
 
 
 def build_real_model(path, dtype=torch.bfloat16, block_keep=None):

@@ -3513,11 +3513,17 @@ def test_track4_h3_stack_cow_metal_prune_dormant_and_maintain_idle_only(tmp_path
     ):
         d.mkdir(parents=True, exist_ok=True)
 
-    # Copy real h3_weight_cache.py into H3_DIR
+    # Copy real h3_weight_cache.py + h3_core_io.py into H3_DIR (and h3_core_io.py to comfy/friend parity dirs)
     wc_src = Path(__file__).resolve().parent / "h3_weight_cache.py"
     if not wc_src.is_file():
         wc_src = Path(__file__).resolve().parent.parent / "tt_minimax_h3" / "h3_weight_cache.py"
     shutil.copy2(wc_src, h3_dir / "h3_weight_cache.py")
+    cio_src = Path(__file__).resolve().parent / "h3_core_io.py"
+    if not cio_src.is_file():
+        cio_src = Path(__file__).resolve().parent.parent / "tt_minimax_h3" / "h3_core_io.py"
+    shutil.copy2(cio_src, h3_dir / "h3_core_io.py")
+    shutil.copy2(cio_src, comfy_dir / "custom_nodes" / "tt_minimax_h3" / "h3_core_io.py")
+    shutil.copy2(cio_src, friend_dir / "custom_nodes" / "tt_minimax_h3" / "h3_core_io.py")
 
     # Minimal verify-deploy parity files including h3_control_ui.py + web/tt_h3_control.js
     for fn in ("h3_3card_nodes.py", "h6_nodes.py"):

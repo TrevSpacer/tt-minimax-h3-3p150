@@ -1366,6 +1366,72 @@ cmd_verify_deploy() {
     _record_chk "FAIL" "stale_custom_nodes_h3_queue_scheduler" "stale top-level ${COMFY_DIR}/custom_nodes/h3_queue_scheduler.py causes ComfyUI boot skip warning (canonical: tt_minimax_h3/h3_queue_scheduler.py)"
     fail=1
   fi
+  if [ "$H3_DIR" = "./tt_minimax_h3" ] || [ -f "${H3_DIR}/h3_core_io.py" ] || [ -f "${COMFY_DIR}/custom_nodes/tt_minimax_h3/h3_core_io.py" ]; then
+    _cmp_pair "${H3_DIR}/h3_core_io.py" "${COMFY_DIR}/custom_nodes/tt_minimax_h3/h3_core_io.py" "tt_minimax_h3/h3_core_io.py"
+    _cmp_pair "${COMFY_DIR}/custom_nodes/tt_minimax_h3/h3_core_io.py" "${FRIEND_DIR}/custom_nodes/tt_minimax_h3/h3_core_io.py" "remote-client/tt_minimax_h3/h3_core_io.py"
+  fi
+  if [ -f "${COMFY_DIR}/custom_nodes/h3_core_io.py" ]; then
+    _record_chk "FAIL" "stale_custom_nodes_h3_core_io" "stale top-level ${COMFY_DIR}/custom_nodes/h3_core_io.py (canonical: tt_minimax_h3/h3_core_io.py)"
+    fail=1
+  fi
+  if [ "$H3_DIR" = "./tt_minimax_h3" ] || [ -f "${H3_DIR}/h3_queue_archive.py" ] || [ -f "${COMFY_DIR}/custom_nodes/tt_minimax_h3/h3_queue_archive.py" ]; then
+    _cmp_pair "${H3_DIR}/h3_queue_archive.py" "${COMFY_DIR}/custom_nodes/tt_minimax_h3/h3_queue_archive.py" "tt_minimax_h3/h3_queue_archive.py"
+  fi
+  if [ -f "${COMFY_DIR}/custom_nodes/h3_queue_archive.py" ]; then
+    _record_chk "FAIL" "stale_custom_nodes_h3_queue_archive" "stale top-level ${COMFY_DIR}/custom_nodes/h3_queue_archive.py (canonical: tt_minimax_h3/h3_queue_archive.py)"
+    fail=1
+  fi
+  local _forb_f _forb_p
+  for _forb_f in h3_queue_scheduler.py h3_queue_archive.py video_usdu.py; do
+    _forb_p="${FRIEND_DIR}/custom_nodes/tt_minimax_h3/${_forb_f}"
+    if [ -e "$_forb_p" ] || [ -L "$_forb_p" ] || sudo -n test -e "$_forb_p" -o -L "$_forb_p" 2>/dev/null; then
+      _record_chk "FAIL" "forbidden_remote_client_${_forb_f%.py}" "forbidden local-only module present in remote-client (${_forb_p})"
+      fail=1
+    fi
+  done
+  local _sub_f
+  for _sub_f in nodes_remote.py nodes_image.py nodes_upscale.py; do
+    if [ "$H3_DIR" = "./tt_minimax_h3" ] || [ -f "${H3_DIR}/tt_minimax_h3/${_sub_f}" ] || [ -f "${COMFY_DIR}/custom_nodes/tt_minimax_h3/${_sub_f}" ]; then
+      _cmp_pair "${H3_DIR}/tt_minimax_h3/${_sub_f}" "${COMFY_DIR}/custom_nodes/tt_minimax_h3/${_sub_f}" "h3_dir/tt_minimax_h3/${_sub_f}"
+      _cmp_pair "${COMFY_DIR}/custom_nodes/tt_minimax_h3/${_sub_f}" "${FRIEND_DIR}/custom_nodes/tt_minimax_h3/${_sub_f}" "remote-client/tt_minimax_h3/${_sub_f}"
+    fi
+  done
+  local _single_f _single_p _single_msg
+  for _single_f in h3_safetensors_mmap.py h3_video_api_client.py h3_video_api_store.py h3_image_codec.py h3_image_http.py; do
+    _single_p="${H3_DIR}/${_single_f}"
+    if [ "$H3_DIR" = "./tt_minimax_h3" ] || [ -e "$_single_p" ] || [ -L "$_single_p" ]; then
+      if _single_msg="$(python3 - "$_single_p" <<'PY'
+import os, stat, sys
+p = sys.argv[1]
+fd = -1
+try:
+    fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+        print(f"non-regular or empty: {p}")
+        sys.exit(1)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        fd = -1
+        compile(fh.read(), p, "exec")
+    print("regular & syntax-ok")
+except Exception as exc:
+    print(f"error ({exc})")
+    sys.exit(1)
+finally:
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+PY
+)"; then
+        _record_chk "OK" "${_single_f}" "$_single_msg"
+      else
+        _record_chk "FAIL" "${_single_f}" "${_single_msg:-missing or invalid (${_single_p})}"
+        fail=1
+      fi
+    fi
+  done
   if [ "$H3_DIR" = "./tt_minimax_h3" ] || [ -f "${H3_DIR}/h3_control_ui.py" ] || [ -f "${COMFY_DIR}/custom_nodes/tt_minimax_h3/h3_control_ui.py" ]; then
     _cmp_pair "${H3_DIR}/h3_control_ui.py" "${COMFY_DIR}/custom_nodes/tt_minimax_h3/h3_control_ui.py" "tt_minimax_h3/h3_control_ui.py"
     _cmp_pair "${COMFY_DIR}/custom_nodes/tt_minimax_h3/h3_control_ui.py" "${FRIEND_DIR}/custom_nodes/tt_minimax_h3/h3_control_ui.py" "remote-client/tt_minimax_h3/h3_control_ui.py"
@@ -1422,7 +1488,7 @@ want = {
 }
 fd = -1
 try:
-    fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode) or st.st_size > 8192:
         print(f"non-regular or oversized drop-in {p}")
@@ -1480,6 +1546,9 @@ required = (
     "h3_seedvr2_vae_fast.py",
     "h3_seedvr2_kernels.py",
     "h3_upscale.py",
+    "h3_upscale_fusion.py",
+    "h3_upscale_seedvr2_scripts.py",
+    "h3_upscale_usdu.py",
     "h3_weight_cache.py",
     "h3_frame_gate.py",
     "h3_audio_gate.py",
@@ -1489,7 +1558,7 @@ for fn in required:
     p = os.path.join(h3_dir, fn)
     fd = -1
     try:
-        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
             bad.append(f"{fn}(non-regular-or-oversized)")
@@ -1540,7 +1609,7 @@ for fn in required:
     p = os.path.join(h3_dir, fn)
     fd = -1
     try:
-        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
             bad.append(f"{fn}(non-regular-or-oversized)")
@@ -1798,7 +1867,7 @@ cmd_sync_remote_client() {
   fi
   local -a pairs=()
   local f bn
-  for bn in nodes.py __init__.py queue_gate.py h3_control_ui.py web/tt_h3_control.js; do
+  for bn in h3_core_io.py h3_control_ui.py web/tt_h3_control.js queue_gate.py nodes_image.py nodes_remote.py nodes_upscale.py nodes.py __init__.py; do
     if [ -f "${src_pack}/${bn}" ]; then
       pairs+=("${src_pack}/${bn}|${dst_pack}/${bn}")
     fi

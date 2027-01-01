@@ -40,6 +40,11 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+_QWEN_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _QWEN_TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _QWEN_TOOLS_DIR)
+import h3_core_io as _core_io  # noqa: E402
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -238,7 +243,7 @@ VIT_CACHE_HASH_BYTES = 16
 DEFAULT_PICTURE_LABEL = "<Picture %d>: "
 MAX_PICTURE_LABEL_LEN = 64
 SAFE_PICTURE_LABEL_RE = re.compile(r"^[^%]*%(?:d|i|u|s)[^%]*$")
-SAFE_CONTENT_LENGTH_TOKEN_RE = re.compile(r"^[0-9]+$")
+SAFE_CONTENT_LENGTH_TOKEN_RE = _core_io.SAFE_CONTENT_LENGTH_TOKEN_RE
 
 _SAFETENSOR_DTYPES = {
     "BF16": torch.bfloat16,
@@ -4456,26 +4461,16 @@ def _build_qwen_http_server(
                         close=True,
                     )
                     return
-                cl_raw = self.headers.get_all("Content-Length") or []
-                cl_parsed: set[int] = set()
-                for v in cl_raw:
-                    for tok in str(v).split(","):
-                        ts = tok.strip()
-                        if not SAFE_CONTENT_LENGTH_TOKEN_RE.fullmatch(ts):
-                            self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid Content-Length header"}, close=True)
-                            return
-                        cl_parsed.add(int(ts))
-                if len(cl_parsed) > 1:
+                length, cl_err = _core_io.parse_strict_content_length(
+                    self.headers,
+                    allow_zero=False,
+                    max_bytes=MAX_HTTP_BODY_BYTES,
+                )
+                if length is None:
                     self._send_json(
                         HTTP_BAD_REQUEST,
-                        {"ok": False, "error": "conflicting duplicate Content-Length headers"},
+                        {"ok": False, "error": cl_err or "invalid Content-Length header"},
                         close=True,
-                    )
-                    return
-                length = next(iter(cl_parsed)) if cl_parsed else 0
-                if length <= 0 or length > MAX_HTTP_BODY_BYTES:
-                    self._send_json(
-                        HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid Content-Length {length}"}, close=True
                     )
                     return
                 if not body_sem.acquire(blocking=False):

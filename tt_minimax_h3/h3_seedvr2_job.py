@@ -25,7 +25,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
+import urllib.request  # noqa: F401  # retained for test monkeypatch compatibility
 import uuid
 from typing import Any, Callable, Sequence
 
@@ -34,6 +34,8 @@ H3_3CARD_DIR = Path("./tt_minimax_h3")
 for _cand in (TOOLS_DIR, H3_3CARD_DIR):
     if _cand.is_dir() and str(_cand) not in sys.path:
         sys.path.insert(0, str(_cand))
+
+import h3_core_io as _core_io  # noqa: E402
 
 # ---- Constants (Rule 2a) -------------------------------------------------------------------------
 DEFAULT_SCHEDULER_URL = "http://127.0.0.1:8197"
@@ -408,13 +410,7 @@ def write_stage_done(work_dir: Path, stage: str, job_id: str, *, artifact: Path)
     _reject_symlink(marker, "checkpoint marker")
     _reject_symlink(artifact, "checkpoint artifact")
     payload = {"stage": stage, "job_id": job_id, "artifact": artifact.name, "size": artifact.stat().st_size, "ts": time.time()}
-    tmp = marker.with_name(f".{marker.name}.tmp_{os.getpid()}")
-    try:
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(tmp, marker)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    _core_io.write_json_atomic(marker, payload, indent=None, fsync=True)
     return marker
 
 
@@ -434,15 +430,7 @@ def is_stage_done(work_dir: Path, stage: str, job_id: str, *, artifact: Path, ex
 
 def _http_get_json(url: str) -> dict[str, Any]:
     try:
-        with urllib.request.urlopen(url, timeout=HTTP_PROBE_TIMEOUT_S) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-        obj = json.loads(raw) if raw.strip() else {}
-        return obj if isinstance(obj, dict) else {}
-    except urllib.error.HTTPError as exc:
-        try:
-            return {}
-        finally:
-            exc.close()
+        return _core_io.http_get_json_safe(url, timeout_s=HTTP_PROBE_TIMEOUT_S)
     except (OSError, urllib.error.URLError, ValueError):
         return {}
 
@@ -1237,13 +1225,7 @@ def run_seedvr2_job(
                             ]
                             man_p = work / f"vae_{phase}_c{card_id}.json"
                             _reject_symlink(man_p, f"vae_{phase}_manifest")
-                            tmp_man = man_p.with_name(f".{man_p.name}.tmp_{os.getpid()}")
-                            try:
-                                tmp_man.write_text(json.dumps(man_rows, indent=2), encoding="utf-8")
-                                os.replace(tmp_man, man_p)
-                            except BaseException:
-                                tmp_man.unlink(missing_ok=True)
-                                raise
+                            _core_io.write_json_atomic(man_p, man_rows, indent=2, fsync=True)
                             subcmd = "encode-batch" if phase == "encode" else "decode-batch"
                             argv_w = [
                                 REMOTE_TTNN_PY, str(fast_vae_script), subcmd,
@@ -1309,14 +1291,7 @@ def run_seedvr2_job(
                     ]
                     man_p = work / "tp4_batch.json"
                     _reject_symlink(man_p, "tp4_batch_manifest")
-                    tmp_man = man_p.with_name(f".{man_p.name}.tmp_{os.getpid()}")
-                    _reject_symlink(tmp_man, "tp4_batch_manifest_tmp")
-                    try:
-                        tmp_man.write_text(json.dumps(manifest_rows, indent=2), encoding="utf-8")
-                        os.replace(tmp_man, man_p)
-                    except BaseException:
-                        tmp_man.unlink(missing_ok=True)
-                        raise
+                    _core_io.write_json_atomic(man_p, manifest_rows, indent=2, fsync=True)
                     env_d = dict(base_env, PYTHONPATH=py_tp4, TT_VISIBLE_DEVICES="0,1,2,3")
                     argv_d = [
                         REMOTE_TTNN_PY, str(work / "h3_seedvr2_tp4.py"),

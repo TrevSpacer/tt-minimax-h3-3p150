@@ -25,10 +25,16 @@ import json
 import math
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from typing import Any, Sequence
 
 import numpy as np
+
+_AG_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _AG_TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _AG_TOOLS_DIR)
+import h3_core_io as _core_io  # noqa: E402
 
 EXPECTED_SAMPLE_RATE = 32000
 REQUIRED_STEREO_CHANNELS = 2
@@ -1059,22 +1065,12 @@ def probe_media_audio(path: str | Path) -> tuple[np.ndarray, int, float | None, 
     p = Path(path).resolve()
     if not p.is_file():
         raise FileNotFoundError(f"Audio/media file not found: {p}")
-    probe_raw = subprocess.check_output(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-show_entries",
-            "stream=index,codec_type,codec_name,sample_rate,channels,bit_rate,duration,start_time:stream_disposition=attached_pic:format=duration",
-            "-of",
-            "json",
-            str(p),
-        ],
-        stdin=subprocess.DEVNULL,
-        text=True,
-        timeout=SUBPROC_TIMEOUT_S,
+    probe_obj = _core_io.ffprobe_json(
+        p,
+        show_entries="stream=index,codec_type,codec_name,sample_rate,channels,bit_rate,duration,start_time:stream_disposition=attached_pic:format=duration",
+        timeout_s=SUBPROC_TIMEOUT_S,
+        check_output_fn=subprocess.check_output,
     )
-    probe_obj = json.loads(probe_raw)
     streams = probe_obj.get("streams") or []
     a_streams = [s for s in streams if s.get("codec_type") == "audio"]
     v_streams = [

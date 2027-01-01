@@ -35,6 +35,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+import h3_core_io as _core_io  # noqa: E402
 import h3_frame_gate as fg  # noqa: E402
 
 DEFAULT_MAX_P16_REGRESSION = 0.25
@@ -346,20 +347,7 @@ def _http_read_json(req_or_url: str | urllib.request.Request, *, timeout_s: floa
 
 
 def _write_text_atomic(dst: Path, text: str) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, dst)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    _core_io.write_text_atomic(dst, text, mkdir=True, fsync=True)
 
 
 def _copy_atomic(src: Path, dst: Path) -> None:

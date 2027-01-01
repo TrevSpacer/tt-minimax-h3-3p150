@@ -507,13 +507,10 @@ def test_stream_mp4_fingerprint_layout_invariant_and_cache():
 
 def test_floor6_phase3_bookend_d2h_dual_import_and_aac_cache():
     """Verify auto K=112 bookend resolver, fast VAE D2H host-buf path, dual-import _SHARED_RT, and AAC cache."""
-    # 1. Outer bookend K stays 0 (100% dense bookends) by default; explicit H6_SPARSE_BOOKEND_K opt-in wins
+    # 1. Outer bookends stay 100% dense (verified dead-end H6_SPARSE_BOOKEND_K removed)
     h6 = _load_mod_with_stubs("_h6_bk_f6", TOOLS_DIR / "h6_stack_fast.py")
-    assert h6._resolve_sparse_bookend_k(None, 39421, True) == 0
-    assert h6._resolve_sparse_bookend_k(None, 66397, False) == 0
-    assert h6._resolve_sparse_bookend_k(None, 66397, True) == 0
-    assert h6._resolve_sparse_bookend_k(0, 66397, True) == 0
-    assert h6._resolve_sparse_bookend_k(112, 66397, True) == 112
+    assert not hasattr(h6, "_resolve_sparse_bookend_k")
+    assert "H6_SPARSE_BOOKEND_K" not in (TOOLS_DIR / "h6_stack_fast.py").read_text(encoding="utf-8")
 
     # 2. Fast pre-faulted copy_device_to_host_tensor D2H in H3FastVAEDecoder._read_mesh_shards
     vmod = _load_mod_with_stubs("_h7_d2h_f6", TOOLS_DIR / "h7_vae_fast.py")
@@ -2119,8 +2116,12 @@ def test_floor15_image_sigmas_exif_corrupt_b64_and_seed_propagation() -> None:
     from PIL import Image
     import h3_image_engine as ieng
 
-    # 1. #4 PDD sigmas cleanly support all steps 1..12 via np.interp in h3_image_engine
-    src = (TOOLS_DIR / "h3_image_engine.py").read_text(encoding="utf-8")
+    # 1. #4 PDD sigmas cleanly support all steps 1..12 via np.interp in h3_image_engine / h3_image_codec
+    src = (
+        (TOOLS_DIR / "h3_image_engine.py").read_text(encoding="utf-8")
+        + (TOOLS_DIR / "h3_image_codec.py").read_text(encoding="utf-8")
+        + (TOOLS_DIR / "h3_image_http.py").read_text(encoding="utf-8")
+    )
     assert "np.interp(dst_x, src_x, sigmas)" in src
 
     # 2. #33 EXIF Orientation=6 (90 deg CW) portrait image is transposed to upright portrait on decode!

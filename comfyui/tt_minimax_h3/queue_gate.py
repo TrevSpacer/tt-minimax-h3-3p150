@@ -12,7 +12,6 @@ import ipaddress
 import json
 import os
 from pathlib import Path
-import stat
 import sys
 import threading
 import time
@@ -765,33 +764,29 @@ def _same_origin_post_allowed(headers: Any) -> bool:
     return hp is not None and hp == (o_host, o_port)
 
 
+def _load_core_io_module() -> Any:
+    """Import h3_core_io without touching H3_DIR or h3_queue_scheduler (safe on remote-client :8196)."""
+    here = Path(__file__).resolve().parent
+    for cand in (here, here.parent, here.parent.parent / "tt_minimax_h3"):
+        c_str = str(cand)
+        if cand.is_dir() and c_str not in sys.path:
+            sys.path.insert(0, c_str)
+    import h3_core_io as cio_mod  # type: ignore[import-not-found]
+
+    return cio_mod
+
+
 def _read_owner_token_strict(token_file: Path | None) -> str | None:
     """Read 0o600 same-UID regular owner.token without symlinks or FIFO blocking (server-side ONLY for operator)."""
-    if token_file is None:
-        return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = -1
-    try:
-        fd = os.open(str(token_file), flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
-            return None
-        if (stat.S_IMODE(st.st_mode) & OWNER_FORBIDDEN_MODE_MASK) != 0:
-            return None
-        if st.st_size <= 0 or st.st_size > MAX_OWNER_TOKEN_BYTES:
-            return None
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            fd = -1
-            tok = fh.read(MAX_OWNER_TOKEN_BYTES).strip()
-        return tok if len(tok) >= MIN_OWNER_TOKEN_CHARS else None
-    except OSError:
-        return None
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+    cio = _load_core_io_module()
+    return cio.read_owner_token_file(
+        token_file,
+        min_chars=MIN_OWNER_TOKEN_CHARS,
+        max_bytes=MAX_OWNER_TOKEN_BYTES,
+        require_uid=True,
+        forbidden_mode_mask=OWNER_FORBIDDEN_MODE_MASK,
+        nonblock=True,
+    )
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):

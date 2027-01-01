@@ -18,11 +18,8 @@ from __future__ import annotations
 from collections import OrderedDict
 import concurrent.futures
 import hashlib
-import json
-import math
 import mmap
 import os
-import struct
 import sys
 import time
 
@@ -40,6 +37,7 @@ from models.tt_dit.utils.mochi import get_rot_transformation_mat
 from models.tt_dit.utils.tensor import prepare_for_fused_swiglu
 import h3_bh_kernels as _bhk
 from h3_bh_kernels import H3BlackholeKernels
+import h3_safetensors_mmap as _st_mmap
 
 halfsplit_head_perm = getattr(_bhk, "halfsplit_head_perm", None)
 to_halfsplit_rope = getattr(_bhk, "to_halfsplit_rope", None)
@@ -199,60 +197,12 @@ VAE_WEIGHT_CACHE_TOP_KEYS = ("no_w", "no_b", "po_w", "po_b", "z_ext_w_f32")
 _DTYPE_MAP = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32}
 
 
-SAFETENSORS_MAX_HEADER_BYTES = 100 * 1024 * 1024
+SAFETENSORS_MAX_HEADER_BYTES = _st_mmap.SAFETENSORS_MAX_HEADER_BYTES
 
 
-class _STReader:
+class _STReader(_st_mmap.SafetensorsMmap):
     def __init__(self, path: str) -> None:
-        self.f = None
-        self.mm = None
-        try:
-            self.f = open(path, "rb")
-            file_size = os.fstat(self.f.fileno()).st_size
-            hdr_raw = self.f.read(ST_HDR_BYTES)
-            if len(hdr_raw) != ST_HDR_BYTES:
-                raise ValueError(f"truncated safetensors header in {path}")
-            n = struct.unpack("<Q", hdr_raw)[0]
-            if n == 0 or n > SAFETENSORS_MAX_HEADER_BYTES or (ST_HDR_BYTES + n) > file_size:
-                raise ValueError(f"invalid safetensors header size {n} (file_size={file_size}) in {path}")
-            hdr_bytes = self.f.read(n)
-            if len(hdr_bytes) != n:
-                raise ValueError(f"truncated safetensors header payload in {path}")
-            self.h = json.loads(hdr_bytes)
-            self.d0 = ST_HDR_BYTES + n
-            self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_COPY)
-        except BaseException:
-            self.close()
-            raise
-
-    def get(self, key: str) -> torch.Tensor:
-        e = self.h[key]
-        a, b = int(e["data_offsets"][0]), int(e["data_offsets"][1])
-        dt = _DTYPE_MAP[e["dtype"]]
-        shape = e["shape"]
-        if not isinstance(shape, (list, tuple)) or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape):
-            raise ValueError(f"Invalid safetensors shape {shape!r} for {key!r}")
-        elem_size = torch.empty((), dtype=dt).element_size()
-        expected_bytes = math.prod(shape) * elem_size
-        if a < 0 or b < a or (self.d0 + b) > len(self.mm) or (b - a) != expected_bytes:
-            raise ValueError(
-                f"Invalid safetensors slice [{a}:{b}] (expected={expected_bytes}, d0={self.d0}, len={len(self.mm)}) for {key!r}"
-            )
-        if b == a:
-            return torch.empty(shape, dtype=dt)
-        mv = memoryview(self.mm)[self.d0 + a : self.d0 + b]
-        try:
-            return torch.frombuffer(mv, dtype=dt).reshape(shape).clone()
-        finally:
-            mv.release()
-
-    def close(self) -> None:
-        if getattr(self, "mm", None) is not None:
-            self.mm.close()
-            self.mm = None
-        if getattr(self, "f", None) is not None:
-            self.f.close()
-            self.f = None
+        super().__init__(path, clone=True, access=mmap.ACCESS_COPY, strict_close=True)
 
 
 def _align_up(n: int, m: int) -> int:

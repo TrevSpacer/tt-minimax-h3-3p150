@@ -25,6 +25,11 @@ import sys
 import time
 from typing import Any, Sequence
 
+_VAE_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _VAE_TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _VAE_TOOLS_DIR)
+import h3_core_io as _core_io  # noqa: E402
+
 # ---- Named Silicon & Pipeline Constants (Rule 2a) ------------------------------------------------
 TILE_ALIGN = 32
 FAST_VAE_ENV_VAR = "H3_SEEDVR2_FAST_VAE"
@@ -254,15 +259,7 @@ def _reject_symlink(path: Path, label: str) -> None:
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     _reject_symlink(path, "json output")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp_{os.getpid()}")
-    _reject_symlink(tmp, "json tmp")
-    try:
-        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    _core_io.write_json_atomic(path, payload, indent=2, mkdir=True, fsync=True)
 
 
 def load_vae_batch_manifest(manifest_path: str | Path) -> list[dict[str, Any]]:

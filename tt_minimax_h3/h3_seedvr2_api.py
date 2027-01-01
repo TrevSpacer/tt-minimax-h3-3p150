@@ -10,6 +10,7 @@ to 1 (mod 4), 4-card temporal chunking for clips >= 85f, and unconditional NVMe 
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import hmac
 import inspect
@@ -26,13 +27,14 @@ import threading
 import time
 from typing import Any, Callable, Sequence
 import urllib.error
-import urllib.request
+import urllib.request  # noqa: F401  # retained for test monkeypatch compatibility
 import uuid
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+import h3_core_io as _core_io  # noqa: E402
 import h3_seedvr2_job as sv2_job  # noqa: E402
 import h3_upscale as up  # noqa: E402
 
@@ -128,6 +130,7 @@ REQUIRED_SEEDVR2_SCRIPTS = (
     "h3_seedvr2_vae_fast.py",
     "h3_seedvr2_kernels.py",
     "h3_weight_cache.py",
+    "h3_core_io.py",
 )
 
 _SEEDVR2_EXEC_LOCK = threading.Lock()
@@ -158,44 +161,31 @@ def pad_frames_mod4(frames: int) -> int:
 
 
 def _read_stack_lock_safe(lock_file: Path) -> tuple[bool, str]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(str(lock_file), flags)
-    except FileNotFoundError:
+    status, _st, raw_b = _core_io.read_regular_file_bytes_safe(
+        lock_file,
+        max_bytes=SEEDVR2_MAX_LOCK_FILE_BYTES,
+        nonblock=True,
+        allow_empty=True,
+    )
+    if status == "missing":
         return False, ""
-    except OSError as exc:
-        return True, f"unreadable lock ({exc})"
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > SEEDVR2_MAX_LOCK_FILE_BYTES:
-            return True, "operator lock"
-        raw = os.read(fd, SEEDVR2_MAX_LOCK_FILE_BYTES).decode("utf-8", errors="replace").strip()
-        if raw.startswith("{"):
-            try:
-                obj = json.loads(raw)
-                if isinstance(obj, dict) and obj.get("reason"):
-                    return True, str(obj["reason"]).strip()
-            except ValueError:
-                pass
-        return True, (raw.splitlines()[0].strip() if raw else "operator lock")
-    finally:
+    if status == "error":
+        return True, "unreadable lock"
+    if status != "ok" or raw_b is None:
+        return True, "operator lock"
+    raw = raw_b.decode("utf-8", errors="replace").strip()
+    if raw.startswith("{"):
         try:
-            os.close(fd)
-        except OSError:
+            obj = json.loads(raw)
+            if isinstance(obj, dict) and obj.get("reason"):
+                return True, str(obj["reason"]).strip()
+        except ValueError:
             pass
+    return True, (raw.splitlines()[0].strip() if raw else "operator lock")
 
 
 def _default_http_get_json(url: str, timeout_s: float) -> dict[str, Any]:
-    try:
-        with urllib.request.urlopen(url, timeout=timeout_s) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        try:
-            raise
-        finally:
-            exc.close()
-    obj = json.loads(raw) if raw.strip() else {}
-    return obj if isinstance(obj, dict) else {}
+    return _core_io.http_get_json_safe(url, timeout_s=timeout_s)
 
 
 def check_seedvr2_cards_idle(
@@ -1066,13 +1056,12 @@ def _write_pulled_marker_atomic(work_dir: Path, job_id: str, out_mp4: Path) -> P
     marker = raw_marker.resolve()
     if not marker.is_relative_to(base_res):
         raise SeedVR2ApiError(f"Pulled marker escaped work_dir: {marker}")
-    tmp = marker.with_name(f".{marker.name}.tmp_{os.getpid()}")
-    try:
-        tmp.write_text(json.dumps({"job_id": job_id, "output": out_mp4.name, "ts": time.time()}), encoding="utf-8")
-        os.replace(tmp, marker)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    _core_io.write_json_atomic(
+        marker,
+        {"job_id": job_id, "output": out_mp4.name, "ts": time.time()},
+        indent=None,
+        fsync=True,
+    )
     return marker
 
 
@@ -1505,27 +1494,78 @@ def _write_batch_manifest_atomic(out_dir: Path, report: dict[str, Any]) -> Path:
     man_p = out_dir / "batch_manifest.json"
     if man_p.is_symlink():
         raise SeedVR2ApiError(f"Refusing symlink batch_manifest.json: {man_p}")
-    nonce = uuid.uuid4().hex[:MANIFEST_NONCE_CHARS]
-    tmp_man = man_p.with_name(f".{man_p.name}.tmp_{os.getpid()}_{threading.get_ident()}_{nonce}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(tmp_man), flags, MANIFEST_FILE_MODE)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fd = -1
-            fh.write(json.dumps(report, indent=2))
-        _reject_any_symlink_ancestor(out_dir, "output_folder")
-        if man_p.is_symlink():
-            raise SeedVR2ApiError(f"Refusing symlink batch_manifest.json: {man_p}")
-        os.replace(tmp_man, man_p)
-    except BaseException:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        tmp_man.unlink(missing_ok=True)
+        _core_io.write_json_atomic(
+            man_p,
+            report,
+            indent=2,
+            mode=MANIFEST_FILE_MODE,
+            reject_symlink=True,
+            fsync=True,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SeedVR2ApiError(f"Refusing symlink batch_manifest.json: {man_p}") from exc
         raise
     return man_p
+
+
+def _run_spooled_ffmpeg_popen(
+    cmd: Sequence[str],
+    *,
+    popen_kwargs: dict[str, Any],
+    io_fn: Callable[[subprocess.Popen[bytes]], Any],
+) -> tuple[int, bytes, Any]:
+    """Run an ffmpeg Popen with SpooledTemporaryFile stderr and guaranteed cancel/reap cleanup."""
+    err_f = tempfile.SpooledTemporaryFile(max_size=up.STDERR_SPOOL_BYTES)
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(list(cmd), stderr=err_f, **popen_kwargs)
+        io_result = io_fn(proc)
+        rc = proc.wait(timeout=FFMPEG_WAIT_TIMEOUT_S)
+        err_f.seek(0)
+        err_b = err_f.read()
+        return rc, err_b, io_result
+    except SeedVR2CancelledError:
+        if proc is not None:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+                proc.stdout = None
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=SEEDVR2_HTTP_PROBE_TIMEOUT_S)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=SEEDVR2_HTTP_PROBE_TIMEOUT_S)
+        raise
+    finally:
+        if proc is not None:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+                proc.stdout = None
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=SEEDVR2_HTTP_PROBE_TIMEOUT_S)
+                except Exception:
+                    pass
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                proc.stdin = None
+        try:
+            err_f.close()
+        except OSError:
+            pass
 
 
 def _pad_tt_usdu_frames(frames: int) -> int:
@@ -1553,47 +1593,27 @@ def _decode_mp4_to_rgb24_array(
         "-vframes", str(int(expected_frames)),
         "pipe:1",
     ]
-    err_f = tempfile.SpooledTemporaryFile(max_size=up.STDERR_SPOOL_BYTES)
-    proc: subprocess.Popen[bytes] | None = None
-    chunks: list[bytes] = []
-    try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err_f)
+    cancel_msg = "TT-USDU batch cancelled during clip decode"
+
+    def _read_stdout(proc: subprocess.Popen[bytes]) -> list[bytes]:
         assert proc.stdout is not None
+        chunks: list[bytes] = []
         while True:
             if cancel_event is not None and cancel_event.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=SEEDVR2_HTTP_PROBE_TIMEOUT_S)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-                raise SeedVR2CancelledError("TT-USDU batch cancelled during clip decode")
+                raise SeedVR2CancelledError(cancel_msg)
             buf = proc.stdout.read(SEEDVR2_STREAM_COPY_CHUNK)
             if not buf:
                 break
             chunks.append(buf)
         proc.stdout.close()
         proc.stdout = None
-        rc = proc.wait(timeout=FFMPEG_WAIT_TIMEOUT_S)
-        err_f.seek(0)
-        err_b = err_f.read()
-    finally:
-        if proc is not None:
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=SEEDVR2_HTTP_PROBE_TIMEOUT_S)
-                except Exception:
-                    pass
-        try:
-            err_f.close()
-        except OSError:
-            pass
+        return chunks
+
+    rc, err_b, chunks = _run_spooled_ffmpeg_popen(
+        cmd,
+        popen_kwargs={"stdout": subprocess.PIPE},
+        io_fn=_read_stdout,
+    )
     if rc != 0:
         err_txt = err_b.decode("utf-8", errors="replace").strip()[-FFMPEG_STDERR_TAIL_CHARS:]
         raise SeedVR2ApiError(f"ffmpeg decode failed for {src_mp4.name} (rc={rc}): {err_txt}", status_code=HTTP_INTERNAL_ERROR)
@@ -1651,22 +1671,15 @@ def _encode_rgb24_array_to_mp4(
         else:
             cmd.extend(["-c:a", "copy"])
     cmd.extend(["-movflags", "+faststart", str(out_mp4)])
-    err_f = tempfile.SpooledTemporaryFile(max_size=up.STDERR_SPOOL_BYTES)
-    proc: subprocess.Popen[bytes] | None = None
-    broken_pipe = False
-    try:
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err_f)
+    cancel_msg = "TT-USDU batch cancelled during MP4 encode"
+
+    def _write_stdin(proc: subprocess.Popen[bytes]) -> bool:
         assert proc.stdin is not None
+        broken_pipe = False
         try:
             for fi in range(n_frames):
                 if cancel_event is not None and cancel_event.is_set():
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=SEEDVR2_HTTP_PROBE_TIMEOUT_S)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait()
-                    raise SeedVR2CancelledError("TT-USDU batch cancelled during MP4 encode")
+                    raise SeedVR2CancelledError(cancel_msg)
                 proc.stdin.write(arr[fi].tobytes())
         except BrokenPipeError:
             broken_pipe = True
@@ -1675,26 +1688,13 @@ def _encode_rgb24_array_to_mp4(
         except OSError:
             pass
         proc.stdin = None
-        rc = proc.wait(timeout=FFMPEG_WAIT_TIMEOUT_S)
-        err_f.seek(0)
-        err_b = err_f.read()
-    finally:
-        if proc is not None:
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=SEEDVR2_HTTP_PROBE_TIMEOUT_S)
-                except Exception:
-                    pass
-        try:
-            err_f.close()
-        except OSError:
-            pass
+        return broken_pipe
+
+    rc, err_b, broken_pipe = _run_spooled_ffmpeg_popen(
+        cmd,
+        popen_kwargs={"stdin": subprocess.PIPE, "stdout": subprocess.DEVNULL},
+        io_fn=_write_stdin,
+    )
     if broken_pipe or rc != 0:
         err_txt = err_b.decode("utf-8", errors="replace").strip()[-FFMPEG_STDERR_TAIL_CHARS:]
         raise SeedVR2ApiError(f"ffmpeg encode failed for {out_mp4.name} (rc={rc}): {err_txt}", status_code=HTTP_INTERNAL_ERROR)

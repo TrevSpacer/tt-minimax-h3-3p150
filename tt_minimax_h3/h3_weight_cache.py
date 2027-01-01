@@ -27,10 +27,16 @@ import re
 import signal
 import stat
 import struct
+import sys
 import tempfile
 import threading
 import time
 from typing import Any, Callable, Sequence
+
+_WEIGHT_CACHE_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _WEIGHT_CACHE_TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _WEIGHT_CACHE_TOOLS_DIR)
+import h3_core_io as _core_io  # noqa: E402
 
 CACHE_SCHEMA_VERSION = 1
 DEFAULT_WEIGHT_CACHE_DIR = os.path.expanduser("~/.cache/h3_tt_weights")
@@ -525,37 +531,16 @@ def write_manifest_atomic(
         "files": file_sizes,
     }
     dst = cdir / MANIFEST_FILENAME
-    fd, tmp_name = tempfile.mkstemp(prefix=".manifest_", suffix=".tmp", dir=str(cdir))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fd = -1
-            json.dump(manifest, fh, sort_keys=True, separators=(",", ":"))
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, dst)
-        dfd = -1
-        try:
-            dfd = os.open(str(cdir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
-            os.fsync(dfd)
-        except OSError:
-            pass
-        finally:
-            if dfd >= 0:
-                try:
-                    os.close(dfd)
-                except OSError:
-                    pass
-    except BaseException:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    _core_io.write_json_atomic(
+        dst,
+        manifest,
+        indent=None,
+        sort_keys=True,
+        separators=(",", ":"),
+        prefix=".manifest_",
+        fsync=True,
+        fsync_dir=True,
+    )
     return dst
 
 
@@ -1311,25 +1296,13 @@ def _read_live_ready_state(ready_file: str | Path | None, my_uid: int) -> dict[s
     if ready_file is None:
         return None
     rpath = Path(os.path.expanduser(str(ready_file)))
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = -1
-    try:
-        fd = os.open(str(rpath), flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid or st.st_size <= 0 or st.st_size > MANIFEST_MAX_BYTES:
-            return None
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            fd = -1
-            obj = json.load(fh)
-        return obj if isinstance(obj, dict) else None
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        return None
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+    _mtime, obj = _core_io.read_json_file_safe(
+        rpath,
+        max_bytes=MANIFEST_MAX_BYTES,
+        require_uid=my_uid,
+        nonblock=True,
+    )
+    return obj
 
 
 def _classify_dormant_weight_dir(

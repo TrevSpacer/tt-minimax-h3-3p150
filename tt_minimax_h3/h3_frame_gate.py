@@ -22,10 +22,16 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 from typing import Callable, Sequence
 
 import numpy as np
 from PIL import Image, ImageOps
+
+_FG_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _FG_TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _FG_TOOLS_DIR)
+import h3_core_io as _core_io  # noqa: E402
 
 LUMA_R = 0.299
 LUMA_G = 0.587
@@ -756,16 +762,12 @@ def load_media_frames_rgb(path: str | Path) -> np.ndarray:
             return np.stack(overflow, axis=0)
     except ImportError:
         p = Path(path).resolve()
-        probe = json.loads(
-            subprocess.check_output(
-                [
-                    "ffprobe", "-v", "error", "-select_streams", "v:0",
-                    "-show_entries", "stream=width,height", "-of", "json", str(p),
-                ],
-                stdin=subprocess.DEVNULL,
-                text=True,
-                timeout=MEDIA_SUBPROC_TIMEOUT_S,
-            )
+        probe = _core_io.ffprobe_json(
+            p,
+            select_streams="v:0",
+            show_entries="stream=width,height",
+            timeout_s=MEDIA_SUBPROC_TIMEOUT_S,
+            check_output_fn=subprocess.check_output,
         )
         streams = probe.get("streams") or []
         if not streams:

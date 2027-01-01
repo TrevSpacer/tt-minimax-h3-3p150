@@ -21,18 +21,24 @@ import json
 import math
 import mmap
 import os
+from pathlib import Path
 import re
 import selectors
 import signal
 import socket
 import stat
 import struct
-import tempfile
+import sys
 import threading
 import time
 from typing import Any
 
 import torch
+
+_SRV_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _SRV_TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _SRV_TOOLS_DIR)
+import h3_core_io as _core_io  # noqa: E402
 
 from h6_stack_fast import (
     CTX_CACHE_MAX,
@@ -300,33 +306,16 @@ def _raw_views(spec: list, buf: torch.Tensor) -> dict[str, torch.Tensor]:
 
 
 def _atomic_write_json(path: str, payload: dict, *, preserve_mtime: bool = False) -> None:
-    parent = os.path.dirname(os.path.abspath(path)) or "."
     with _ATOMIC_JSON_LOCK:
-        orig_ns: tuple[int, int] | None = None
-        if preserve_mtime:
-            try:
-                st = os.stat(path)
-                orig_ns = (st.st_atime_ns, st.st_mtime_ns)
-            except OSError:
-                orig_ns = None
-        fd, tmp = tempfile.mkstemp(prefix=".h6tmp_", suffix=".json", dir=parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            if orig_ns is not None:
-                try:
-                    os.utime(tmp, ns=orig_ns)
-                except OSError:
-                    pass
-            os.replace(tmp, path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        _core_io.write_json_atomic(
+            path,
+            payload,
+            indent=2,
+            prefix=".h6tmp_",
+            suffix=".json",
+            preserve_mtime=preserve_mtime,
+            fsync=True,
+        )
 
 
 _ATOMIC_JSON_LOCK = threading.Lock()
@@ -1709,9 +1698,7 @@ def main() -> None:
                             _send(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, ob)
                             n_out = len(ob)
                         t_send = time.perf_counter() - t3
-                        if getattr(eng, "last_step_magcache_skip", False):
-                            mode_tag = f"{eng.profile}/magcache"
-                        elif getattr(eng, "last_step_dense_early", False):
+                        if getattr(eng, "last_step_dense_early", False):
                             mode_tag = f"{eng.profile}/dense"
                         else:
                             mode_tag = eng.profile

@@ -31,6 +31,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+import h3_core_io as _core_io  # noqa: E402
 import h3_queue_scheduler as sched  # noqa: E402
 
 DEFAULT_SCHEDULER_URL = "http://127.0.0.1:8197"
@@ -130,20 +131,21 @@ def _make_task_id(name: str) -> str:
 
 
 def _write_lock_atomic(lock_file: Path, reason: str) -> None:
-    lock_file.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(
-        {
-            "locked": True,
-            "reason": reason,
-            "locked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "pid": os.getpid(),
-        },
+    payload = {
+        "locked": True,
+        "reason": reason,
+        "locked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "pid": os.getpid(),
+    }
+    _core_io.write_json_atomic(
+        lock_file,
+        payload,
         indent=2,
-    ) + "\n"
-    tmp = lock_file.parent / f".{lock_file.name}.tmp_{os.getpid()}"
-    tmp.write_text(payload, encoding="utf-8")
-    os.chmod(tmp, LOCK_FILE_MODE)
-    os.replace(tmp, lock_file)
+        trailing_newline=True,
+        mode=LOCK_FILE_MODE,
+        mkdir=True,
+        fsync=True,
+    )
 
 
 def run_card_task(

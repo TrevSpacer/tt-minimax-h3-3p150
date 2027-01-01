@@ -4,11 +4,17 @@
 """h3_upscale_usdu.py -- Native 4x P150 TT-USDU still (:8199) and TT-USDU-Video (:8197) orchestration."""
 from __future__ import annotations
 
-import io
+import base64
 from pathlib import Path
 import sys
 import threading
-from typing import Any
+from typing import TYPE_CHECKING, Any
+import urllib.error
+import urllib.parse
+import urllib.request
+
+if TYPE_CHECKING:
+    import numpy as np
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
@@ -19,20 +25,20 @@ from h3_upscale_fusion import UpscaleError  # noqa: E402
 
 
 def _default_usdu_http_post(up_mod: Any, url, payload, timeout_s) -> dict[str, Any]:
-    parsed = up_mod.urllib.parse.urlparse(url)
+    parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise UpscaleError(f"unsafe TT-USDU endpoint URL: {url!r}")
     body = up_mod.json.dumps(payload).encode("utf-8")
-    req = up_mod.urllib.request.Request(
+    req = urllib.request.Request(
         url,
         data=body,
         headers={"Content-Type": "application/json", "Accept": "application/json"},
         method="POST",
     )
     try:
-        with up_mod.urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+        with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
             raw = resp.read(up_mod.USDU_MAX_HTTP_RESP_BYTES + 1)
-    except up_mod.urllib.error.HTTPError as exc:
+    except urllib.error.HTTPError as exc:
         try:
             err_txt = exc.read(up_mod.STDERR_TAIL_CHARS).decode("utf-8", errors="replace")
         finally:
@@ -113,14 +119,13 @@ def upscale_still_usdu(up_mod: Any, input_path, output_path, *, width, height, d
     def _post_tile(spec: dict[str, Any], canvas_rgb: np.ndarray, tile_den: float, tile_seed: int) -> np.ndarray:
         x, y, tw, th = int(spec["x"]), int(spec["y"]), int(spec["w"]), int(spec["h"])
         crop = canvas_rgb[y : y + th, x : x + tw]
-        buf = io.BytesIO()
-        Image.fromarray(crop, mode="RGB").save(buf, format="PNG")
+        png_bytes = usdu_nodes._encode_usdu_tile_png_bytes(crop)
         payload = {
             "prompt": clean_prompt,
             "model": "tt_usdu_stills",
             "batch_id": usdu_tag,
             "atomic_group": usdu_tag,
-            "init_image_b64": up_mod.base64.b64encode(buf.getvalue()).decode("ascii"),
+            "init_image_b64": base64.b64encode(png_bytes).decode("ascii"),
             "denoise": float(tile_den),
             "size": f"{tw}x{th}",
             "min_generation_area": int(tw * th),
@@ -150,13 +155,20 @@ def upscale_still_usdu(up_mod: Any, input_path, output_path, *, width, height, d
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
     suffix = out_p.suffix or ".png"
-    tmp_out = out_p.with_name(f".{out_p.stem}.tmp_{up_mod.os.getpid()}{suffix}")
-    try:
-        Image.fromarray(merged, mode="RGB").save(tmp_out)
-        up_mod.os.replace(tmp_out, out_p)
-    except BaseException:
-        tmp_out.unlink(missing_ok=True)
-        raise
+    if suffix.lower() == ".png":
+        _core_io.write_bytes_atomic(
+            out_p,
+            usdu_nodes._encode_usdu_tile_png_bytes(merged),
+            mode=_core_io.SHARED_FILE_MODE,
+        )
+    else:
+        tmp_out = out_p.with_name(f".{out_p.stem}.tmp_{up_mod.os.getpid()}{suffix}")
+        try:
+            Image.fromarray(merged, mode="RGB").save(tmp_out)
+            up_mod.os.replace(tmp_out, out_p)
+        except BaseException:
+            tmp_out.unlink(missing_ok=True)
+            raise
 
     return {
         **plan_info,
@@ -257,7 +269,7 @@ def upscale_video_usdu(up_mod: Any, input_path, output_path, *, width, height, f
         raise UpscaleError(f"unknown fusion {eff_fusion!r}; expected one of {sorted(up_mod.FUSION_MODES)}")
     if not up_mod.SAFE_HOST_RE.fullmatch(host):
         raise UpscaleError(f"unsafe remote host name: {host!r}")
-    parsed_gw = up_mod.urllib.parse.urlparse(str(scheduler_url or up_mod.DEFAULT_SCHEDULER_URL).strip())
+    parsed_gw = urllib.parse.urlparse(str(scheduler_url or up_mod.DEFAULT_SCHEDULER_URL).strip())
     if parsed_gw.scheme != "http" or parsed_gw.hostname not in ("127.0.0.1", "localhost"):
         raise UpscaleError(f"scheduler_url must be a loopback http:// URL, got {scheduler_url!r}")
     if isinstance(denoise, bool) or not up_mod.math.isfinite(float(denoise)) or not (up_mod.VUSDU_MIN_DENOISE <= float(denoise) <= up_mod.VUSDU_MAX_DENOISE):
@@ -332,7 +344,7 @@ def upscale_video_usdu(up_mod: Any, input_path, output_path, *, width, height, f
         "positive_prompt": clean_prompt,
         "quality_gate": False,
         **({"batch_id": clean_batch_id} if clean_batch_id is not None else {}),
-        "source_video_b64": up_mod.base64.b64encode(src_bytes).decode("ascii"),
+        "source_video_b64": base64.b64encode(src_bytes).decode("ascii"),
     }
     t0 = up_mod.time.monotonic()
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -348,7 +360,7 @@ def upscale_video_usdu(up_mod: Any, input_path, output_path, *, width, height, f
 
     try:
         py_src = up_mod._build_vusdu_remote_submit_py(str(scheduler_url), up_mod.VUSDU_REMOTE_TIMEOUT_S)
-        py_b64 = up_mod.base64.b64encode(py_src.encode("utf-8")).decode("ascii")
+        py_b64 = base64.b64encode(py_src.encode("utf-8")).decode("ascii")
         remote_cmd = f"python3 -c 'import base64; exec(base64.b64decode(\"{py_b64}\"))'"
         proc = up_mod.subprocess.run(
             ["ssh", "--", host, remote_cmd],

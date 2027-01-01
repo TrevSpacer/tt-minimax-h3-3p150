@@ -630,9 +630,7 @@ def _count_ref_inputs(inputs: dict[str, Any]) -> int:
     for k, v in inputs.items():
         if not isinstance(k, str) or not REF_INPUT_KEY_RE.fullmatch(k):
             continue
-        if isinstance(v, list) and len(v) >= 2:
-            cnt += 1
-        elif isinstance(v, str) and v.strip():
+        if (isinstance(v, list) and len(v) >= 2) or (isinstance(v, str) and v.strip()):
             cnt += 1
     return cnt
 
@@ -2239,121 +2237,117 @@ class FairQueueScheduler:
                 active_group_init=self._active_atomic_group,
             )
 
-    def view(
-        self,
-        pending: Sequence[QueuedWork],
-        running: Sequence[QueuedWork],
-        history: Any,
-        now_ms: int,
-        *,
-        graphs_by_id: dict[str, Any] | None = None,
-        create_times_by_id: dict[str, int] | None = None,
-        known_tenants: Sequence[str] = (OPERATOR, DEFAULT_FRIEND),
-    ) -> dict[str, Any]:
-        by_key, overall_s, last_end_ms = run_seconds(history)
-        graphs = graphs_by_id or {}
-        ctimes = create_times_by_id or {}
-
+    def _snapshot_view_state(self, running: Sequence[QueuedWork]) -> dict[str, Any]:
         with self._lock:
             now_mono = self._clock()
-            hold_rem = max(0.0, self._hold_until - now_mono)
-            hold_mode = self._hold_mode
-            hold_reason = self._hold_reason
-            rr_snap = list(self._rr_order)
-            last_t_snap = self._last_dispatched_tenant
-            active_grp_snap = self._active_atomic_group
-            stack_snap = [
-                PriorityOrder(
-                    order_id=o.order_id,
-                    requested_by=o.requested_by,
-                    target_tenant=o.target_tenant,
-                    target_batch=o.target_batch,
-                    mode=o.mode,
-                    cap=o.cap,
-                    started_count=o.started_count,
-                    created_at=o.created_at,
-                    last_activity_at=o.last_activity_at,
-                    arm_grace_s=o.arm_grace_s,
-                    handoff_grace_s=o.handoff_grace_s,
-                    created_ms=o.created_ms,
-                    ratio=o.ratio,
-                    burst_used=o.burst_used,
-                )
-                for o in self._priority_stack
-            ]
-            r0_started_mono = self._work_started_at.get(running[0].work_id) if running else None
-            recipes_snap = {wid: dict(r) for wid, r in self._work_recipe.items()}
-            recipe_dur_snap = {k: tuple(dq) for k, dq in self._recipe_durations.items() if dq}
-
-        def _model_for(wid: str) -> str | None:
-            rec_m = recipes_snap.get(wid)
-            if isinstance(rec_m, dict) and rec_m.get("model"):
-                return normalize_model_name(rec_m.get("model"))
-            g = graphs.get(wid)
-            if g is not None:
-                return classify_graph(g).get("model")
-            return None
-
-        def _est(wid: str) -> float | None:
-            g = graphs.get(wid)
-            if g is not None:
-                k = settings_key(g)
-                if k in by_key:
-                    return by_key[k]
-            r_est = self._estimate_from_recipe_snap(recipes_snap.get(wid), recipe_dur_snap)
-            if r_est is not None:
-                return r_est
-            if _model_for(wid) is None:
-                return overall_s
-            return None
-
-        now_info: dict[str, Any] | None = None
-        acc_s: float | None = 0.0
-        if running:
-            r0 = running[0]
-            est0 = _est(r0.work_id)
-            if r0_started_mono is not None:
-                elapsed_s = max(0.0, now_mono - r0_started_mono)
-            else:
-                ct = ctimes.get(r0.work_id, r0.created_ms)
-                start_ms = int(ct) if isinstance(ct, (int, float)) else int(now_ms)
-                if last_end_ms is not None and last_end_ms > start_ms:
-                    start_ms = int(last_end_ms)
-                elapsed_s = max(0.0, (int(now_ms) - start_ms) / MS_PER_SEC)
-            if est0 is None:
-                left_s: float | None = None
-                late = False
-                acc_s = None
-            else:
-                raw_left = est0 - elapsed_s
-                late = raw_left < 0.0
-                left_s = round(max(0.0, raw_left), ROUND_S_DIGITS)
-                acc_s = left_s
-            now_info = {
-                "work_id": r0.work_id,
-                "kind": r0.kind,
-                "owner": r0.tenant,
-                "source": r0.source,
-                "model": _model_for(r0.work_id),
-                "summary": r0.summary,
-                "prompt_preview": r0.prompt_preview,
-                "batch_id": r0.batch_id,
-                "created_ms": r0.created_ms,
-                "left_s": left_s,
-                "est_s": est0,
-                "elapsed_s": round(elapsed_s, ROUND_S_DIGITS),
-                "late": late,
+            return {
+                "now_mono": now_mono,
+                "hold_rem": max(0.0, self._hold_until - now_mono),
+                "hold_mode": self._hold_mode,
+                "hold_reason": self._hold_reason,
+                "rr_snap": list(self._rr_order),
+                "last_t_snap": self._last_dispatched_tenant,
+                "active_grp_snap": self._active_atomic_group,
+                "stack_snap": [
+                    PriorityOrder(
+                        order_id=o.order_id,
+                        requested_by=o.requested_by,
+                        target_tenant=o.target_tenant,
+                        target_batch=o.target_batch,
+                        mode=o.mode,
+                        cap=o.cap,
+                        started_count=o.started_count,
+                        created_at=o.created_at,
+                        last_activity_at=o.last_activity_at,
+                        arm_grace_s=o.arm_grace_s,
+                        handoff_grace_s=o.handoff_grace_s,
+                        created_ms=o.created_ms,
+                        ratio=o.ratio,
+                        burst_used=o.burst_used,
+                    )
+                    for o in self._priority_stack
+                ],
+                "r0_started_mono": self._work_started_at.get(running[0].work_id) if running else None,
+                "recipes_snap": {wid: dict(r) for wid, r in self._work_recipe.items()},
+                "recipe_dur_snap": {k: tuple(dq) for k, dq in self._recipe_durations.items() if dq},
             }
 
-        ordered = self._predict_order_from_state(
-            pending,
-            running,
-            rr_init=rr_snap,
-            last_tenant_init=last_t_snap,
-            stack_init=stack_snap,
-            active_group_init=active_grp_snap,
-        )
-        waiting_rows: list[dict[str, Any]] = []
+    @staticmethod
+    def _item_hold_delay(
+        item: QueuedWork,
+        hold_rem: float,
+        hold_mode: str,
+        top_order: PriorityOrder | None,
+        top_grace_rem: float,
+    ) -> float:
+        delay = 0.0
+        if hold_rem > 0.0:
+            if hold_mode == "all" or (hold_mode == "non_priority" and (top_order is None or not top_order.matches(item))):
+                delay = hold_rem
+        if top_grace_rem > 0.0 and top_order is not None and not top_order.matches(item):
+            delay = max(delay, top_grace_rem)
+        return delay
+
+    @staticmethod
+    def _build_active_queue_entry(
+        running: Sequence[QueuedWork],
+        snap: dict[str, Any],
+        ctimes: dict[str, int],
+        now_ms: int,
+        last_end_ms: int | None,
+        est_fn: Callable[[str], float | None],
+        model_fn: Callable[[str], str | None],
+    ) -> tuple[dict[str, Any] | None, float | None]:
+        if not running:
+            return None, 0.0
+        r0 = running[0]
+        est0 = est_fn(r0.work_id)
+        r0_started_mono = snap["r0_started_mono"]
+        if r0_started_mono is not None:
+            elapsed_s = max(0.0, snap["now_mono"] - r0_started_mono)
+        else:
+            ct = ctimes.get(r0.work_id, r0.created_ms)
+            start_ms = int(ct) if isinstance(ct, (int, float)) else int(now_ms)
+            if last_end_ms is not None and last_end_ms > start_ms:
+                start_ms = int(last_end_ms)
+            elapsed_s = max(0.0, (int(now_ms) - start_ms) / MS_PER_SEC)
+        if est0 is None:
+            left_s: float | None = None
+            late = False
+            acc_s: float | None = None
+        else:
+            raw_left = est0 - elapsed_s
+            late = raw_left < 0.0
+            left_s = round(max(0.0, raw_left), ROUND_S_DIGITS)
+            acc_s = left_s
+        return {
+            "work_id": r0.work_id,
+            "kind": r0.kind,
+            "owner": r0.tenant,
+            "source": r0.source,
+            "model": model_fn(r0.work_id),
+            "summary": r0.summary,
+            "prompt_preview": r0.prompt_preview,
+            "batch_id": r0.batch_id,
+            "created_ms": r0.created_ms,
+            "left_s": left_s,
+            "est_s": est0,
+            "elapsed_s": round(elapsed_s, ROUND_S_DIGITS),
+            "late": late,
+        }, acc_s
+
+    def _build_pending_queue_entries(
+        self,
+        ordered: list[QueuedWork],
+        running: Sequence[QueuedWork],
+        acc_s: float | None,
+        hold_rem: float,
+        hold_mode: str,
+        top_order: PriorityOrder | None,
+        top_grace_rem: float,
+        est_fn: Callable[[str], float | None],
+        model_fn: Callable[[str], str | None],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         batches_map: dict[str, dict[str, Any]] = {}
         running_ids = {r.work_id for r in running}
         for item in list(running) + ordered:
@@ -2371,26 +2365,10 @@ class FairQueueScheduler:
                 else:
                     b["waiting"] += 1
 
-        top_order = stack_snap[-1] if stack_snap else None
-        top_has_matches = (
-            top_order is not None
-            and (any(top_order.matches(w) for w in pending) or any(top_order.matches(r) for r in running))
-        )
-        top_grace_rem = 0.0
-        if top_order is not None and not top_has_matches and top_order.mode != "rush":
-            if top_order.started_count == 0:
-                top_grace_rem = max(0.0, top_order.arm_grace_s - (now_mono - top_order.created_at))
-            elif top_order.cap is None or top_order.started_count < top_order.cap:
-                top_grace_rem = max(0.0, top_order.handoff_grace_s - (now_mono - top_order.last_activity_at))
-
+        waiting_rows: list[dict[str, Any]] = []
         for item in ordered[:WAITING_DISPLAY_LIMIT]:
-            dur = _est(item.work_id)
-            item_hold = 0.0
-            if hold_rem > 0.0:
-                if hold_mode == "all" or (hold_mode == "non_priority" and (top_order is None or not top_order.matches(item))):
-                    item_hold = hold_rem
-            if top_grace_rem > 0.0 and top_order is not None and not top_order.matches(item):
-                item_hold = max(item_hold, top_grace_rem)
+            dur = est_fn(item.work_id)
+            item_hold = self._item_hold_delay(item, hold_rem, hold_mode, top_order, top_grace_rem)
             start_s = max(acc_s, item_hold) if acc_s is not None else None
             starts_in = round(start_s, ROUND_S_DIGITS) if start_s is not None else None
             waiting_rows.append(
@@ -2399,7 +2377,7 @@ class FairQueueScheduler:
                     "kind": item.kind,
                     "owner": item.tenant,
                     "source": item.source,
-                    "model": _model_for(item.work_id),
+                    "model": model_fn(item.work_id),
                     "summary": item.summary,
                     "prompt_preview": item.prompt_preview,
                     "batch_id": item.batch_id,
@@ -2408,61 +2386,120 @@ class FairQueueScheduler:
                     "lasts_s": dur,
                 }
             )
-            if start_s is None or dur is None:
-                acc_s = None
-            else:
-                acc_s = start_s + dur
+            acc_s = None if (start_s is None or dur is None) else (start_s + dur)
+        return waiting_rows, list(batches_map.values())
 
-        # Compute if_sent_now per tenant using atomic snapshot + active hold/grace delay
+    def _compute_if_sent_now(
+        self,
+        pending: Sequence[QueuedWork],
+        running: Sequence[QueuedWork],
+        known_tenants: Sequence[str],
+        snap: dict[str, Any],
+        now_info: dict[str, Any] | None,
+        top_order: PriorityOrder | None,
+        top_grace_rem: float,
+        est_fn: Callable[[str], float | None],
+    ) -> dict[str, float | None]:
         tenants_set = list(dict.fromkeys(list(known_tenants) + [w.tenant for w in running] + [w.tenant for w in pending]))
         next_seq = max((w.seq for w in pending), default=0) + 1
         next_prio = max((float(w.priority_num) for w in pending), default=0.0) + 1.0
+        hold_rem = snap["hold_rem"]
+        hold_mode = snap["hold_mode"]
         if_sent_now: dict[str, float | None] = {}
         for tn in tenants_set:
-            synth = QueuedWork(
-                work_id="__synth__",
-                kind=self._kind,
-                tenant=tn,
-                seq=next_seq,
-                priority_num=next_prio,
-            )
-            extra_hold = 0.0
-            if hold_rem > 0.0:
-                if hold_mode == "all" or (hold_mode == "non_priority" and (top_order is None or not top_order.matches(synth))):
-                    extra_hold = hold_rem
-            if top_grace_rem > 0.0 and top_order is not None and not top_order.matches(synth):
-                extra_hold = max(extra_hold, top_grace_rem)
+            synth = QueuedWork(work_id="__synth__", kind=self._kind, tenant=tn, seq=next_seq, priority_num=next_prio)
+            extra_hold = self._item_hold_delay(synth, hold_rem, hold_mode, top_order, top_grace_rem)
             if not running and not pending:
                 if_sent_now[tn] = round(extra_hold, ROUND_S_DIGITS)
                 continue
             sim = self._predict_order_from_state(
                 list(pending) + [synth],
                 running,
-                rr_init=rr_snap,
-                last_tenant_init=last_t_snap,
-                stack_init=stack_snap,
-                active_group_init=active_grp_snap,
+                rr_init=snap["rr_snap"],
+                last_tenant_init=snap["last_t_snap"],
+                stack_init=snap["stack_snap"],
+                active_group_init=snap["active_grp_snap"],
             )
             sim_acc: float | None = now_info["left_s"] if now_info is not None else 0.0
             for item in sim:
-                i_hold = 0.0
-                if hold_rem > 0.0:
-                    if hold_mode == "all" or (hold_mode == "non_priority" and (top_order is None or not top_order.matches(item))):
-                        i_hold = hold_rem
-                if top_grace_rem > 0.0 and top_order is not None and not top_order.matches(item):
-                    i_hold = max(i_hold, top_grace_rem)
+                i_hold = self._item_hold_delay(item, hold_rem, hold_mode, top_order, top_grace_rem)
                 if sim_acc is not None:
                     sim_acc = max(sim_acc, i_hold)
                 if item.work_id == "__synth__":
                     break
-                d = _est(item.work_id)
+                d = est_fn(item.work_id)
                 if sim_acc is None or d is None:
                     sim_acc = None
                     break
                 sim_acc += d
             if_sent_now[tn] = round(sim_acc, ROUND_S_DIGITS) if sim_acc is not None else None
+        return if_sent_now
 
-        p_stack = [o.to_dict() for o in reversed(stack_snap)]
+    def view(
+        self,
+        pending: Sequence[QueuedWork],
+        running: Sequence[QueuedWork],
+        history: Any,
+        now_ms: int,
+        *,
+        graphs_by_id: dict[str, Any] | None = None,
+        create_times_by_id: dict[str, int] | None = None,
+        known_tenants: Sequence[str] = (OPERATOR, DEFAULT_FRIEND),
+    ) -> dict[str, Any]:
+        by_key, overall_s, last_end_ms = run_seconds(history)
+        graphs = graphs_by_id or {}
+        ctimes = create_times_by_id or {}
+        snap = self._snapshot_view_state(running)
+        recipes_snap = snap["recipes_snap"]
+        recipe_dur_snap = snap["recipe_dur_snap"]
+        stack_snap = snap["stack_snap"]
+        hold_rem = snap["hold_rem"]
+        hold_mode = snap["hold_mode"]
+
+        def _model_for(wid: str) -> str | None:
+            rec_m = recipes_snap.get(wid)
+            if isinstance(rec_m, dict) and rec_m.get("model"):
+                return normalize_model_name(rec_m.get("model"))
+            g = graphs.get(wid)
+            return classify_graph(g).get("model") if g is not None else None
+
+        def _est(wid: str) -> float | None:
+            g = graphs.get(wid)
+            if g is not None:
+                k = settings_key(g)
+                if k in by_key:
+                    return by_key[k]
+            r_est = self._estimate_from_recipe_snap(recipes_snap.get(wid), recipe_dur_snap)
+            if r_est is not None:
+                return r_est
+            return overall_s if _model_for(wid) is None else None
+
+        now_info, acc_s = self._build_active_queue_entry(running, snap, ctimes, now_ms, last_end_ms, _est, _model_for)
+        ordered = self._predict_order_from_state(
+            pending,
+            running,
+            rr_init=snap["rr_snap"],
+            last_tenant_init=snap["last_t_snap"],
+            stack_init=stack_snap,
+            active_group_init=snap["active_grp_snap"],
+        )
+        top_order = stack_snap[-1] if stack_snap else None
+        top_has_matches = top_order is not None and (
+            any(top_order.matches(w) for w in pending) or any(top_order.matches(r) for r in running)
+        )
+        top_grace_rem = 0.0
+        if top_order is not None and not top_has_matches and top_order.mode != "rush":
+            if top_order.started_count == 0:
+                top_grace_rem = max(0.0, top_order.arm_grace_s - (snap["now_mono"] - top_order.created_at))
+            elif top_order.cap is None or top_order.started_count < top_order.cap:
+                top_grace_rem = max(0.0, top_order.handoff_grace_s - (snap["now_mono"] - top_order.last_activity_at))
+
+        waiting_rows, batches = self._build_pending_queue_entries(
+            ordered, running, acc_s, hold_rem, hold_mode, top_order, top_grace_rem, _est, _model_for
+        )
+        if_sent_now = self._compute_if_sent_now(
+            pending, running, known_tenants, snap, now_info, top_order, top_grace_rem, _est
+        )
         if hold_rem > 0.0 and hold_mode == "all":
             paused_count = len(pending)
         elif top_order is not None and top_order.mode != "rush":
@@ -2470,7 +2507,7 @@ class FairQueueScheduler:
         else:
             paused_count = 0
         hold_info = (
-            {"mode": hold_mode, "left_s": round(hold_rem, ROUND_S_DIGITS), "reason": hold_reason}
+            {"mode": hold_mode, "left_s": round(hold_rem, ROUND_S_DIGITS), "reason": snap["hold_reason"]}
             if hold_rem > 0.0
             else None
         )
@@ -2478,9 +2515,9 @@ class FairQueueScheduler:
             "now": now_info,
             "waiting": waiting_rows,
             "waiting_total": len(ordered),
-            "batches": list(batches_map.values()),
+            "batches": batches,
             "if_sent_now": if_sent_now,
-            "priority_stack": p_stack,
+            "priority_stack": [o.to_dict() for o in reversed(stack_snap)],
             "paused_count": paused_count,
             "hold": hold_info,
             "recent_events": self._telemetry.recent(limit=RECENT_EVENTS_LIMIT, event_types=PRESS_EVENT_TYPES, now_ms=now_ms),

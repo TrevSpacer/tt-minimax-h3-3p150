@@ -1064,21 +1064,6 @@ def _make_pup_1d_cfg(grid, k_dim: int, n_dim: int, ibw: int):
     )
 
 
-def _host_sharded(mesh, parts: list[torch.Tensor], dtype, layout=None):
-    """Create host-side sharded tensor ready for copy_host_to_device_tensor on TP=1 or TP=4."""
-    if layout is None:
-        layout = ttnn.TILE_LAYOUT
-    tp = int(mesh.shape[1])
-    if tp == 1:
-        t_h = parts[0].float().contiguous() if dtype == ttnn.float32 else parts[0].to(torch.bfloat16).contiguous()
-        return ttnn.from_torch(t_h, dtype=dtype, layout=layout, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
-    cat = torch.cat(
-        [p.float() if dtype == ttnn.float32 else p.to(torch.bfloat16) for p in parts],
-        dim=0,
-    ).contiguous()
-    return ttnn.from_torch(cat, dtype=dtype, layout=layout, mesh_mapper=_shard0_mapper(mesh))
-
-
 _put_sharded_2d = _put_sharded
 
 
@@ -1176,7 +1161,8 @@ class Flux3TextEncoderTP4:
         self.tok = Tokenizer.from_file(os.path.join(te_dir, "tokenizer.json"))
         self.pad_id = self.tok.token_to_id("<|endoftext|>")
 
-        idx = json.load(open(os.path.join(te_dir, "model.safetensors.index.json"), encoding="utf-8"))
+        with open(os.path.join(te_dir, "model.safetensors.index.json"), encoding="utf-8") as _fh:
+            idx = json.load(_fh)
         wm = idx["weight_map"]
         needed = {"model.language_model.embed_tokens.weight"}
         for i in range(TE_LAYERS):
@@ -1625,7 +1611,8 @@ class Flux3TransformerTP4:
 
         t0 = time.perf_counter()
         tdir = os.path.join(model_dir, "transformer")
-        idx = json.load(open(os.path.join(tdir, "diffusion_pytorch_model.safetensors.index.json"), encoding="utf-8"))
+        with open(os.path.join(tdir, "diffusion_pytorch_model.safetensors.index.json"), encoding="utf-8") as _fh:
+            idx = json.load(_fh)
         state: dict[str, torch.Tensor] = {}
         for sh_name in sorted(set(idx["weight_map"].values())):
             state.update(load_file(os.path.join(tdir, sh_name)))
@@ -2832,7 +2819,6 @@ class Flux3TransformerTP4:
         )
         steps_dev = sched["steps"]
         step_tiers = build_step_tier_map(kmode, n_steps)
-        needed_tiers = tuple(dict.fromkeys(step_tiers))
 
         # Ensure batched txt_blocks aux buffers exist before ANY trace capture
         self._get_txt_batch_aux(n_steps, seq_l, sl["rope_txt_c"], sl["rope_txt_s"])
@@ -3641,8 +3627,8 @@ class Flux3PupTP4:
         tp = self.tp
         dram_sh_fc = _make_dram_width_sharded_cfg(PUP_DIM, PUP_DIM)
 
-        def _norm_pair(key: str):
-            w = 1.0 + sd[key].float()
+        def _norm_pair(key: str, _sd=sd):
+            w = 1.0 + _sd[key].float()
             return (
                 _put_rep(mesh, w.reshape(1, 1, 1, PUP_DIM), ttnn.bfloat16),
                 _put_rep(
@@ -3845,7 +3831,7 @@ class Flux3PupTP4:
                 ttnn.deallocate(t)
                 setattr(self, attr, None)
         for ly in self.layers:
-            for k, v in ly.items():
+            for v in ly.values():
                 if hasattr(v, "is_allocated") and v.is_allocated():
                     ttnn.deallocate(v)
         self.layers.clear()

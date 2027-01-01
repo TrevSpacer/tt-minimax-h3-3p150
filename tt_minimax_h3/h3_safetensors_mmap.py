@@ -34,6 +34,30 @@ SAFETENSORS_DTYPE_MAP: dict[str, torch.dtype] = {
 }
 
 
+def _read_header_from_fh(fh: Any, path: str) -> tuple[dict[str, Any], int]:
+    """Read and bounds-check a safetensors JSON header from an open binary file handle."""
+    file_size = os.fstat(fh.fileno()).st_size
+    hdr_raw = fh.read(ST_HDR_BYTES)
+    if len(hdr_raw) != ST_HDR_BYTES:
+        raise ValueError(f"truncated safetensors header in {path}")
+    n = struct.unpack("<Q", hdr_raw)[0]
+    if n == 0 or n > SAFETENSORS_MAX_HEADER_BYTES or (ST_HDR_BYTES + n) > file_size:
+        raise ValueError(f"invalid safetensors header size {n} (file_size={file_size}) in {path}")
+    hdr_bytes = fh.read(n)
+    if len(hdr_bytes) != n:
+        raise ValueError(f"truncated safetensors header payload in {path}")
+    parsed = json.loads(hdr_bytes)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"invalid safetensors header JSON (expected dict) in {path}")
+    return parsed, ST_HDR_BYTES + n
+
+
+def read_safetensors_header(path: str) -> dict[str, Any]:
+    """Read and bounds-check a safetensors JSON header without mapping tensor payloads."""
+    with open(path, "rb") as fh:
+        return _read_header_from_fh(fh, path)[0]
+
+
 class SafetensorsMmap:
     """Bounds-checked mmap safetensors reader supporting both zero-copy views and mv.release() clones."""
 
@@ -53,22 +77,8 @@ class SafetensorsMmap:
         self.h: dict[str, Any] = {}
         self.d0 = 0
         try:
-            self.f = open(path, "rb")
-            file_size = os.fstat(self.f.fileno()).st_size
-            hdr_raw = self.f.read(ST_HDR_BYTES)
-            if len(hdr_raw) != ST_HDR_BYTES:
-                raise ValueError(f"truncated safetensors header in {path}")
-            n = struct.unpack("<Q", hdr_raw)[0]
-            if n == 0 or n > SAFETENSORS_MAX_HEADER_BYTES or (ST_HDR_BYTES + n) > file_size:
-                raise ValueError(f"invalid safetensors header size {n} (file_size={file_size}) in {path}")
-            hdr_bytes = self.f.read(n)
-            if len(hdr_bytes) != n:
-                raise ValueError(f"truncated safetensors header payload in {path}")
-            parsed = json.loads(hdr_bytes)
-            if not isinstance(parsed, dict):
-                raise ValueError(f"invalid safetensors header JSON (expected dict) in {path}")
-            self.h = parsed
-            self.d0 = ST_HDR_BYTES + n
+            self.f = open(path, "rb")  # noqa: SIM115 — fd stays open for mmap lifetime until close()
+            self.h, self.d0 = _read_header_from_fh(self.f, path)
             self.mm = mmap.mmap(self.f.fileno(), 0, access=access)
         except BaseException:
             self.close()

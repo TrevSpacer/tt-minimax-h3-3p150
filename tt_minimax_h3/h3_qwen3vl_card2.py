@@ -44,6 +44,7 @@ _QWEN_TOOLS_DIR = str(Path(__file__).resolve().parent)
 if _QWEN_TOOLS_DIR not in sys.path:
     sys.path.insert(0, _QWEN_TOOLS_DIR)
 import h3_core_io as _core_io  # noqa: E402
+import h3_safetensors_mmap as _st_mmap  # noqa: E402
 
 import numpy as np
 import torch
@@ -217,7 +218,7 @@ ORACLE_H = 704
 BLENDER_DEMO_FRAMES = 20
 BLENDER_DEMO_H = 480
 BLENDER_DEMO_W = 832
-SAFETENSORS_HEADER_LEN_BYTES = 8
+SAFETENSORS_HEADER_LEN_BYTES = _st_mmap.ST_HDR_BYTES
 RGB_CHANNELS = 3
 QKV_PARTS = 3
 BILINEAR_CORNERS = 4
@@ -245,11 +246,7 @@ MAX_PICTURE_LABEL_LEN = 64
 SAFE_PICTURE_LABEL_RE = re.compile(r"^[^%]*%(?:d|i|u|s)[^%]*$")
 SAFE_CONTENT_LENGTH_TOKEN_RE = _core_io.SAFE_CONTENT_LENGTH_TOKEN_RE
 
-_SAFETENSOR_DTYPES = {
-    "BF16": torch.bfloat16,
-    "F16": torch.float16,
-    "F32": torch.float32,
-}
+_SAFETENSOR_DTYPES = _st_mmap.SAFETENSORS_DTYPE_MAP
 
 
 def align_up(n: int, mult: int = TILE_SIZE) -> int:
@@ -682,77 +679,16 @@ def shard_qwen3vl_vit_merger_weights(
     }
 
 
-SAFETENSORS_MAX_HEADER_BYTES = 100 * 1024 * 1024
+SAFETENSORS_MAX_HEADER_BYTES = _st_mmap.SAFETENSORS_MAX_HEADER_BYTES
 
 
-class MmapSafetensors:
+class MmapSafetensors(_st_mmap.SafetensorsMmap):
     """Zero-copy mmap safetensors reader — keeps host RAM low during 48 GB checkpoint streaming."""
 
-    def __init__(self, path: str):
-        self.path = path
-        self._f = None
-        self._mm = None
-        try:
-            self._f = open(path, "rb")
-            file_size = os.fstat(self._f.fileno()).st_size
-            hdr_raw = self._f.read(SAFETENSORS_HEADER_LEN_BYTES)
-            if len(hdr_raw) != SAFETENSORS_HEADER_LEN_BYTES:
-                raise ValueError(f"truncated safetensors header in {path}")
-            header_len = struct.unpack("<Q", hdr_raw)[0]
-            if (
-                header_len == 0
-                or header_len > SAFETENSORS_MAX_HEADER_BYTES
-                or (SAFETENSORS_HEADER_LEN_BYTES + header_len) > file_size
-            ):
-                raise ValueError(f"invalid safetensors header size {header_len} (file_size={file_size}) in {path}")
-            hdr_bytes = self._f.read(header_len)
-            if len(hdr_bytes) != header_len:
-                raise ValueError(f"truncated safetensors header payload in {path}")
-            self.header = json.loads(hdr_bytes)
-            self._data_offset = SAFETENSORS_HEADER_LEN_BYTES + header_len
-            self._mm = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_COPY)
-        except BaseException:
-            self.close()
-            raise
-
-    def get(self, key: str) -> torch.Tensor:
-        meta = self.header[key]
-        start, end = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
-        dt = _SAFETENSOR_DTYPES[meta["dtype"]]
-        shape = meta["shape"]
-        if not isinstance(shape, (list, tuple)) or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape):
-            raise ValueError(f"Invalid safetensors shape {shape!r} for {key!r}")
-        elem_size = torch.empty((), dtype=dt).element_size()
-        expected_bytes = math.prod(shape) * elem_size
-        if (
-            start < 0
-            or end < start
-            or (self._data_offset + end) > len(self._mm)
-            or (end - start) != expected_bytes
-        ):
-            raise ValueError(
-                f"Invalid safetensors slice [{start}:{end}] (expected={expected_bytes}, d0={self._data_offset}, len={len(self._mm)}) for {key!r}"
-            )
-        if end == start:
-            return torch.empty(shape, dtype=dt)
-        mv = memoryview(self._mm)[self._data_offset + start : self._data_offset + end]
-        try:
-            return torch.frombuffer(mv, dtype=dt).reshape(shape).clone()
-        finally:
-            mv.release()
-
-    def close(self) -> None:
-        mm = getattr(self, "_mm", None)
-        if mm is not None:
-            self._mm = None
-            mm.close()
-        fh = getattr(self, "_f", None)
-        if fh is not None:
-            self._f = None
-            try:
-                fh.close()
-            except OSError:
-                pass
+    def __init__(self, path: str) -> None:
+        super().__init__(path, clone=True, access=mmap.ACCESS_COPY, strict_close=True)
+        self.header = self.h
+        self._data_offset = self.d0
 
 
 # ---- Pure PyTorch preprocessing & RoPE math (matches ComfyUI minimax.py / qwen3vl.py / qwen35.py / llama.py) ----

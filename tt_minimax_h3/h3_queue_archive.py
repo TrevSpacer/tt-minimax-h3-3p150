@@ -55,6 +55,14 @@ DEFAULT_READY_FILE_PATH = Path.home() / "h3_3card" / "h6.ready"
 DEFAULT_H6_STATS_FILE_PATH = Path.home() / "h3_3card" / "h6_server_stats.json"
 MAX_ERROR_SUMMARY_CHARS = 240
 INSIGHTS_MAX_RECENT_FAILS = 15
+INSIGHTS_EXT_SUMMARY_CHARS = 36
+SECONDS_PER_HOUR = 3600.0
+PCT_SCALE = 100.0
+PCT_P50 = 50.0
+PCT_P95 = 95.0
+CARD_HOURS_ROUND_DIGITS = 2
+PCT_ROUND_DIGITS = 1
+TEMP_ROUND_DIGITS = 1
 STAGE_KEYS = ("qwen_s", "dit_s", "vae_s", "io_s")
 STAGE_SHORT_NAMES = {"qwen_s": "qwen", "dit_s": "dit", "vae_s": "vae", "io_s": "io"}
 ERROR_CLASS_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -987,41 +995,428 @@ class OptimizationArchive:
                 self._close_conn_locked()
                 return False
 
+    @staticmethod
+    def _new_insights_accum() -> dict[str, Any]:
+        return {
+            "total_jobs": 0,
+            "success_jobs": 0,
+            "failed_jobs": 0,
+            "cancelled_jobs": 0,
+            "busy_s": 0.0,
+            "waits": [],
+            "est_abs": [],
+            "est_abs_video": [],
+            "est_abs_image": [],
+            "intervals": [],
+            "by_tenant_raw": {},
+            "by_model_raw": {},
+            "by_recipe_raw": {},
+            "stage_by_kind_sums": {},
+            "stage_by_kind_cnts": {},
+            "error_by_cat": {},
+            "recent_fails": [],
+            "daily_raw": {},
+            "max_temp_c": None,
+            "hottest_card": None,
+            "per_card_max_temp": {},
+            "spreads": [],
+            "min_dram_free_mib": None,
+            "edac_ce_delta_total": 0,
+            "edac_ue_delta_total": 0,
+            "powers": [],
+            "jobs_over_86": 0,
+            "jobs_over_90": 0,
+            "sw_count": 0,
+            "switch_s": 0.0,
+            "total_archive_rows": 0,
+        }
+
+    @staticmethod
+    def _resolve_insight_model_and_recipe(
+        k_low: str,
+        model: Any,
+        source: Any,
+        mode: Any,
+        width: Any,
+        height: Any,
+        frames: Any,
+        steps: Any,
+        refs: Any,
+        batch_n: Any,
+        summary: Any,
+    ) -> tuple[str, str]:
+        if k_low == "external":
+            norm_m = normalize_model_name(model)
+            if norm_m and not norm_m.startswith("external:"):
+                m_key = norm_m
+            else:
+                src_clean = str(source).strip() if isinstance(source, str) and source.strip() else ""
+                m_key = f"external:{src_clean}" if src_clean else (norm_m or "external")
+            sum_head = ""
+            if isinstance(summary, str) and summary.strip():
+                head = summary.split("(", 1)[0].strip()
+                if head and not head.lower().startswith("heartbeat expired"):
+                    sum_head = head[:INSIGHTS_EXT_SUMMARY_CHARS]
+            rec_lbl = f"{m_key} {sum_head}".strip() if sum_head else m_key
+            return m_key, rec_lbl
+
+        m_key = _infer_legacy_model(k_low, model, source, mode, summary)
+        r_parts = [m_key]
+        if isinstance(mode, str) and mode.strip():
+            r_parts.append(mode.strip())
+        if isinstance(width, int) and width > 0 and isinstance(height, int) and height > 0:
+            r_parts.append(f"{width}x{height}")
+        if isinstance(frames, int) and frames > 0:
+            r_parts.append(f"{frames}f")
+        if isinstance(steps, int) and steps > 0:
+            r_parts.append(f"{steps}st")
+        eff_refs = refs if isinstance(refs, int) and refs >= 0 else None
+        if eff_refs is None and isinstance(summary, str):
+            m_rf = SUMMARY_REFS_RE.search(summary)
+            if m_rf:
+                eff_refs = int(m_rf.group(1))
+        if eff_refs is not None and eff_refs > 0:
+            r_parts.append(f"{eff_refs}ref")
+        eff_bn = batch_n if isinstance(batch_n, int) and batch_n > 1 else None
+        if eff_bn is None and isinstance(summary, str):
+            m_bn = SUMMARY_BATCH_RE.search(summary)
+            if m_bn and int(m_bn.group(1)) > 1:
+                eff_bn = int(m_bn.group(1))
+        if eff_bn is not None:
+            r_parts.append(f"x{eff_bn}")
+        return m_key, " ".join(r_parts)
+
+    def _accumulate_insight_thermal(
+        self,
+        acc: dict[str, Any],
+        mb: dict[str, Any],
+        rb: dict[str, Any],
+        temp_c: Any,
+        hcard: Any,
+        t_spread: Any,
+        ct_json: Any,
+        dram_mib: Any,
+        ce_d: Any,
+        ue_d: Any,
+        power_w: Any,
+        hw_warn: Any,
+        hw_crit: Any,
+    ) -> float | None:
+        tc = self._finite_float(temp_c)
+        if tc is not None:
+            tc_r = round(tc, TEMP_ROUND_DIGITS)
+            if acc["max_temp_c"] is None or tc > acc["max_temp_c"]:
+                acc["max_temp_c"] = tc_r
+                acc["hottest_card"] = str(hcard) if hcard else acc["hottest_card"]
+            if mb["max_temp_c"] is None or tc > mb["max_temp_c"]:
+                mb["max_temp_c"] = tc_r
+            if rb["max_temp_c"] is None or tc > rb["max_temp_c"]:
+                rb["max_temp_c"] = tc_r
+        sp_f = self._finite_float(t_spread, nonneg=True)
+        if sp_f is not None:
+            acc["spreads"].append(sp_f)
+        if isinstance(ct_json, str) and ct_json:
+            try:
+                ct_map = json.loads(ct_json)
+                if isinstance(ct_map, dict):
+                    per_card = acc["per_card_max_temp"]
+                    for cdev, ct_v in ct_map.items():
+                        ctf = self._finite_float(ct_v)
+                        if ctf is not None:
+                            prev_c = per_card.get(str(cdev))
+                            if prev_c is None or ctf > prev_c:
+                                per_card[str(cdev)] = round(ctf, TEMP_ROUND_DIGITS)
+            except json.JSONDecodeError:
+                pass
+        dr_f = self._finite_float(dram_mib, nonneg=True)
+        if dr_f is not None and (acc["min_dram_free_mib"] is None or dr_f < acc["min_dram_free_mib"]):
+            acc["min_dram_free_mib"] = round(dr_f, TEMP_ROUND_DIGITS)
+        if isinstance(ce_d, int) and ce_d > 0:
+            acc["edac_ce_delta_total"] += ce_d
+        if isinstance(ue_d, int) and ue_d > 0:
+            acc["edac_ue_delta_total"] += ue_d
+        pw = self._finite_float(power_w, nonneg=True)
+        if pw is not None:
+            acc["powers"].append(pw)
+        if hw_warn:
+            acc["jobs_over_86"] += 1
+        if hw_crit:
+            acc["jobs_over_90"] += 1
+        return tc
+
+    def _accumulate_insight_row(self, acc: dict[str, Any], row: tuple[Any, ...]) -> None:
+        (
+            ts_ms, kind, tenant, source, status, wait_s, render_s, est_err_s, _idle_gap_s,
+            model, mode, width, height, frames, steps, refs, batch_n, summary,
+            temp_c, power_w, hw_warn, hw_crit, hcard, err_cat, err_sum,
+            st_qwen, st_dit, st_vae, st_io, t_spread, ct_json, dram_mib, ce_d, ue_d,
+        ) = row
+        acc["total_jobs"] += 1
+        k_low = str(kind or "video").lower()
+        st_low = str(status or "").lower()
+        is_ok = st_low in ("success", "done")
+        is_cancel = "cancel" in st_low or "interrupt" in st_low
+        if is_ok:
+            acc["success_jobs"] += 1
+        elif is_cancel:
+            acc["cancelled_jobs"] += 1
+        else:
+            acc["failed_jobs"] += 1
+            cat_key = str(err_cat or classify_error(status, err_sum or summary))
+            acc["error_by_cat"][cat_key] = acc["error_by_cat"].get(cat_key, 0) + 1
+            acc["recent_fails"].append({
+                "ts_ms": int(ts_ms or 0),
+                "kind": k_low,
+                "owner": str(tenant or OPERATOR),
+                "source": source,
+                "status": str(status or "failed"),
+                "error_category": cat_key,
+                "error_summary": err_sum or summary or status,
+                "summary": summary,
+                "render_s": round(float(render_s), ROUND_S_DIGITS) if isinstance(render_s, (int, float)) else None,
+            })
+
+        r_s = self._finite_float(render_s, nonneg=True) or 0.0
+        acc["busy_s"] += r_s
+        if r_s > 0.0 and isinstance(ts_ms, (int, float)) and not isinstance(ts_ms, bool):
+            end_s = float(ts_ms) / MS_PER_SEC
+            acc["intervals"].append((end_s - r_s, end_s))
+        w_f = self._finite_float(wait_s, nonneg=True)
+        if w_f is not None:
+            acc["waits"].append(w_f)
+        ee_f = self._finite_float(est_err_s)
+        if is_ok and ee_f is not None:
+            abs_ee = abs(ee_f)
+            acc["est_abs"].append(abs_ee)
+            if k_low == "image":
+                acc["est_abs_image"].append(abs_ee)
+            elif k_low == "video":
+                acc["est_abs_video"].append(abs_ee)
+
+        tn = str(tenant or OPERATOR)
+        tb = acc["by_tenant_raw"].setdefault(tn, {"jobs": 0, "busy_s": 0.0, "waits": [], "fails": 0})
+        tb["jobs"] += 1
+        tb["busy_s"] += r_s
+        if w_f is not None:
+            tb["waits"].append(w_f)
+        if not is_ok and not is_cancel:
+            tb["fails"] += 1
+
+        m_key, rec_lbl = self._resolve_insight_model_and_recipe(
+            k_low, model, source, mode, width, height, frames, steps, refs, batch_n, summary
+        )
+        mb = acc["by_model_raw"].setdefault(
+            m_key,
+            {"jobs": 0, "ok_jobs": 0, "ok_busy_s": 0.0, "busy_s": 0.0, "max_temp_c": None, "st_sums": {}, "st_cnts": {}},
+        )
+        mb["jobs"] += 1
+        mb["busy_s"] += r_s
+        if is_ok and r_s > 0.0:
+            mb["ok_jobs"] += 1
+            mb["ok_busy_s"] += r_s
+
+        rb = acc["by_recipe_raw"].setdefault(
+            rec_lbl,
+            {"jobs": 0, "ok_jobs": 0, "ok_busy_s": 0.0, "busy_s": 0.0, "est_abs": [], "max_temp_c": None, "st_sums": {}, "st_cnts": {}},
+        )
+        rb["jobs"] += 1
+        rb["busy_s"] += r_s
+        if is_ok and r_s > 0.0:
+            rb["ok_jobs"] += 1
+            rb["ok_busy_s"] += r_s
+        if is_ok and ee_f is not None:
+            rb["est_abs"].append(abs(ee_f))
+
+        if is_ok:
+            ks = acc["stage_by_kind_sums"].setdefault(k_low, {})
+            kc = acc["stage_by_kind_cnts"].setdefault(k_low, {})
+            for sk, sv in zip(STAGE_KEYS, (st_qwen, st_dit, st_vae, st_io)):
+                sf = self._finite_float(sv, nonneg=True)
+                if sf is not None:
+                    ks[sk] = ks.get(sk, 0.0) + sf
+                    kc[sk] = kc.get(sk, 0) + 1
+                    mb["st_sums"][sk] = mb["st_sums"].get(sk, 0.0) + sf
+                    mb["st_cnts"][sk] = mb["st_cnts"].get(sk, 0) + 1
+                    rb["st_sums"][sk] = rb["st_sums"].get(sk, 0.0) + sf
+                    rb["st_cnts"][sk] = rb["st_cnts"].get(sk, 0) + 1
+
+        tc = self._accumulate_insight_thermal(
+            acc, mb, rb, temp_c, hcard, t_spread, ct_json, dram_mib, ce_d, ue_d, power_w, hw_warn, hw_crit
+        )
+        day_key = datetime.fromtimestamp(int(ts_ms) / MS_PER_SEC, tz=timezone.utc).strftime("%Y-%m-%d")
+        db = acc["daily_raw"].setdefault(day_key, {"jobs": 0, "busy_s": 0.0, "waits": [], "max_temp_c": None})
+        db["jobs"] += 1
+        db["busy_s"] += r_s
+        if w_f is not None:
+            db["waits"].append(w_f)
+        if tc is not None and (db["max_temp_c"] is None or tc > db["max_temp_c"]):
+            db["max_temp_c"] = round(tc, TEMP_ROUND_DIGITS)
+
+    @staticmethod
+    def _merge_busy_idle_intervals(intervals: list[tuple[float, float]]) -> tuple[float, float]:
+        if not intervals:
+            return 0.0, 0.0
+        intervals.sort(key=lambda iv: iv[0])
+        merged: list[tuple[float, float]] = [intervals[0]]
+        for st_s, en_s in intervals[1:]:
+            p_st, p_en = merged[-1]
+            if st_s <= p_en:
+                merged[-1] = (p_st, max(p_en, en_s))
+            else:
+                merged.append((st_s, en_s))
+        merged_busy_s = sum(max(0.0, en_s - st_s) for st_s, en_s in merged)
+        idle_s = 0.0
+        for (_, prev_end), (cur_start, _) in zip(merged, merged[1:]):
+            gap = cur_start - prev_end
+            if gap > 0.0:
+                idle_s += min(gap, SESSION_IDLE_CAP_S)
+        return merged_busy_s, idle_s
+
+    @staticmethod
+    def _build_insight_summaries(
+        acc: dict[str, Any],
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]]]:
+        busy_s = acc["busy_s"]
+        by_tenant: dict[str, dict[str, Any]] = {}
+        for tn, tb in sorted(acc["by_tenant_raw"].items(), key=lambda kv: (-kv[1]["busy_s"], kv[0])):
+            tw = sorted(tb["waits"])
+            by_tenant[tn] = {
+                "jobs": int(tb["jobs"]),
+                "card_hours": round(tb["busy_s"] / SECONDS_PER_HOUR, CARD_HOURS_ROUND_DIGITS),
+                "share_pct": round((tb["busy_s"] / busy_s) * PCT_SCALE, PCT_ROUND_DIGITS) if busy_s > 0 else 0.0,
+                "wait_p95_s": _percentile(tw, PCT_P95),
+                "fails": int(tb["fails"]),
+            }
+
+        by_model: dict[str, dict[str, Any]] = {}
+        for mk, mb in sorted(acc["by_model_raw"].items(), key=lambda kv: (-kv[1]["busy_s"], kv[0])):
+            m_avg = (mb["ok_busy_s"] / mb["ok_jobs"]) if mb["ok_jobs"] > 0 else (mb["busy_s"] / mb["jobs"] if mb["jobs"] > 0 else 0.0)
+            m_entry: dict[str, Any] = {
+                "jobs": int(mb["jobs"]),
+                "card_hours": round(mb["busy_s"] / SECONDS_PER_HOUR, CARD_HOURS_ROUND_DIGITS),
+                "avg_render_s": round(m_avg, ROUND_S_DIGITS),
+                "max_temp_c": mb["max_temp_c"],
+            }
+            m_st = _summarize_stage_buckets(mb["st_sums"], mb["st_cnts"])
+            if m_st is not None:
+                m_entry["stages"] = m_st
+            by_model[mk] = m_entry
+
+        stage_breakdown: dict[str, dict[str, Any]] = {}
+        for kk in sorted(acc["stage_by_kind_sums"].keys()):
+            sb = _summarize_stage_buckets(acc["stage_by_kind_sums"][kk], acc["stage_by_kind_cnts"][kk])
+            if sb is not None:
+                stage_breakdown[kk] = sb
+
+        daily: list[dict[str, Any]] = []
+        for dk in sorted(acc["daily_raw"].keys(), reverse=True):
+            db = acc["daily_raw"][dk]
+            dw = db["waits"]
+            daily.append({
+                "date": dk,
+                "jobs": int(db["jobs"]),
+                "card_hours": round(db["busy_s"] / SECONDS_PER_HOUR, CARD_HOURS_ROUND_DIGITS),
+                "avg_wait_s": round(sum(dw) / len(dw), ROUND_S_DIGITS) if dw else None,
+                "max_temp_c": db["max_temp_c"],
+            })
+
+        by_recipe_list: list[dict[str, Any]] = []
+        for rk, rb in sorted(acc["by_recipe_raw"].items(), key=lambda kv: (-kv[1]["busy_s"], kv[0]))[:INSIGHTS_MAX_RECIPES]:
+            r_avg = (rb["ok_busy_s"] / rb["ok_jobs"]) if rb["ok_jobs"] > 0 else (rb["busy_s"] / rb["jobs"] if rb["jobs"] > 0 else 0.0)
+            r_item: dict[str, Any] = {
+                "recipe": rk,
+                "jobs": int(rb["jobs"]),
+                "card_hours": round(rb["busy_s"] / SECONDS_PER_HOUR, CARD_HOURS_ROUND_DIGITS),
+                "avg_render_s": round(r_avg, ROUND_S_DIGITS),
+                "est_err_s": _percentile(sorted(rb["est_abs"]), PCT_P50),
+                "max_temp_c": rb["max_temp_c"],
+            }
+            r_st = _summarize_stage_buckets(rb["st_sums"], rb["st_cnts"])
+            if r_st is not None:
+                r_item["stages"] = r_st
+            by_recipe_list.append(r_item)
+
+        return by_tenant, by_model, by_recipe_list, stage_breakdown, daily
+
+    def _finalize_insights_payload(
+        self,
+        acc: dict[str, Any],
+        win_days: int,
+        archive_bytes: int,
+        write_errors: int,
+    ) -> dict[str, Any]:
+        # Cross-process merged busy intervals prevent double-counting idle gaps & >100% util across video + image daemons
+        merged_busy_s, idle_s = self._merge_busy_idle_intervals(acc["intervals"])
+        busy_s = acc["busy_s"]
+        switch_s = acc["switch_s"]
+        util_busy = merged_busy_s if merged_busy_s > 0.0 else busy_s
+        denom_util = util_busy + switch_s + idle_s
+        denom_sw = util_busy + switch_s
+        waits_sorted = sorted(acc["waits"])
+        est_sorted = sorted(acc["est_abs"])
+        by_tenant, by_model, by_recipe_list, stage_breakdown, daily = self._build_insight_summaries(acc)
+        recent_fails = sorted(acc["recent_fails"], key=lambda r: int(r.get("ts_ms") or 0), reverse=True)
+        by_error_cat = dict(sorted(acc["error_by_cat"].items(), key=lambda kv: (-kv[1], kv[0])))
+        total_jobs = acc["total_jobs"]
+        success_jobs = acc["success_jobs"]
+        powers = acc["powers"]
+        spreads = acc["spreads"]
+        return {
+            "ok": True,
+            "window_days": win_days,
+            "total_jobs": total_jobs,
+            "success_jobs": success_jobs,
+            "failed_jobs": acc["failed_jobs"],
+            "cancelled_jobs": acc["cancelled_jobs"],
+            "success_rate_pct": round((success_jobs / total_jobs) * PCT_SCALE, PCT_ROUND_DIGITS) if total_jobs > 0 else None,
+            "busy_s": round(busy_s, ROUND_S_DIGITS),
+            "idle_s": round(idle_s, ROUND_S_DIGITS),
+            "switch_s": round(switch_s, ROUND_S_DIGITS),
+            "card_hours": round(busy_s / SECONDS_PER_HOUR, CARD_HOURS_ROUND_DIGITS),
+            "utilization_pct": round((util_busy / denom_util) * PCT_SCALE, PCT_ROUND_DIGITS) if denom_util > 0 else None,
+            "switch_overhead_pct": round((switch_s / denom_sw) * PCT_SCALE, PCT_ROUND_DIGITS) if denom_sw > 0 else 0.0,
+            "wait_p50_s": _percentile(waits_sorted, PCT_P50),
+            "wait_p95_s": _percentile(waits_sorted, PCT_P95),
+            "wait_max_s": round(waits_sorted[-1], ROUND_S_DIGITS) if waits_sorted else None,
+            "est_median_abs_err_s": _percentile(est_sorted, PCT_P50),
+            "est_median_abs_err_video_s": _percentile(sorted(acc["est_abs_video"]), PCT_P50),
+            "est_median_abs_err_image_s": _percentile(sorted(acc["est_abs_image"]), PCT_P50),
+            "by_tenant": by_tenant,
+            "by_model": by_model,
+            "by_recipe": by_recipe_list,
+            "stage_breakdown": stage_breakdown,
+            "errors": {
+                "by_category": by_error_cat,
+                "recent": recent_fails[:INSIGHTS_MAX_RECENT_FAILS],
+            },
+            "thermal": {
+                "max_temp_c": acc["max_temp_c"],
+                "avg_peak_power_w": round(sum(powers) / len(powers), TEMP_ROUND_DIGITS) if powers else None,
+                "jobs_over_86c": acc["jobs_over_86"],
+                "jobs_over_90c": acc["jobs_over_90"],
+                "hottest_card": acc["hottest_card"],
+                "max_spread_c": round(max(spreads), TEMP_ROUND_DIGITS) if spreads else None,
+                "avg_spread_c": round(sum(spreads) / len(spreads), TEMP_ROUND_DIGITS) if spreads else None,
+                "per_card_max_temp_c": dict(sorted(acc["per_card_max_temp"].items())),
+                "min_dram_free_mib": acc["min_dram_free_mib"],
+                "edac_ce_delta_total": acc["edac_ce_delta_total"],
+                "edac_ue_delta_total": acc["edac_ue_delta_total"],
+            },
+            "stack_switches": {
+                "count": acc["sw_count"],
+                "total_switch_s": round(switch_s, ROUND_S_DIGITS),
+            },
+            "daily": daily,
+            "archive_rows_total": acc["total_archive_rows"],
+            "archive_bytes": archive_bytes,
+            "write_errors": write_errors,
+        }
+
     def insights(self, *, days: int = DEFAULT_INSIGHTS_DAYS, now_ms: int | None = None) -> dict[str, Any]:
         win_days = max(1, min(MAX_INSIGHTS_DAYS, int(days)))
         cur_ms = int(self._wall_ms() if now_ms is None else now_ms)
         cutoff_ms = cur_ms - int(win_days * SECONDS_PER_DAY * MS_PER_SEC)
-        total_jobs = 0
-        success_jobs = 0
-        failed_jobs = 0
-        cancelled_jobs = 0
-        busy_s = 0.0
-        waits: list[float] = []
-        est_abs: list[float] = []
-        est_abs_video: list[float] = []
-        est_abs_image: list[float] = []
-        intervals: list[tuple[float, float]] = []
-        by_tenant_raw: dict[str, dict[str, Any]] = {}
-        by_model_raw: dict[str, dict[str, Any]] = {}
-        by_recipe_raw: dict[str, dict[str, Any]] = {}
-        stage_by_kind_sums: dict[str, dict[str, float]] = {}
-        stage_by_kind_cnts: dict[str, dict[str, int]] = {}
-        error_by_cat: dict[str, int] = {}
-        recent_fails: list[dict[str, Any]] = []
-        daily_raw: dict[str, dict[str, Any]] = {}
-        max_temp_c: float | None = None
-        hottest_card: str | None = None
-        per_card_max_temp: dict[str, float] = {}
-        spreads: list[float] = []
-        min_dram_free_mib: float | None = None
-        edac_ce_delta_total = 0
-        edac_ue_delta_total = 0
-        powers: list[float] = []
-        jobs_over_86 = 0
-        jobs_over_90 = 0
-        sw_count = 0
-        switch_s = 0.0
-        total_archive_rows = 0
+        acc = self._new_insights_accum()
         write_errors = 0
 
         with self._lock:
@@ -1043,227 +1438,18 @@ class OptimizationArchive:
                         """,
                         (cutoff_ms,),
                     )
-                    for (
-                        ts_ms,
-                        kind,
-                        tenant,
-                        source,
-                        status,
-                        wait_s,
-                        render_s,
-                        est_err_s,
-                        _idle_gap_s,
-                        model,
-                        mode,
-                        width,
-                        height,
-                        frames,
-                        steps,
-                        refs,
-                        batch_n,
-                        summary,
-                        temp_c,
-                        power_w,
-                        hw_warn,
-                        hw_crit,
-                        hcard,
-                        err_cat,
-                        err_sum,
-                        st_qwen,
-                        st_dit,
-                        st_vae,
-                        st_io,
-                        t_spread,
-                        ct_json,
-                        dram_mib,
-                        ce_d,
-                        ue_d,
-                    ) in cur:
-                        total_jobs += 1
-                        k_low = str(kind or "video").lower()
-                        st_low = str(status or "").lower()
-                        is_ok = st_low in ("success", "done")
-                        is_cancel = "cancel" in st_low or "interrupt" in st_low
-                        if is_ok:
-                            success_jobs += 1
-                        elif is_cancel:
-                            cancelled_jobs += 1
-                        else:
-                            failed_jobs += 1
-                            cat_key = str(err_cat or classify_error(status, err_sum or summary))
-                            error_by_cat[cat_key] = error_by_cat.get(cat_key, 0) + 1
-                            recent_fails.append({
-                                "ts_ms": int(ts_ms or 0),
-                                "kind": k_low,
-                                "owner": str(tenant or OPERATOR),
-                                "source": source,
-                                "status": str(status or "failed"),
-                                "error_category": cat_key,
-                                "error_summary": err_sum or summary or status,
-                                "summary": summary,
-                                "render_s": round(float(render_s), ROUND_S_DIGITS) if isinstance(render_s, (int, float)) else None,
-                            })
-
-                        r_s = self._finite_float(render_s, nonneg=True) or 0.0
-                        busy_s += r_s
-                        if r_s > 0.0 and isinstance(ts_ms, (int, float)) and not isinstance(ts_ms, bool):
-                            end_s = float(ts_ms) / MS_PER_SEC
-                            intervals.append((end_s - r_s, end_s))
-                        w_f = self._finite_float(wait_s, nonneg=True)
-                        if w_f is not None:
-                            waits.append(w_f)
-                        ee_f = self._finite_float(est_err_s)
-                        if is_ok and ee_f is not None:
-                            abs_ee = abs(ee_f)
-                            est_abs.append(abs_ee)
-                            if k_low == "image":
-                                est_abs_image.append(abs_ee)
-                            elif k_low == "video":
-                                est_abs_video.append(abs_ee)
-
-                        tn = str(tenant or OPERATOR)
-                        tb = by_tenant_raw.setdefault(tn, {"jobs": 0, "busy_s": 0.0, "waits": [], "fails": 0})
-                        tb["jobs"] += 1
-                        tb["busy_s"] += r_s
-                        if w_f is not None:
-                            tb["waits"].append(w_f)
-                        if not is_ok and not is_cancel:
-                            tb["fails"] += 1
-
-                        if k_low == "external":
-                            norm_m = normalize_model_name(model)
-                            if norm_m and not norm_m.startswith("external:"):
-                                m_key = norm_m
-                            else:
-                                src_clean = str(source).strip() if isinstance(source, str) and source.strip() else ""
-                                m_key = f"external:{src_clean}" if src_clean else (norm_m or "external")
-                        else:
-                            m_key = _infer_legacy_model(k_low, model, source, mode, summary)
-                        mb = by_model_raw.setdefault(
-                            m_key,
-                            {"jobs": 0, "ok_jobs": 0, "ok_busy_s": 0.0, "busy_s": 0.0, "max_temp_c": None, "st_sums": {}, "st_cnts": {}},
-                        )
-                        mb["jobs"] += 1
-                        mb["busy_s"] += r_s
-                        if is_ok and r_s > 0.0:
-                            mb["ok_jobs"] += 1
-                            mb["ok_busy_s"] += r_s
-
-                        if k_low == "external":
-                            sum_head = ""
-                            if isinstance(summary, str) and summary.strip():
-                                head = summary.split("(", 1)[0].strip()
-                                if head and not head.lower().startswith("heartbeat expired"):
-                                    sum_head = head[:36]
-                            rec_lbl = f"{m_key} {sum_head}".strip() if sum_head else m_key
-                        else:
-                            r_parts = [m_key]
-                            if isinstance(mode, str) and mode.strip():
-                                r_parts.append(mode.strip())
-                            if isinstance(width, int) and width > 0 and isinstance(height, int) and height > 0:
-                                r_parts.append(f"{width}x{height}")
-                            if isinstance(frames, int) and frames > 0:
-                                r_parts.append(f"{frames}f")
-                            if isinstance(steps, int) and steps > 0:
-                                r_parts.append(f"{steps}st")
-                            eff_refs = refs if isinstance(refs, int) and refs >= 0 else None
-                            if eff_refs is None and isinstance(summary, str):
-                                m_rf = SUMMARY_REFS_RE.search(summary)
-                                if m_rf:
-                                    eff_refs = int(m_rf.group(1))
-                            if eff_refs is not None and eff_refs > 0:
-                                r_parts.append(f"{eff_refs}ref")
-                            eff_bn = batch_n if isinstance(batch_n, int) and batch_n > 1 else None
-                            if eff_bn is None and isinstance(summary, str):
-                                m_bn = SUMMARY_BATCH_RE.search(summary)
-                                if m_bn and int(m_bn.group(1)) > 1:
-                                    eff_bn = int(m_bn.group(1))
-                            if eff_bn is not None:
-                                r_parts.append(f"x{eff_bn}")
-                            rec_lbl = " ".join(r_parts)
-                        rb = by_recipe_raw.setdefault(
-                            rec_lbl,
-                            {"jobs": 0, "ok_jobs": 0, "ok_busy_s": 0.0, "busy_s": 0.0, "est_abs": [], "max_temp_c": None, "st_sums": {}, "st_cnts": {}},
-                        )
-                        rb["jobs"] += 1
-                        rb["busy_s"] += r_s
-                        if is_ok and r_s > 0.0:
-                            rb["ok_jobs"] += 1
-                            rb["ok_busy_s"] += r_s
-                        if is_ok and ee_f is not None:
-                            rb["est_abs"].append(abs(ee_f))
-
-                        if is_ok:
-                            ks = stage_by_kind_sums.setdefault(k_low, {})
-                            kc = stage_by_kind_cnts.setdefault(k_low, {})
-                            for sk, sv in zip(STAGE_KEYS, (st_qwen, st_dit, st_vae, st_io)):
-                                sf = self._finite_float(sv, nonneg=True)
-                                if sf is not None:
-                                    ks[sk] = ks.get(sk, 0.0) + sf
-                                    kc[sk] = kc.get(sk, 0) + 1
-                                    mb["st_sums"][sk] = mb["st_sums"].get(sk, 0.0) + sf
-                                    mb["st_cnts"][sk] = mb["st_cnts"].get(sk, 0) + 1
-                                    rb["st_sums"][sk] = rb["st_sums"].get(sk, 0.0) + sf
-                                    rb["st_cnts"][sk] = rb["st_cnts"].get(sk, 0) + 1
-
-                        tc = self._finite_float(temp_c)
-                        if tc is not None:
-                            if max_temp_c is None or tc > max_temp_c:
-                                max_temp_c = round(tc, 1)
-                                hottest_card = str(hcard) if hcard else hottest_card
-                            if mb["max_temp_c"] is None or tc > mb["max_temp_c"]:
-                                mb["max_temp_c"] = round(tc, 1)
-                            if rb["max_temp_c"] is None or tc > rb["max_temp_c"]:
-                                rb["max_temp_c"] = round(tc, 1)
-                        sp_f = self._finite_float(t_spread, nonneg=True)
-                        if sp_f is not None:
-                            spreads.append(sp_f)
-                        if isinstance(ct_json, str) and ct_json:
-                            try:
-                                ct_map = json.loads(ct_json)
-                                if isinstance(ct_map, dict):
-                                    for cdev, ct_v in ct_map.items():
-                                        ctf = self._finite_float(ct_v)
-                                        if ctf is not None:
-                                            prev_c = per_card_max_temp.get(str(cdev))
-                                            if prev_c is None or ctf > prev_c:
-                                                per_card_max_temp[str(cdev)] = round(ctf, 1)
-                            except json.JSONDecodeError:
-                                pass
-                        dr_f = self._finite_float(dram_mib, nonneg=True)
-                        if dr_f is not None and (min_dram_free_mib is None or dr_f < min_dram_free_mib):
-                            min_dram_free_mib = round(dr_f, 1)
-                        if isinstance(ce_d, int) and ce_d > 0:
-                            edac_ce_delta_total += ce_d
-                        if isinstance(ue_d, int) and ue_d > 0:
-                            edac_ue_delta_total += ue_d
-                        pw = self._finite_float(power_w, nonneg=True)
-                        if pw is not None:
-                            powers.append(pw)
-                        if hw_warn:
-                            jobs_over_86 += 1
-                        if hw_crit:
-                            jobs_over_90 += 1
-
-                        day_key = datetime.fromtimestamp(int(ts_ms) / MS_PER_SEC, tz=timezone.utc).strftime("%Y-%m-%d")
-                        db = daily_raw.setdefault(day_key, {"jobs": 0, "busy_s": 0.0, "waits": [], "max_temp_c": None})
-                        db["jobs"] += 1
-                        db["busy_s"] += r_s
-                        if w_f is not None:
-                            db["waits"].append(w_f)
-                        if tc is not None and (db["max_temp_c"] is None or tc > db["max_temp_c"]):
-                            db["max_temp_c"] = round(tc, 1)
-
+                    for row in cur:
+                        self._accumulate_insight_row(acc, row)
                     for _sw_ts, sw_val in conn.execute(
                         "SELECT ts_ms, switch_s FROM switch_events WHERE ts_ms >= ?",
                         (cutoff_ms,),
                     ):
-                        sw_count += 1
+                        acc["sw_count"] += 1
                         sw_f = self._finite_float(sw_val, nonneg=True)
                         if sw_f is not None:
-                            switch_s += sw_f
+                            acc["switch_s"] += sw_f
                     cnt_row = conn.execute("SELECT COUNT(*) FROM job_runs").fetchone()
-                    total_archive_rows = int(cnt_row[0]) if cnt_row else 0
+                    acc["total_archive_rows"] = int(cnt_row[0]) if cnt_row else 0
                 except sqlite3.Error:
                     self._close_conn_locked()
 
@@ -1275,143 +1461,7 @@ class OptimizationArchive:
                     archive_bytes += int(fp.stat().st_size)
             except OSError:
                 pass
-
-        # Cross-process merged busy intervals prevent double-counting idle gaps & >100% util across video + image daemons
-        idle_s = 0.0
-        merged_busy_s = 0.0
-        if intervals:
-            intervals.sort(key=lambda iv: iv[0])
-            merged: list[tuple[float, float]] = [intervals[0]]
-            for st_s, en_s in intervals[1:]:
-                p_st, p_en = merged[-1]
-                if st_s <= p_en:
-                    merged[-1] = (p_st, max(p_en, en_s))
-                else:
-                    merged.append((st_s, en_s))
-            merged_busy_s = sum(max(0.0, en_s - st_s) for st_s, en_s in merged)
-            for (_, prev_end), (cur_start, _) in zip(merged, merged[1:]):
-                gap = cur_start - prev_end
-                if gap > 0.0:
-                    idle_s += min(gap, SESSION_IDLE_CAP_S)
-
-        util_busy = merged_busy_s if merged_busy_s > 0.0 else busy_s
-        denom_util = util_busy + switch_s + idle_s
-        denom_sw = util_busy + switch_s
-        waits_sorted = sorted(waits)
-        est_sorted = sorted(est_abs)
-
-        by_tenant: dict[str, dict[str, Any]] = {}
-        for tn, tb in sorted(by_tenant_raw.items(), key=lambda kv: (-kv[1]["busy_s"], kv[0])):
-            tw = sorted(tb["waits"])
-            by_tenant[tn] = {
-                "jobs": int(tb["jobs"]),
-                "card_hours": round(tb["busy_s"] / 3600.0, 2),
-                "share_pct": round((tb["busy_s"] / busy_s) * 100.0, 1) if busy_s > 0 else 0.0,
-                "wait_p95_s": _percentile(tw, 95.0),
-                "fails": int(tb["fails"]),
-            }
-
-        by_model: dict[str, dict[str, Any]] = {}
-        for mk, mb in sorted(by_model_raw.items(), key=lambda kv: (-kv[1]["busy_s"], kv[0])):
-            m_avg = (mb["ok_busy_s"] / mb["ok_jobs"]) if mb["ok_jobs"] > 0 else (mb["busy_s"] / mb["jobs"] if mb["jobs"] > 0 else 0.0)
-            m_entry: dict[str, Any] = {
-                "jobs": int(mb["jobs"]),
-                "card_hours": round(mb["busy_s"] / 3600.0, 2),
-                "avg_render_s": round(m_avg, ROUND_S_DIGITS),
-                "max_temp_c": mb["max_temp_c"],
-            }
-            m_st = _summarize_stage_buckets(mb["st_sums"], mb["st_cnts"])
-            if m_st is not None:
-                m_entry["stages"] = m_st
-            by_model[mk] = m_entry
-
-        stage_breakdown: dict[str, dict[str, Any]] = {}
-        for kk in sorted(stage_by_kind_sums.keys()):
-            sb = _summarize_stage_buckets(stage_by_kind_sums[kk], stage_by_kind_cnts[kk])
-            if sb is not None:
-                stage_breakdown[kk] = sb
-
-        recent_fails.sort(key=lambda r: int(r.get("ts_ms") or 0), reverse=True)
-        by_error_cat = dict(sorted(error_by_cat.items(), key=lambda kv: (-kv[1], kv[0])))
-
-        daily = []
-        for dk in sorted(daily_raw.keys(), reverse=True):
-            db = daily_raw[dk]
-            dw = db["waits"]
-            daily.append({
-                "date": dk,
-                "jobs": int(db["jobs"]),
-                "card_hours": round(db["busy_s"] / 3600.0, 2),
-                "avg_wait_s": round(sum(dw) / len(dw), ROUND_S_DIGITS) if dw else None,
-                "max_temp_c": db["max_temp_c"],
-            })
-
-        by_recipe_list: list[dict[str, Any]] = []
-        for rk, rb in sorted(by_recipe_raw.items(), key=lambda kv: (-kv[1]["busy_s"], kv[0]))[:INSIGHTS_MAX_RECIPES]:
-            r_avg = (rb["ok_busy_s"] / rb["ok_jobs"]) if rb["ok_jobs"] > 0 else (rb["busy_s"] / rb["jobs"] if rb["jobs"] > 0 else 0.0)
-            r_item: dict[str, Any] = {
-                "recipe": rk,
-                "jobs": int(rb["jobs"]),
-                "card_hours": round(rb["busy_s"] / 3600.0, 2),
-                "avg_render_s": round(r_avg, ROUND_S_DIGITS),
-                "est_err_s": _percentile(sorted(rb["est_abs"]), 50.0),
-                "max_temp_c": rb["max_temp_c"],
-            }
-            r_st = _summarize_stage_buckets(rb["st_sums"], rb["st_cnts"])
-            if r_st is not None:
-                r_item["stages"] = r_st
-            by_recipe_list.append(r_item)
-
-        return {
-            "ok": True,
-            "window_days": win_days,
-            "total_jobs": total_jobs,
-            "success_jobs": success_jobs,
-            "failed_jobs": failed_jobs,
-            "cancelled_jobs": cancelled_jobs,
-            "success_rate_pct": round((success_jobs / total_jobs) * 100.0, 1) if total_jobs > 0 else None,
-            "busy_s": round(busy_s, ROUND_S_DIGITS),
-            "idle_s": round(idle_s, ROUND_S_DIGITS),
-            "switch_s": round(switch_s, ROUND_S_DIGITS),
-            "card_hours": round(busy_s / 3600.0, 2),
-            "utilization_pct": round((util_busy / denom_util) * 100.0, 1) if denom_util > 0 else None,
-            "switch_overhead_pct": round((switch_s / denom_sw) * 100.0, 1) if denom_sw > 0 else 0.0,
-            "wait_p50_s": _percentile(waits_sorted, 50.0),
-            "wait_p95_s": _percentile(waits_sorted, 95.0),
-            "wait_max_s": round(waits_sorted[-1], ROUND_S_DIGITS) if waits_sorted else None,
-            "est_median_abs_err_s": _percentile(est_sorted, 50.0),
-            "est_median_abs_err_video_s": _percentile(sorted(est_abs_video), 50.0),
-            "est_median_abs_err_image_s": _percentile(sorted(est_abs_image), 50.0),
-            "by_tenant": by_tenant,
-            "by_model": by_model,
-            "by_recipe": by_recipe_list,
-            "stage_breakdown": stage_breakdown,
-            "errors": {
-                "by_category": by_error_cat,
-                "recent": recent_fails[:INSIGHTS_MAX_RECENT_FAILS],
-            },
-            "thermal": {
-                "max_temp_c": max_temp_c,
-                "avg_peak_power_w": round(sum(powers) / len(powers), 1) if powers else None,
-                "jobs_over_86c": jobs_over_86,
-                "jobs_over_90c": jobs_over_90,
-                "hottest_card": hottest_card,
-                "max_spread_c": round(max(spreads), 1) if spreads else None,
-                "avg_spread_c": round(sum(spreads) / len(spreads), 1) if spreads else None,
-                "per_card_max_temp_c": dict(sorted(per_card_max_temp.items())),
-                "min_dram_free_mib": min_dram_free_mib,
-                "edac_ce_delta_total": edac_ce_delta_total,
-                "edac_ue_delta_total": edac_ue_delta_total,
-            },
-            "stack_switches": {
-                "count": sw_count,
-                "total_switch_s": round(switch_s, ROUND_S_DIGITS),
-            },
-            "daily": daily,
-            "archive_rows_total": total_archive_rows,
-            "archive_bytes": archive_bytes,
-            "write_errors": write_errors,
-        }
+        return self._finalize_insights_payload(acc, win_days, archive_bytes, write_errors)
 
     def recent_tasks(
         self,

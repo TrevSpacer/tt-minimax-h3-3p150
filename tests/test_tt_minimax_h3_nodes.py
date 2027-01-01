@@ -2579,6 +2579,93 @@ def test_wave_c_tt_usdu_stills_node_model_and_atomic_group(monkeypatch) -> None:
     assert all(c.get("model") == "tt_usdu_stills" for c in calls)
 
 
+def test_polish_usdu_tile_png_encoder_rust_and_pil_fallback(monkeypatch) -> None:
+    """Wave 2 red-first: _encode_usdu_tile_png_bytes uses Rust encode_png_rgb_ptr, recovers from PEP-420, falls back to PIL."""
+    import io
+    import types
+    import numpy as np
+    from PIL import Image
+    import tt_minimax_h3.nodes as nmod
+    import tt_minimax_h3.nodes_upscale as nu
+
+    assert getattr(nmod, "_encode_usdu_tile_png_bytes", None) is nu._encode_usdu_tile_png_bytes
+
+    # Non-contiguous strided slice crop
+    full = np.arange(16 * 20 * 3, dtype=np.uint8).reshape(16, 20, 3)
+    crop = full[2:10, 3:15, :]
+    assert not crop.flags["C_CONTIGUOUS"]
+
+    # 1. Fast path via fake h3_fast_media.encode_png_rgb_ptr
+    seen_calls: list[tuple[int, int, int, int, bool]] = []
+
+    def _fake_rust_png(ptr: int, nbytes: int, w: int, h: int, fast: bool = True) -> bytes:
+        seen_calls.append((ptr, nbytes, w, h, fast))
+        assert ptr > 0 and nbytes == w * h * 3 and fast is True
+        buf = io.BytesIO()
+        Image.fromarray(np.ascontiguousarray(crop, dtype=np.uint8), mode="RGB").save(buf, format="PNG", compress_level=1)
+        return buf.getvalue()
+
+    fake_fm = types.ModuleType("h3_fast_media")
+    fake_fm.encode_png_rgb_ptr = _fake_rust_png
+    monkeypatch.setitem(sys.modules, "h3_fast_media", fake_fm)
+    monkeypatch.setattr(nu, "_FAST_PNG_TRIED", False)
+    monkeypatch.setattr(nu, "_FAST_PNG_FN", None)
+    out_fast = nmod._encode_usdu_tile_png_bytes(crop)
+    assert len(seen_calls) == 1 and seen_calls[0][2:5] == (12, 8, True)
+    dec_fast = np.asarray(Image.open(io.BytesIO(out_fast)))
+    assert np.array_equal(dec_fast, crop)
+
+    # 2. Empty PEP-420 namespace package -> popped without re-polluting sys.modules, falls back cleanly to PIL
+    empty_ns = types.ModuleType("h3_fast_media")
+    monkeypatch.setitem(sys.modules, "h3_fast_media", empty_ns)
+    monkeypatch.setattr(nu, "FAST_MEDIA_FALLBACK_DIRS", ())
+    monkeypatch.setattr(nu, "_FAST_PNG_TRIED", False)
+    monkeypatch.setattr(nu, "_FAST_PNG_FN", None)
+    out_pil = nu._encode_usdu_tile_png_bytes(crop)
+    assert sys.modules.get("h3_fast_media") is not empty_ns
+    assert "h3_fast_media" not in sys.modules or callable(getattr(sys.modules["h3_fast_media"], "encode_png_rgb_ptr", None))
+    dec_pil = np.asarray(Image.open(io.BytesIO(out_pil)))
+    assert np.array_equal(dec_pil, crop)
+
+    # 3. Invalid shapes / zero dims / non-uint8 dtype rejected (VULN-3 fail-closed)
+    with pytest.raises(ValueError):
+        nu._encode_usdu_tile_png_bytes(np.zeros((0, 8, 3), dtype=np.uint8))
+    with pytest.raises(ValueError):
+        nu._encode_usdu_tile_png_bytes(np.zeros((8, 8, 4), dtype=np.uint8))
+    with pytest.raises(ValueError, match="uint8"):
+        nu._encode_usdu_tile_png_bytes(np.full((4, 4, 3), 0.9, dtype=np.float32))
+
+    # 4. VULN-2: PEP-420 recovery when fallback dir is already on sys.path, without evicting real compiled modules
+    import importlib
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        shadow_d = Path(td) / "shadow"
+        real_d = Path(td) / "real"
+        (shadow_d / "h3_fast_media").mkdir(parents=True)
+        real_d.mkdir()
+        (real_d / "h3_fast_media.py").write_text("def encode_png_rgb_ptr(*a): return b'PNG'\n", encoding="utf-8")
+        monkeypatch.setattr(sys, "path", [str(shadow_d)])
+        monkeypatch.delitem(sys.modules, "h3_fast_media", raising=False)
+        importlib.invalidate_caches()
+        import h3_fast_media as _shadow_ns  # noqa: F401
+        assert getattr(sys.modules["h3_fast_media"], "__file__", None) is None
+        monkeypatch.setattr(sys, "path", [str(shadow_d), str(real_d)])
+        monkeypatch.setattr(nu, "FAST_MEDIA_FALLBACK_DIRS", (str(real_d),))
+        monkeypatch.setattr(nu, "_FAST_PNG_TRIED", False)
+        monkeypatch.setattr(nu, "_FAST_PNG_FN", None)
+        rec_fn = nu._try_fast_png_encoder()
+        assert callable(rec_fn), "VULN-2: failed to recover after popping PEP-420 namespace when fallback dir already in sys.path"
+
+        # Real module (with __file__) lacking encode_png_rgb_ptr must NOT be evicted from sys.modules
+        real_old = types.ModuleType("h3_fast_media")
+        real_old.__file__ = "/fake/h3_fast_media.abi3.so"
+        monkeypatch.setitem(sys.modules, "h3_fast_media", real_old)
+        monkeypatch.setattr(nu, "_FAST_PNG_TRIED", False)
+        monkeypatch.setattr(nu, "_FAST_PNG_FN", None)
+        assert nu._try_fast_png_encoder() is None
+        assert sys.modules.get("h3_fast_media") is real_old
+
+
 def test_phase3_lora_stack_loader_and_generate_remote_hooks(tmp_path: Path, monkeypatch) -> None:
     """Phase 3 (torch-free): StackLoader guards hooks.set_lora, calls set_lora AFTER switch_profile incl Main reset; GenerateRemote normalizes & forwards lora_name/lora_scale."""
     import types

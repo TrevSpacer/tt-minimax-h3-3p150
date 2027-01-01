@@ -497,3 +497,257 @@ def test_saudit_core_io_vuln1_vuln3_vuln5(tmp_path: Path, monkeypatch: pytest.Mo
     io_mod.write_json_atomic(shared_p, {"ok": True}, mode=io_mod.SHARED_FILE_MODE)
     assert stat.S_IMODE(shared_p.stat().st_mode) == 0o644
 
+
+def test_polish_ffprobe_count_packets_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wave 1 red-first: ffprobe_json(count_packets=True) appends -count_packets before --."""
+    import subprocess
+    import h3_core_io as io_mod
+
+    seen: list[list[str]] = []
+
+    def _cap_run(cmd, **kw):
+        seen.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"streams": [{"nb_read_packets": "141"}]}', stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _cap_run)
+    res = io_mod.ffprobe_json(
+        Path("-dash.mp4"),
+        select_streams="v:0",
+        show_entries="stream=nb_read_packets",
+        count_packets=True,
+        timeout_s=15.0,
+    )
+    assert res == {"streams": [{"nb_read_packets": "141"}]}
+    cmd = seen[-1]
+    assert "-count_packets" in cmd
+    assert cmd.index("-count_packets") < cmd.index("--")
+    assert cmd[-2:] == ["--", "-dash.mp4"]
+
+
+def test_polish_safetensors_header_and_qwen_mmap_subclass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wave 1 red-first: read_safetensors_header validates bounds & h3_qwen3vl_card2.MmapSafetensors subclasses SafetensorsMmap."""
+    import json
+    import struct
+    import types
+
+    torch = pytest.importorskip("torch")
+    import h3_safetensors_mmap as st_mmap
+
+    # Build a tiny valid safetensors file
+    tensor_bytes = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32).numpy().tobytes()
+    hdr_obj = {"w": {"dtype": "F32", "shape": [2, 2], "data_offsets": [0, len(tensor_bytes)]}}
+    hdr_raw = json.dumps(hdr_obj).encode("utf-8")
+    valid_p = tmp_path / "ok.safetensors"
+    valid_p.write_bytes(struct.pack("<Q", len(hdr_raw)) + hdr_raw + tensor_bytes)
+
+    parsed = st_mmap.read_safetensors_header(str(valid_p))
+    assert parsed == hdr_obj
+
+    # Invalid headers: truncated, 0-length, oversized, non-dict JSON
+    trunc_p = tmp_path / "trunc.safetensors"
+    trunc_p.write_bytes(b"\x01\x02")
+    with pytest.raises(ValueError, match="truncated"):
+        st_mmap.read_safetensors_header(str(trunc_p))
+
+    zero_p = tmp_path / "zero.safetensors"
+    zero_p.write_bytes(struct.pack("<Q", 0))
+    with pytest.raises(ValueError, match="invalid safetensors header size"):
+        st_mmap.read_safetensors_header(str(zero_p))
+
+    list_raw = b"[1, 2, 3]"
+    list_p = tmp_path / "list.safetensors"
+    list_p.write_bytes(struct.pack("<Q", len(list_raw)) + list_raw)
+    with pytest.raises(ValueError, match="expected dict"):
+        st_mmap.read_safetensors_header(str(list_p))
+
+    # Verify h3_qwen3vl_card2.MmapSafetensors subclasses SafetensorsMmap cleanly (stub missing ttnn/transformers only)
+    preloaded_q2 = "h3_qwen3vl_card2" in sys.modules
+    stubbed = False
+    try:
+        import ttnn  # noqa: F401
+    except Exception:
+        stubbed = True
+        fake_ttnn = types.ModuleType("ttnn")
+        fake_ttnn.bfloat8_b = object()
+        fake_ttnn.bfloat16 = object()
+        fake_ttnn.float32 = object()
+        monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
+    try:
+        from transformers import Qwen2Tokenizer  # noqa: F401
+    except Exception:
+        stubbed = True
+        fake_tr = types.ModuleType("transformers")
+        fake_tr.Qwen2Tokenizer = object
+        monkeypatch.setitem(sys.modules, "transformers", fake_tr)
+    try:
+        import h3_qwen3vl_card2 as q2
+
+        assert issubclass(q2.MmapSafetensors, st_mmap.SafetensorsMmap)
+        with q2.MmapSafetensors(str(valid_p)) as reader:
+            assert reader.header == hdr_obj
+            assert reader._data_offset == st_mmap.ST_HDR_BYTES + len(hdr_raw)
+            t = reader.get("w")
+            assert t.shape == (2, 2) and float(t[0, 0].item()) == 1.0
+    finally:
+        if stubbed and not preloaded_q2:
+            sys.modules.pop("h3_qwen3vl_card2", None)
+
+
+def test_saudit_upscale_clip_rejects_none_tp_and_dit_mode(tmp_path: Path, monkeypatch) -> None:
+    """/saudit VULN-4 red-first: upscale_clip must reject tp=None and dit_mode=None with UpscaleError before I/O."""
+    import h3_upscale as up
+
+    clip = tmp_path / "c.mp4"
+    out = tmp_path / "o.mp4"
+    clip.write_bytes(b"x")
+    meta = {"width": 640, "height": 360, "frames": 17, "fps": 24.0, "has_audio": False}
+    monkeypatch.setattr(up, "probe_video_meta", lambda _p: meta)
+
+    with pytest.raises(up.UpscaleError, match="tp"):
+        up.upscale_clip(clip, out, backend="filmic-2k", tp=None, dry_run=True)  # type: ignore[arg-type]
+    with pytest.raises(up.UpscaleError, match="dit_mode"):
+        up.upscale_clip(clip, out, backend="filmic-2k", dit_mode=None, dry_run=True)  # type: ignore[arg-type]
+
+
+def test_saudit_h6_runtime_init_cleanup_and_ready_lock_release(tmp_path: Path, monkeypatch) -> None:
+    """/saudit VULN-5 & VULN-6 red-first: _H6ServerRuntime.__init__ closes eng on failure; ready writes never hold ready_info_lock."""
+    import argparse
+    import importlib
+    import types
+
+    preloaded = {k: (k in sys.modules) for k in ("torch", "h6_stack_fast", "h7_vae_enc_fast", "h7_vae_fast", "h6_server_fast")}
+    stubbed_names: list[str] = []
+    if not preloaded["torch"]:
+        try:
+            import torch  # noqa: F401
+        except Exception:
+            fake_torch = types.ModuleType("torch")
+            fake_torch.dtype = object
+            for _dt in ("float32", "float16", "bfloat16", "int64", "int32", "int16", "int8", "uint8", "bool"):
+                setattr(fake_torch, _dt, _dt)
+            monkeypatch.setitem(sys.modules, "torch", fake_torch)
+            stubbed_names.append("torch")
+    for mod_name, attrs in (
+        ("h6_stack_fast", {"CTX_CACHE_MAX": 4, "DEFAULT_RS_NUM_LINKS": 2, "ONCARD_MODES": ("both",), "PROFILES": ("pristine", "bfp8_sparse"), "H3FastStack": object}),
+        ("h7_vae_enc_fast", {"H3FastVAEEncoder": object}),
+        ("h7_vae_fast", {"H3FastVAEDecoder": object}),
+    ):
+        if mod_name not in sys.modules:
+            m = types.ModuleType(mod_name)
+            for k, v in attrs.items():
+                setattr(m, k, v)
+            monkeypatch.setitem(sys.modules, mod_name, m)
+            stubbed_names.append(mod_name)
+    try:
+        h6 = importlib.import_module("h6_server_fast")
+
+        closed_flags: list[bool] = []
+
+        class _FakeEng:
+            def __init__(self, ckpt, **_kw):
+                self.ckpt = ckpt
+                self.profile = "pristine"
+                self.late_refine_sigma = 0.0
+                self.late_refine_mode = "pristine"
+                self.lora = None
+                self.wire = "bf16"
+                self.oc_level = "both"
+                self.tr_w = True
+                self.mesh = None
+                self.rs_num_links = 2
+
+            def preload_alt_ckpt(self, _p):
+                raise OSError("disk read failed")
+
+            def set_profile(self, want, **_kw):
+                self.profile = want
+
+            def switch_ckpt(self, target_path):
+                self.ckpt = target_path
+                return {"ok": True, "ckpt": target_path}
+
+            def set_lora(self, _path, _scale, **_kw):
+                return {"ok": True}
+
+            def dram_free_mib(self):
+                return 1000.0
+
+            def close(self):
+                closed_flags.append(True)
+
+        monkeypatch.setattr(h6, "H3FastStack", _FakeEng)
+        monkeypatch.setattr(h6, "_resolve_switch_ckpt_path", lambda target, _base: str(target))
+
+        def _mk_args(**over):
+            d = dict(
+                ckpt=str(tmp_path / "base.safetensors"),
+                alt_ckpt=None,
+                vae_ckpt=str(tmp_path / "vae.safetensors"),
+                sock=str(tmp_path / "h6.sock"),
+                ready=str(tmp_path / "h6.ready"),
+                stats=str(tmp_path / "h6.stats"),
+                profile="pristine",
+                oncard="both",
+                tp=4,
+                blocks=50,
+                num_links=2,
+                sdpa_q_chunk=None,
+                sdpa_k_chunk=None,
+                no_vae=True,
+                no_vae_enc=True,
+                heartbeat=None,
+                heartbeat_timeout=60.0,
+                heartbeat_grace=60.0,
+                qwen3vl_ckpt=None,
+                qwen3vl_tokenizer_dir="",
+                qwen3vl_host="127.0.0.1",
+                qwen3vl_port=0,
+                qwen3vl_vit_device="auto",
+                qwen3vl_fused_add_rmsnorm=False,
+                qwen3vl_no_fused_gqa=False,
+                flux3_model_dir=None,
+                flux3_pup_dir=None,
+                flux3_host="127.0.0.1",
+                flux3_port=0,
+                flux3_no_pup=True,
+                flux3_warmup=False,
+                flux3_bfp4_pup=False,
+                flux3_no_trace=True,
+                image_ckpt=None,
+                image_vae_ckpt="",
+                image_host="127.0.0.1",
+                image_port=0,
+                dit_ram_swap=False,
+                warmup_h3_shapes=False,
+                warmup_extended=False,
+                lora=None,
+                lora_scale=1.0,
+                trace_region_bytes=0,
+                cpu_threads=None,
+            )
+            d.update(over)
+            return argparse.Namespace(**d)
+
+        # 1. VULN-5: preload_alt_ckpt failure must close opened H3FastStack (eng)
+        with pytest.raises(OSError, match="disk read failed"):
+            h6._H6ServerRuntime(_mk_args(alt_ckpt="alt.safetensors"), [False])
+        assert closed_flags == [True], "VULN-5: eng.close() was not called when __init__ failed after H3FastStack()"
+
+        # 2. VULN-6: _atomic_write_json must NOT be invoked while ready_info_lock is held
+        rt = h6._H6ServerRuntime(_mk_args(), [False])
+        lock_states: list[bool] = []
+        monkeypatch.setattr(h6, "_atomic_write_json", lambda *_a, **_kw: lock_states.append(rt.ready_info_lock.locked()))
+        monkeypatch.setattr(h6, "_send", lambda *_a, **_kw: None)
+        monkeypatch.setattr(h6, "parse_lora_dirs", lambda: [])
+        monkeypatch.setattr(h6, "resolve_allowed_lora_path", lambda *_a, **_kw: ("", ""))
+
+        rt._dispatch_client_op(None, {"op": "set_profile", "profile": "bfp8_sparse"}, b"", 0.0, 0.0)  # type: ignore[arg-type]
+        rt._op_switch_ckpt(None, {"target": "other.safetensors"})  # type: ignore[arg-type]
+        rt._op_set_lora(None, {"lora": "", "scale": 1.0})  # type: ignore[arg-type]
+        assert lock_states == [False, False, False], f"VULN-6: ready_info_lock held across disk fsync: {lock_states}"
+    finally:
+        if stubbed_names and not preloaded["h6_server_fast"]:
+            sys.modules.pop("h6_server_fast", None)
+
+
+

@@ -2059,19 +2059,14 @@ class _SchedulerCoordinator:
             except Exception:
                 pass
 
-    def get_unified_queue(self, *, slim: bool = False) -> dict[str, Any]:
-        vid = self._comfy_sched_get()
-        img = self._image_sched_get()
-        ext = self._external.snapshot()
-        now_ms = int(time.time() * 1000)
-
-        # Merge batches across video + image queues
+    @staticmethod
+    def _merge_queue_batches(vid: dict[str, Any], img: dict[str, Any] | None) -> list[dict[str, Any]]:
         bmap: dict[str, dict[str, Any]] = {}
-        for src_b in (vid.get("batches") or ()):
+        for src_b in vid.get("batches") or ():
             bid = str(src_b["batch_id"])
             bmap[bid] = dict(src_b)
         if img is not None:
-            for src_b in (img.get("batches") or ()):
+            for src_b in img.get("batches") or ():
                 bid = str(src_b["batch_id"])
                 if bid in bmap:
                     bmap[bid]["images"] = int(bmap[bid].get("images", 0)) + int(src_b.get("images", 0))
@@ -2079,32 +2074,34 @@ class _SchedulerCoordinator:
                     bmap[bid]["waiting"] = int(bmap[bid].get("waiting", 0)) + int(src_b.get("waiting", 0))
                 else:
                     bmap[bid] = dict(src_b)
+        return list(bmap.values())
 
-        # Merge recent press/activity events newest-first (skipped when slim=True for low-bandwidth badge polls)
+    def _merge_queue_events(self, vid: dict[str, Any], img: dict[str, Any] | None, now_ms: int) -> list[dict[str, Any]]:
         merged_ev: list[dict[str, Any]] = []
-        if not slim:
-            seen_keys: set[tuple[Any, ...]] = set()
-            for src_list in (
-                self._telemetry.recent(limit=_sched.RECENT_EVENTS_LIMIT, event_types=_sched.PRESS_EVENT_TYPES, now_ms=now_ms),
-                vid.get("recent_events") or (),
-                (img.get("recent_events") or ()) if img is not None else (),
-            ):
-                for ev in src_list:
-                    if not isinstance(ev, dict):
-                        continue
-                    ev_type = str(ev.get("type", ""))
-                    tgt = ev.get("target") if isinstance(ev.get("target"), dict) else {}
-                    oid = tgt.get("order_id")
-                    if isinstance(oid, str) and oid and ev_type in ("priority_push", "priority_clear"):
-                        k: tuple[Any, ...] = ("oid", ev_type, oid)
-                    else:
-                        k = (int(ev.get("ts_ms", 0)), ev_type, str(ev.get("actor", "")), str(ev.get("detail", "")))
-                    if k not in seen_keys:
-                        seen_keys.add(k)
-                        merged_ev.append(ev)
-            merged_ev.sort(key=lambda e: int(e.get("ts_ms", 0)), reverse=True)
+        seen_keys: set[tuple[Any, ...]] = set()
+        for src_list in (
+            self._telemetry.recent(limit=_sched.RECENT_EVENTS_LIMIT, event_types=_sched.PRESS_EVENT_TYPES, now_ms=now_ms),
+            vid.get("recent_events") or (),
+            (img.get("recent_events") or ()) if img is not None else (),
+        ):
+            for ev in src_list:
+                if not isinstance(ev, dict):
+                    continue
+                ev_type = str(ev.get("type", ""))
+                tgt = ev.get("target") if isinstance(ev.get("target"), dict) else {}
+                oid = tgt.get("order_id")
+                if isinstance(oid, str) and oid and ev_type in ("priority_push", "priority_clear"):
+                    k: tuple[Any, ...] = ("oid", ev_type, oid)
+                else:
+                    k = (int(ev.get("ts_ms", 0)), ev_type, str(ev.get("actor", "")), str(ev.get("detail", "")))
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    merged_ev.append(ev)
+        merged_ev.sort(key=lambda e: int(e.get("ts_ms", 0)), reverse=True)
+        return merged_ev[: _sched.RECENT_EVENTS_LIMIT]
 
-        # Merge priority_stack across video + image schedulers by order_id so image-only priorities stay visible
+    @staticmethod
+    def _merge_queue_priority_stack(vid: dict[str, Any], img: dict[str, Any] | None) -> list[dict[str, Any]]:
         merged_pstack: list[dict[str, Any]] = []
         seen_poids: set[str] = set()
         for p_item in list(vid.get("priority_stack") or ()) + list((img.get("priority_stack") or ()) if img is not None else ()):
@@ -2116,30 +2113,11 @@ class _SchedulerCoordinator:
             if poid:
                 seen_poids.add(poid)
             merged_pstack.append(p_item)
+        return merged_pstack
 
-        v_tel = vid.get("telemetry") if isinstance(vid.get("telemetry"), dict) else None
-        i_tel = img.get("telemetry") if isinstance(img, dict) and isinstance(img.get("telemetry"), dict) else None
-        tel = _sched.merge_telemetry_summaries(self._telemetry.summary(now_ms=now_ms), v_tel, i_tel)
-        tel["comfy_gate_active"] = bool(vid.get("gate_active", False))
-        tel["image_scheduler_ok"] = img is not None
-        tel["video_dispatched"] = (v_tel or {}).get("dispatched_by_kind_tenant", {})
-        tel["image_dispatched"] = (i_tel or {}).get("dispatched_by_kind_tenant", {})
-        tel["active_holds"] = (1 if vid.get("hold") else 0) + (1 if (img is not None and img.get("hold")) else 0)
-
-        merged_tasks: list[dict[str, Any]] = []
-        if not slim:
-            arch_tasks = (
-                self._telemetry.archive.recent_tasks(limit=_sched.RECENT_TASKS_LIMIT)
-                if self._telemetry.archive is not None
-                else None
-            )
-            merged_tasks = self._merge_recent_tasks(
-                self._telemetry.recent_tasks(limit=_sched.RECENT_TASKS_LIMIT, now_ms=now_ms),
-                vid.get("recent_tasks") if isinstance(vid, dict) else None,
-                img.get("recent_tasks") if isinstance(img, dict) else None,
-                arch_tasks,
-            )
-
+    def _enrich_running_and_waiting_video(
+        self, vid: dict[str, Any], ext: list[dict[str, Any]]
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], int]:
         now_vid = dict(vid["now"]) if isinstance(vid.get("now"), dict) else None
         if now_vid is not None and self._job_store is not None:
             wid = str(now_vid.get("work_id") or "")
@@ -2177,21 +2155,59 @@ class _SchedulerCoordinator:
                     vid_waiting.append(fp)
                     added += 1
             vid_wait_total += added
+        return now_vid, vid_waiting, vid_wait_total
+
+    def get_unified_queue(self, *, slim: bool = False) -> dict[str, Any]:
+        vid = self._comfy_sched_get()
+        img = self._image_sched_get()
+        ext = self._external.snapshot()
+        now_ms = int(time.time() * _sched.MS_PER_SEC)
+
+        v_tel = vid.get("telemetry") if isinstance(vid.get("telemetry"), dict) else None
+        i_tel = img.get("telemetry") if isinstance(img, dict) and isinstance(img.get("telemetry"), dict) else None
+        tel = _sched.merge_telemetry_summaries(self._telemetry.summary(now_ms=now_ms), v_tel, i_tel)
+        tel["comfy_gate_active"] = bool(vid.get("gate_active", False))
+        tel["image_scheduler_ok"] = img is not None
+        tel["video_dispatched"] = (v_tel or {}).get("dispatched_by_kind_tenant", {})
+        tel["image_dispatched"] = (i_tel or {}).get("dispatched_by_kind_tenant", {})
+        tel["active_holds"] = (1 if vid.get("hold") else 0) + (1 if (img is not None and img.get("hold")) else 0)
+
+        merged_tasks: list[dict[str, Any]] = []
+        if not slim:
+            arch_tasks = (
+                self._telemetry.archive.recent_tasks(limit=_sched.RECENT_TASKS_LIMIT)
+                if self._telemetry.archive is not None
+                else None
+            )
+            merged_tasks = self._merge_recent_tasks(
+                self._telemetry.recent_tasks(limit=_sched.RECENT_TASKS_LIMIT, now_ms=now_ms),
+                vid.get("recent_tasks") if isinstance(vid, dict) else None,
+                img.get("recent_tasks") if isinstance(img, dict) else None,
+                arch_tasks,
+            )
+
+        now_vid, vid_waiting, vid_wait_total = self._enrich_running_and_waiting_video(vid, ext)
+        waiting_images = (img.get("waiting") or []) if img is not None else []
+        waiting_images_total = int(
+            img.get("waiting_total")
+            if (img is not None and img.get("waiting_total") is not None)
+            else len(waiting_images)
+        )
         return {
             "ok": True,
             "now": now_vid,
             "now_image": img.get("now") if img is not None else None,
             "waiting": vid_waiting,
             "waiting_total": vid_wait_total,
-            "waiting_images": (img.get("waiting") or []) if img is not None else [],
-            "waiting_images_total": int(img.get("waiting_total") if (img is not None and img.get("waiting_total") is not None) else len((img.get("waiting") or []) if img is not None else [])),
-            "batches": list(bmap.values()),
+            "waiting_images": waiting_images,
+            "waiting_images_total": waiting_images_total,
+            "batches": self._merge_queue_batches(vid, img),
             "if_sent_now": vid.get("if_sent_now") or {},
-            "priority_stack": merged_pstack,
+            "priority_stack": self._merge_queue_priority_stack(vid, img),
             "paused_count": int(vid.get("paused_count") or 0) + int((img.get("paused_count") if img is not None else 0) or 0),
             "hold": vid.get("hold") or (img.get("hold") if img is not None else None),
             "external_tasks": ext,
-            "recent_events": merged_ev[: _sched.RECENT_EVENTS_LIMIT],
+            "recent_events": [] if slim else self._merge_queue_events(vid, img, now_ms),
             "recent_tasks": merged_tasks,
             "telemetry": tel,
             "hardware": self.hardware_snapshot(),

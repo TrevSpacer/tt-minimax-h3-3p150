@@ -5,8 +5,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import base64
+import importlib
 import io
 import json
 import math
@@ -17,7 +18,91 @@ import time
 import urllib.parse
 import uuid
 
+if TYPE_CHECKING:
+    import numpy as np
+
 from . import nodes as _facade
+
+LOCAL_H3_3CARD_DIR = "./tt_minimax_h3"
+FAST_MEDIA_FALLBACK_DIRS: tuple[str, ...] = (LOCAL_H3_3CARD_DIR,)
+USDU_PIL_PNG_COMPRESS_LEVEL = 1
+_FAST_PNG_LOCK = threading.Lock()
+_FAST_PNG_TRIED = False
+_FAST_PNG_FN: Any = None
+
+
+def _try_fast_png_encoder() -> Any:
+    """Thread-safe lazy loader for Rust h3_fast_media.encode_png_rgb_ptr with PEP-420 namespace recovery."""
+    global _FAST_PNG_TRIED, _FAST_PNG_FN
+    if _FAST_PNG_TRIED:
+        return _FAST_PNG_FN
+    with _FAST_PNG_LOCK:
+        if _FAST_PNG_TRIED:
+            return _FAST_PNG_FN
+        enc_fn = None
+        try:
+            import h3_fast_media as _fm  # type: ignore[import-not-found]
+
+            cand = getattr(_fm, "encode_png_rgb_ptr", None)
+            if callable(cand):
+                enc_fn = cand
+        except Exception:
+            enc_fn = None
+        if enc_fn is None:
+            existing = sys.modules.get("h3_fast_media")
+            popped_ns = False
+            if existing is not None and getattr(existing, "__file__", None) is None:
+                sys.modules.pop("h3_fast_media", None)
+                popped_ns = True
+            added = False
+            for d in FAST_MEDIA_FALLBACK_DIRS:
+                if d and os.path.isdir(d) and os.access(d, os.R_OK | os.X_OK) and d not in sys.path:
+                    sys.path.insert(0, d)
+                    added = True
+            if added or popped_ns:
+                importlib.invalidate_caches()
+                try:
+                    import h3_fast_media as _fm2  # type: ignore[import-not-found]
+
+                    cand2 = getattr(_fm2, "encode_png_rgb_ptr", None)
+                    if callable(cand2):
+                        enc_fn = cand2
+                    elif getattr(_fm2, "__file__", None) is None:
+                        sys.modules.pop("h3_fast_media", None)
+                except Exception:
+                    bad_mod = sys.modules.get("h3_fast_media")
+                    if bad_mod is not None and getattr(bad_mod, "__file__", None) is None:
+                        sys.modules.pop("h3_fast_media", None)
+                    enc_fn = None
+        _FAST_PNG_FN = enc_fn
+        _FAST_PNG_TRIED = True
+        return _FAST_PNG_FN
+
+
+def _encode_usdu_tile_png_bytes(rgb_u8: np.ndarray) -> bytes:
+    """Encode an HxWx3 uint8 RGB tile to PNG via Rust h3_fast_media (zero-GIL fdeflate) with PIL fallback."""
+    import numpy as np
+
+    raw_arr = np.asarray(rgb_u8)
+    if (
+        raw_arr.ndim != _facade.RGB_CHANNELS
+        or int(raw_arr.shape[0]) <= 0
+        or int(raw_arr.shape[1]) <= 0
+        or int(raw_arr.shape[2]) != _facade.RGB_CHANNELS
+    ):
+        raise ValueError(f"Expected HxWx3 RGB tile with positive dims, got shape {tuple(raw_arr.shape)}")
+    if raw_arr.dtype != np.uint8:
+        raise ValueError(f"Expected uint8 RGB tile, got dtype {raw_arr.dtype}")
+    arr = np.ascontiguousarray(raw_arr, dtype=np.uint8)
+    h, w, _c = int(arr.shape[0]), int(arr.shape[1]), int(arr.shape[2])
+    fast_enc = _try_fast_png_encoder()
+    if fast_enc is not None:
+        return bytes(fast_enc(int(arr.ctypes.data), int(arr.nbytes), w, h, True))
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.fromarray(arr, mode="RGB").save(buf, format="PNG", compress_level=USDU_PIL_PNG_COMPRESS_LEVEL)
+    return buf.getvalue()
 
 AUDIO_SAMPLE_RATE_HZ = 32000
 
@@ -381,17 +466,22 @@ class TTMiniMaxH3UltimateUpscale:
             base_im = Image.fromarray(src_u8, mode="RGB").resize((out_w, out_h), Image.Resampling.LANCZOS)
             base_rgb = np.asarray(base_im, dtype=np.uint8)
 
-            def _run_tile(spec: dict[str, Any], canvas_rgb: np.ndarray, tile_den: float, tile_seed: int) -> np.ndarray:
+            def _run_tile(
+                spec: dict[str, Any],
+                canvas_rgb: np.ndarray,
+                tile_den: float,
+                tile_seed: int,
+                _usdu_tag: str = usdu_tag,
+            ) -> np.ndarray:
                 x, y, w, h = int(spec["x"]), int(spec["y"]), int(spec["w"]), int(spec["h"])
                 crop = canvas_rgb[y : y + h, x : x + w]
-                buf = io.BytesIO()
-                Image.fromarray(crop, mode="RGB").save(buf, format="PNG")
+                png_bytes = _encode_usdu_tile_png_bytes(crop)
                 payload = {
                     "prompt": full_prompt,
                     "model": "tt_usdu_stills",
-                    "batch_id": usdu_tag,
-                    "atomic_group": usdu_tag,
-                    "init_image_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
+                    "batch_id": _usdu_tag,
+                    "atomic_group": _usdu_tag,
+                    "init_image_b64": base64.b64encode(png_bytes).decode("ascii"),
                     "denoise": float(tile_den),
                     "size": f"{w}x{h}",
                     "min_generation_area": int(w * h),
@@ -547,8 +637,6 @@ BATCH_DEFAULT_BACKEND_LABEL = BATCH_BACKEND_LABELS[0]
 BATCH_BACKEND_LABEL_TO_KEY = {lbl: k for k, lbl in BATCH_BACKEND_TABLE}
 
 SEEDVR2_BATCH_MAX_TIMEOUT_S = 14400
-
-LOCAL_H3_3CARD_DIR = "./tt_minimax_h3"
 
 VUSDU_DEFAULT_PROMPT = (
     "integrated_multimodal_description:\n"

@@ -1264,7 +1264,7 @@ def _clear_decoder_gn_packed(dec_obj: Any, ttnn_mod: Any) -> int:
     for nm in _iter_decoder_norms(dec_obj):
         pk = getattr(nm, "_packed", None)
         if isinstance(pk, dict) and pk:
-            for _k, tup in pk.items():
+            for tup in pk.values():
                 _safe_free(ttnn_mod, *tup[2:])
                 cleared += 1
             pk.clear()
@@ -1503,7 +1503,7 @@ def _patch_dec_call_and_compact(
                 pk = getattr(nm, "_packed", None)
                 if isinstance(pk, dict) and pk:
                     saved_keys.append((nm, list(pk.keys())))
-                    for _k, tup in pk.items():
+                    for tup in pk.values():
                         _safe_free(ttnn_mod, *tup[2:])
                     pk.clear()
             moved = orig_compact(self)

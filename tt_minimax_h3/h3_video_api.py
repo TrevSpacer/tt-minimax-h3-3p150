@@ -1021,6 +1021,821 @@ class _ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+SYNC_EOF_THREAD_NAME_PREFIX_LEN = 10
+SYNC_EOF_JOIN_MULT = 2
+
+
+class _GatewayRequestHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = HTTP_CONN_TIMEOUT_S
+
+    @property
+    def _cfg(self) -> GatewayConfig:
+        return self.server.gateway_cfg  # type: ignore[attr-defined]
+
+    @property
+    def _job_store(self) -> _AsyncJobStore:
+        return self.server.job_store  # type: ignore[attr-defined]
+
+    @property
+    def _stack_manager(self) -> _StackSwitchManager:
+        return self.server.stack_manager  # type: ignore[attr-defined]
+
+    @property
+    def _sched_coord(self) -> _SchedulerCoordinator:
+        return self.server.scheduler_coord  # type: ignore[attr-defined]
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        print(f"[h3-video-api] {self.address_string()} - {fmt % args}", flush=True)
+
+    def _caller_uid_and_role(self) -> tuple[int | None, str | None]:
+        srv_addr = self.connection.getsockname()[:2] if self.connection is not None else self.server.server_address
+        uid = _sched.peer_uid(self.client_address, srv_addr)
+        role = _sched.resolve_tenant(uid, my_uid=os.getuid(), tenant_uids=self._cfg.tenant_uids)
+        return uid, role
+
+    def _caller_attribution(self) -> tuple[int | None, str, str]:
+        srv_addr = self.connection.getsockname()[:2] if self.connection is not None else self.server.server_address
+        uid = _sched.peer_uid(self.client_address, srv_addr)
+        tok_ok = verify_owner_token(self._cfg.owner_token_file, self.headers.get(OWNER_TOKEN_HEADER))
+        tenant, source = _sched.resolve_caller_attribution(
+            uid=uid,
+            my_uid=os.getuid(),
+            tenant_uids=self._cfg.tenant_uids,
+            owner_token_valid=tok_ok,
+            client_ip=str(self.client_address[0]) if self.client_address else None,
+            trusted_ips=self._cfg.trusted_operator_ips,
+            hdr_tenant=self.headers.get(_sched.H3_TENANT_HEADER),
+            hdr_source=self.headers.get(_sched.H3_SOURCE_HEADER),
+            default_local_source="video-api",
+            default_remote_source="lan-client",
+        )
+        return uid, tenant, source
+
+    def _send_json(self, code: int, obj: dict[str, Any], *, close: bool = False, head_only: bool = False) -> None:
+        raw = json.dumps(obj).encode("utf-8")
+        if close:
+            self.close_connection = True
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            if close:
+                self.send_header("Connection", "close")
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(raw)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+            self.close_connection = True
+
+    def _send_mp4(
+        self,
+        src: Any,
+        total_size: int,
+        meta: dict[str, Any],
+        *,
+        job_id: str | None = None,
+        head_only: bool = False,
+        range_hdr: str | None = None,
+    ) -> tuple[bool, bool]:
+        try:
+            rng = _parse_byte_range_header(range_hdr, total_size)
+            if rng == "invalid":
+                try:
+                    self.send_response(HTTP_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{total_size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    self.wfile.flush()
+                except OSError:
+                    self.close_connection = True
+                return False, False
+            if rng is not None:
+                start, end = rng
+                code = HTTP_PARTIAL_CONTENT
+                send_len = end - start + 1
+                is_full_body = False
+            else:
+                start, end = 0, max(0, total_size - 1)
+                code = HTTP_OK
+                send_len = total_size
+                is_full_body = not head_only
+            fname = f"h3_{job_id}.mp4" if (job_id and SAFE_JOB_ID_RE.match(job_id)) else "h3_video.mp4"
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(send_len))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                if rng is not None:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
+                self.send_header("X-H3-Metrics", _compact_metrics_header(meta))
+                self.end_headers()
+                if head_only or send_len == 0:
+                    self.wfile.flush()
+                    return True, is_full_body
+                if hasattr(src, "read"):
+                    if start > 0:
+                        src.seek(start)
+                    rem = send_len
+                    while rem > 0:
+                        chunk = src.read(min(VIEW_STREAM_CHUNK_BYTES, rem))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        rem -= len(chunk)
+                    if rem != 0:
+                        self.close_connection = True
+                        return False, False
+                elif isinstance(src, Path):
+                    with open(src, "rb") as fh:
+                        if start > 0:
+                            fh.seek(start)
+                        rem = send_len
+                        while rem > 0:
+                            chunk = fh.read(min(VIEW_STREAM_CHUNK_BYTES, rem))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            rem -= len(chunk)
+                    if rem != 0:
+                        self.close_connection = True
+                        return False, False
+                else:
+                    body_slice = src[start : start + send_len]
+                    if len(body_slice) != send_len:
+                        self.close_connection = True
+                        return False, False
+                    self.wfile.write(body_slice)
+                self.wfile.flush()
+                return True, is_full_body
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+                self.close_connection = True
+                return False, False
+        finally:
+            if hasattr(src, "close"):
+                try:
+                    src.close()
+                except OSError:
+                    pass
+
+    def _send_sse_events(self, jid: str) -> None:
+        job_store = self._job_store
+        ver0, st0 = job_store.status_with_version(jid)
+        if st0 is None:
+            self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "job not found"})
+            return
+        client_last_id: int | None = None
+        raw_last_id = self.headers.get("Last-Event-ID")
+        if raw_last_id is not None:
+            try:
+                client_last_id = int(str(raw_last_id).strip())
+            except ValueError:
+                client_last_id = None
+        self.close_connection = True
+        try:
+            self.send_response(HTTP_OK)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            last_ver = ver0
+            last_emitted_ver: int | None = None
+            cur_ver: int = ver0
+            cur_st: dict[str, Any] | None = st0
+            if (
+                client_last_id is not None
+                and client_last_id >= ver0
+                and st0.get("status") not in ("done", "failed", "cancelled")
+            ):
+                cur_st = None
+            while True:
+                if cur_st is not None and last_emitted_ver != cur_ver:
+                    ev_bytes = (
+                        f"id: {cur_ver}\nevent: status\n"
+                        f"data: {json.dumps(cur_st, separators=(',', ':'))}\n\n"
+                    ).encode("utf-8")
+                    self.wfile.write(ev_bytes)
+                    self.wfile.flush()
+                    last_emitted_ver = cur_ver
+                    if cur_st.get("status") in ("done", "failed", "cancelled"):
+                        break
+                next_ver, next_st = job_store.wait_next_event(jid, last_ver, timeout_s=SSE_KEEPALIVE_S)
+                if next_ver < 0:
+                    if not job_store.is_shutting_down():
+                        del_ev = (
+                            "event: deleted\n"
+                            f"data: {json.dumps({'ok': False, 'job_id': jid, 'status': 'deleted'}, separators=(',', ':'))}\n\n"
+                        ).encode("utf-8")
+                        self.wfile.write(del_ev)
+                        self.wfile.flush()
+                    break
+                last_ver = next_ver
+                if next_st is None:
+                    cur_v, cur_check = job_store.status_with_version(jid)
+                    if cur_check is None or cur_check.get("status") in ("done", "failed", "cancelled"):
+                        if cur_check is None and not job_store.is_shutting_down():
+                            del_ev = (
+                                "event: deleted\n"
+                                f"data: {json.dumps({'ok': False, 'job_id': jid, 'status': 'deleted'}, separators=(',', ':'))}\n\n"
+                            ).encode("utf-8")
+                            self.wfile.write(del_ev)
+                            self.wfile.flush()
+                        elif cur_check is not None and last_emitted_ver != cur_v:
+                            ev_bytes = (
+                                f"id: {cur_v}\nevent: status\n"
+                                f"data: {json.dumps(cur_check, separators=(',', ':'))}\n\n"
+                            ).encode("utf-8")
+                            self.wfile.write(ev_bytes)
+                            self.wfile.flush()
+                            last_emitted_ver = cur_v
+                        break
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    cur_st = None
+                else:
+                    cur_ver = next_ver
+                    cur_st = next_st
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+            self.close_connection = True
+
+    def _parse_strict_content_length(self, *, allow_zero: bool = False) -> int | None:
+        length, err = _core_io.parse_strict_content_length(self.headers, allow_zero=allow_zero)
+        if length is None:
+            msg = err or "invalid Content-Length"
+            if not allow_zero and msg == "invalid Content-Length 0":
+                msg = "payload size 0 must be > 0"
+            self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": msg}, close=True)
+            return None
+        return length
+
+    def _parse_generate_request(self) -> GenerateRequest | None:
+        if self.headers.get("Transfer-Encoding"):
+            self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "chunked Transfer-Encoding is not supported"}, close=True)
+            return None
+        content_len = self._parse_strict_content_length(allow_zero=False)
+        if content_len is None:
+            return None
+        if content_len > MAX_REQUEST_BYTES:
+            self._send_json(
+                HTTP_PAYLOAD_TOO_LARGE,
+                {"ok": False, "error": f"payload size {content_len} out of bounds (max {MAX_REQUEST_BYTES})"},
+                close=True,
+            )
+            return None
+        try:
+            raw_body = self.rfile.read(content_len)
+            if len(raw_body) != content_len:
+                self._send_json(
+                    HTTP_BAD_REQUEST,
+                    {"ok": False, "error": f"truncated request body ({len(raw_body)}/{content_len} bytes)"},
+                    close=True,
+                )
+                return None
+            payload = json.loads(raw_body.decode("utf-8"))
+            return validate_generate_payload(payload)
+        except BadRequestError as exc:
+            self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return None
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid JSON: {exc}"})
+            return None
+        except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError, OSError):
+            self.close_connection = True
+            return None
+
+    def _parse_json_object(self, max_bytes: int) -> dict[str, Any] | None:
+        if self.headers.get("Transfer-Encoding"):
+            self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "chunked Transfer-Encoding is not supported"}, close=True)
+            return None
+        content_len = self._parse_strict_content_length(allow_zero=False)
+        if content_len is None:
+            return None
+        if content_len > max_bytes:
+            self._send_json(
+                HTTP_PAYLOAD_TOO_LARGE,
+                {"ok": False, "error": f"payload size {content_len} out of bounds (max {max_bytes})"},
+                close=True,
+            )
+            return None
+        try:
+            raw_body = self.rfile.read(content_len)
+            if len(raw_body) != content_len:
+                self._send_json(
+                    HTTP_BAD_REQUEST,
+                    {"ok": False, "error": f"truncated request body ({len(raw_body)}/{content_len} bytes)"},
+                    close=True,
+                )
+                return None
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid JSON: {exc}"})
+            return None
+        except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError, OSError):
+            self.close_connection = True
+            return None
+        if not isinstance(payload, dict):
+            self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "JSON body must be an object"})
+            return None
+        return payload
+
+    def _drain_optional_small_body(self, max_bytes: int) -> bool:
+        """Reject Transfer-Encoding, validate Content-Length <= max_bytes, and drain cleanly for keep-alive."""
+        if self.headers.get("Transfer-Encoding"):
+            self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "chunked Transfer-Encoding is not supported"}, close=True)
+            return False
+        clen = self._parse_strict_content_length(allow_zero=True)
+        if clen is None:
+            return False
+        if clen > max_bytes:
+            self._send_json(
+                HTTP_PAYLOAD_TOO_LARGE,
+                {"ok": False, "error": f"payload size {clen} out of bounds (max {max_bytes})"},
+                close=True,
+            )
+            return False
+        if clen > 0:
+            try:
+                raw = self.rfile.read(clen)
+                if len(raw) != clen:
+                    self.close_connection = True
+            except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError, OSError):
+                self.close_connection = True
+        return True
+
+    def _serve_queue(self, *, query: str, head_only: bool) -> None:
+        qs = urllib.parse.parse_qs(query)
+        slim = (qs.get("slim") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+        try:
+            payload = self._sched_coord.get_unified_queue(slim=slim)
+        except Exception as exc:
+            self._send_json(HTTP_BAD_GATEWAY, {"ok": False, "error": f"ComfyUI queue unreachable: {exc}"}, head_only=head_only)
+            return
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        etag = f'"{hashlib.blake2b(raw, digest_size=QUEUE_ETAG_BYTES).hexdigest()}"'
+        if _etag_matches(self.headers.get("If-None-Match"), etag):
+            try:
+                self.send_response(HTTP_NOT_MODIFIED)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+                self.close_connection = True
+            return
+        try:
+            self.send_response(HTTP_OK)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(raw)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+            self.close_connection = True
+
+    def _build_metrics_payload(self) -> dict[str, Any]:
+        info = get_metrics_info(self._cfg, self._job_store, self._stack_manager)
+        info["scheduler"] = self._sched_coord.metrics_summary()
+        return info
+
+    def _send_control_ui(self, *, head_only: bool = False) -> None:
+        try:
+            import h3_control_ui as _ui
+        except ImportError as exc:
+            self._send_json(HTTP_SERVICE_UNAVAILABLE, {"ok": False, "error": f"Control Room UI unavailable: {exc}"}, head_only=head_only)
+            return
+        uid, _role = self._caller_uid_and_role()
+        ui_role = "operator" if (uid is not None and uid == os.getuid()) else "friend"
+        raw, hdrs = _ui.render_control_room_page(api_base="", role=ui_role)
+        try:
+            self.send_response(HTTP_OK)
+            for hk, hv in hdrs.items():
+                self.send_header(hk, hv)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(raw)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+            self.close_connection = True
+
+    def _serve_job_get_or_head(self, rest: str, query: str, *, head_only: bool) -> None:
+        if not head_only and rest.endswith("/events"):
+            jid = rest[: -len("/events")]
+            if not SAFE_JOB_ID_RE.match(jid):
+                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"})
+                return
+            self._send_sse_events(jid)
+            return
+        if rest.endswith("/result"):
+            jid = rest[: -len("/result")]
+            if not SAFE_JOB_ID_RE.match(jid):
+                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"}, head_only=head_only)
+                return
+            code, src, total_sz, meta = self._job_store.peek_result_info(jid)
+            if code != HTTP_OK or src is None:
+                self._send_json(code, meta, head_only=head_only)
+                return
+            sent_ok, is_full_body = self._send_mp4(
+                src, total_sz, meta, job_id=jid, head_only=head_only, range_hdr=self.headers.get("Range")
+            )
+            if not head_only and sent_ok and is_full_body:
+                qs = urllib.parse.parse_qs(query)
+                if any(v.strip().lower() in ("1", "true", "yes") for v in (qs.get("consume") or [])):
+                    self._job_store.mark_result_consumed(jid)
+            return
+        if not SAFE_JOB_ID_RE.match(rest):
+            self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"}, head_only=head_only)
+            return
+        st = self._job_store.status(rest)
+        if st is None:
+            self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "job not found"}, head_only=head_only)
+            return
+        self._send_json(HTTP_OK, st, head_only=head_only)
+
+    def _serve_common_read(self, *, head_only: bool) -> bool:
+        parsed = urllib.parse.urlsplit(self.path)
+        req_path = parsed.path
+        if req_path == "/ui":
+            self._send_control_ui(head_only=head_only)
+            return True
+        if req_path == "/health":
+            info = get_health_info(self._cfg)
+            self._send_json(HTTP_OK if info["ok"] else HTTP_BAD_GATEWAY, info, head_only=head_only)
+            return True
+        if req_path == "/stack":
+            self._send_json(HTTP_OK, self._stack_manager.get_stack_status(), head_only=head_only)
+            return True
+        if req_path == "/metrics":
+            self._send_json(HTTP_OK, self._build_metrics_payload(), head_only=head_only)
+            return True
+        if req_path == "/queue":
+            self._serve_queue(query=parsed.query, head_only=head_only)
+            return True
+        if req_path == "/scheduler/tasks":
+            self._send_json(HTTP_OK, {"ok": True, "tasks": self._sched_coord.external_tasks.snapshot()}, head_only=head_only)
+            return True
+        if req_path == "/capabilities":
+            self._send_json(HTTP_OK, get_capabilities_info(self._cfg), head_only=head_only)
+            return True
+        if req_path in ("/v1/loras", "/loras"):
+            self._send_json(HTTP_OK, discover_loras_catalog(self._cfg), head_only=head_only)
+            return True
+        if req_path == "/jobs":
+            self._send_json(HTTP_OK, {"ok": True, "jobs": self._job_store.list_jobs()}, head_only=head_only)
+            return True
+        if req_path.startswith("/jobs/"):
+            self._serve_job_get_or_head(req_path[len("/jobs/") :], parsed.query, head_only=head_only)
+            return True
+        return False
+
+    def do_HEAD(self) -> None:
+        if not self._serve_common_read(head_only=True):
+            self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"}, head_only=True)
+
+    def do_DELETE(self) -> None:
+        req_path = urllib.parse.urlsplit(self.path).path
+        if req_path.startswith("/jobs/"):
+            if not self._drain_optional_small_body(CANCEL_DRAIN_MAX_BYTES):
+                return
+            jid = req_path[len("/jobs/") :]
+            code, obj = self._job_store.delete_job(jid)
+            self._send_json(code, obj, close=bool(self.close_connection))
+            return
+        self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
+
+    def do_GET(self) -> None:
+        if self._serve_common_read(head_only=False):
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        req_path = parsed.path
+        if req_path == "/queue/telemetry":
+            qs = urllib.parse.parse_qs(parsed.query)
+            since_raw = (qs.get("since_s") or [None])[0]
+            limit_raw = (qs.get("limit") or [str(TELEMETRY_DEFAULT_LIMIT)])[0]
+            try:
+                since_s = _sched._require_finite_float(since_raw, "since_s") if since_raw is not None else None
+                if since_s is not None and since_s < 0.0:
+                    raise _sched.BadSchedulerInputError("since_s must be >= 0")
+                limit_n = _sched.parse_int_range(limit_raw, 1, TELEMETRY_MAX_LIMIT, "limit")
+            except (_sched.BadSchedulerInputError, ValueError) as exc:
+                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(HTTP_OK, self._sched_coord.get_telemetry(since_s=since_s, limit=limit_n))
+            return
+        if req_path == "/queue/insights":
+            qs = urllib.parse.parse_qs(parsed.query)
+            days_raw = (qs.get("days") or [str(_sched.DEFAULT_INSIGHTS_DAYS)])[0]
+            try:
+                days_n = _sched.parse_int_range(days_raw, 1, _sched.MAX_INSIGHTS_DAYS, "days")
+            except (_sched.BadSchedulerInputError, ValueError) as exc:
+                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(HTTP_OK, self._sched_coord.get_insights(days=days_n))
+            return
+        self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
+
+    def _post_stack(self) -> None:
+        payload = self._parse_json_object(MAX_STACK_REQUEST_BYTES)
+        if payload is None:
+            return
+        owner_tok = self.headers.get(OWNER_TOKEN_HEADER)
+        req_stack = payload.get("stack")
+        prev_stack: str | None = None
+        if self._cfg.allow_stack_switch and isinstance(req_stack, str) and req_stack.strip() in VALID_STACKS:
+            prev_stack = self._stack_manager.get_stack_status().get("active_stack")
+        code, resp_obj = self._stack_manager.request_switch(
+            req_stack,
+            owner_token=owner_tok,
+            caller_prompt_id=payload.get("caller_prompt_id"),
+        )
+        if code == HTTP_OK and resp_obj.get("switched"):
+            self._sched_coord._telemetry.record(
+                "stack_switch",
+                actor=_sched.OPERATOR,
+                target={"from_stack": prev_stack, "to_stack": resp_obj.get("active_stack")},
+                detail=f"Switched {prev_stack} -> {resp_obj.get('active_stack')}",
+                metrics={"switch_s": float(resp_obj.get("elapsed_s") or 0.0)},
+            )
+        self._send_json(code, resp_obj)
+
+    def _post_queue_turns(self) -> None:
+        uid, role = self._caller_uid_and_role()
+        if role is None:
+            self._send_json(HTTP_FORBIDDEN, {"ok": False, "error": "unrecognized local caller"}, close=True)
+            return
+        payload = self._parse_json_object(SCHEDULER_BODY_MAX_BYTES)
+        if payload is None:
+            return
+        actor = role
+        if uid == os.getuid() and payload.get("as") is not None:
+            try:
+                actor = _sched.validate_tag(payload.get("as"), "as", required=True) or role
+            except _sched.BadSchedulerInputError as exc:
+                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+        try:
+            code, resp_obj = self._sched_coord.apply_turn_action(actor, payload)
+        except (_sched.BadSchedulerInputError, BadRequestError) as exc:
+            self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        except _sched.SchedulerError as exc:
+            self._send_json(HTTP_CONFLICT, {"ok": False, "error": str(exc)})
+            return
+        except Exception as exc:
+            self._send_json(HTTP_BAD_GATEWAY, {"ok": False, "error": f"Scheduler unreachable: {exc}"})
+            return
+        self._send_json(code, resp_obj)
+
+    def _post_scheduler_task(self, req_path: str) -> None:
+        uid, _role = self._caller_uid_and_role()
+        authed = (uid == os.getuid()) or verify_owner_token(self._cfg.owner_token_file, self.headers.get(OWNER_TOKEN_HEADER))
+        if not authed:
+            self._send_json(HTTP_FORBIDDEN, {"ok": False, "error": "forbidden"}, close=True)
+            return
+        payload = self._parse_json_object(SCHEDULER_BODY_MAX_BYTES)
+        if payload is None:
+            return
+        sched_coord = self._sched_coord
+        try:
+            if req_path == "/scheduler/tasks/register":
+                raw_tid = payload.get("task_id")
+                if not isinstance(raw_tid, str):
+                    raise _sched.BadSchedulerInputError("task_id must be a string")
+                raw_name = "" if payload.get("name", "") is None else payload.get("name", "")
+                if not isinstance(raw_name, str):
+                    raise _sched.BadSchedulerInputError("name must be a string")
+                raw_tenant = _sched.OPERATOR if payload.get("tenant", _sched.OPERATOR) is None else payload.get("tenant", _sched.OPERATOR)
+                if not isinstance(raw_tenant, str):
+                    raise _sched.BadSchedulerInputError("tenant must be a string")
+                raw_progress = "" if payload.get("progress", "") is None else payload.get("progress", "")
+                if not isinstance(raw_progress, str):
+                    raise _sched.BadSchedulerInputError("progress must be a string")
+                raw_resumable = payload.get("resumable", True)
+                resumable_val = True if raw_resumable is None else _parse_bool_flag(raw_resumable, "resumable")
+                task_obj = sched_coord.external_tasks.register(
+                    raw_tid,
+                    name=raw_name,
+                    tenant=raw_tenant or _sched.OPERATOR,
+                    resumable=resumable_val,
+                    batch_id=payload.get("batch_id"),
+                    source=payload.get("source") or self.headers.get(_sched.H3_SOURCE_HEADER),
+                    model=payload.get("model"),
+                    heartbeat_ttl_s=payload.get("heartbeat_ttl_s", _sched.DEFAULT_TASK_HEARTBEAT_TTL_S),
+                    progress=raw_progress,
+                )
+                sched_coord.sync_external_holds()
+                sched_coord._wake.set()
+                self._send_json(HTTP_OK, {"ok": True, "task": task_obj})
+                return
+            rest = req_path[len("/scheduler/tasks/") :]
+            if rest.endswith("/heartbeat"):
+                tid = rest[: -len("/heartbeat")]
+                try:
+                    q_snap = sched_coord.get_unified_queue()
+                    prio_act = bool(q_snap.get("priority_stack"))
+                    now_vid = q_snap.get("now")
+                    sv2_pids = self._job_store.active_seedvr2_caller_prompt_ids()
+                    now_is_sv2_owner = (
+                        isinstance(now_vid, dict)
+                        and bool(sv2_pids)
+                        and str(now_vid.get("work_id") or "") in sv2_pids
+                    )
+                    inf_waiting = [
+                        w
+                        for w in (q_snap.get("waiting") or [])
+                        if not (isinstance(w, dict) and w.get("kind") == "external")
+                    ]
+                    cards_idle = (
+                        (now_vid is None or now_is_sv2_owner)
+                        and (q_snap.get("now_image") is None)
+                        and not inf_waiting
+                        and not (q_snap.get("waiting_images") or [])
+                        and not prio_act
+                    )
+                except Exception:
+                    prio_act, cards_idle = False, False
+                hb = sched_coord.external_tasks.heartbeat(
+                    tid,
+                    progress=payload.get("progress"),
+                    priority_active=prio_act,
+                    cards_idle_for_resume=cards_idle,
+                )
+                self._send_json(HTTP_OK, hb)
+                return
+            if rest.endswith("/state"):
+                tid = rest[: -len("/state")]
+                task_obj = sched_coord.external_tasks.set_state(
+                    tid,
+                    str(payload.get("state") or ""),
+                    progress=payload.get("progress"),
+                    error=payload.get("error"),
+                    stages=payload.get("stages"),
+                )
+                sched_coord.sync_external_holds()
+                sched_coord._wake.set()
+                self._send_json(HTTP_OK, {"ok": True, "task": task_obj})
+                return
+        except (_sched.BadSchedulerInputError, BadRequestError) as exc:
+            self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        except _sched.SchedulerError as exc:
+            self._send_json(HTTP_CONFLICT, {"ok": False, "error": str(exc)})
+            return
+        self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
+
+    def _post_jobs_submit(self) -> None:
+        req = self._parse_generate_request()
+        if req is None:
+            return
+        idem_key = self.headers.get(IDEMPOTENCY_KEY_HEADER)
+        _uid, req_owner, req_source = self._caller_attribution()
+        owner_authed = verify_owner_token(self._cfg.owner_token_file, self.headers.get(OWNER_TOKEN_HEADER))
+        try:
+            _jid, st = self._stack_manager.try_enter_job_submission(
+                lambda: self._job_store.submit(
+                    req,
+                    idempotency_key=idem_key,
+                    owner=req_owner,
+                    source=req_source,
+                    owner_authed=owner_authed,
+                )
+            )
+        except BadRequestError as exc:
+            self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        except _ServiceShuttingDownError as exc:
+            self._send_json(HTTP_SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)}, close=True)
+            return
+        except (_StackSwitchingConflictError, _IdempotencyConflictError) as exc:
+            self._send_json(HTTP_CONFLICT, {"ok": False, "error": str(exc)})
+            return
+        except RuntimeError as exc:
+            self._send_json(HTTP_TOO_MANY_REQUESTS, {"ok": False, "error": str(exc)})
+            return
+        self._send_json(HTTP_ACCEPTED, st)
+
+    def _post_jobs_cancel(self, req_path: str) -> None:
+        if not self._drain_optional_small_body(CANCEL_DRAIN_MAX_BYTES):
+            return
+        jid = req_path[len("/jobs/") : -len("/cancel")]
+        if not SAFE_JOB_ID_RE.match(jid):
+            self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"}, close=bool(self.close_connection))
+            return
+        st = self._job_store.cancel(jid)
+        if st is None:
+            self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "job not found"}, close=bool(self.close_connection))
+            return
+        self._send_json(HTTP_OK, st, close=bool(self.close_connection))
+
+    def _post_generate(self) -> None:
+        req = self._parse_generate_request()
+        if req is None:
+            return
+        if req.mode == "seedvr2_7b":
+            self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "mode='seedvr2_7b' requires async POST /jobs"})
+            return
+        stack_manager = self._stack_manager
+        job_store = self._job_store
+        try:
+            stack_manager.try_enter_sync_generate()
+        except _StackSwitchingConflictError as exc:
+            self._send_json(HTTP_CONFLICT, {"ok": False, "error": str(exc)})
+            return
+
+        sync_id, sync_cancel, sync_on_pid = job_store.register_sync_job()
+        eof_stop = threading.Event()
+        client_sock = self.connection
+
+        def _watch_client_eof() -> None:
+            sel = selectors.DefaultSelector()
+            try:
+                sel.register(client_sock, selectors.EVENT_READ)
+            except (OSError, ValueError):
+                sel.close()
+                return
+            try:
+                while not eof_stop.is_set() and not sync_cancel.is_set():
+                    try:
+                        events = sel.select(timeout=SYNC_EOF_POLL_S)
+                    except (OSError, ValueError):
+                        job_store.cancel_sync_job(sync_id)
+                        return
+                    if events:
+                        try:
+                            peek = client_sock.recv(1, socket.MSG_PEEK)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            job_store.cancel_sync_job(sync_id)
+                            return
+                        if peek == b"":
+                            job_store.cancel_sync_job(sync_id)
+                            return
+                        return
+            finally:
+                sel.close()
+
+        eof_th = threading.Thread(
+            target=_watch_client_eof, name=f"h3-eof-{sync_id[:SYNC_EOF_THREAD_NAME_PREFIX_LEN]}", daemon=True
+        )
+        eof_th.start()
+        _uid, sync_owner, sync_source = self._caller_attribution()
+        try:
+            mp4_bytes, metrics = execute_generate(
+                self._cfg,
+                req,
+                cancel_event=sync_cancel,
+                on_prompt_id=sync_on_pid,
+                owner=sync_owner,
+                source=sync_source,
+            )
+        except _JobCancelledError as exc:
+            self._send_json(HTTP_GONE, {"ok": False, "error": str(exc)})
+            return
+        except QualityGateFailedError as exc:
+            job_store.record_error()
+            self._send_json(HTTP_UNPROCESSABLE, {"ok": False, "error": str(exc), "metrics": exc.metrics})
+            return
+        except TimeoutError as exc:
+            job_store.record_error()
+            self._send_json(HTTP_GATEWAY_TIMEOUT, {"ok": False, "error": str(exc)})
+            return
+        except Exception as exc:
+            job_store.record_error()
+            print(f"[h3-video-api] ERROR: {exc}", flush=True)
+            self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": str(exc)})
+            return
+        finally:
+            eof_stop.set()
+            eof_th.join(timeout=SYNC_EOF_POLL_S * SYNC_EOF_JOIN_MULT)
+            job_store.unregister_sync_job(sync_id)
+            stack_manager.leave_sync_generate()
+
+        self._send_mp4(mp4_bytes, len(mp4_bytes), metrics, job_id=str(metrics.get("job_id") or ""))
+
+    def do_POST(self) -> None:
+        req_path = urllib.parse.urlsplit(self.path).path
+        if req_path == "/stack":
+            self._post_stack()
+        elif req_path == "/queue/turns":
+            self._post_queue_turns()
+        elif req_path == "/scheduler/tasks/register" or req_path.startswith("/scheduler/tasks/"):
+            self._post_scheduler_task(req_path)
+        elif req_path == "/jobs":
+            self._post_jobs_submit()
+        elif req_path.startswith("/jobs/") and req_path.endswith("/cancel"):
+            self._post_jobs_cancel(req_path)
+        elif req_path == "/generate":
+            self._post_generate()
+        else:
+            self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
+
+
 def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer:
     job_store = _AsyncJobStore(cfg)
     stack_manager = _StackSwitchManager(cfg, job_store)
@@ -1029,863 +1844,8 @@ def create_gateway_server(cfg: GatewayConfig) -> http.server.ThreadingHTTPServer
     job_store.set_external_card_holder_fn(sched_coord.external_tasks.has_running_card_holder)
     stack_manager.set_external_card_holder_fn(sched_coord.external_tasks.has_running_card_holder)
 
-    class _Handler(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-        timeout = HTTP_CONN_TIMEOUT_S
-
-        def log_message(self, fmt: str, *args: Any) -> None:
-            print(f"[h3-video-api] {self.address_string()} - {fmt % args}", flush=True)
-
-        def _caller_uid_and_role(self) -> tuple[int | None, str | None]:
-            srv_addr = self.connection.getsockname()[:2] if self.connection is not None else self.server.server_address
-            uid = _sched.peer_uid(self.client_address, srv_addr)
-            role = _sched.resolve_tenant(uid, my_uid=os.getuid(), tenant_uids=cfg.tenant_uids)
-            return uid, role
-
-        def _caller_attribution(self) -> tuple[int | None, str, str]:
-            srv_addr = self.connection.getsockname()[:2] if self.connection is not None else self.server.server_address
-            uid = _sched.peer_uid(self.client_address, srv_addr)
-            tok_ok = verify_owner_token(cfg.owner_token_file, self.headers.get(OWNER_TOKEN_HEADER))
-            tenant, source = _sched.resolve_caller_attribution(
-                uid=uid,
-                my_uid=os.getuid(),
-                tenant_uids=cfg.tenant_uids,
-                owner_token_valid=tok_ok,
-                client_ip=str(self.client_address[0]) if self.client_address else None,
-                trusted_ips=cfg.trusted_operator_ips,
-                hdr_tenant=self.headers.get(_sched.H3_TENANT_HEADER),
-                hdr_source=self.headers.get(_sched.H3_SOURCE_HEADER),
-                default_local_source="video-api",
-                default_remote_source="lan-client",
-            )
-            return uid, tenant, source
-
-        def _send_json(self, code: int, obj: dict[str, Any], *, close: bool = False, head_only: bool = False) -> None:
-            raw = json.dumps(obj).encode("utf-8")
-            if close:
-                self.close_connection = True
-            try:
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                if close:
-                    self.send_header("Connection", "close")
-                self.end_headers()
-                if not head_only:
-                    self.wfile.write(raw)
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
-                self.close_connection = True
-
-        def _send_mp4(
-            self,
-            src: Any,
-            total_size: int,
-            meta: dict[str, Any],
-            *,
-            job_id: str | None = None,
-            head_only: bool = False,
-            range_hdr: str | None = None,
-        ) -> tuple[bool, bool]:
-            try:
-                rng = _parse_byte_range_header(range_hdr, total_size)
-                if rng == "invalid":
-                    try:
-                        self.send_response(HTTP_RANGE_NOT_SATISFIABLE)
-                        self.send_header("Content-Range", f"bytes */{total_size}")
-                        self.send_header("Content-Length", "0")
-                        self.end_headers()
-                        self.wfile.flush()
-                    except OSError:
-                        self.close_connection = True
-                    return False, False
-                if rng is not None:
-                    start, end = rng
-                    code = HTTP_PARTIAL_CONTENT
-                    send_len = end - start + 1
-                    is_full_body = False
-                else:
-                    start, end = 0, max(0, total_size - 1)
-                    code = HTTP_OK
-                    send_len = total_size
-                    is_full_body = not head_only
-                fname = f"h3_{job_id}.mp4" if (job_id and SAFE_JOB_ID_RE.match(job_id)) else "h3_video.mp4"
-                try:
-                    self.send_response(code)
-                    self.send_header("Content-Type", "video/mp4")
-                    self.send_header("Content-Length", str(send_len))
-                    self.send_header("Accept-Ranges", "bytes")
-                    self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
-                    if rng is not None:
-                        self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
-                    self.send_header("X-H3-Metrics", _compact_metrics_header(meta))
-                    self.end_headers()
-                    if head_only or send_len == 0:
-                        self.wfile.flush()
-                        return True, is_full_body
-                    if hasattr(src, "read"):
-                        if start > 0:
-                            src.seek(start)
-                        rem = send_len
-                        while rem > 0:
-                            chunk = src.read(min(VIEW_STREAM_CHUNK_BYTES, rem))
-                            if not chunk:
-                                break
-                            self.wfile.write(chunk)
-                            rem -= len(chunk)
-                        if rem != 0:
-                            self.close_connection = True
-                            return False, False
-                    elif isinstance(src, Path):
-                        with open(src, "rb") as fh:
-                            if start > 0:
-                                fh.seek(start)
-                            rem = send_len
-                            while rem > 0:
-                                chunk = fh.read(min(VIEW_STREAM_CHUNK_BYTES, rem))
-                                if not chunk:
-                                    break
-                                self.wfile.write(chunk)
-                                rem -= len(chunk)
-                        if rem != 0:
-                            self.close_connection = True
-                            return False, False
-                    else:
-                        body_slice = src[start : start + send_len]
-                        if len(body_slice) != send_len:
-                            self.close_connection = True
-                            return False, False
-                        self.wfile.write(body_slice)
-                    self.wfile.flush()
-                    return True, is_full_body
-                except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
-                    self.close_connection = True
-                    return False, False
-            finally:
-                if hasattr(src, "close"):
-                    try:
-                        src.close()
-                    except OSError:
-                        pass
-
-        def _send_sse_events(self, jid: str) -> None:
-            ver0, st0 = job_store.status_with_version(jid)
-            if st0 is None:
-                self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "job not found"})
-                return
-            client_last_id: int | None = None
-            raw_last_id = self.headers.get("Last-Event-ID")
-            if raw_last_id is not None:
-                try:
-                    client_last_id = int(str(raw_last_id).strip())
-                except ValueError:
-                    client_last_id = None
-            self.close_connection = True
-            try:
-                self.send_response(HTTP_OK)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                last_ver = ver0
-                last_emitted_ver: int | None = None
-                cur_ver: int = ver0
-                cur_st: dict[str, Any] | None = st0
-                if (
-                    client_last_id is not None
-                    and client_last_id >= ver0
-                    and st0.get("status") not in ("done", "failed", "cancelled")
-                ):
-                    cur_st = None
-                while True:
-                    if cur_st is not None and last_emitted_ver != cur_ver:
-                        ev_bytes = (
-                            f"id: {cur_ver}\nevent: status\n"
-                            f"data: {json.dumps(cur_st, separators=(',', ':'))}\n\n"
-                        ).encode("utf-8")
-                        self.wfile.write(ev_bytes)
-                        self.wfile.flush()
-                        last_emitted_ver = cur_ver
-                        if cur_st.get("status") in ("done", "failed", "cancelled"):
-                            break
-                    next_ver, next_st = job_store.wait_next_event(jid, last_ver, timeout_s=SSE_KEEPALIVE_S)
-                    if next_ver < 0:
-                        if not job_store.is_shutting_down():
-                            del_ev = (
-                                "event: deleted\n"
-                                f"data: {json.dumps({'ok': False, 'job_id': jid, 'status': 'deleted'}, separators=(',', ':'))}\n\n"
-                            ).encode("utf-8")
-                            self.wfile.write(del_ev)
-                            self.wfile.flush()
-                        break
-                    last_ver = next_ver
-                    if next_st is None:
-                        cur_v, cur_check = job_store.status_with_version(jid)
-                        if cur_check is None or cur_check.get("status") in ("done", "failed", "cancelled"):
-                            if cur_check is None and not job_store.is_shutting_down():
-                                del_ev = (
-                                    "event: deleted\n"
-                                    f"data: {json.dumps({'ok': False, 'job_id': jid, 'status': 'deleted'}, separators=(',', ':'))}\n\n"
-                                ).encode("utf-8")
-                                self.wfile.write(del_ev)
-                                self.wfile.flush()
-                            elif cur_check is not None and last_emitted_ver != cur_v:
-                                ev_bytes = (
-                                    f"id: {cur_v}\nevent: status\n"
-                                    f"data: {json.dumps(cur_check, separators=(',', ':'))}\n\n"
-                                ).encode("utf-8")
-                                self.wfile.write(ev_bytes)
-                                self.wfile.flush()
-                                last_emitted_ver = cur_v
-                            break
-                        self.wfile.write(b": keepalive\n\n")
-                        self.wfile.flush()
-                        cur_st = None
-                    else:
-                        cur_ver = next_ver
-                        cur_st = next_st
-            except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
-                self.close_connection = True
-
-        def _parse_strict_content_length(self, *, allow_zero: bool = False) -> int | None:
-            length, err = _core_io.parse_strict_content_length(self.headers, allow_zero=allow_zero)
-            if length is None:
-                msg = err or "invalid Content-Length"
-                if not allow_zero and msg == "invalid Content-Length 0":
-                    msg = "payload size 0 must be > 0"
-                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": msg}, close=True)
-                return None
-            return length
-
-        def _parse_generate_request(self) -> GenerateRequest | None:
-            if self.headers.get("Transfer-Encoding"):
-                self._send_json(
-                    HTTP_BAD_REQUEST,
-                    {"ok": False, "error": "chunked Transfer-Encoding is not supported"},
-                    close=True,
-                )
-                return None
-            content_len = self._parse_strict_content_length(allow_zero=False)
-            if content_len is None:
-                return None
-            if content_len > MAX_REQUEST_BYTES:
-                self._send_json(
-                    HTTP_PAYLOAD_TOO_LARGE,
-                    {"ok": False, "error": f"payload size {content_len} out of bounds (max {MAX_REQUEST_BYTES})"},
-                    close=True,
-                )
-                return None
-            try:
-                raw_body = self.rfile.read(content_len)
-                if len(raw_body) != content_len:
-                    self._send_json(
-                        HTTP_BAD_REQUEST,
-                        {"ok": False, "error": f"truncated request body ({len(raw_body)}/{content_len} bytes)"},
-                        close=True,
-                    )
-                    return None
-                payload = json.loads(raw_body.decode("utf-8"))
-                return validate_generate_payload(payload)
-            except BadRequestError as exc:
-                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
-                return None
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid JSON: {exc}"})
-                return None
-            except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError, OSError):
-                self.close_connection = True
-                return None
-
-        def _parse_json_object(self, max_bytes: int) -> dict[str, Any] | None:
-            if self.headers.get("Transfer-Encoding"):
-                self._send_json(
-                    HTTP_BAD_REQUEST,
-                    {"ok": False, "error": "chunked Transfer-Encoding is not supported"},
-                    close=True,
-                )
-                return None
-            content_len = self._parse_strict_content_length(allow_zero=False)
-            if content_len is None:
-                return None
-            if content_len > max_bytes:
-                self._send_json(
-                    HTTP_PAYLOAD_TOO_LARGE,
-                    {"ok": False, "error": f"payload size {content_len} out of bounds (max {max_bytes})"},
-                    close=True,
-                )
-                return None
-            try:
-                raw_body = self.rfile.read(content_len)
-                if len(raw_body) != content_len:
-                    self._send_json(
-                        HTTP_BAD_REQUEST,
-                        {"ok": False, "error": f"truncated request body ({len(raw_body)}/{content_len} bytes)"},
-                        close=True,
-                    )
-                    return None
-                payload = json.loads(raw_body.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": f"invalid JSON: {exc}"})
-                return None
-            except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError, OSError):
-                self.close_connection = True
-                return None
-            if not isinstance(payload, dict):
-                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "JSON body must be an object"})
-                return None
-            return payload
-
-        def _drain_optional_small_body(self, max_bytes: int) -> bool:
-            """Reject Transfer-Encoding, validate Content-Length <= max_bytes, and drain cleanly for keep-alive."""
-            if self.headers.get("Transfer-Encoding"):
-                self._send_json(
-                    HTTP_BAD_REQUEST,
-                    {"ok": False, "error": "chunked Transfer-Encoding is not supported"},
-                    close=True,
-                )
-                return False
-            clen = self._parse_strict_content_length(allow_zero=True)
-            if clen is None:
-                return False
-            if clen > max_bytes:
-                self._send_json(
-                    HTTP_PAYLOAD_TOO_LARGE,
-                    {"ok": False, "error": f"payload size {clen} out of bounds (max {max_bytes})"},
-                    close=True,
-                )
-                return False
-            if clen > 0:
-                try:
-                    raw = self.rfile.read(clen)
-                    if len(raw) != clen:
-                        self.close_connection = True
-                except (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError, OSError):
-                    self.close_connection = True
-            return True
-
-        def _serve_queue(self, *, query: str, head_only: bool) -> None:
-            qs = urllib.parse.parse_qs(query)
-            slim_raw = (qs.get("slim") or ["0"])[0].strip().lower()
-            slim = slim_raw in ("1", "true", "yes")
-            try:
-                payload = sched_coord.get_unified_queue(slim=slim)
-            except Exception as exc:
-                self._send_json(
-                    HTTP_BAD_GATEWAY,
-                    {"ok": False, "error": f"ComfyUI queue unreachable: {exc}"},
-                    head_only=head_only,
-                )
-                return
-            raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-            etag = f'"{hashlib.blake2b(raw, digest_size=QUEUE_ETAG_BYTES).hexdigest()}"'
-            if _etag_matches(self.headers.get("If-None-Match"), etag):
-                try:
-                    self.send_response(HTTP_NOT_MODIFIED)
-                    self.send_header("ETag", etag)
-                    self.send_header("Cache-Control", "no-cache")
-                    self.end_headers()
-                    self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
-                    self.close_connection = True
-                return
-            try:
-                self.send_response(HTTP_OK)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.send_header("ETag", etag)
-                self.send_header("Cache-Control", "no-cache")
-                self.end_headers()
-                if not head_only:
-                    self.wfile.write(raw)
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
-                self.close_connection = True
-
-        def _build_metrics_payload(self) -> dict[str, Any]:
-            info = get_metrics_info(cfg, job_store, stack_manager)
-            info["scheduler"] = sched_coord.metrics_summary()
-            return info
-
-        def _send_control_ui(self, *, head_only: bool = False) -> None:
-            try:
-                import h3_control_ui as _ui
-            except ImportError as exc:
-                self._send_json(HTTP_SERVICE_UNAVAILABLE, {"ok": False, "error": f"Control Room UI unavailable: {exc}"}, head_only=head_only)
-                return
-            uid, _role = self._caller_uid_and_role()
-            ui_role = "operator" if (uid is not None and uid == os.getuid()) else "friend"
-            raw, hdrs = _ui.render_control_room_page(api_base="", role=ui_role)
-            try:
-                self.send_response(HTTP_OK)
-                for hk, hv in hdrs.items():
-                    self.send_header(hk, hv)
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                if not head_only:
-                    self.wfile.write(raw)
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
-                self.close_connection = True
-
-        def do_HEAD(self) -> None:
-            parsed = urllib.parse.urlsplit(self.path)
-            req_path = parsed.path
-            if req_path == "/ui":
-                self._send_control_ui(head_only=True)
-                return
-            if req_path == "/health":
-                info = get_health_info(cfg)
-                self._send_json(HTTP_OK if info["ok"] else HTTP_BAD_GATEWAY, info, head_only=True)
-                return
-            if req_path == "/stack":
-                self._send_json(HTTP_OK, stack_manager.get_stack_status(), head_only=True)
-                return
-            if req_path == "/metrics":
-                self._send_json(HTTP_OK, self._build_metrics_payload(), head_only=True)
-                return
-            if req_path == "/queue":
-                self._serve_queue(query=parsed.query, head_only=True)
-                return
-            if req_path == "/scheduler/tasks":
-                self._send_json(HTTP_OK, {"ok": True, "tasks": sched_coord.external_tasks.snapshot()}, head_only=True)
-                return
-            if req_path == "/capabilities":
-                self._send_json(HTTP_OK, get_capabilities_info(cfg), head_only=True)
-                return
-            if req_path in ("/v1/loras", "/loras"):
-                self._send_json(HTTP_OK, discover_loras_catalog(cfg), head_only=True)
-                return
-            if req_path == "/jobs":
-                self._send_json(HTTP_OK, {"ok": True, "jobs": job_store.list_jobs()}, head_only=True)
-                return
-            if req_path.startswith("/jobs/"):
-                rest = req_path[len("/jobs/") :]
-                if rest.endswith("/result"):
-                    jid = rest[: -len("/result")]
-                    if not SAFE_JOB_ID_RE.match(jid):
-                        self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"}, head_only=True)
-                        return
-                    code, src, total_sz, meta = job_store.peek_result_info(jid)
-                    if code != HTTP_OK or src is None:
-                        self._send_json(code, meta, head_only=True)
-                        return
-                    self._send_mp4(src, total_sz, meta, job_id=jid, head_only=True, range_hdr=self.headers.get("Range"))
-                    return
-                if not SAFE_JOB_ID_RE.match(rest):
-                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"}, head_only=True)
-                    return
-                st = job_store.status(rest)
-                if st is None:
-                    self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "job not found"}, head_only=True)
-                    return
-                self._send_json(HTTP_OK, st, head_only=True)
-                return
-            self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"}, head_only=True)
-
-        def do_DELETE(self) -> None:
-            req_path = urllib.parse.urlsplit(self.path).path
-            if req_path.startswith("/jobs/"):
-                if not self._drain_optional_small_body(CANCEL_DRAIN_MAX_BYTES):
-                    return
-                jid = req_path[len("/jobs/") :]
-                code, obj = job_store.delete_job(jid)
-                self._send_json(code, obj, close=bool(self.close_connection))
-                return
-            self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
-
-        def do_GET(self) -> None:
-            parsed = urllib.parse.urlsplit(self.path)
-            req_path = parsed.path
-            if req_path == "/ui":
-                self._send_control_ui(head_only=False)
-                return
-            if req_path == "/health":
-                info = get_health_info(cfg)
-                self._send_json(HTTP_OK if info["ok"] else HTTP_BAD_GATEWAY, info)
-                return
-            if req_path == "/stack":
-                self._send_json(HTTP_OK, stack_manager.get_stack_status())
-                return
-            if req_path == "/metrics":
-                self._send_json(HTTP_OK, self._build_metrics_payload())
-                return
-            if req_path == "/queue":
-                self._serve_queue(query=parsed.query, head_only=False)
-                return
-            if req_path == "/queue/telemetry":
-                qs = urllib.parse.parse_qs(parsed.query)
-                since_raw = (qs.get("since_s") or [None])[0]
-                limit_raw = (qs.get("limit") or [str(TELEMETRY_DEFAULT_LIMIT)])[0]
-                try:
-                    since_s = _sched._require_finite_float(since_raw, "since_s") if since_raw is not None else None
-                    if since_s is not None and since_s < 0.0:
-                        raise _sched.BadSchedulerInputError("since_s must be >= 0")
-                    limit_n = _sched.parse_int_range(limit_raw, 1, TELEMETRY_MAX_LIMIT, "limit")
-                except (_sched.BadSchedulerInputError, ValueError) as exc:
-                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
-                    return
-                self._send_json(HTTP_OK, sched_coord.get_telemetry(since_s=since_s, limit=limit_n))
-                return
-            if req_path == "/queue/insights":
-                qs = urllib.parse.parse_qs(parsed.query)
-                days_raw = (qs.get("days") or [str(_sched.DEFAULT_INSIGHTS_DAYS)])[0]
-                try:
-                    days_n = _sched.parse_int_range(days_raw, 1, _sched.MAX_INSIGHTS_DAYS, "days")
-                except (_sched.BadSchedulerInputError, ValueError) as exc:
-                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
-                    return
-                self._send_json(HTTP_OK, sched_coord.get_insights(days=days_n))
-                return
-            if req_path == "/scheduler/tasks":
-                self._send_json(HTTP_OK, {"ok": True, "tasks": sched_coord.external_tasks.snapshot()})
-                return
-            if req_path == "/capabilities":
-                self._send_json(HTTP_OK, get_capabilities_info(cfg))
-                return
-            if req_path in ("/v1/loras", "/loras"):
-                self._send_json(HTTP_OK, discover_loras_catalog(cfg))
-                return
-            if req_path == "/jobs":
-                self._send_json(HTTP_OK, {"ok": True, "jobs": job_store.list_jobs()})
-                return
-            if req_path.startswith("/jobs/"):
-                rest = req_path[len("/jobs/") :]
-                if rest.endswith("/events"):
-                    jid = rest[: -len("/events")]
-                    if not SAFE_JOB_ID_RE.match(jid):
-                        self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"})
-                        return
-                    self._send_sse_events(jid)
-                    return
-                if rest.endswith("/result"):
-                    jid = rest[: -len("/result")]
-                    if not SAFE_JOB_ID_RE.match(jid):
-                        self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"})
-                        return
-                    qs = urllib.parse.parse_qs(parsed.query)
-                    consume_vals = qs.get("consume") or []
-                    want_consume = any(v.strip().lower() in ("1", "true", "yes") for v in consume_vals)
-                    code, src, total_sz, meta = job_store.peek_result_info(jid)
-                    if code != HTTP_OK or src is None:
-                        self._send_json(code, meta)
-                        return
-                    sent_ok, is_full_body = self._send_mp4(
-                        src,
-                        total_sz,
-                        meta,
-                        job_id=jid,
-                        head_only=False,
-                        range_hdr=self.headers.get("Range"),
-                    )
-                    if sent_ok and is_full_body and want_consume:
-                        job_store.mark_result_consumed(jid)
-                    return
-                if not SAFE_JOB_ID_RE.match(rest):
-                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "invalid job_id"})
-                    return
-                st = job_store.status(rest)
-                if st is None:
-                    self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "job not found"})
-                    return
-                self._send_json(HTTP_OK, st)
-                return
-            self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
-
-        def do_POST(self) -> None:
-            req_path = urllib.parse.urlsplit(self.path).path
-            if req_path == "/stack":
-                payload = self._parse_json_object(MAX_STACK_REQUEST_BYTES)
-                if payload is None:
-                    return
-                owner_tok = self.headers.get(OWNER_TOKEN_HEADER)
-                req_stack = payload.get("stack")
-                prev_stack: str | None = None
-                if cfg.allow_stack_switch and isinstance(req_stack, str) and req_stack.strip() in VALID_STACKS:
-                    prev_stack = stack_manager.get_stack_status().get("active_stack")
-                code, resp_obj = stack_manager.request_switch(
-                    req_stack,
-                    owner_token=owner_tok,
-                    caller_prompt_id=payload.get("caller_prompt_id"),
-                )
-                if code == HTTP_OK and resp_obj.get("switched"):
-                    sched_coord._telemetry.record(
-                        "stack_switch",
-                        actor=_sched.OPERATOR,
-                        target={"from_stack": prev_stack, "to_stack": resp_obj.get("active_stack")},
-                        detail=f"Switched {prev_stack} -> {resp_obj.get('active_stack')}",
-                        metrics={"switch_s": float(resp_obj.get("elapsed_s") or 0.0)},
-                    )
-                self._send_json(code, resp_obj)
-                return
-            if req_path == "/queue/turns":
-                uid, role = self._caller_uid_and_role()
-                if role is None:
-                    self._send_json(HTTP_FORBIDDEN, {"ok": False, "error": "unrecognized local caller"}, close=True)
-                    return
-                payload = self._parse_json_object(SCHEDULER_BODY_MAX_BYTES)
-                if payload is None:
-                    return
-                actor = role
-                if uid == os.getuid() and payload.get("as") is not None:
-                    try:
-                        actor = _sched.validate_tag(payload.get("as"), "as", required=True) or role
-                    except _sched.BadSchedulerInputError as exc:
-                        self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
-                        return
-                try:
-                    code, resp_obj = sched_coord.apply_turn_action(actor, payload)
-                except (_sched.BadSchedulerInputError, BadRequestError) as exc:
-                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
-                    return
-                except _sched.SchedulerError as exc:
-                    self._send_json(HTTP_CONFLICT, {"ok": False, "error": str(exc)})
-                    return
-                except Exception as exc:
-                    self._send_json(HTTP_BAD_GATEWAY, {"ok": False, "error": f"Scheduler unreachable: {exc}"})
-                    return
-                self._send_json(code, resp_obj)
-                return
-            if req_path == "/scheduler/tasks/register" or req_path.startswith("/scheduler/tasks/"):
-                uid, _role = self._caller_uid_and_role()
-                authed = (uid == os.getuid()) or verify_owner_token(cfg.owner_token_file, self.headers.get(OWNER_TOKEN_HEADER))
-                if not authed:
-                    self._send_json(HTTP_FORBIDDEN, {"ok": False, "error": "forbidden"}, close=True)
-                    return
-                payload = self._parse_json_object(SCHEDULER_BODY_MAX_BYTES)
-                if payload is None:
-                    return
-                try:
-                    if req_path == "/scheduler/tasks/register":
-                        raw_tid = payload.get("task_id")
-                        if not isinstance(raw_tid, str):
-                            raise _sched.BadSchedulerInputError("task_id must be a string")
-                        raw_name = payload.get("name", "")
-                        if raw_name is None:
-                            raw_name = ""
-                        elif not isinstance(raw_name, str):
-                            raise _sched.BadSchedulerInputError("name must be a string")
-                        raw_tenant = payload.get("tenant", _sched.OPERATOR)
-                        if raw_tenant is None:
-                            raw_tenant = _sched.OPERATOR
-                        elif not isinstance(raw_tenant, str):
-                            raise _sched.BadSchedulerInputError("tenant must be a string")
-                        raw_progress = payload.get("progress", "")
-                        if raw_progress is None:
-                            raw_progress = ""
-                        elif not isinstance(raw_progress, str):
-                            raise _sched.BadSchedulerInputError("progress must be a string")
-                        raw_resumable = payload.get("resumable", True)
-                        resumable_val = True if raw_resumable is None else _parse_bool_flag(raw_resumable, "resumable")
-                        task_obj = sched_coord.external_tasks.register(
-                            raw_tid,
-                            name=raw_name,
-                            tenant=raw_tenant or _sched.OPERATOR,
-                            resumable=resumable_val,
-                            batch_id=payload.get("batch_id"),
-                            source=payload.get("source") or self.headers.get(_sched.H3_SOURCE_HEADER),
-                            model=payload.get("model"),
-                            heartbeat_ttl_s=payload.get("heartbeat_ttl_s", _sched.DEFAULT_TASK_HEARTBEAT_TTL_S),
-                            progress=raw_progress,
-                        )
-                        sched_coord.sync_external_holds()
-                        sched_coord._wake.set()
-                        self._send_json(HTTP_OK, {"ok": True, "task": task_obj})
-                        return
-                    rest = req_path[len("/scheduler/tasks/") :]
-                    if rest.endswith("/heartbeat"):
-                        tid = rest[: -len("/heartbeat")]
-                        try:
-                            q_snap = sched_coord.get_unified_queue()
-                            prio_act = bool(q_snap.get("priority_stack"))
-                            now_vid = q_snap.get("now")
-                            sv2_pids = job_store.active_seedvr2_caller_prompt_ids()
-                            now_is_sv2_owner = (
-                                isinstance(now_vid, dict)
-                                and bool(sv2_pids)
-                                and str(now_vid.get("work_id") or "") in sv2_pids
-                            )
-                            inf_waiting = [
-                                w
-                                for w in (q_snap.get("waiting") or [])
-                                if not (isinstance(w, dict) and w.get("kind") == "external")
-                            ]
-                            cards_idle = (
-                                (now_vid is None or now_is_sv2_owner)
-                                and (q_snap.get("now_image") is None)
-                                and not inf_waiting
-                                and not (q_snap.get("waiting_images") or [])
-                                and not prio_act
-                            )
-                        except Exception:
-                            prio_act, cards_idle = False, False
-                        hb = sched_coord.external_tasks.heartbeat(
-                            tid,
-                            progress=payload.get("progress"),
-                            priority_active=prio_act,
-                            cards_idle_for_resume=cards_idle,
-                        )
-                        self._send_json(HTTP_OK, hb)
-                        return
-                    if rest.endswith("/state"):
-                        tid = rest[: -len("/state")]
-                        task_obj = sched_coord.external_tasks.set_state(
-                            tid,
-                            str(payload.get("state") or ""),
-                            progress=payload.get("progress"),
-                            error=payload.get("error"),
-                            stages=payload.get("stages"),
-                        )
-                        sched_coord.sync_external_holds()
-                        sched_coord._wake.set()
-                        self._send_json(HTTP_OK, {"ok": True, "task": task_obj})
-                        return
-                except (_sched.BadSchedulerInputError, BadRequestError) as exc:
-                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
-                    return
-                except _sched.SchedulerError as exc:
-                    self._send_json(HTTP_CONFLICT, {"ok": False, "error": str(exc)})
-                    return
-                self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
-                return
-            if req_path == "/jobs":
-                req = self._parse_generate_request()
-                if req is None:
-                    return
-                idem_key = self.headers.get(IDEMPOTENCY_KEY_HEADER)
-                _uid, req_owner, req_source = self._caller_attribution()
-                owner_authed = verify_owner_token(cfg.owner_token_file, self.headers.get(OWNER_TOKEN_HEADER))
-                try:
-                    _jid, st = stack_manager.try_enter_job_submission(
-                        lambda: job_store.submit(
-                            req,
-                            idempotency_key=idem_key,
-                            owner=req_owner,
-                            source=req_source,
-                            owner_authed=owner_authed,
-                        )
-                    )
-                except BadRequestError as exc:
-                    self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": str(exc)})
-                    return
-                except _ServiceShuttingDownError as exc:
-                    self._send_json(HTTP_SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)}, close=True)
-                    return
-                except (_StackSwitchingConflictError, _IdempotencyConflictError) as exc:
-                    self._send_json(HTTP_CONFLICT, {"ok": False, "error": str(exc)})
-                    return
-                except RuntimeError as exc:
-                    self._send_json(HTTP_TOO_MANY_REQUESTS, {"ok": False, "error": str(exc)})
-                    return
-                self._send_json(HTTP_ACCEPTED, st)
-                return
-            if req_path.startswith("/jobs/") and req_path.endswith("/cancel"):
-                if not self._drain_optional_small_body(CANCEL_DRAIN_MAX_BYTES):
-                    return
-                jid = req_path[len("/jobs/") : -len("/cancel")]
-                if not SAFE_JOB_ID_RE.match(jid):
-                    self._send_json(
-                        HTTP_BAD_REQUEST,
-                        {"ok": False, "error": "invalid job_id"},
-                        close=bool(self.close_connection),
-                    )
-                    return
-                st = job_store.cancel(jid)
-                if st is None:
-                    self._send_json(
-                        HTTP_NOT_FOUND,
-                        {"ok": False, "error": "job not found"},
-                        close=bool(self.close_connection),
-                    )
-                    return
-                self._send_json(HTTP_OK, st, close=bool(self.close_connection))
-                return
-            if req_path != "/generate":
-                self._send_json(HTTP_NOT_FOUND, {"ok": False, "error": "not found"})
-                return
-            req = self._parse_generate_request()
-            if req is None:
-                return
-            if req.mode == "seedvr2_7b":
-                self._send_json(HTTP_BAD_REQUEST, {"ok": False, "error": "mode='seedvr2_7b' requires async POST /jobs"})
-                return
-
-            try:
-                stack_manager.try_enter_sync_generate()
-            except _StackSwitchingConflictError as exc:
-                self._send_json(HTTP_CONFLICT, {"ok": False, "error": str(exc)})
-                return
-
-            sync_id, sync_cancel, sync_on_pid = job_store.register_sync_job()
-            eof_stop = threading.Event()
-            client_sock = self.connection
-
-            def _watch_client_eof() -> None:
-                sel = selectors.DefaultSelector()
-                try:
-                    sel.register(client_sock, selectors.EVENT_READ)
-                except (OSError, ValueError):
-                    sel.close()
-                    return
-                try:
-                    while not eof_stop.is_set() and not sync_cancel.is_set():
-                        try:
-                            events = sel.select(timeout=SYNC_EOF_POLL_S)
-                        except (OSError, ValueError):
-                            job_store.cancel_sync_job(sync_id)
-                            return
-                        if events:
-                            try:
-                                peek = client_sock.recv(1, socket.MSG_PEEK)
-                            except BlockingIOError:
-                                continue
-                            except OSError:
-                                job_store.cancel_sync_job(sync_id)
-                                return
-                            if peek == b"":
-                                job_store.cancel_sync_job(sync_id)
-                                return
-                            # Unexpected pipelined bytes while busy; stop peeking so next HTTP request stays intact
-                            return
-                finally:
-                    sel.close()
-
-            eof_th = threading.Thread(target=_watch_client_eof, name=f"h3-eof-{sync_id[:10]}", daemon=True)
-            eof_th.start()
-            _uid, sync_owner, sync_source = self._caller_attribution()
-            try:
-                mp4_bytes, metrics = execute_generate(
-                    cfg,
-                    req,
-                    cancel_event=sync_cancel,
-                    on_prompt_id=sync_on_pid,
-                    owner=sync_owner,
-                    source=sync_source,
-                )
-            except _JobCancelledError as exc:
-                self._send_json(HTTP_GONE, {"ok": False, "error": str(exc)})
-                return
-            except QualityGateFailedError as exc:
-                job_store.record_error()
-                self._send_json(HTTP_UNPROCESSABLE, {"ok": False, "error": str(exc), "metrics": exc.metrics})
-                return
-            except TimeoutError as exc:
-                job_store.record_error()
-                self._send_json(HTTP_GATEWAY_TIMEOUT, {"ok": False, "error": str(exc)})
-                return
-            except Exception as exc:
-                job_store.record_error()
-                print(f"[h3-video-api] ERROR: {exc}", flush=True)
-                self._send_json(HTTP_INTERNAL_ERROR, {"ok": False, "error": str(exc)})
-                return
-            finally:
-                eof_stop.set()
-                eof_th.join(timeout=SYNC_EOF_POLL_S * 2)
-                job_store.unregister_sync_job(sync_id)
-                stack_manager.leave_sync_generate()
-
-            self._send_mp4(mp4_bytes, len(mp4_bytes), metrics, job_id=str(metrics.get("job_id") or ""))
-
-    server = _ReusableThreadingHTTPServer((cfg.host, cfg.port), _Handler)
+    server = _ReusableThreadingHTTPServer((cfg.host, cfg.port), _GatewayRequestHandler)
+    server.gateway_cfg = cfg  # type: ignore[attr-defined]
     server.job_store = job_store  # type: ignore[attr-defined]
     server.stack_manager = stack_manager  # type: ignore[attr-defined]
     server.scheduler_coord = sched_coord  # type: ignore[attr-defined]

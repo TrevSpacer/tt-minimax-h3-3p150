@@ -16,9 +16,7 @@ Tiers (proven by live 1x/4x/8x silicon verification Blackhole P150):
 from __future__ import annotations
 
 import argparse
-import base64
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
-import hashlib
 import importlib
 import json
 import math
@@ -31,10 +29,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -295,24 +289,6 @@ FUSION_MODES: dict[str, dict[str, Any]] = {
     "tone-lock": {"uses_base": True, "alpha": TONE_LOCK_DEFAULT_ALPHA},
     "adaptive": {"uses_base": True, "alpha": 1.0},
 }
-
-
-@dataclass(frozen=True)
-class UpscaleSpec:
-    input_path: Path
-    output_path: Path
-    backend: str
-    fusion: str
-    width: int
-    height: int
-    bit_depth: int = DEFAULT_BIT_DEPTH
-    crf: int | None = None
-    grain_sigma: float = DEFAULT_GRAIN_SIGMA
-    cas_strength: float = DEFAULT_CAS_STRENGTH
-    master_ffv1: bool = False
-    host: str = DEFAULT_REMOTE_HOST
-    tp: int = 1
-    qc_gate: bool = True
 
 
 # ---- Pure Validation & Math Core -----------------------------------------------------------------
@@ -703,6 +679,323 @@ def upscale_video_usdu(
     return _up_usdu.upscale_video_usdu(_UP_SELF, input_path, output_path, width=width, height=height, fusion=fusion, bit_depth=bit_depth, crf=crf, grain_sigma=grain_sigma, master_ffv1=master_ffv1, tile_w=tile_w, tile_h=tile_h, tile_padding=tile_padding, denoise=denoise, steps=steps, cfg_video=cfg_video, shift_video=shift_video, prompt=prompt, profile=profile, seed=seed, seam_fix=seam_fix, host=host, scheduler_url=scheduler_url, batch_id=batch_id, qc_gate=qc_gate, dry_run=dry_run)
 
 
+_UNSET = object()
+
+
+def _validate_common_upscale_options(
+    *,
+    backend: str,
+    fusion: str | None,
+    host: str,
+    bit_depth: int,
+    grain_sigma: float,
+    cas_strength: float,
+    crf: int | None,
+    cards: int,
+    weight_dtype: str,
+    window_size: int,
+    max_remote_gib: float,
+    tp: Any = _UNSET,
+    dit_mode: Any = _UNSET,
+) -> str:
+    """Validate shared upscale_clip / upscale_batch arguments and return resolved fusion mode."""
+    if backend not in UPSCALE_BACKENDS:
+        raise UpscaleError(f"unknown backend {backend!r}; expected one of {sorted(UPSCALE_BACKENDS)}")
+    eff_fusion = fusion or str(UPSCALE_BACKENDS[backend]["default_fusion"])
+    if eff_fusion not in FUSION_MODES:
+        raise UpscaleError(f"unknown fusion {eff_fusion!r}; expected one of {sorted(FUSION_MODES)}")
+    if not SAFE_HOST_RE.fullmatch(host):
+        raise UpscaleError(f"unsafe remote host name: {host!r}")
+    if bit_depth not in VALID_BIT_DEPTHS:
+        raise UpscaleError(f"bit_depth must be one of {VALID_BIT_DEPTHS}, got {bit_depth!r}")
+    if isinstance(grain_sigma, bool) or not isinstance(grain_sigma, (int, float)) or not math.isfinite(grain_sigma) or not (0.0 <= float(grain_sigma) <= MAX_GRAIN_SIGMA):
+        raise UpscaleError(f"grain_sigma must be finite in [0.0, {MAX_GRAIN_SIGMA}], got {grain_sigma!r}")
+    if isinstance(cas_strength, bool) or not isinstance(cas_strength, (int, float)) or not math.isfinite(cas_strength) or not (0.0 <= float(cas_strength) <= MAX_CAS_STRENGTH):
+        raise UpscaleError(f"cas_strength must be finite in [0.0, {MAX_CAS_STRENGTH}], got {cas_strength!r}")
+    if crf is not None and (isinstance(crf, bool) or not isinstance(crf, int) or not (0 <= crf <= MAX_CRF)):
+        raise UpscaleError(f"crf must be an int in [0, {MAX_CRF}], got {crf!r}")
+    if tp is not _UNSET and (isinstance(tp, bool) or not isinstance(tp, int) or tp not in SEEDVR2_VALID_TP):
+        raise UpscaleError(f"tp must be one of {SEEDVR2_VALID_TP}, got {tp!r}")
+    if isinstance(cards, bool) or not isinstance(cards, int) or cards not in SEEDVR2_VALID_CARDS:
+        raise UpscaleError(f"cards must be one of {SEEDVR2_VALID_CARDS}, got {cards!r}")
+    if dit_mode is not _UNSET and dit_mode not in SEEDVR2_DIT_MODES:
+        raise UpscaleError(f"dit_mode must be one of {SEEDVR2_DIT_MODES}, got {dit_mode!r}")
+    if weight_dtype not in SEEDVR2_WEIGHT_DTYPES:
+        raise UpscaleError(f"weight_dtype must be one of {SEEDVR2_WEIGHT_DTYPES}, got {weight_dtype!r}")
+    if isinstance(window_size, bool) or not isinstance(window_size, int) or window_size < 0:
+        raise UpscaleError(f"window_size must be a non-negative int, got {window_size!r}")
+    if isinstance(max_remote_gib, bool) or not isinstance(max_remote_gib, (int, float)) or not math.isfinite(float(max_remote_gib)) or float(max_remote_gib) < 0.0:
+        raise UpscaleError(f"max_remote_gib must be a finite non-negative number, got {max_remote_gib!r}")
+    return eff_fusion
+
+
+def _build_clip_job_specs(
+    chunks: Sequence[tuple[int, int]],
+    meta: dict[str, Any],
+    w: int,
+    h: int,
+) -> list[dict[str, Any]]:
+    """Build single-clip or multi-chunk remote SeedVR2 job descriptors."""
+    if len(chunks) > 1:
+        return [
+            {
+                "job_id": f"c{i}", "raw_name": f"in_c{i}.rgb24", "out_name": f"out_c{i}.rgb24",
+                "src_w": meta["width"], "src_h": meta["height"],
+                "frames": e_f - s_f, "res_w": w, "res_h": h,
+            }
+            for i, (s_f, e_f) in enumerate(chunks)
+        ]
+    return [{
+        "job_id": "s000", "raw_name": "input.rgb24", "out_name": "out_sr.rgb24",
+        "src_w": meta["width"], "src_h": meta["height"],
+        "frames": meta["frames"], "res_w": w, "res_h": h,
+    }]
+
+
+def _build_clip_dry_run_preview(
+    plan_info: dict[str, Any],
+    *,
+    in_p: Path,
+    out_p: Path,
+    meta: dict[str, Any],
+    w: int,
+    h: int,
+    backend: str,
+    use_tp4_resident: bool,
+    chunks: Sequence[tuple[int, int]],
+    ckpt_clean: str | None,
+    cards: int,
+    tp: int,
+    weight_dtype: str,
+    oncard_gather: bool,
+    scheduler_url: str | None,
+    fast_host: bool,
+    bit_depth: int,
+    crf: int | None,
+    grain_sigma: float,
+    cas_strength: float,
+    master_ffv1: bool,
+) -> dict[str, Any]:
+    """Populate remote script or ffmpeg dry-run preview fields for upscale_clip."""
+    if UPSCALE_BACKENDS[backend]["kind"] == "seedvr2":
+        job_specs = _build_clip_job_specs(chunks, meta, w, h)
+        if use_tp4_resident:
+            plan_info["remote_script_preview"] = build_seedvr2_job_remote_script(
+                remote_work=f"{REMOTE_CHECKPOINT_ROOT}/{ckpt_clean}" if ckpt_clean else "/tmp/h3_upscale_dryrun",
+                jobs=job_specs, mode="tp4-resident", backend=backend, cards=max(SEEDVR2_VALID_CARDS),
+                weight_dtype=weight_dtype, oncard_gather=oncard_gather, scheduler_url=scheduler_url,
+            )
+        elif len(chunks) > 1:
+            plan_info["remote_script_preview"] = build_seedvr2_dp_remote_script(
+                remote_work="/tmp/h3_upscale_dryrun", jobs=job_specs,
+                backend=backend, cards=cards, fast_host=fast_host,
+            )
+        else:
+            plan_info["remote_script_preview"] = build_seedvr2_remote_script(
+                remote_work="/tmp/h3_upscale_dryrun",
+                raw_name="input.rgb24",
+                src_w=meta["width"], src_h=meta["height"],
+                frames=meta["frames"], res_w=w, res_h=h,
+                backend=backend, tp=tp, fast_host=fast_host,
+            )
+    else:
+        plan_info["ffmpeg_argv"] = build_filmic_2k_argv(
+            in_p, out_p, width=w, height=h, has_audio=meta["has_audio"],
+            bit_depth=bit_depth, crf=crf, grain_sigma=grain_sigma,
+            cas_strength=cas_strength, master_ffv1=master_ffv1,
+        )
+    plan_info["ok"] = True
+    return plan_info
+
+
+def _run_remote_clip_seedvr2_script(
+    *,
+    host: str,
+    remote_work: str,
+    tdir: str,
+    local_raw: Path,
+    local_sr: Path,
+    meta: dict[str, Any],
+    chunks: Sequence[tuple[int, int]],
+    w: int,
+    h: int,
+    backend: str,
+    use_tp4_resident: bool,
+    cards: int,
+    tp: int,
+    weight_dtype: str,
+    oncard_gather: bool,
+    scheduler_url: str | None,
+    fast_host: bool,
+) -> None:
+    """Stage raw clip or temporal chunks to host, run SeedVR2 remote script, and pull back SR frames."""
+    job_specs = _build_clip_job_specs(chunks, meta, w, h)
+    if use_tp4_resident:
+        err_prefix = f"remote TP4 resident {backend}"
+        script = build_seedvr2_job_remote_script(
+            remote_work=remote_work, jobs=job_specs, mode="tp4-resident",
+            backend=backend, cards=max(SEEDVR2_VALID_CARDS), weight_dtype=weight_dtype,
+            oncard_gather=oncard_gather, scheduler_url=scheduler_url,
+            gc_intermediates=False, max_remote_gib=0.0,
+        )
+    elif len(chunks) > 1:
+        err_prefix = f"remote DP {backend}"
+        script = build_seedvr2_job_remote_script(
+            remote_work=remote_work, jobs=job_specs, mode="dp",
+            backend=backend, cards=cards, fast_host=fast_host, scheduler_url=scheduler_url,
+            gc_intermediates=False, max_remote_gib=0.0,
+        )
+    else:
+        err_prefix = f"remote {backend}"
+        script = build_seedvr2_job_remote_script(
+            remote_work=remote_work, jobs=job_specs, mode="single",
+            backend=backend, cards=1, tp=tp, fast_host=fast_host, scheduler_url=scheduler_url,
+            gc_intermediates=False, max_remote_gib=0.0,
+        )
+
+    if len(chunks) > 1:
+        src_fb = meta["width"] * meta["height"] * RGB_CHANNELS
+        local_out_chunks: list[Path] = []
+        with open(local_raw, "rb") as rf:
+            for idx, (s_f, e_f) in enumerate(chunks):
+                in_c = Path(tdir) / f"in_c{idx}.rgb24"
+                rf.seek(s_f * src_fb)
+                in_c.write_bytes(rf.read((e_f - s_f) * src_fb))
+                subprocess.run(["scp", "--", str(in_c), f"{host}:{remote_work}/in_c{idx}.rgb24"], stdin=subprocess.DEVNULL, check=True, timeout=ENCODE_TIMEOUT_S)
+                local_out_chunks.append(Path(tdir) / f"out_c{idx}.rgb24")
+        proc = subprocess.run(["ssh", "--", host, "bash -s"], input=script, capture_output=True, text=True, timeout=REMOTE_TIMEOUT_S, check=False)
+        if proc.returncode != 0:
+            raise UpscaleError(f"{err_prefix} failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[-STDERR_TAIL_CHARS:]}")
+        for idx, out_c in enumerate(local_out_chunks):
+            subprocess.run(["scp", "--", f"{host}:{remote_work}/out_c{idx}.rgb24", str(out_c)], stdin=subprocess.DEVNULL, check=True, timeout=ENCODE_TIMEOUT_S)
+        blend_temporal_chunks(local_out_chunks, chunks, w, h, local_sr)
+        return
+
+    subprocess.run(["scp", "--", str(local_raw), f"{host}:{remote_work}/input.rgb24"], stdin=subprocess.DEVNULL, check=True, timeout=ENCODE_TIMEOUT_S)
+    proc = subprocess.run(["ssh", "--", host, "bash -s"], input=script, capture_output=True, text=True, timeout=REMOTE_TIMEOUT_S, check=False)
+    if proc.returncode != 0:
+        raise UpscaleError(f"{err_prefix} failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[-STDERR_TAIL_CHARS:]}")
+    subprocess.run(["scp", "--", f"{host}:{remote_work}/out_sr.rgb24", str(local_sr)], stdin=subprocess.DEVNULL, check=True, timeout=ENCODE_TIMEOUT_S)
+
+
+def _execute_clip_backend(
+    *,
+    in_p: Path,
+    out_p: Path,
+    tmp_out: Path,
+    meta: dict[str, Any],
+    w: int,
+    h: int,
+    backend: str,
+    eff_fusion: str,
+    use_tp4_resident: bool,
+    chunks: Sequence[tuple[int, int]],
+    ckpt_clean: str | None,
+    host: str,
+    cards: int,
+    tp: int,
+    weight_dtype: str,
+    oncard_gather: bool,
+    scheduler_url: str | None,
+    fast_host: bool,
+    bit_depth: int,
+    crf: int | None,
+    grain_sigma: float,
+    cas_strength: float,
+    master_ffv1: bool,
+) -> None:
+    """Execute either local filmic-2k ffmpeg or remote SeedVR2 + fusion into tmp_out."""
+    if UPSCALE_BACKENDS[backend]["kind"] == "local":
+        argv = build_filmic_2k_argv(
+            in_p, tmp_out, width=w, height=h, has_audio=meta["has_audio"],
+            bit_depth=bit_depth, crf=crf, grain_sigma=grain_sigma,
+            cas_strength=cas_strength, master_ffv1=master_ffv1,
+        )
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=ENCODE_TIMEOUT_S, check=False)
+        if proc.returncode != 0:
+            raise UpscaleError(f"filmic-2k ffmpeg failed (rc={proc.returncode}): {proc.stderr.strip()[-STDERR_TAIL_CHARS:]}")
+        return
+
+    remote_work = (
+        f"{REMOTE_CHECKPOINT_ROOT}/{ckpt_clean}"
+        if ckpt_clean
+        else f"/tmp/h3_upscale_{os.getpid()}_{os.urandom(REMOTE_ID_BYTES).hex()}"
+    )
+    remote_ok = False
+    with tempfile.TemporaryDirectory(prefix=".h3_up_", dir=str(out_p.parent)) as tdir:
+        local_raw = Path(tdir) / "input.rgb24"
+        local_sr = Path(tdir) / "out_sr.rgb24"
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", str(in_p),
+             "-f", "rawvideo", "-pix_fmt", "rgb24", str(local_raw)],
+            stdin=subprocess.DEVNULL, check=True, timeout=ENCODE_TIMEOUT_S,
+        )
+        try:
+            subprocess.run(["ssh", "--", host, f"mkdir -p {shlex.quote(remote_work)}"], stdin=subprocess.DEVNULL, check=True, timeout=PROBE_TIMEOUT_S)
+            for helper_name in SEEDVR2_STAGE_HELPERS:
+                subprocess.run(["scp", "--", str(TOOLS_DIR / helper_name), f"{host}:{remote_work}/{helper_name}"], stdin=subprocess.DEVNULL, check=True, timeout=PROBE_TIMEOUT_S)
+            _run_remote_clip_seedvr2_script(
+                host=host, remote_work=remote_work, tdir=tdir, local_raw=local_raw, local_sr=local_sr,
+                meta=meta, chunks=chunks, w=w, h=h, backend=backend,
+                use_tp4_resident=use_tp4_resident, cards=cards, tp=tp,
+                weight_dtype=weight_dtype, oncard_gather=oncard_gather,
+                scheduler_url=scheduler_url, fast_host=fast_host,
+            )
+            remote_ok = True
+        finally:
+            if not ckpt_clean or remote_ok:
+                subprocess.run(["ssh", "--", host, f"rm -rf {shlex.quote(remote_work)}"], stdin=subprocess.DEVNULL, check=False, timeout=PROBE_TIMEOUT_S)
+        fuse_video_files(
+            in_p, local_sr, tmp_out,
+            width=w, height=h, fps=float(meta["fps"]), frames=int(meta["frames"]),
+            audio_source=in_p if meta["has_audio"] else None,
+            fusion=eff_fusion, bit_depth=bit_depth, crf=crf,
+            grain_sigma=grain_sigma if eff_fusion != "raw" else 0.0,
+            master_ffv1=master_ffv1,
+        )
+
+
+def _finalize_upscale_clip_result(
+    *,
+    tmp_out: Path,
+    out_p: Path,
+    rep_p: Path,
+    meta: dict[str, Any],
+    plan_info: dict[str, Any],
+    qc_gate: bool,
+) -> dict[str, Any]:
+    """Verify audio preservation + QC gates, write atomic report, and commit tmp_out -> out_p."""
+    out_meta = probe_video_meta(tmp_out)
+    if meta["has_audio"] and not out_meta["has_audio"]:
+        raise UpscaleError("audio stream dropped during upscale (R-S8-SILENT guard)")
+
+    fg_dict: dict[str, Any] | None = None
+    ag_dict: dict[str, Any] | None = None
+    qc_ok = True
+    if qc_gate:
+        fg_dict, ag_dict = _run_qc_gates(
+            tmp_out,
+            expect_audio=bool(meta["has_audio"]),
+            expected_sample_rate=meta.get("audio_sample_rate"),
+        )
+        qc_ok = bool(fg_dict.get("passed")) and (ag_dict is None or bool(ag_dict.get("passed")))
+
+    report = {
+        **plan_info,
+        "md5": _md5_file(tmp_out),
+        "out_frames": out_meta["frames"],
+        "has_audio": bool(out_meta["has_audio"]),
+        "frame_gate": fg_dict,
+        "audio_gate": ag_dict,
+        "ok": bool(qc_ok),
+    }
+    _core_io.write_json_atomic(rep_p, report, mode=_core_io.SHARED_FILE_MODE, indent=2, trailing_newline=True, fsync=True)
+    if not qc_ok:
+        raise UpscaleError(f"QC gate failed on {out_p}; see {rep_p}")
+    os.replace(tmp_out, out_p)
+    return report
+
+
 def upscale_clip(
     input_path: str | Path,
     output_path: str | Path,
@@ -732,34 +1025,12 @@ def upscale_clip(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Execute or dry-run a 2K upscale & post-refinement job, preserving audio and verifying QC."""
-    if backend not in UPSCALE_BACKENDS:
-        raise UpscaleError(f"unknown backend {backend!r}; expected one of {sorted(UPSCALE_BACKENDS)}")
-    eff_fusion = fusion or str(UPSCALE_BACKENDS[backend]["default_fusion"])
-    if eff_fusion not in FUSION_MODES:
-        raise UpscaleError(f"unknown fusion {eff_fusion!r}; expected one of {sorted(FUSION_MODES)}")
-    if not SAFE_HOST_RE.fullmatch(host):
-        raise UpscaleError(f"unsafe remote host name: {host!r}")
-    if bit_depth not in VALID_BIT_DEPTHS:
-        raise UpscaleError(f"bit_depth must be one of {VALID_BIT_DEPTHS}, got {bit_depth!r}")
-    if isinstance(grain_sigma, bool) or not isinstance(grain_sigma, (int, float)) or not math.isfinite(grain_sigma) or not (0.0 <= float(grain_sigma) <= MAX_GRAIN_SIGMA):
-        raise UpscaleError(f"grain_sigma must be finite in [0.0, {MAX_GRAIN_SIGMA}], got {grain_sigma!r}")
-    if isinstance(cas_strength, bool) or not isinstance(cas_strength, (int, float)) or not math.isfinite(cas_strength) or not (0.0 <= float(cas_strength) <= MAX_CAS_STRENGTH):
-        raise UpscaleError(f"cas_strength must be finite in [0.0, {MAX_CAS_STRENGTH}], got {cas_strength!r}")
-    if crf is not None and (isinstance(crf, bool) or not isinstance(crf, int) or not (0 <= crf <= MAX_CRF)):
-        raise UpscaleError(f"crf must be an int in [0, {MAX_CRF}], got {crf!r}")
-    if tp not in SEEDVR2_VALID_TP:
-        raise UpscaleError(f"tp must be one of {SEEDVR2_VALID_TP}, got {tp!r}")
-    if isinstance(cards, bool) or not isinstance(cards, int) or cards not in SEEDVR2_VALID_CARDS:
-        raise UpscaleError(f"cards must be one of {SEEDVR2_VALID_CARDS}, got {cards!r}")
-    if dit_mode not in SEEDVR2_DIT_MODES:
-        raise UpscaleError(f"dit_mode must be one of {SEEDVR2_DIT_MODES}, got {dit_mode!r}")
-    if weight_dtype not in SEEDVR2_WEIGHT_DTYPES:
-        raise UpscaleError(f"weight_dtype must be one of {SEEDVR2_WEIGHT_DTYPES}, got {weight_dtype!r}")
-    if isinstance(window_size, bool) or not isinstance(window_size, int) or window_size < 0:
-        raise UpscaleError(f"window_size must be a non-negative int, got {window_size!r}")
-    if isinstance(max_remote_gib, bool) or not isinstance(max_remote_gib, (int, float)) or not math.isfinite(float(max_remote_gib)) or float(max_remote_gib) < 0.0:
-        raise UpscaleError(f"max_remote_gib must be a finite non-negative number, got {max_remote_gib!r}")
-
+    eff_fusion = _validate_common_upscale_options(
+        backend=backend, fusion=fusion, host=host, bit_depth=bit_depth,
+        grain_sigma=grain_sigma, cas_strength=cas_strength, crf=crf,
+        cards=cards, weight_dtype=weight_dtype, window_size=window_size,
+        max_remote_gib=max_remote_gib, tp=tp, dit_mode=dit_mode,
+    )
     ckpt_clean = validate_checkpoint_id(checkpoint_id) if checkpoint_id else None
     in_p, out_p = validate_upscale_paths(input_path, output_path, master_ffv1=master_ffv1)
     w, h = validate_dims(width, height)
@@ -809,57 +1080,13 @@ def upscale_clip(
     }
 
     if dry_run:
-        if UPSCALE_BACKENDS[backend]["kind"] == "seedvr2":
-            if use_tp4_resident:
-                if len(chunks) > 1:
-                    tp4_jobs = [
-                        {
-                            "job_id": f"c{i}", "raw_name": f"in_c{i}.rgb24", "out_name": f"out_c{i}.rgb24",
-                            "src_w": meta["width"], "src_h": meta["height"],
-                            "frames": e_f - s_f, "res_w": w, "res_h": h,
-                        }
-                        for i, (s_f, e_f) in enumerate(chunks)
-                    ]
-                else:
-                    tp4_jobs = [{
-                        "job_id": "s000", "raw_name": "input.rgb24", "out_name": "out_sr.rgb24",
-                        "src_w": meta["width"], "src_h": meta["height"],
-                        "frames": meta["frames"], "res_w": w, "res_h": h,
-                    }]
-                plan_info["remote_script_preview"] = build_seedvr2_job_remote_script(
-                    remote_work=f"{REMOTE_CHECKPOINT_ROOT}/{ckpt_clean}" if ckpt_clean else "/tmp/h3_upscale_dryrun",
-                    jobs=tp4_jobs, mode="tp4-resident", backend=backend, cards=max(SEEDVR2_VALID_CARDS),
-                    weight_dtype=weight_dtype, oncard_gather=oncard_gather, scheduler_url=scheduler_url,
-                )
-            elif len(chunks) > 1:
-                dp_jobs = [
-                    {
-                        "job_id": f"c{i}", "raw_name": f"in_c{i}.rgb24", "out_name": f"out_c{i}.rgb24",
-                        "src_w": meta["width"], "src_h": meta["height"],
-                        "frames": e_f - s_f, "res_w": w, "res_h": h,
-                    }
-                    for i, (s_f, e_f) in enumerate(chunks)
-                ]
-                plan_info["remote_script_preview"] = build_seedvr2_dp_remote_script(
-                    remote_work="/tmp/h3_upscale_dryrun", jobs=dp_jobs,
-                    backend=backend, cards=cards, fast_host=fast_host,
-                )
-            else:
-                plan_info["remote_script_preview"] = build_seedvr2_remote_script(
-                    remote_work="/tmp/h3_upscale_dryrun",
-                    raw_name="input.rgb24",
-                    src_w=meta["width"], src_h=meta["height"],
-                    frames=meta["frames"], res_w=w, res_h=h,
-                    backend=backend, tp=tp, fast_host=fast_host,
-                )
-        else:
-            plan_info["ffmpeg_argv"] = build_filmic_2k_argv(
-                in_p, out_p, width=w, height=h, has_audio=meta["has_audio"],
-                bit_depth=bit_depth, crf=crf, grain_sigma=grain_sigma,
-                cas_strength=cas_strength, master_ffv1=master_ffv1,
-            )
-        plan_info["ok"] = True
-        return plan_info
+        return _build_clip_dry_run_preview(
+            plan_info, in_p=in_p, out_p=out_p, meta=meta, w=w, h=h, backend=backend,
+            use_tp4_resident=use_tp4_resident, chunks=chunks, ckpt_clean=ckpt_clean,
+            cards=cards, tp=tp, weight_dtype=weight_dtype, oncard_gather=oncard_gather,
+            scheduler_url=scheduler_url, fast_host=fast_host, bit_depth=bit_depth,
+            crf=crf, grain_sigma=grain_sigma, cas_strength=cas_strength, master_ffv1=master_ffv1,
+        )
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
     suffix = out_p.suffix or ".mp4"
@@ -869,165 +1096,17 @@ def upscale_clip(
         raise UpscaleError(f"refusing symlink report path: {rep_p}")
 
     try:
-        if UPSCALE_BACKENDS[backend]["kind"] == "local":
-            argv = build_filmic_2k_argv(
-                in_p, tmp_out, width=w, height=h, has_audio=meta["has_audio"],
-                bit_depth=bit_depth, crf=crf, grain_sigma=grain_sigma,
-                cas_strength=cas_strength, master_ffv1=master_ffv1,
-            )
-            proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=ENCODE_TIMEOUT_S, check=False)
-            if proc.returncode != 0:
-                raise UpscaleError(f"filmic-2k ffmpeg failed (rc={proc.returncode}): {proc.stderr.strip()[-STDERR_TAIL_CHARS:]}")
-        else:
-            remote_work = (
-                f"{REMOTE_CHECKPOINT_ROOT}/{ckpt_clean}"
-                if ckpt_clean
-                else f"/tmp/h3_upscale_{os.getpid()}_{os.urandom(REMOTE_ID_BYTES).hex()}"
-            )
-            remote_ok = False
-            with tempfile.TemporaryDirectory(prefix=".h3_up_", dir=str(out_p.parent)) as tdir:
-                local_raw = Path(tdir) / "input.rgb24"
-                local_sr = Path(tdir) / "out_sr.rgb24"
-                subprocess.run(
-                    ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", str(in_p),
-                     "-f", "rawvideo", "-pix_fmt", "rgb24", str(local_raw)],
-                    stdin=subprocess.DEVNULL, check=True, timeout=ENCODE_TIMEOUT_S,
-                )
-                try:
-                    subprocess.run(["ssh", "--", host, f"mkdir -p {shlex.quote(remote_work)}"], stdin=subprocess.DEVNULL, check=True, timeout=PROBE_TIMEOUT_S)
-                    for helper_name in SEEDVR2_STAGE_HELPERS:
-                        subprocess.run(["scp", "--", str(TOOLS_DIR / helper_name), f"{host}:{remote_work}/{helper_name}"], stdin=subprocess.DEVNULL, check=True, timeout=PROBE_TIMEOUT_S)
-                    if use_tp4_resident:
-                        if len(chunks) > 1:
-                            src_fb = meta["width"] * meta["height"] * RGB_CHANNELS
-                            tp4_jobs: list[dict[str, Any]] = []
-                            local_out_chunks: list[Path] = []
-                            with open(local_raw, "rb") as rf:
-                                for idx, (s_f, e_f) in enumerate(chunks):
-                                    in_c = Path(tdir) / f"in_c{idx}.rgb24"
-                                    rf.seek(s_f * src_fb)
-                                    in_c.write_bytes(rf.read((e_f - s_f) * src_fb))
-                                    subprocess.run(["scp", "--", str(in_c), f"{host}:{remote_work}/in_c{idx}.rgb24"], stdin=subprocess.DEVNULL, check=True, timeout=ENCODE_TIMEOUT_S)
-                                    tp4_jobs.append({
-                                        "job_id": f"c{idx}", "raw_name": f"in_c{idx}.rgb24", "out_name": f"out_c{idx}.rgb24",
-                                        "src_w": meta["width"], "src_h": meta["height"],
-                                        "frames": e_f - s_f, "res_w": w, "res_h": h,
-                                    })
-                                    local_out_chunks.append(Path(tdir) / f"out_c{idx}.rgb24")
-                            script = build_seedvr2_job_remote_script(
-                                remote_work=remote_work, jobs=tp4_jobs, mode="tp4-resident",
-                                backend=backend, cards=max(SEEDVR2_VALID_CARDS), weight_dtype=weight_dtype,
-                                oncard_gather=oncard_gather, scheduler_url=scheduler_url,
-                                gc_intermediates=False, max_remote_gib=0.0,
-                            )
-                            proc = subprocess.run(["ssh", "--", host, "bash -s"], input=script, capture_output=True, text=True, timeout=REMOTE_TIMEOUT_S, check=False)
-                            if proc.returncode != 0:
-                                raise UpscaleError(f"remote TP4 resident {backend} failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[-STDERR_TAIL_CHARS:]}")
-                            for idx, out_c in enumerate(local_out_chunks):
-                                subprocess.run(["scp", "--", f"{host}:{remote_work}/out_c{idx}.rgb24", str(out_c)], stdin=subprocess.DEVNULL, check=True, timeout=ENCODE_TIMEOUT_S)
-                            blend_temporal_chunks(local_out_chunks, chunks, w, h, local_sr)
-                        else:
-                            tp4_jobs = [{
-                                "job_id": "s000", "raw_name": "input.rgb24", "out_name": "out_sr.rgb24",
-                                "src_w": meta["width"], "src_h": meta["height"],
-                                "frames": meta["frames"], "res_w": w, "res_h": h,
-                            }]
-                            subprocess.run(["scp", "--", str(local_raw), f"{host}:{remote_work}/input.rgb24"], stdin=subprocess.DEVNULL, check=True, timeout=ENCODE_TIMEOUT_S)
-                            script = build_seedvr2_job_remote_script(
-                                remote_work=remote_work, jobs=tp4_jobs, mode="tp4-resident",
-                                backend=backend, cards=max(SEEDVR2_VALID_CARDS), weight_dtype=weight_dtype,
-                                oncard_gather=oncard_gather, scheduler_url=scheduler_url,
-                                gc_intermediates=False, max_remote_gib=0.0,
-                            )
-                            proc = subprocess.run(["ssh", "--", host, "bash -s"], input=script, capture_output=True, text=True, timeout=REMOTE_TIMEOUT_S, check=False)
-                            if proc.returncode != 0:
-                                raise UpscaleError(f"remote TP4 resident {backend} failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[-STDERR_TAIL_CHARS:]}")
-                            subprocess.run(["scp", "--", f"{host}:{remote_work}/out_sr.rgb24", str(local_sr)], stdin=subprocess.DEVNULL, check=True, timeout=ENCODE_TIMEOUT_S)
-                    elif len(chunks) > 1:
-                        src_fb = meta["width"] * meta["height"] * RGB_CHANNELS
-                        dp_jobs: list[dict[str, Any]] = []
-                        local_out_chunks: list[Path] = []
-                        with open(local_raw, "rb") as rf:
-                            for idx, (s_f, e_f) in enumerate(chunks):
-                                in_c = Path(tdir) / f"in_c{idx}.rgb24"
-                                rf.seek(s_f * src_fb)
-                                in_c.write_bytes(rf.read((e_f - s_f) * src_fb))
-                                subprocess.run(["scp", "--", str(in_c), f"{host}:{remote_work}/in_c{idx}.rgb24"], stdin=subprocess.DEVNULL, check=True, timeout=ENCODE_TIMEOUT_S)
-                                dp_jobs.append({
-                                    "job_id": f"c{idx}", "raw_name": f"in_c{idx}.rgb24", "out_name": f"out_c{idx}.rgb24",
-                                    "src_w": meta["width"], "src_h": meta["height"],
-                                    "frames": e_f - s_f, "res_w": w, "res_h": h,
-                                })
-                                local_out_chunks.append(Path(tdir) / f"out_c{idx}.rgb24")
-                        script = build_seedvr2_job_remote_script(
-                            remote_work=remote_work, jobs=dp_jobs, mode="dp",
-                            backend=backend, cards=cards, fast_host=fast_host, scheduler_url=scheduler_url,
-                            gc_intermediates=False, max_remote_gib=0.0,
-                        )
-                        proc = subprocess.run(["ssh", "--", host, "bash -s"], input=script, capture_output=True, text=True, timeout=REMOTE_TIMEOUT_S, check=False)
-                        if proc.returncode != 0:
-                            raise UpscaleError(f"remote DP {backend} failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[-STDERR_TAIL_CHARS:]}")
-                        for idx, out_c in enumerate(local_out_chunks):
-                            subprocess.run(["scp", "--", f"{host}:{remote_work}/out_c{idx}.rgb24", str(out_c)], stdin=subprocess.DEVNULL, check=True, timeout=ENCODE_TIMEOUT_S)
-                        blend_temporal_chunks(local_out_chunks, chunks, w, h, local_sr)
-                    else:
-                        single_jobs = [{
-                            "job_id": "s000", "raw_name": "input.rgb24", "out_name": "out_sr.rgb24",
-                            "src_w": meta["width"], "src_h": meta["height"],
-                            "frames": meta["frames"], "res_w": w, "res_h": h,
-                        }]
-                        script = build_seedvr2_job_remote_script(
-                            remote_work=remote_work, jobs=single_jobs, mode="single",
-                            backend=backend, cards=1, tp=tp, fast_host=fast_host, scheduler_url=scheduler_url,
-                            gc_intermediates=False, max_remote_gib=0.0,
-                        )
-                        subprocess.run(["scp", "--", str(local_raw), f"{host}:{remote_work}/input.rgb24"], stdin=subprocess.DEVNULL, check=True, timeout=ENCODE_TIMEOUT_S)
-                        proc = subprocess.run(["ssh", "--", host, "bash -s"], input=script, capture_output=True, text=True, timeout=REMOTE_TIMEOUT_S, check=False)
-                        if proc.returncode != 0:
-                            raise UpscaleError(f"remote {backend} failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[-STDERR_TAIL_CHARS:]}")
-                        subprocess.run(["scp", "--", f"{host}:{remote_work}/out_sr.rgb24", str(local_sr)], stdin=subprocess.DEVNULL, check=True, timeout=ENCODE_TIMEOUT_S)
-                    remote_ok = True
-                finally:
-                    if not ckpt_clean or remote_ok:
-                        subprocess.run(["ssh", "--", host, f"rm -rf {shlex.quote(remote_work)}"], stdin=subprocess.DEVNULL, check=False, timeout=PROBE_TIMEOUT_S)
-                fuse_video_files(
-                    in_p, local_sr, tmp_out,
-                    width=w, height=h, fps=float(meta["fps"]), frames=int(meta["frames"]),
-                    audio_source=in_p if meta["has_audio"] else None,
-                    fusion=eff_fusion, bit_depth=bit_depth, crf=crf,
-                    grain_sigma=grain_sigma if eff_fusion != "raw" else 0.0,
-                    master_ffv1=master_ffv1,
-                )
-
-        out_meta = probe_video_meta(tmp_out)
-        if meta["has_audio"] and not out_meta["has_audio"]:
-            raise UpscaleError("audio stream dropped during upscale (R-S8-SILENT guard)")
-
-        fg_dict: dict[str, Any] | None = None
-        ag_dict: dict[str, Any] | None = None
-        qc_ok = True
-        if qc_gate:
-            fg_dict, ag_dict = _run_qc_gates(
-                tmp_out,
-                expect_audio=bool(meta["has_audio"]),
-                expected_sample_rate=meta.get("audio_sample_rate"),
-            )
-            qc_ok = bool(fg_dict.get("passed")) and (ag_dict is None or bool(ag_dict.get("passed")))
-
-        report = {
-            **plan_info,
-            "md5": _md5_file(tmp_out),
-            "out_frames": out_meta["frames"],
-            "has_audio": bool(out_meta["has_audio"]),
-            "frame_gate": fg_dict,
-            "audio_gate": ag_dict,
-            "ok": bool(qc_ok),
-        }
-        _core_io.write_json_atomic(rep_p, report, mode=_core_io.SHARED_FILE_MODE, indent=2, trailing_newline=True, fsync=True)
-        if not qc_ok:
-            raise UpscaleError(f"QC gate failed on {out_p}; see {rep_p}")
-        os.replace(tmp_out, out_p)
-        return report
+        _execute_clip_backend(
+            in_p=in_p, out_p=out_p, tmp_out=tmp_out, meta=meta, w=w, h=h, backend=backend,
+            eff_fusion=eff_fusion, use_tp4_resident=use_tp4_resident, chunks=chunks,
+            ckpt_clean=ckpt_clean, host=host, cards=cards, tp=tp, weight_dtype=weight_dtype,
+            oncard_gather=oncard_gather, scheduler_url=scheduler_url, fast_host=fast_host,
+            bit_depth=bit_depth, crf=crf, grain_sigma=grain_sigma, cas_strength=cas_strength,
+            master_ffv1=master_ffv1,
+        )
+        return _finalize_upscale_clip_result(
+            tmp_out=tmp_out, out_p=out_p, rep_p=rep_p, meta=meta, plan_info=plan_info, qc_gate=qc_gate,
+        )
     except BaseException:
         try:
             if tmp_out.exists():
@@ -1086,6 +1165,502 @@ def _post_one_batch_clip(task: dict[str, Any]) -> dict[str, Any]:
     return {"input": str(c), "output": str(dst), "ok": True, "md5": _md5_file(dst)}
 
 
+def _prepare_batch_jobs(
+    input_dir: str | Path,
+    output_dir: str | Path,
+    *,
+    width: int,
+    height: int,
+    master_ffv1: bool,
+    cards: int,
+    use_tp4_resident: bool,
+    window_size: int,
+    max_remote_gib: float,
+) -> tuple[Path, list[Path], list[dict[str, Any]], str, int, list[dict[str, Any]]]:
+    """Validate batch dirs, enumerate regular .mp4 clips, probe metadata, and build job rows."""
+    in_raw = Path(_reject_bad_path_chars(input_dir, "input_dir"))
+    if in_raw.is_symlink() or not in_raw.is_dir():
+        raise UpscaleError(f"input_dir must be a regular directory: {in_raw}")
+    in_d = in_raw.resolve()
+    out_raw = Path(_reject_bad_path_chars(output_dir, "output_dir"))
+    if out_raw.is_symlink() or (out_raw.parent.exists() and out_raw.parent.is_symlink()):
+        raise UpscaleError(f"refusing symlink output_dir: {out_raw}")
+    out_d = out_raw.resolve()
+
+    clips = sorted(
+        p for p in in_d.glob("*.mp4")
+        if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(in_d)
+    )
+    if not clips:
+        raise UpscaleError(f"no regular .mp4 clips found in {in_d}")
+
+    metas = [probe_video_meta(c) for c in clips]
+    ext = ".mkv" if master_ffv1 else ".mp4"
+    eff_win = compute_effective_window_size(
+        max(int(m["frames"]) for m in metas),
+        max(int(m["width"]) for m in metas),
+        max(int(m["height"]) for m in metas),
+        width,
+        height,
+        cards=max(SEEDVR2_VALID_CARDS) if use_tp4_resident else cards,
+        window_size=window_size,
+        max_remote_gib=max_remote_gib,
+    )
+    dp_jobs = [
+        {
+            "job_id": f"s{i:03d}", "raw_name": f"in_s{i:03d}.rgb24", "mp4_name": f"in_s{i:03d}.mp4",
+            "out_name": f"out_s{i:03d}.rgb24",
+            "src_w": m["width"], "src_h": m["height"], "frames": m["frames"], "res_w": width, "res_h": height,
+        }
+        for i, m in enumerate(metas)
+    ]
+    return out_d, clips, metas, ext, eff_win, dp_jobs
+
+
+def _build_batch_remote_script(
+    *,
+    remote_work: str,
+    dp_jobs: list[dict[str, Any]],
+    backend: str,
+    use_tp4_resident: bool,
+    cards: int,
+    weight_dtype: str,
+    oncard_gather: bool,
+    fast_host: bool,
+    gc_intermediates: bool,
+    eff_win: int,
+    max_remote_gib: float,
+    scheduler_url: str | None,
+) -> str:
+    """Build tp4-resident or dp batch SeedVR2 remote execution script."""
+    if use_tp4_resident:
+        return build_seedvr2_job_remote_script(
+            remote_work=remote_work, jobs=dp_jobs, mode="tp4-resident", backend=backend,
+            cards=max(SEEDVR2_VALID_CARDS), weight_dtype=weight_dtype,
+            oncard_gather=oncard_gather, gc_intermediates=gc_intermediates,
+            window_size=eff_win, max_remote_gib=max_remote_gib, scheduler_url=scheduler_url,
+        )
+    return build_seedvr2_job_remote_script(
+        remote_work=remote_work, jobs=dp_jobs, mode="dp", backend=backend,
+        cards=cards, fast_host=fast_host, gc_intermediates=gc_intermediates,
+        window_size=eff_win, max_remote_gib=max_remote_gib, scheduler_url=scheduler_url,
+    )
+
+
+def _load_batch_resumed_checkpoints(
+    out_d: Path,
+    ckpt_clean: str | None,
+    backend: str,
+    ext: str,
+    clips: Sequence[Path],
+    dp_jobs: Sequence[dict[str, Any]],
+) -> tuple[dict[int, dict[str, Any]], set[str], list[Path]]:
+    """Load already-verified local checkpoint sidecars for zero-redo batch resume."""
+    resumed_results: dict[int, dict[str, Any]] = {}
+    enqueued_ids: set[str] = set()
+    ckpt_sidecars: list[Path] = []
+    if ckpt_clean is None:
+        return resumed_results, enqueued_ids, ckpt_sidecars
+    out_d_res = out_d.resolve()
+    for idx_r, (c_r, jb_r) in enumerate(zip(clips, dp_jobs)):
+        dst_r = out_d_res / f"{c_r.stem}_{backend}_2k{ext}"
+        side_r = out_d_res / f".ckpt_{ckpt_clean}_{jb_r['job_id']}.json"
+        if not dst_r.resolve().is_relative_to(out_d_res) or not side_r.resolve().is_relative_to(out_d_res):
+            raise UpscaleError(f"checkpoint path escaped output_dir: {side_r}")
+        ckpt_sidecars.append(side_r)
+        if (
+            not side_r.is_symlink()
+            and side_r.is_file()
+            and not dst_r.is_symlink()
+            and dst_r.is_file()
+            and dst_r.stat().st_size > 0
+        ):
+            try:
+                cached_rep = json.loads(side_r.read_text(encoding="utf-8"))
+                if isinstance(cached_rep, dict) and cached_rep.get("ok"):
+                    resumed_results[idx_r] = cached_rep
+                    enqueued_ids.add(jb_r["job_id"])
+            except (OSError, ValueError):
+                pass
+    return resumed_results, enqueued_ids, ckpt_sidecars
+
+
+def _terminate_batch_proc(proc: subprocess.Popen[str]) -> None:
+    """Gracefully terminate and, if needed, kill a remote ssh batch subprocess."""
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=SUBPROCESS_WAIT_KILL_S)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def _format_remote_batch_error(backend: str, rc_rem: int, stdout_lines: Sequence[str], stderr_lines: Sequence[str]) -> str:
+    """Build a concise remote SeedVR2 batch failure diagnostic string."""
+    raw_err = ("".join(stderr_lines) or "".join(stdout_lines)).strip()
+    key_lines = [ln for ln in raw_err.splitlines() if any(k in ln for k in ("TT_FATAL", "FAIL:", "Error:", "Exception", "Traceback"))]
+    summary = "\n".join(key_lines[-STDERR_KEY_LINES:]) + "\n---\n" + raw_err[-STDERR_TAIL_CHARS:] if key_lines else raw_err[-STDERR_TAIL_CHARS:]
+    return f"remote SeedVR2 batch {backend} failed (rc={rc_rem}): {summary}"
+
+
+def _extract_remote_phase_timings(stdout_lines: Sequence[str]) -> dict[str, Any] | None:
+    """Extract trailing JSON phase_timings dict from remote SeedVR2 stdout if present."""
+    for ln in reversed(stdout_lines):
+        ln_s = ln.strip()
+        if ln_s.startswith("{") and ln_s.endswith("}"):
+            try:
+                rem_obj = json.loads(ln_s)
+                if isinstance(rem_obj, dict) and isinstance(rem_obj.get("phase_timings"), dict):
+                    return rem_obj["phase_timings"]
+            except ValueError:
+                pass
+    return None
+
+
+def _stage_batch_uploads(
+    host: str,
+    remote_work: str,
+    clips: Sequence[Path],
+    dp_jobs: Sequence[dict[str, Any]],
+) -> float:
+    """Create remote_work, stage helper scripts, and upload source .mp4 clips in parallel."""
+    t_up0 = time.perf_counter()
+    subprocess.run(["ssh", "--", host, f"mkdir -p {shlex.quote(remote_work)}"], stdin=subprocess.DEVNULL, check=True, timeout=PROBE_TIMEOUT_S)
+    for helper_name in SEEDVR2_STAGE_HELPERS:
+        subprocess.run(["scp", "--", str(TOOLS_DIR / helper_name), f"{host}:{remote_work}/{helper_name}"], stdin=subprocess.DEVNULL, check=True, timeout=PROBE_TIMEOUT_S)
+
+    def _upload_mp4(pair: tuple[Path, dict[str, Any]]) -> None:
+        c_p, jb_p = pair
+        subprocess.run(
+            ["scp", "--", str(c_p), f"{host}:{remote_work}/{jb_p['mp4_name']}"],
+            stdin=subprocess.DEVNULL, check=True, timeout=ENCODE_TIMEOUT_S,
+        )
+
+    with ThreadPoolExecutor(max_workers=min(SEEDVR2_UPLOAD_WORKERS, len(clips))) as up_pool:
+        list(up_pool.map(_upload_mp4, zip(clips, dp_jobs)))
+    return round(time.perf_counter() - t_up0, 2)
+
+
+def _spawn_batch_gc_worker(
+    host: str,
+    remote_work: str,
+    gc_q: queue.Queue[tuple[str, str] | None],
+    gc_stop_evt: threading.Event,
+) -> threading.Thread:
+    """Start daemon worker that marks pulled clips and unlinks remote intermediates."""
+    def _gc_worker() -> None:
+        while True:
+            item = gc_q.get()
+            if item is None:
+                return
+            if gc_stop_evt.is_set():
+                continue
+            jid_gc, out_name_gc = item
+            q_rm = shlex.quote(f"{remote_work}/{out_name_gc}")
+            q_mk = shlex.quote(f"{remote_work}/ckpt_pulled_{jid_gc}.done")
+            try:
+                subprocess.run(
+                    ["ssh", "--", host, f"touch {q_mk} && rm -f {q_rm}"],
+                    stdin=subprocess.DEVNULL, check=False, timeout=PROBE_TIMEOUT_S,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    gc_thr = threading.Thread(target=_gc_worker, name="h3-remote-gc", daemon=True)
+    gc_thr.start()
+    return gc_thr
+
+
+def _build_batch_post_task(
+    *,
+    clip_p: Path,
+    meta: dict[str, Any],
+    jb: dict[str, Any],
+    local_sr: Path,
+    dst: Path,
+    ext: str,
+    w: int,
+    h: int,
+    eff_fusion: str,
+    bit_depth: int,
+    crf: int | None,
+    eff_grain: float,
+    master_ffv1: bool,
+    qc_gate: bool,
+) -> dict[str, Any]:
+    """Build picklable task payload for _post_one_batch_clip."""
+    return {
+        "clip": str(clip_p),
+        "local_sr": str(local_sr),
+        "dst": str(dst),
+        "ext": ext,
+        "job_id": jb["job_id"],
+        "width": w,
+        "height": h,
+        "fps": float(meta["fps"]),
+        "frames": int(meta["frames"]),
+        "has_audio": bool(meta["has_audio"]),
+        "audio_sample_rate": meta.get("audio_sample_rate"),
+        "fusion": eff_fusion,
+        "bit_depth": bit_depth,
+        "crf": crf,
+        "grain_sigma": eff_grain,
+        "master_ffv1": master_ffv1,
+        "qc_gate": qc_gate,
+    }
+
+
+def _run_seedvr2_batch_streaming(
+    *,
+    host: str,
+    remote_work: str,
+    script: str,
+    tdir: str,
+    out_d: Path,
+    clips: Sequence[Path],
+    metas: Sequence[dict[str, Any]],
+    dp_jobs: Sequence[dict[str, Any]],
+    ext: str,
+    w: int,
+    h: int,
+    backend: str,
+    eff_fusion: str,
+    bit_depth: int,
+    crf: int | None,
+    grain_sigma: float,
+    master_ffv1: bool,
+    qc_gate: bool,
+    ckpt_clean: str | None,
+    gc_intermediates: bool,
+    eff_win: int,
+    timings: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Run remote SeedVR2 ssh process overlapped with bounded per-clip scp pull & Main post-proc."""
+    t_rem0 = time.perf_counter()
+    proc = subprocess.Popen(
+        ["ssh", "--", host, "bash -s"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    out_thr: threading.Thread | None = None
+    err_thr: threading.Thread | None = None
+    pull_thr: threading.Thread | None = None
+    gc_q: queue.Queue[tuple[str, str] | None] = queue.Queue()
+    gc_stop_evt = threading.Event()
+    gc_thr: threading.Thread | None = None
+    try:
+        stdout_lines: list[str] = []
+        stderr_lines: list[str] = []
+        ready_evt = threading.Event()
+        abort_evt = threading.Event()
+        outputs_ready = [False]
+        job_index_by_id = {jb["job_id"]: idx for idx, jb in enumerate(dp_jobs)}
+        clip_q: queue.Queue[int | None] = queue.Queue()
+        resumed_results, enqueued_ids, ckpt_sidecars = _load_batch_resumed_checkpoints(
+            out_d, ckpt_clean, backend, ext, clips, dp_jobs,
+        )
+        enq_lock = threading.Lock()
+        streamed_count = [0]
+
+        def _enqueue_job_id(jid_str: str) -> None:
+            if abort_evt.is_set():
+                return
+            idx_j = job_index_by_id.get(jid_str)
+            if idx_j is None:
+                return
+            with enq_lock:
+                if jid_str in enqueued_ids:
+                    return
+                enqueued_ids.add(jid_str)
+            clip_q.put(idx_j)
+
+        def _drain_stdout() -> None:
+            try:
+                assert proc.stdout is not None
+                for ln in proc.stdout:
+                    stdout_lines.append(ln)
+                    s_ln = ln.strip()
+                    if s_ln.startswith(CLIP_READY_PREFIX + " "):
+                        parts = s_ln.split()
+                        if len(parts) >= 2 and parts[1] in job_index_by_id:
+                            streamed_count[0] += 1
+                            _enqueue_job_id(parts[1])
+                    elif s_ln == OUTPUTS_READY_MARKER:
+                        outputs_ready[0] = True
+                        for jb_rem in dp_jobs:
+                            _enqueue_job_id(jb_rem["job_id"])
+                        ready_evt.set()
+            finally:
+                ready_evt.set()
+
+        def _drain_stderr() -> None:
+            assert proc.stderr is not None
+            stderr_lines.extend(proc.stderr)
+
+        out_thr = threading.Thread(target=_drain_stdout, daemon=True)
+        err_thr = threading.Thread(target=_drain_stderr, daemon=True)
+        out_thr.start()
+        err_thr.start()
+
+        if gc_intermediates:
+            gc_thr = _spawn_batch_gc_worker(host, remote_work, gc_q, gc_stop_evt)
+
+        eff_grain = grain_sigma if eff_fusion != "raw" else 0.0
+        n_post = min(MAIN_POST_WORKERS, len(clips))
+        inflight_sem = threading.BoundedSemaphore(MAX_STREAM_INFLIGHT)
+        futs_by_idx: dict[int, Any] = {}
+        pull_err: list[BaseException] = []
+        t_post_first = [0.0]
+
+        post_worker_fn = _resolve_picklable_post_worker()
+        with ProcessPoolExecutor(max_workers=n_post) as post_pool:
+            def _on_post_done(fut_done: Any, dst_p: Path, jb_done: dict[str, Any]) -> None:
+                try:
+                    if fut_done.cancelled() or fut_done.exception() is not None:
+                        return
+                    res_done = fut_done.result()
+                    if not (not dst_p.is_symlink() and dst_p.is_file() and dst_p.stat().st_size > 0):
+                        return
+                    if ckpt_clean is not None:
+                        side_p = out_d / f".ckpt_{ckpt_clean}_{jb_done['job_id']}.json"
+                        if not side_p.is_symlink():
+                            try:
+                                _core_io.write_json_atomic(side_p, res_done, mode=_core_io.SHARED_FILE_MODE, indent=None, trailing_newline=True, fsync=True)
+                            except OSError:
+                                pass
+                    if gc_intermediates:
+                        gc_q.put((jb_done["job_id"], jb_done["out_name"]))
+                finally:
+                    inflight_sem.release()
+
+            def _pull_worker() -> None:
+                try:
+                    while True:
+                        idx_j = clip_q.get()
+                        if idx_j is None or abort_evt.is_set():
+                            return
+                        if t_post_first[0] == 0.0:
+                            t_post_first[0] = time.perf_counter()
+                        c_j, m_j, jb_j = clips[idx_j], metas[idx_j], dp_jobs[idx_j]
+                        local_sr = Path(tdir) / jb_j["out_name"]
+                        inflight_sem.acquire()
+                        submitted = False
+                        try:
+                            if abort_evt.is_set():
+                                return
+                            subprocess.run(
+                                ["scp", "--", f"{host}:{remote_work}/{jb_j['out_name']}", str(local_sr)],
+                                stdin=subprocess.DEVNULL, check=True, timeout=ENCODE_TIMEOUT_S,
+                            )
+                            exp_b = int(m_j["frames"]) * w * h * RGB_CHANNELS
+                            if not local_sr.is_file() or local_sr.stat().st_size != exp_b:
+                                raise UpscaleError(f"pulled raw SR truncated on {jb_j['job_id']}: {local_sr}")
+                            if abort_evt.is_set():
+                                return
+                            dst = out_d / f"{c_j.stem}_{backend}_2k{ext}"
+                            fut = post_pool.submit(
+                                post_worker_fn,
+                                _build_batch_post_task(
+                                    clip_p=c_j, meta=m_j, jb=jb_j, local_sr=local_sr, dst=dst,
+                                    ext=ext, w=w, h=h, eff_fusion=eff_fusion, bit_depth=bit_depth,
+                                    crf=crf, eff_grain=eff_grain, master_ffv1=master_ffv1, qc_gate=qc_gate,
+                                ),
+                            )
+                            fut.add_done_callback(lambda f_d, _dst=dst, _jb=jb_j: _on_post_done(f_d, _dst, _jb))
+                            futs_by_idx[idx_j] = fut
+                            submitted = True
+                        finally:
+                            if not submitted:
+                                local_sr.unlink(missing_ok=True)
+                                inflight_sem.release()
+                except BaseException as exc_p:
+                    pull_err.append(exc_p)
+                    abort_evt.set()
+                    ready_evt.set()
+                    try:
+                        if proc.poll() is None:
+                            proc.terminate()
+                    except Exception:
+                        pass
+
+            pull_thr = threading.Thread(target=_pull_worker, daemon=True)
+            pull_thr.start()
+            try:
+                assert proc.stdin is not None
+                proc.stdin.write(script)
+                proc.stdin.close()
+                if not ready_evt.wait(timeout=REMOTE_TIMEOUT_S):
+                    abort_evt.set()
+                    proc.kill()
+                    raise UpscaleError(f"remote SeedVR2 batch {backend} timed out after {REMOTE_TIMEOUT_S}s")
+                if pull_err:
+                    abort_evt.set()
+                    _terminate_batch_proc(proc)
+                    clip_q.put(None)
+                    pull_thr.join(timeout=READER_JOIN_TIMEOUT_S)
+                    raise pull_err[0]
+
+                rc_rem = proc.wait(timeout=REMOTE_TIMEOUT_S)
+                out_thr.join(timeout=READER_JOIN_TIMEOUT_S)
+                err_thr.join(timeout=READER_JOIN_TIMEOUT_S)
+                timings["remote_s"] = round(time.perf_counter() - t_rem0, 2)
+                if rc_rem != 0:
+                    abort_evt.set()
+                    clip_q.put(None)
+                    pull_thr.join(timeout=READER_JOIN_TIMEOUT_S)
+                    if pull_err:
+                        raise pull_err[0]
+                    raise UpscaleError(_format_remote_batch_error(backend, rc_rem, stdout_lines, stderr_lines))
+
+                for jb_rem in dp_jobs:
+                    _enqueue_job_id(jb_rem["job_id"])
+                clip_q.put(None)
+                pull_thr.join()
+                if pull_err:
+                    raise pull_err[0]
+                results = [
+                    resumed_results[i] if i in resumed_results else futs_by_idx[i].result()
+                    for i in range(len(clips))
+                ]
+                for side_p in ckpt_sidecars:
+                    if not side_p.is_symlink():
+                        side_p.unlink(missing_ok=True)
+                t_post_end = time.perf_counter()
+                timings["main_post_s"] = round(t_post_end - t_post_first[0], 2) if t_post_first[0] > 0.0 else 0.0
+                timings["post_overlapped_restore"] = bool(outputs_ready[0] or streamed_count[0] > 0)
+                timings["streamed_clips"] = int(streamed_count[0])
+                timings["window_size"] = int(eff_win)
+                rem_phases = _extract_remote_phase_timings(stdout_lines)
+                if rem_phases is not None:
+                    timings["remote_phases"] = rem_phases
+                return results
+            except BaseException:
+                gc_stop_evt.set()
+                raise
+            finally:
+                abort_evt.set()
+                clip_q.put(None)
+                _terminate_batch_proc(proc)
+                out_thr.join(timeout=READER_JOIN_TIMEOUT_S)
+                err_thr.join(timeout=READER_JOIN_TIMEOUT_S)
+                pull_thr.join(timeout=READER_JOIN_TIMEOUT_S)
+    finally:
+        _terminate_batch_proc(proc)
+        for thr_j in (out_thr, err_thr, pull_thr):
+            if thr_j is not None and thr_j.is_alive():
+                thr_j.join(timeout=READER_JOIN_TIMEOUT_S)
+        if gc_thr is not None:
+            gc_q.put(None)
+            gc_thr.join(timeout=REMOTE_GC_JOIN_TIMEOUT_S)
+        for pipe_p in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe_p is not None:
+                try:
+                    pipe_p.close()
+                except OSError:
+                    pass
+
+
 def upscale_batch(
     input_dir: str | Path,
     output_dir: str | Path,
@@ -1114,21 +1689,12 @@ def upscale_batch(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Upscale a directory of MP4 clips concurrently across 1..4 cards in ONE lock/restore window."""
-    if backend not in UPSCALE_BACKENDS:
-        raise UpscaleError(f"unknown backend {backend!r}; expected one of {sorted(UPSCALE_BACKENDS)}")
-    eff_fusion = fusion or str(UPSCALE_BACKENDS[backend]["default_fusion"])
-    if eff_fusion not in FUSION_MODES:
-        raise UpscaleError(f"unknown fusion {eff_fusion!r}; expected one of {sorted(FUSION_MODES)}")
-    if not SAFE_HOST_RE.fullmatch(host):
-        raise UpscaleError(f"unsafe remote host name: {host!r}")
-    if isinstance(cards, bool) or not isinstance(cards, int) or cards not in SEEDVR2_VALID_CARDS:
-        raise UpscaleError(f"cards must be one of {SEEDVR2_VALID_CARDS}, got {cards!r}")
-    if weight_dtype not in SEEDVR2_WEIGHT_DTYPES:
-        raise UpscaleError(f"weight_dtype must be one of {SEEDVR2_WEIGHT_DTYPES}, got {weight_dtype!r}")
-    if isinstance(window_size, bool) or not isinstance(window_size, int) or window_size < 0:
-        raise UpscaleError(f"window_size must be a non-negative int, got {window_size!r}")
-    if isinstance(max_remote_gib, bool) or not isinstance(max_remote_gib, (int, float)) or not math.isfinite(float(max_remote_gib)) or float(max_remote_gib) < 0.0:
-        raise UpscaleError(f"max_remote_gib must be a finite non-negative number, got {max_remote_gib!r}")
+    eff_fusion = _validate_common_upscale_options(
+        backend=backend, fusion=fusion, host=host, bit_depth=bit_depth,
+        grain_sigma=grain_sigma, cas_strength=cas_strength, crf=crf,
+        cards=cards, weight_dtype=weight_dtype, window_size=window_size,
+        max_remote_gib=max_remote_gib,
+    )
     eff_dit_mode = (
         resolve_seedvr2_dit_mode(backend, cards=cards, dit_mode=dit_mode)
         if UPSCALE_BACKENDS[backend]["kind"] == "seedvr2"
@@ -1136,52 +1702,13 @@ def upscale_batch(
     )
     use_tp4_resident = eff_dit_mode == "tp4-resident"
     ckpt_clean = validate_checkpoint_id(checkpoint_id) if checkpoint_id else None
-    if bit_depth not in VALID_BIT_DEPTHS:
-        raise UpscaleError(f"bit_depth must be one of {VALID_BIT_DEPTHS}, got {bit_depth!r}")
-    if isinstance(grain_sigma, bool) or not isinstance(grain_sigma, (int, float)) or not math.isfinite(grain_sigma) or not (0.0 <= float(grain_sigma) <= MAX_GRAIN_SIGMA):
-        raise UpscaleError(f"grain_sigma must be finite in [0.0, {MAX_GRAIN_SIGMA}], got {grain_sigma!r}")
-    if isinstance(cas_strength, bool) or not isinstance(cas_strength, (int, float)) or not math.isfinite(cas_strength) or not (0.0 <= float(cas_strength) <= MAX_CAS_STRENGTH):
-        raise UpscaleError(f"cas_strength must be finite in [0.0, {MAX_CAS_STRENGTH}], got {cas_strength!r}")
-    if crf is not None and (isinstance(crf, bool) or not isinstance(crf, int) or not (0 <= crf <= MAX_CRF)):
-        raise UpscaleError(f"crf must be an int in [0, {MAX_CRF}], got {crf!r}")
     w, h = validate_dims(width, height)
 
-    in_raw = Path(_reject_bad_path_chars(input_dir, "input_dir"))
-    if in_raw.is_symlink() or not in_raw.is_dir():
-        raise UpscaleError(f"input_dir must be a regular directory: {in_raw}")
-    in_d = in_raw.resolve()
-    out_raw = Path(_reject_bad_path_chars(output_dir, "output_dir"))
-    if out_raw.is_symlink() or (out_raw.parent.exists() and out_raw.parent.is_symlink()):
-        raise UpscaleError(f"refusing symlink output_dir: {out_raw}")
-    out_d = out_raw.resolve()
-
-    clips = sorted(
-        p for p in in_d.glob("*.mp4")
-        if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(in_d)
+    out_d, clips, metas, ext, eff_win, dp_jobs = _prepare_batch_jobs(
+        input_dir, output_dir, width=w, height=h, master_ffv1=master_ffv1,
+        cards=cards, use_tp4_resident=use_tp4_resident,
+        window_size=window_size, max_remote_gib=max_remote_gib,
     )
-    if not clips:
-        raise UpscaleError(f"no regular .mp4 clips found in {in_d}")
-
-    metas = [probe_video_meta(c) for c in clips]
-    ext = ".mkv" if master_ffv1 else ".mp4"
-    eff_win = compute_effective_window_size(
-        max(int(m["frames"]) for m in metas),
-        max(int(m["width"]) for m in metas),
-        max(int(m["height"]) for m in metas),
-        w,
-        h,
-        cards=max(SEEDVR2_VALID_CARDS) if use_tp4_resident else cards,
-        window_size=window_size,
-        max_remote_gib=max_remote_gib,
-    )
-    dp_jobs = [
-        {
-            "job_id": f"s{i:03d}", "raw_name": f"in_s{i:03d}.rgb24", "mp4_name": f"in_s{i:03d}.mp4",
-            "out_name": f"out_s{i:03d}.rgb24",
-            "src_w": m["width"], "src_h": m["height"], "frames": m["frames"], "res_w": w, "res_h": h,
-        }
-        for i, m in enumerate(metas)
-    ]
     if dry_run:
         rep: dict[str, Any] = {
             "ok": True, "dry_run": True, "backend": backend, "fusion": eff_fusion,
@@ -1194,19 +1721,12 @@ def upscale_batch(
         }
         if UPSCALE_BACKENDS[backend]["kind"] == "seedvr2":
             rw_preview = f"{REMOTE_CHECKPOINT_ROOT}/{ckpt_clean}" if ckpt_clean else "/tmp/h3_batch_dryrun"
-            if use_tp4_resident:
-                rep["remote_script_preview"] = build_seedvr2_job_remote_script(
-                    remote_work=rw_preview, jobs=dp_jobs, mode="tp4-resident", backend=backend,
-                    cards=max(SEEDVR2_VALID_CARDS), weight_dtype=weight_dtype,
-                    oncard_gather=oncard_gather, gc_intermediates=gc_intermediates,
-                    window_size=eff_win, max_remote_gib=max_remote_gib, scheduler_url=scheduler_url,
-                )
-            else:
-                rep["remote_script_preview"] = build_seedvr2_job_remote_script(
-                    remote_work=rw_preview, jobs=dp_jobs, mode="dp", backend=backend,
-                    cards=cards, fast_host=fast_host, gc_intermediates=gc_intermediates,
-                    window_size=eff_win, max_remote_gib=max_remote_gib, scheduler_url=scheduler_url,
-                )
+            rep["remote_script_preview"] = _build_batch_remote_script(
+                remote_work=rw_preview, dp_jobs=dp_jobs, backend=backend,
+                use_tp4_resident=use_tp4_resident, cards=cards, weight_dtype=weight_dtype,
+                oncard_gather=oncard_gather, fast_host=fast_host, gc_intermediates=gc_intermediates,
+                eff_win=eff_win, max_remote_gib=max_remote_gib, scheduler_url=scheduler_url,
+            )
         return rep
 
     out_d.mkdir(parents=True, exist_ok=True)
@@ -1226,341 +1746,25 @@ def upscale_batch(
         if ckpt_clean
         else f"/tmp/h3_batch_{os.getpid()}_{os.urandom(REMOTE_ID_BYTES).hex()}"
     )
-    script = (
-        build_seedvr2_job_remote_script(
-            remote_work=remote_work, jobs=dp_jobs, mode="tp4-resident", backend=backend,
-            cards=max(SEEDVR2_VALID_CARDS), weight_dtype=weight_dtype,
-            oncard_gather=oncard_gather, gc_intermediates=gc_intermediates,
-            window_size=eff_win, max_remote_gib=max_remote_gib, scheduler_url=scheduler_url,
-        )
-        if use_tp4_resident
-        else build_seedvr2_job_remote_script(
-            remote_work=remote_work, jobs=dp_jobs, mode="dp", backend=backend,
-            cards=cards, fast_host=fast_host, gc_intermediates=gc_intermediates,
-            window_size=eff_win, max_remote_gib=max_remote_gib, scheduler_url=scheduler_url,
-        )
+    script = _build_batch_remote_script(
+        remote_work=remote_work, dp_jobs=dp_jobs, backend=backend,
+        use_tp4_resident=use_tp4_resident, cards=cards, weight_dtype=weight_dtype,
+        oncard_gather=oncard_gather, fast_host=fast_host, gc_intermediates=gc_intermediates,
+        eff_win=eff_win, max_remote_gib=max_remote_gib, scheduler_url=scheduler_url,
     )
-    results = []
     remote_ok = False
     t_batch0 = time.perf_counter()
     timings: dict[str, Any] = {}
     with tempfile.TemporaryDirectory(prefix=".h3_batch_", dir=str(out_d)) as tdir:
         try:
-            t_up0 = time.perf_counter()
-            subprocess.run(["ssh", "--", host, f"mkdir -p {shlex.quote(remote_work)}"], stdin=subprocess.DEVNULL, check=True, timeout=PROBE_TIMEOUT_S)
-            for helper_name in SEEDVR2_STAGE_HELPERS:
-                subprocess.run(["scp", "--", str(TOOLS_DIR / helper_name), f"{host}:{remote_work}/{helper_name}"], stdin=subprocess.DEVNULL, check=True, timeout=PROBE_TIMEOUT_S)
-            # Upload tiny compressed .mp4 clips in parallel (~35x smaller than .rgb24); host EPYC decodes in Phase 0
-            def _upload_mp4(pair: tuple[Path, dict[str, Any]]) -> None:
-                c_p, jb_p = pair
-                subprocess.run(
-                    ["scp", "--", str(c_p), f"{host}:{remote_work}/{jb_p['mp4_name']}"],
-                    stdin=subprocess.DEVNULL, check=True, timeout=ENCODE_TIMEOUT_S,
-                )
-
-            with ThreadPoolExecutor(max_workers=min(SEEDVR2_UPLOAD_WORKERS, len(clips))) as up_pool:
-                list(up_pool.map(_upload_mp4, zip(clips, dp_jobs)))
-            timings["upload_s"] = round(time.perf_counter() - t_up0, 2)
-            t_rem0 = time.perf_counter()
-            proc = subprocess.Popen(
-                ["ssh", "--", host, "bash -s"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            timings["upload_s"] = _stage_batch_uploads(host, remote_work, clips, dp_jobs)
+            results = _run_seedvr2_batch_streaming(
+                host=host, remote_work=remote_work, script=script, tdir=tdir, out_d=out_d,
+                clips=clips, metas=metas, dp_jobs=dp_jobs, ext=ext, w=w, h=h, backend=backend,
+                eff_fusion=eff_fusion, bit_depth=bit_depth, crf=crf, grain_sigma=grain_sigma,
+                master_ffv1=master_ffv1, qc_gate=qc_gate, ckpt_clean=ckpt_clean,
+                gc_intermediates=gc_intermediates, eff_win=eff_win, timings=timings,
             )
-            out_thr: threading.Thread | None = None
-            err_thr: threading.Thread | None = None
-            pull_thr: threading.Thread | None = None
-            gc_q: queue.Queue[tuple[str, str] | None] = queue.Queue()
-            gc_stop_evt = threading.Event()
-            gc_thr: threading.Thread | None = None
-            try:
-                stdout_lines: list[str] = []
-                stderr_lines: list[str] = []
-                ready_evt = threading.Event()
-                abort_evt = threading.Event()
-                outputs_ready = [False]
-                job_index_by_id = {jb["job_id"]: idx for idx, jb in enumerate(dp_jobs)}
-                clip_q: queue.Queue[int | None] = queue.Queue()
-                enqueued_ids: set[str] = set()
-                enq_lock = threading.Lock()
-                streamed_count = [0]
-                resumed_results: dict[int, dict[str, Any]] = {}
-                ckpt_sidecars: list[Path] = []
-                if ckpt_clean is not None:
-                    for idx_r, (c_r, jb_r) in enumerate(zip(clips, dp_jobs)):
-                        dst_r = out_d / f"{c_r.stem}_{backend}_2k{ext}"
-                        side_r = out_d / f".ckpt_{ckpt_clean}_{jb_r['job_id']}.json"
-                        ckpt_sidecars.append(side_r)
-                        if (
-                            not side_r.is_symlink()
-                            and side_r.is_file()
-                            and not dst_r.is_symlink()
-                            and dst_r.is_file()
-                            and dst_r.stat().st_size > 0
-                        ):
-                            try:
-                                cached_rep = json.loads(side_r.read_text(encoding="utf-8"))
-                                if isinstance(cached_rep, dict) and cached_rep.get("ok"):
-                                    resumed_results[idx_r] = cached_rep
-                                    enqueued_ids.add(jb_r["job_id"])
-                            except (OSError, ValueError):
-                                pass
-
-                def _enqueue_job_id(jid_str: str) -> None:
-                    if abort_evt.is_set():
-                        return
-                    idx_j = job_index_by_id.get(jid_str)
-                    if idx_j is None:
-                        return
-                    with enq_lock:
-                        if jid_str in enqueued_ids:
-                            return
-                        enqueued_ids.add(jid_str)
-                    clip_q.put(idx_j)
-
-                def _drain_stdout() -> None:
-                    try:
-                        assert proc.stdout is not None
-                        for ln in proc.stdout:
-                            stdout_lines.append(ln)
-                            s_ln = ln.strip()
-                            if s_ln.startswith(CLIP_READY_PREFIX + " "):
-                                parts = s_ln.split()
-                                if len(parts) >= 2 and parts[1] in job_index_by_id:
-                                    streamed_count[0] += 1
-                                    _enqueue_job_id(parts[1])
-                            elif s_ln == OUTPUTS_READY_MARKER:
-                                outputs_ready[0] = True
-                                for jb_rem in dp_jobs:
-                                    _enqueue_job_id(jb_rem["job_id"])
-                                ready_evt.set()
-                    finally:
-                        ready_evt.set()
-
-                def _drain_stderr() -> None:
-                    assert proc.stderr is not None
-                    for ln in proc.stderr:
-                        stderr_lines.append(ln)
-
-                out_thr = threading.Thread(target=_drain_stdout, daemon=True)
-                err_thr = threading.Thread(target=_drain_stderr, daemon=True)
-                out_thr.start()
-                err_thr.start()
-
-                def _gc_worker() -> None:
-                    while True:
-                        item = gc_q.get()
-                        if item is None:
-                            return
-                        if gc_stop_evt.is_set():
-                            continue
-                        jid_gc, out_name_gc = item
-                        q_rm = shlex.quote(f"{remote_work}/{out_name_gc}")
-                        q_mk = shlex.quote(f"{remote_work}/ckpt_pulled_{jid_gc}.done")
-                        try:
-                            subprocess.run(
-                                ["ssh", "--", host, f"touch {q_mk} && rm -f {q_rm}"],
-                                stdin=subprocess.DEVNULL, check=False, timeout=PROBE_TIMEOUT_S,
-                            )
-                        except (OSError, subprocess.SubprocessError):
-                            pass
-
-                if gc_intermediates:
-                    gc_thr = threading.Thread(target=_gc_worker, name="h3-remote-gc", daemon=True)
-                    gc_thr.start()
-
-                # Streaming per-clip bounded offload + 32-core Main post-proc: overlaps decode & restore and bounds host NVMe + Main RAM!
-                eff_grain = grain_sigma if eff_fusion != "raw" else 0.0
-                n_post = min(MAIN_POST_WORKERS, len(clips))
-                inflight_sem = threading.BoundedSemaphore(MAX_STREAM_INFLIGHT)
-                futs_by_idx: dict[int, Any] = {}
-                pull_err: list[BaseException] = []
-                t_post_first = [0.0]
-
-                post_worker_fn = _resolve_picklable_post_worker()
-                with ProcessPoolExecutor(max_workers=n_post) as post_pool:
-                    def _on_post_done(fut_done: Any, dst_p: Path, jb_done: dict[str, Any]) -> None:
-                        try:
-                            if fut_done.cancelled() or fut_done.exception() is not None:
-                                return
-                            res_done = fut_done.result()
-                            if not (not dst_p.is_symlink() and dst_p.is_file() and dst_p.stat().st_size > 0):
-                                return
-                            if ckpt_clean is not None:
-                                side_p = out_d / f".ckpt_{ckpt_clean}_{jb_done['job_id']}.json"
-                                if not side_p.is_symlink():
-                                    try:
-                                        _core_io.write_json_atomic(side_p, res_done, mode=_core_io.SHARED_FILE_MODE, indent=None, trailing_newline=True, fsync=True)
-                                    except OSError:
-                                        pass
-                            if gc_intermediates:
-                                # Enqueue remote GC off ProcessPoolExecutor's done-callback manager thread!
-                                gc_q.put((jb_done["job_id"], jb_done["out_name"]))
-                        finally:
-                            inflight_sem.release()
-
-                    def _pull_worker() -> None:
-                        try:
-                            while True:
-                                idx_j = clip_q.get()
-                                if idx_j is None or abort_evt.is_set():
-                                    return
-                                if t_post_first[0] == 0.0:
-                                    t_post_first[0] = time.perf_counter()
-                                c_j, m_j, jb_j = clips[idx_j], metas[idx_j], dp_jobs[idx_j]
-                                local_sr = Path(tdir) / jb_j["out_name"]
-                                inflight_sem.acquire()
-                                submitted = False
-                                try:
-                                    if abort_evt.is_set():
-                                        return
-                                    subprocess.run(
-                                        ["scp", "--", f"{host}:{remote_work}/{jb_j['out_name']}", str(local_sr)],
-                                        stdin=subprocess.DEVNULL, check=True, timeout=ENCODE_TIMEOUT_S,
-                                    )
-                                    exp_b = int(m_j["frames"]) * w * h * RGB_CHANNELS
-                                    if not local_sr.is_file() or local_sr.stat().st_size != exp_b:
-                                        raise UpscaleError(f"pulled raw SR truncated on {jb_j['job_id']}: {local_sr}")
-                                    if abort_evt.is_set():
-                                        return
-                                    dst = out_d / f"{c_j.stem}_{backend}_2k{ext}"
-                                    fut = post_pool.submit(post_worker_fn, {
-                                        "clip": str(c_j),
-                                        "local_sr": str(local_sr),
-                                        "dst": str(dst),
-                                        "ext": ext,
-                                        "job_id": jb_j["job_id"],
-                                        "width": w,
-                                        "height": h,
-                                        "fps": float(m_j["fps"]),
-                                        "frames": int(m_j["frames"]),
-                                        "has_audio": bool(m_j["has_audio"]),
-                                        "audio_sample_rate": m_j.get("audio_sample_rate"),
-                                        "fusion": eff_fusion,
-                                        "bit_depth": bit_depth,
-                                        "crf": crf,
-                                        "grain_sigma": eff_grain,
-                                        "master_ffv1": master_ffv1,
-                                        "qc_gate": qc_gate,
-                                    })
-                                    fut.add_done_callback(lambda f_d, _dst=dst, _jb=jb_j: _on_post_done(f_d, _dst, _jb))
-                                    futs_by_idx[idx_j] = fut
-                                    submitted = True
-                                finally:
-                                    if not submitted:
-                                        local_sr.unlink(missing_ok=True)
-                                        inflight_sem.release()
-                        except BaseException as exc_p:
-                            pull_err.append(exc_p)
-                            abort_evt.set()
-                            ready_evt.set()
-                            try:
-                                if proc.poll() is None:
-                                    proc.terminate()
-                            except Exception:
-                                pass
-
-                    pull_thr = threading.Thread(target=_pull_worker, daemon=True)
-                    pull_thr.start()
-                    try:
-                        assert proc.stdin is not None
-                        proc.stdin.write(script)
-                        proc.stdin.close()
-                        if not ready_evt.wait(timeout=REMOTE_TIMEOUT_S):
-                            abort_evt.set()
-                            proc.kill()
-                            raise UpscaleError(f"remote SeedVR2 batch {backend} timed out after {REMOTE_TIMEOUT_S}s")
-                        if pull_err:
-                            abort_evt.set()
-                            if proc.poll() is None:
-                                proc.terminate()
-                                try:
-                                    proc.wait(timeout=SUBPROCESS_WAIT_KILL_S)
-                                except subprocess.TimeoutExpired:
-                                    proc.kill()
-                            clip_q.put(None)
-                            pull_thr.join(timeout=READER_JOIN_TIMEOUT_S)
-                            raise pull_err[0]
-
-                        rc_rem = proc.wait(timeout=REMOTE_TIMEOUT_S)
-                        out_thr.join(timeout=READER_JOIN_TIMEOUT_S)
-                        err_thr.join(timeout=READER_JOIN_TIMEOUT_S)
-                        timings["remote_s"] = round(time.perf_counter() - t_rem0, 2)
-                        if rc_rem != 0:
-                            abort_evt.set()
-                            clip_q.put(None)
-                            pull_thr.join(timeout=READER_JOIN_TIMEOUT_S)
-                            if pull_err:
-                                raise pull_err[0]
-                            raw_err = ("".join(stderr_lines) or "".join(stdout_lines)).strip()
-                            key_lines = [ln for ln in raw_err.splitlines() if any(k in ln for k in ("TT_FATAL", "FAIL:", "Error:", "Exception", "Traceback"))]
-                            summary = "\n".join(key_lines[-STDERR_KEY_LINES:]) + "\n---\n" + raw_err[-STDERR_TAIL_CHARS:] if key_lines else raw_err[-STDERR_TAIL_CHARS:]
-                            raise UpscaleError(f"remote SeedVR2 batch {backend} failed (rc={rc_rem}): {summary}")
-
-                        for jb_rem in dp_jobs:
-                            _enqueue_job_id(jb_rem["job_id"])
-                        clip_q.put(None)
-                        pull_thr.join()
-                        if pull_err:
-                            raise pull_err[0]
-                        results = [
-                            resumed_results[i] if i in resumed_results else futs_by_idx[i].result()
-                            for i in range(len(clips))
-                        ]
-                        for side_p in ckpt_sidecars:
-                            if not side_p.is_symlink():
-                                side_p.unlink(missing_ok=True)
-                        t_post_end = time.perf_counter()
-                        timings["main_post_s"] = round(t_post_end - t_post_first[0], 2) if t_post_first[0] > 0.0 else 0.0
-                        timings["post_overlapped_restore"] = bool(outputs_ready[0] or streamed_count[0] > 0)
-                        timings["streamed_clips"] = int(streamed_count[0])
-                        timings["window_size"] = int(eff_win)
-
-                        for ln in reversed(stdout_lines):
-                            ln_s = ln.strip()
-                            if ln_s.startswith("{") and ln_s.endswith("}"):
-                                try:
-                                    rem_obj = json.loads(ln_s)
-                                    if isinstance(rem_obj, dict) and isinstance(rem_obj.get("phase_timings"), dict):
-                                        timings["remote_phases"] = rem_obj["phase_timings"]
-                                        break
-                                except ValueError:
-                                    pass
-                    except BaseException:
-                        gc_stop_evt.set()
-                        raise
-                    finally:
-                        abort_evt.set()
-                        clip_q.put(None)
-                        if proc.poll() is None:
-                            proc.terminate()
-                            try:
-                                proc.wait(timeout=SUBPROCESS_WAIT_KILL_S)
-                            except subprocess.TimeoutExpired:
-                                proc.kill()
-                                proc.wait()
-                        out_thr.join(timeout=READER_JOIN_TIMEOUT_S)
-                        err_thr.join(timeout=READER_JOIN_TIMEOUT_S)
-                        pull_thr.join(timeout=READER_JOIN_TIMEOUT_S)
-            finally:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=SUBPROCESS_WAIT_KILL_S)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait()
-                for thr_j in (out_thr, err_thr, pull_thr):
-                    if thr_j is not None and thr_j.is_alive():
-                        thr_j.join(timeout=READER_JOIN_TIMEOUT_S)
-                if gc_thr is not None:
-                    gc_q.put(None)
-                    gc_thr.join(timeout=REMOTE_GC_JOIN_TIMEOUT_S)
-                for pipe_p in (proc.stdin, proc.stdout, proc.stderr):
-                    if pipe_p is not None:
-                        try:
-                            pipe_p.close()
-                        except OSError:
-                            pass
             timings["total_s"] = round(time.perf_counter() - t_batch0, 2)
             remote_ok = True
         finally:

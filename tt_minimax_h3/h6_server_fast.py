@@ -870,6 +870,7 @@ def _run_h3_background_warmup(
     ready_info: dict[str, Any],
     *,
     ready_info_lock: threading.Lock | None = None,
+    ready_write_lock: threading.Lock | None = None,
     run_shape_warmup: bool = True,
     materialize_alt: bool = True,
     warmup_extended: bool = False,
@@ -880,6 +881,7 @@ def _run_h3_background_warmup(
     t_all = time.perf_counter()
     ready_dirty = False
     rlock = ready_info_lock if ready_info_lock is not None else contextlib.nullcontext()
+    wlock = ready_write_lock if ready_write_lock is not None else contextlib.nullcontext()
 
     if materialize_alt and not stop_flag[0] and callable(getattr(eng, "materialize_alt_ckpt_bundles", None)):
         try:
@@ -1002,13 +1004,14 @@ def _run_h3_background_warmup(
         try:
             with dev_lock.acquire(PRIO_WARMUP, run_hooks=False):
                 dram_free = round(eng.dram_free_mib(), 1)
-            with rlock:
-                if warmed:
-                    ready_info["warmed_shapes"] = warmed
-                ready_info["warmup_elapsed_s"] = round(time.perf_counter() - t_all, WARMUP_ROUND_DIGITS)
-                ready_info["dram_free_mib_per_card"] = dram_free
-                snap_ready = dict(ready_info)
-            _atomic_write_json(ready_path, snap_ready, preserve_mtime=True)
+            with wlock:
+                with rlock:
+                    if warmed:
+                        ready_info["warmed_shapes"] = warmed
+                    ready_info["warmup_elapsed_s"] = round(time.perf_counter() - t_all, WARMUP_ROUND_DIGITS)
+                    ready_info["dram_free_mib_per_card"] = dram_free
+                    snap_ready = dict(ready_info)
+                _atomic_write_json(ready_path, snap_ready, preserve_mtime=True)
             print(
                 f"[h6-fast] background post-ready complete (warmed={warmed}, alt_mat={snap_ready.get('alt_ckpt_materialized', False)}) "
                 f"in {snap_ready['warmup_elapsed_s']:.2f}s | DRAM free/card={dram_free:.1f} MiB",
@@ -1018,7 +1021,7 @@ def _run_h3_background_warmup(
             print(f"[h6-fast] warmup ready_info update skipped ({exc})", flush=True)
 
 
-def main() -> None:
+def _parse_server_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="MiniMax H3 native ttnn 0.81.1 Blackhole P150 card server")
     ap.add_argument("--ckpt", default="./models/diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors")
     ap.add_argument(
@@ -1073,7 +1076,1240 @@ def main() -> None:
     ap.add_argument("--lora-scale", type=float, default=DEFAULT_LORA_SCALE, help="Scale for --lora (default 1.0)")
     ap.add_argument("--trace-region-bytes", type=int, default=0)
     ap.add_argument("--cpu-threads", type=int, default=None)
-    a = ap.parse_args()
+    return ap.parse_args()
+
+
+class _H6ServerRuntime:
+    """Resident H6 card server runtime holding device engines, stats, control polling, and RPC dispatch."""
+
+    def __init__(self, a: argparse.Namespace, stop_flag: list[bool]) -> None:
+        self.a = a
+        self.stop_flag = stop_flag
+        trace_bytes = a.trace_region_bytes
+        if trace_bytes <= 0 and a.flux3_model_dir and not a.flux3_no_trace:
+            trace_bytes = DEFAULT_FLUX3_TRACE_BYTES
+        elif trace_bytes <= 0 and a.image_ckpt:
+            trace_bytes = DEFAULT_IMAGE_TRACE_BYTES
+
+        self.lora_obj = None
+        if a.lora:
+            from h18_lora_merge import TurboLoRA
+
+            print(f"[h6-fast] loading TurboLoRA from {a.lora} (scale={a.lora_scale}) ...", flush=True)
+            self.lora_obj = TurboLoRA(a.lora, scale=float(a.lora_scale))
+
+        self.use_ram_swap, self.dram_mode, self.image_profile = _resolve_image_coresidency(
+            a.profile, a.image_ckpt, a.dit_ram_swap
+        )
+        alt_resolved = _resolve_switch_ckpt_path(a.alt_ckpt, a.ckpt) if (a.alt_ckpt and self.lora_obj is None) else None
+
+        self.t0 = time.perf_counter()
+        print(f"[h6-fast] loading 50-block H3 DiT ({a.profile}) from {a.ckpt} ...", flush=True)
+        self.eng = H3FastStack(
+            a.ckpt,
+            tp=a.tp,
+            blocks=a.blocks,
+            profile=a.profile,
+            oncard=a.oncard,
+            rs_num_links=a.num_links,
+            sdpa_q_chunk=a.sdpa_q_chunk,
+            sdpa_k_chunk=a.sdpa_k_chunk,
+            lora=self.lora_obj,
+            trace_region_size=trace_bytes,
+        )
+        try:
+            if alt_resolved is not None:
+                dt_alt = self.eng.preload_alt_ckpt(alt_resolved)
+                print(f"[h6-fast] preloaded alt ckpt {os.path.basename(alt_resolved)} into host RAM in {dt_alt:.2f}s", flush=True)
+            self.vae_shm = _VaeShmPool()
+        except BaseException:
+            try:
+                self.eng.close()
+            except Exception as exc_close:
+                print(f"[h6-fast] WARN: eng.close() failed after init error ({exc_close})", flush=True)
+            raise
+
+        self.dev_lock = PriorityDeviceLock()
+        self.vae: Any = None
+        self.vae_enc: Any = None
+        self.qwen: Any = None
+        self.qwen_srv: Any = None
+        self.qwen_th: threading.Thread | None = None
+        self.flux3: Any = None
+        self.flux3_srv: Any = None
+        self.flux3_th: threading.Thread | None = None
+        self.img_dit: Any = None
+        self.img_vae: Any = None
+        self.img_eng: Any = None
+        self.img_srv: Any = None
+        self.img_th: threading.Thread | None = None
+        self.qwen_port = (a.qwen3vl_port or DEFAULT_QWEN3VL_PORT) if a.qwen3vl_ckpt else None
+        self.flux3_port = (a.flux3_port or DEFAULT_FLUX3_PORT) if a.flux3_model_dir else None
+        self.image_port = (a.image_port or DEFAULT_IMAGE_PORT) if a.image_ckpt else None
+        self.vit_dev = ("card" if a.tp >= TP4_THRESHOLD else "cpu") if a.qwen3vl_vit_device == "auto" else a.qwen3vl_vit_device
+        self.srv: socket.socket | None = None
+        self.sel: selectors.BaseSelector | None = None
+        self.clients: set[socket.socket] = set()
+        self.stats_lock = threading.Lock()
+        self.ready_info_lock = threading.Lock()
+        self.ready_write_lock = threading.Lock()
+        self.warmup_th: threading.Thread | None = None
+        self.server_start_mono = time.monotonic()
+        self.steps = 0
+        self.tot_dit_s = 0.0
+        self.v_tiles = 0
+        self.tot_vae_s = 0.0
+        self.e_tiles = 0
+        self.tot_enc_s = 0.0
+        self.tot_lock_wait_s = 0.0
+        self.ckpt_swaps = 0
+        self.seam: collections.deque[dict[str, Any]] = collections.deque(maxlen=MAX_SEAM_ENTRIES)
+        self.load_s = 0.0
+        self.ready_info: dict[str, Any] = {}
+        self.last_stats_write = 0.0
+        self.last_stats_sig: tuple[int, int, int, int, int] = (-1, -1, -1, -1, -1)
+        stem = os.path.splitext(a.sock)[0]
+        self.stop_file = stem + ".stop"
+        self.profile_file = stem + ".profile"
+        self.profile_out = stem + "_profile.json"
+        self.hb_t0 = time.monotonic()
+        self.hb_seen = False
+
+    def _qwen_stats_pair(self) -> tuple[int, float]:
+        if self.qwen_srv is not None and hasattr(self.qwen_srv, "qwen_stats_snapshot"):
+            try:
+                qs = self.qwen_srv.qwen_stats_snapshot()
+                if isinstance(qs, dict):
+                    return int(qs.get("requests", 0) or 0), float(qs.get("total_s", 0.0) or 0.0)
+            except Exception:
+                pass
+        return 0, 0.0
+
+    def _runtime_stats_snapshot(self, *, dram_free: float | None = None, include_seam: bool = False) -> dict[str, Any]:
+        with self.stats_lock:
+            cur_steps = self.steps
+            cur_dit_s = self.tot_dit_s
+            cur_vt = self.v_tiles
+            cur_vs = self.tot_vae_s
+            cur_et = self.e_tiles
+            cur_es = self.tot_enc_s
+            cur_lw = self.tot_lock_wait_s
+            cur_sw = self.ckpt_swaps
+            cur_load_s = self.load_s
+            seam_copy = list(self.seam) if include_seam else None
+        q_reqs, q_tot_s = self._qwen_stats_pair()
+        mean_step = round(cur_dit_s / cur_steps, ROUND_SUMMARY_DIGITS) if cur_steps else None
+        out: dict[str, Any] = {
+            "ok": True,
+            "engine": "h6_stack_fast_081",
+            "uptime_s": round(time.monotonic() - self.server_start_mono, WARMUP_ROUND_DIGITS),
+            "profile": self.eng.profile,
+            "late_sigma": getattr(self.eng, "late_refine_sigma", 0.0),
+            "late_mode": getattr(self.eng, "late_refine_mode", "pristine"),
+            "ckpt": self.eng.ckpt,
+            "active_lora": str(getattr(self.eng, "_active_lora_id", "") or ""),
+            "active_lora_scale": float(getattr(self.eng, "_active_lora_scale", DEFAULT_LORA_SCALE)),
+            "hot_swap_ckpt": self.eng.lora is None,
+            "cached_ckpts": self.eng.cached_ckpts() if hasattr(self.eng, "cached_ckpts") else [],
+            "dit_steps": cur_steps,
+            "steps": cur_steps,
+            "total_dit_s": round(cur_dit_s, ROUND_SUMMARY_DIGITS),
+            "total_s": cur_dit_s,
+            "mean_step_s": mean_step,
+            "mean_s": cur_dit_s / cur_steps if cur_steps else None,
+            "vae_tiles": cur_vt,
+            "vae_total_s": round(cur_vs, ROUND_SUMMARY_DIGITS),
+            "vae_enc_tiles": cur_et,
+            "vae_enc_total_s": round(cur_es, ROUND_SUMMARY_DIGITS),
+            "qwen_requests": q_reqs,
+            "qwen_total_s": round(q_tot_s, ROUND_SUMMARY_DIGITS),
+            "total_lock_wait_s": round(cur_lw, ROUND_SUMMARY_DIGITS),
+            "ckpt_swaps": cur_sw,
+            "load_s": round(cur_load_s, WARMUP_ROUND_DIGITS),
+            **_precision_telemetry(self.eng, self.vae, self.img_dit, self.img_vae),
+        }
+        if dram_free is not None:
+            out["dram_free_mib_per_card"] = round(dram_free, 1)
+        if seam_copy is not None:
+            out["seam"] = seam_copy
+        return out
+
+    def _maybe_flush_stats(self, *, force: bool = False, min_interval_s: float = STATS_SNAPSHOT_ACTIVE_INTERVAL_S) -> None:
+        now_mono = time.monotonic()
+        q_reqs, _ = self._qwen_stats_pair()
+        cur_sig = (self.steps, self.v_tiles, self.e_tiles, self.ckpt_swaps, q_reqs)
+        if cur_sig != self.last_stats_sig and (force or (now_mono - self.last_stats_write) >= min_interval_s):
+            try:
+                _atomic_write_json(self.a.stats, self._runtime_stats_snapshot(include_seam=False))
+                self.last_stats_write = now_mono
+                self.last_stats_sig = cur_sig
+            except OSError as exc:
+                print(f"[h6-fast] WARN: stats snapshot write failed ({exc})", flush=True)
+
+    def _init_optional_components(self) -> None:
+        a = self.a
+        if not a.no_vae:
+            print(f"[h6-fast] loading 36-block DP={a.tp} Video VAE Decoder from {a.vae_ckpt} ...", flush=True)
+            self.vae = H3FastVAEDecoder(a.vae_ckpt, tp=a.tp, mesh=self.eng.mesh)
+            if not a.no_vae_enc:
+                print(f"[h6-fast] loading DP={a.tp} Video VAE Encoder (1f+17f) from {a.vae_ckpt} ...", flush=True)
+                self.vae_enc = H3FastVAEEncoder(a.vae_ckpt, mesh=self.eng.mesh, load_video_encoder=True)
+        if a.qwen3vl_ckpt:
+            from h3_qwen3vl_card2 import OnCardMiniMaxQwen3VL, start_http_background
+
+            use_gqa = (a.tp >= TP4_THRESHOLD) and (not a.qwen3vl_no_fused_gqa)
+            print(
+                f"[h6-fast] loading TP={a.tp} Qwen3-VL-32B (vit={self.vit_dev}, gqa={use_gqa}) from {a.qwen3vl_ckpt} ...",
+                flush=True,
+            )
+            self.qwen = OnCardMiniMaxQwen3VL(
+                self.eng.mesh,
+                ckpt_path=a.qwen3vl_ckpt,
+                tokenizer_dir=a.qwen3vl_tokenizer_dir,
+                vit_device=self.vit_dev,
+                tp=a.tp,
+                use_fused_add_rmsnorm=a.qwen3vl_fused_add_rmsnorm,
+                use_fused_gqa_qkv_nrs=use_gqa,
+            )
+            self.qwen_srv, self.qwen_th = start_http_background(
+                self.qwen, a.qwen3vl_host, self.qwen_port, self.dev_lock, prio=PRIO_MINIMAX
+            )
+        if a.flux3_model_dir:
+            self._init_flux3()
+        if a.image_ckpt:
+            self._init_image_coresident()
+
+        if self.vae is not None and hasattr(self.vae, "release_traces"):
+            self.dev_lock.set_vae_trace_release(self.vae.release_traces)
+        if self.img_vae is not None and hasattr(self.img_vae, "release_traces"):
+            self.dev_lock.add_trace_release(self.img_vae.release_traces, skip_priority=PRIO_IMAGE)
+        if self.img_dit is not None and hasattr(self.img_dit, "release_traces"):
+            self.dev_lock.add_trace_release(self.img_dit.release_traces, skip_priority=PRIO_IMAGE)
+        if self.qwen is not None and hasattr(self.qwen, "release_traces"):
+            self.dev_lock.set_qwen_trace_release(self.qwen.release_traces)
+
+    def _init_flux3(self) -> None:
+        from h3_flux3_tp4 import CoResidentFlux3Engine, start_flux3_http_background
+
+        a = self.a
+        pup_bfp4 = FLUX3_PUP_BFP4_MID_RANGE if a.flux3_bfp4_pup else None
+        print(
+            f"[h6-fast] loading TP={a.tp} co-resident FLUX 3 (pup={'off' if a.flux3_no_pup else a.flux3_pup_dir}) ...",
+            flush=True,
+        )
+        self.flux3 = CoResidentFlux3Engine(
+            self.eng.mesh,
+            model_dir=a.flux3_model_dir,
+            pup_dir=a.flux3_pup_dir,
+            load_pup=bool(a.flux3_pup_dir and not a.flux3_no_pup),
+            tp=a.tp,
+            num_links=self.eng.rs_num_links,
+            pup_bfp4_range=pup_bfp4,
+            use_trace=not a.flux3_no_trace,
+        )
+        if a.flux3_warmup:
+            with self.dev_lock.acquire(PRIO_FLUX3):
+                self.flux3.warmup_default_traces()
+        self.dev_lock.add_trace_release(self.flux3.release_traces, skip_priority=PRIO_FLUX3)
+        self.flux3_srv, self.flux3_th = start_flux3_http_background(
+            self.flux3, a.flux3_host, self.flux3_port, self.dev_lock, prio=PRIO_FLUX3
+        )
+
+    def _init_image_coresident(self) -> None:
+        from h3_image_engine import MiniMaxH3ImageEngine, start_image_http_background
+
+        a = self.a
+        if self.qwen is None or self.vae_enc is None:
+            raise RuntimeError("--image-ckpt requires --qwen3vl-ckpt and VAE encoder on shared MeshDevice")
+        print(
+            f"[h6-fast] loading TP={a.tp} co-resident MiniMax-H3-Image DiT ({self.dram_mode}, profile={self.image_profile}) from {a.image_ckpt} ...",
+            flush=True,
+        )
+        self.img_dit = H3FastStack(
+            a.image_ckpt,
+            tp=a.tp,
+            blocks=a.blocks,
+            profile=self.image_profile,
+            oncard=a.oncard,
+            rs_num_links=a.num_links,
+            mesh=self.eng.mesh,
+            allow_env_hifi4=False,
+        )
+        print(f"[h6-fast] loading 24-block DP={a.tp} Image VAE Decoder from {a.image_vae_ckpt} ...", flush=True)
+        self.img_vae = H3FastVAEDecoder(a.image_vae_ckpt, tp=a.tp, mesh=self.eng.mesh)
+
+        def _on_before_img_dit() -> None:
+            if hasattr(self.eng, "evict_large_ccl_bufs"):
+                self.eng.evict_large_ccl_bufs()
+            if self.vae_enc is not None and hasattr(self.vae_enc, "release_caches"):
+                self.vae_enc.release_caches()
+            if self.use_ram_swap and not self.img_dit._blocks_on_device:
+                if self.eng._blocks_on_device:
+                    self.eng.offload_blocks_to_host()
+                self.img_dit.load_blocks_from_host()
+
+        if self.use_ram_swap:
+            dt_off = self.img_dit.offload_blocks_to_host()
+            print(
+                f"[h6-fast] Mode B ({f'auto {a.profile}' if a.profile in BF16_WEIGHT_PROFILES else '--dit-ram-swap'}): "
+                f"offloaded Image DiT ({self.image_profile}) to pinned host RAM in {dt_off:.2f}s",
+                flush=True,
+            )
+
+        prev_hook = self.dev_lock._on_acquire.get(PRIO_MINIMAX)
+
+        def _minimax_hook() -> None:
+            if prev_hook is not None:
+                prev_hook()
+            if hasattr(self.img_dit, "evict_large_ccl_bufs"):
+                self.img_dit.evict_large_ccl_bufs()
+            if self.vae_enc is not None and hasattr(self.vae_enc, "release_caches"):
+                self.vae_enc.release_caches()
+            if self.use_ram_swap and not self.eng._blocks_on_device:
+                if self.img_dit._blocks_on_device:
+                    self.img_dit.offload_blocks_to_host()
+                self.eng.load_blocks_from_host()
+
+        self.dev_lock.set_on_acquire(PRIO_MINIMAX, _minimax_hook)
+
+        def _img_metrics_provider() -> dict[str, Any]:
+            with self.ready_info_lock:
+                ri = dict(self.ready_info)
+            ckpt_s = str(ri.get("ckpt") or self.eng.ckpt or "")
+            snap = self._runtime_stats_snapshot()
+            return {
+                "active_ckpt": os.path.basename(ckpt_s) if ckpt_s else None,
+                "active_profile": ri.get("profile") or self.eng.profile,
+                "warmed_shapes": list(ri.get("warmed_shapes") or ()),
+                "dram_free_mib_per_card": ri.get("dram_free_mib_per_card"),
+                "fabric_pkt_bytes": ri.get("fabric_pkt_bytes"),
+                "alt_ckpt_materialized": bool(ri.get("alt_ckpt_materialized", False)),
+                "alt_ckpt_materialize_s": ri.get("alt_ckpt_materialize_s"),
+                "warmup_elapsed_s": ri.get("warmup_elapsed_s"),
+                "uptime_s": snap["uptime_s"],
+                "dit_steps": snap["dit_steps"],
+                "mean_step_s": snap["mean_step_s"],
+                "vae_tiles": snap["vae_tiles"],
+                "total_lock_wait_s": snap["total_lock_wait_s"],
+                "ckpt_swaps": snap["ckpt_swaps"],
+                "pristine_hifi4": snap["pristine_hifi4"],
+                "image_profile": snap["image_profile"],
+                "video_vae_hi_prec": snap["video_vae_hi_prec"],
+                "image_vae_hi_prec": snap["image_vae_hi_prec"],
+                "image_vae_bf16_act": snap["image_vae_bf16_act"],
+                "image_vae_hifi4": snap["image_vae_hifi4"],
+            }
+
+        self.img_eng = MiniMaxH3ImageEngine(
+            self.img_dit, self.img_vae, self.vae_enc, self.qwen, on_before_dit=_on_before_img_dit
+        )
+        self.img_srv, self.img_th = start_image_http_background(
+            self.img_eng,
+            a.image_host,
+            self.image_port,
+            self.dev_lock,
+            prio=PRIO_IMAGE,
+            dram_mode=self.dram_mode,
+            metrics_provider=_img_metrics_provider,
+        )
+
+    def _flush_ready_snapshot(self, *, preserve_mtime: bool = True) -> None:
+        """Serialize h6.ready disk flushes without holding ready_info_lock across synchronous fsync."""
+        with self.ready_write_lock:
+            with self.ready_info_lock:
+                ready_snap = dict(self.ready_info)
+            _atomic_write_json(self.a.ready, ready_snap, preserve_mtime=preserve_mtime)
+
+    def _bind_socket_and_ready(self) -> None:
+        a = self.a
+        self.load_s = time.perf_counter() - self.t0
+        with self.dev_lock.acquire(PRIO_MINIMAX, run_hooks=False):
+            dram_free_mib = self.eng.dram_free_mib()
+        prec_tel = _precision_telemetry(self.eng, self.vae, self.img_dit, self.img_vae)
+        dp_tag = f"DP={a.tp}"
+        img_vae_tag = (
+            f"hi={prec_tel['image_vae_hi_prec']},bf16={prec_tel['image_vae_bf16_act']},hifi4={prec_tel['image_vae_hifi4']}"
+            if self.img_vae
+            else "off"
+        )
+        print(
+            f"[h6-fast] READY in {self.load_s:.1f}s | tp={a.tp} | profile={self.eng.profile} | "
+            f"pristine_hifi4={prec_tel['pristine_hifi4']} | "
+            f"vae_dec={dp_tag if self.vae else 'off'} | vae_enc={f'{dp_tag}(1f+17f)' if self.vae_enc else 'off'} | "
+            f"qwen3vl={f':{self.qwen_port}({self.vit_dev})' if self.qwen else 'off'} | "
+            f"flux3={f':{self.flux3_port}' if self.flux3 else 'off'} | "
+            f"h3_image={f':{self.image_port}({self.dram_mode},{self.image_profile},vae:{img_vae_tag})' if self.img_eng else 'off'} | "
+            f"DRAM free/card={dram_free_mib:.0f} MiB",
+            flush=True,
+        )
+
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(a.sock)
+        os.chmod(a.sock, SOCKET_PERMS)
+        self.srv.listen(SOCKET_BACKLOG)
+        self.srv.settimeout(SOCKET_TIMEOUT_S)
+
+        with self.ready_info_lock:
+            self.ready_info.update({
+                "engine": "h6_stack_fast_081",
+                "load_s": round(self.load_s, 2),
+                "tp": a.tp,
+                "blocks": a.blocks,
+                "profile": self.eng.profile,
+                "ckpt": self.eng.ckpt,
+                "hot_swap_ckpt": self.lora_obj is None,
+                "alt_ckpt_materialized": False,
+                "fabric_pkt_bytes": getattr(self.eng, "fabric_pkt_bytes", None),
+                "lora": a.lora,
+                "active_lora": "",
+                "active_lora_scale": float(DEFAULT_LORA_SCALE),
+                "vae": f"dp{a.tp}_bf16" if self.vae else None,
+                "image_vae": f"dp{a.tp}_24l" if self.img_vae else None,
+                "vae_enc": f"dp{a.tp}_bf16_1f_17f" if self.vae_enc else None,
+                "qwen3vl_port": self.qwen_port,
+                "qwen3vl_vit_device": self.vit_dev if self.qwen else None,
+                "flux3_port": self.flux3_port,
+                "image_port": self.image_port,
+                "dram_mode": self.dram_mode if self.img_eng else None,
+                "dram_free_mib_per_card": round(dram_free_mib, 1),
+                "wire": self.eng.wire,
+                "frame": "raw",
+                "oncard": self.eng.oc_level,
+                "token_refiner": bool(self.eng.tr_w),
+                **prec_tel,
+            })
+        self._flush_ready_snapshot(preserve_mtime=False)
+        print(f"[h6-fast] listening on {a.sock}", flush=True)
+        if a.warmup_h3_shapes or a.warmup_extended or (a.alt_ckpt and self.lora_obj is None):
+            self.warmup_th = threading.Thread(
+                target=_run_h3_background_warmup,
+                args=(self.eng, self.img_eng, self.dev_lock, self.stop_flag, a.ready, self.ready_info),
+                kwargs={
+                    "ready_info_lock": self.ready_info_lock,
+                    "ready_write_lock": self.ready_write_lock,
+                    "run_shape_warmup": bool(a.warmup_h3_shapes or a.warmup_extended),
+                    "materialize_alt": bool(a.alt_ckpt and self.lora_obj is None),
+                    "warmup_extended": bool(a.warmup_extended),
+                },
+                name="h6-bg-warmup",
+                daemon=True,
+            )
+            self.warmup_th.start()
+
+        for f in (self.stop_file, self.profile_file, self.profile_out):
+            if os.path.exists(f):
+                os.unlink(f)
+
+        self.sel = selectors.DefaultSelector()
+        self.sel.register(self.srv, selectors.EVENT_READ, data="accept")
+
+    def _heartbeat_dead(self) -> bool:
+        a = self.a
+        if not a.heartbeat:
+            return False
+        now_mono = time.monotonic()
+        try:
+            age = time.time() - os.stat(a.heartbeat).st_mtime
+        except OSError:
+            if self.hb_seen:
+                return (now_mono - self.hb_t0) > a.heartbeat_timeout
+            return (now_mono - self.hb_t0) > a.heartbeat_grace
+        self.hb_seen = True
+        self.hb_t0 = now_mono
+        return age > a.heartbeat_timeout
+
+    def _poll_control(self) -> bool:
+        a = self.a
+        eng = self.eng
+        profile_file = self.profile_file
+        ready_info = self.ready_info
+        if self.stop_flag[0]:
+            return True
+        if os.path.exists(self.stop_file):
+            try:
+                os.unlink(self.stop_file)
+            except FileNotFoundError:
+                pass
+            print("[h6-fast] stop file seen; releasing", flush=True)
+            return True
+        if self._heartbeat_dead():
+            print("[h6-fast] heartbeat stale; releasing", flush=True)
+            return True
+        if os.path.exists(profile_file):
+            want = ""
+            try:
+                with open(profile_file, encoding="utf-8") as pf:
+                    want = (pf.read() or "").strip()
+                os.unlink(profile_file)
+            except FileNotFoundError:
+                want = ""
+            if want:
+                prev = eng.profile
+                try:
+                    with self.dev_lock.acquire(PRIO_MINIMAX):
+                        eng.set_profile(want)
+                    with self.ready_write_lock:
+                        with self.ready_info_lock:
+                            ready_info["profile"] = eng.profile
+                            ready_info["pristine_hifi4"] = _precision_telemetry(eng, self.vae, self.img_dit, self.img_vae)["pristine_hifi4"]
+                            ready_info["late_sigma"] = getattr(eng, "late_refine_sigma", 0.0)
+                            ready_info["late_mode"] = getattr(eng, "late_refine_mode", "pristine")
+                            ready_snap = dict(ready_info)
+                        _atomic_write_json(a.ready, ready_snap, preserve_mtime=True)
+                    ack = {
+                        "ok": True,
+                        "previous": prev,
+                        "applied": eng.profile,
+                        "late_sigma": getattr(eng, "late_refine_sigma", 0.0),
+                        "late_mode": getattr(eng, "late_refine_mode", "pristine"),
+                    }
+                except ValueError as exc:
+                    ack = {"ok": False, "previous": prev, "applied": eng.profile, "error": str(exc)}
+                _atomic_write_json(self.profile_out, ack)
+                print(f"[h6-fast] profile switch: {json.dumps(ack)}", flush=True)
+        return False
+
+    def _drop_client(self, c: socket.socket) -> None:
+        self.clients.discard(c)
+        if self.sel is not None:
+            try:
+                self.sel.unregister(c)
+            except (KeyError, ValueError):
+                pass
+        try:
+            c.close()
+        except OSError:
+            pass
+        print("[h6-fast] client disconnected; ready for next", flush=True)
+
+    def _locked_dram_free(self) -> float:
+        with self.dev_lock.acquire(PRIO_MINIMAX, run_hooks=False):
+            return self.eng.dram_free_mib()
+
+    def _op_ctx(self, conn: socket.socket, h: dict[str, Any], blob: bytes) -> None:
+        if h.get("raw") is not None:
+            d_raw = _raw_views(h["raw"], blob) if h["raw"] else {}
+            rope_t = d_raw.get("rope")
+            segs_in = [tuple(s) for s in h["segs"]]
+            n_rows_in = int(h["n_rows"])
+            s_in = int(h["S"])
+            rope_hash_in = str(h.get("rope_hash") or "")
+        else:
+            d = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
+            rope_t = d["rope"]
+            segs_in = [tuple(s) for s in d["segs"]]
+            n_rows_in = int(d["n_rows"])
+            s_in = int(d["S"])
+            rope_hash_in = str(h.get("rope_hash") or d.get("rope_hash") or "")
+        try:
+            with self.dev_lock.acquire(PRIO_MINIMAX):
+                if self.qwen is not None and s_in >= HEAVY_VIDEO_QWEN_KV_EVICT_S and hasattr(self.qwen, "release_traces"):
+                    self.qwen.release_traces(drop_large_kv=True, max_retain_len=HEAVY_VIDEO_QWEN_KV_RETAIN_MAX)
+                if self.vae_enc is not None and s_in >= HEAVY_VIDEO_QWEN_KV_EVICT_S and hasattr(self.vae_enc, "release_caches"):
+                    self.vae_enc.release_caches()
+                self.eng.set_context(rope_t, segs_in, n_rows_in, s_in, rope_hash=rope_hash_in)
+        except ValueError as exc:
+            _send(conn, {"ok": False, "error": str(exc)})
+            return
+        rp = self.eng.sparse_plan
+        rp_str = (
+            f"n_k={rp['n_k']} n_q={rp['q_num_chunks']} K={rp['k_early']}/{rp['k_mid']}"
+            if rp else "none"
+        )
+        print(
+            f"[h6-fast] ctx: S={self.eng.S} (tile={self.eng.S_tile}, pad={self.eng.S_pad}) "
+            f"n_rows={self.eng.n_rows} tilerow={self.eng.use_tilerow} sdpa={self.eng.sdpa_chunks} sparse=({rp_str})",
+            flush=True,
+        )
+        _send(
+            conn,
+            {
+                "ok": True,
+                "wire": self.eng.wire,
+                "frame": "raw",
+                "ctx_raw": True,
+                "oncard": self.eng.oc_level,
+                "ctx_lru": CTX_CACHE_MAX,
+                "txt_key": True,
+                "vae_batch": bool(self.vae),
+                "vae_batch_z": bool(self.vae),
+                "vae_encode_batch": bool(self.vae_enc),
+                "token_refiner": bool(self.eng.tr_w),
+            },
+        )
+
+    def _op_octx(self, conn: socket.socket, h: dict[str, Any], blob: bytes) -> None:
+        if h.get("info") is not None:
+            d = h["info"]
+        else:
+            d = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
+        try:
+            s_exp = int(h["S"]) if "S" in h else self.eng.S
+            with self.dev_lock.acquire(PRIO_MINIMAX):
+                self.eng.set_oncard(d, s_exp)
+            rp = self.eng.sparse_plan
+            rp_str = (
+                f"imgs={rp['n_img_segs']} vids={rp['n_vid_segs']} quota={rp['img_quota']} K={rp['k_early']}/{rp['k_mid']}"
+                if rp else "none"
+            )
+            print(
+                f"[h6-fast] octx: kinds={len(self.eng.oc_kinds or [])} "
+                f"vseg={self.eng.oc_vseg} aseg={self.eng.oc_aseg} (oncard={self.eng.oc_level}, {rp_str})",
+                flush=True,
+            )
+            _send(conn, {"ok": True, "oncard": self.eng.oc_level})
+        except ValueError as exc:
+            _send(conn, {"ok": False, "error": str(exc)})
+
+    def _op_run(self, conn: socket.socket, h: dict[str, Any], blob: bytes, t_wait: float, t_wire: float) -> None:
+        t2 = time.perf_counter()
+        raw = h.get("raw") is not None
+        io_mode = h.get("io")
+        sigma_raw = h.get("sigma_v")
+        sigma_v = float(sigma_raw) if sigma_raw is not None else None
+        txt_key = h.get("txt_key")
+        d = _raw_views(h["raw"], blob) if raw else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
+        t_deser = time.perf_counter() - t2
+        t1 = time.perf_counter()
+        t_acq = t1
+        try:
+            with self.dev_lock.acquire(PRIO_MINIMAX):
+                t_acq = time.perf_counter()
+                out_dict = (
+                    self.eng.run_io(d, io_mode, sigma_v=sigma_v, txt_key=txt_key)
+                    if io_mode
+                    else {"x": self.eng.run(d["x"], d["t_emb"], sigma_v=sigma_v)}
+                )
+        except ValueError as exc:
+            _send(conn, {"ok": False, "error": str(exc)})
+            return
+        lock_wait_s = max(0.0, t_acq - t1)
+        dt = max(0.0, time.perf_counter() - t_acq)
+        with self.stats_lock:
+            self.steps += 1
+            self.tot_dit_s += dt
+            self.tot_lock_wait_s += lock_wait_s
+            cur_steps = self.steps
+            cur_dit_s = self.tot_dit_s
+        t3 = time.perf_counter()
+        if raw:
+            n_out = _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, out_dict)
+        else:
+            ob = _blob_of(out_dict)
+            _send(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, ob)
+            n_out = len(ob)
+        t_send = time.perf_counter() - t3
+        mode_tag = f"{self.eng.profile}/dense" if getattr(self.eng, "last_step_dense_early", False) else self.eng.profile
+        sig_tag = f" σ={sigma_v:.3f}" if sigma_v is not None else ""
+        with self.stats_lock:
+            self.seam.append({
+                "step": cur_steps, "profile": mode_tag, "io": io_mode or "host",
+                "sigma_v": round(sigma_v, ROUND_SEAM_DIGITS) if sigma_v is not None else None,
+                "eng_s": round(dt, ROUND_SEAM_DIGITS),
+                "lock_wait_s": round(lock_wait_s, ROUND_SEAM_DIGITS),
+                "wait_s": round(t_wait, ROUND_SEAM_DIGITS), "wire_in_s": round(t_wire, ROUND_SEAM_DIGITS),
+                "deser_s": round(t_deser, ROUND_SEAM_DIGITS), "wire_out_s": round(t_send, ROUND_SEAM_DIGITS),
+                "S": self.eng.S,
+            })
+        print(
+            f"[h6-fast] step {cur_steps} ({mode_tag}{sig_tag}, io={io_mode or 'host'}): 50 blocks in {dt:.2f}s "
+            f"(mean {cur_dit_s / cur_steps:.2f}s) | wire {t_wire:.2f}/{t_send:.2f}s | "
+            f"{len(blob) / GIB_DIV:.3f} GiB in {n_out / GIB_DIV:.3f} GiB out",
+            flush=True,
+        )
+        self._maybe_flush_stats(force=False)
+
+    def _op_vae(self, conn: socket.socket, h: dict[str, Any], blob: bytes) -> None:
+        if self.vae is None:
+            _send(conn, {"ok": False, "error": "server started with --no-vae"})
+            return
+        raw_v1 = h.get("raw") is not None
+        d = _raw_views(h["raw"], blob) if raw_v1 else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
+        t1 = time.perf_counter()
+        with self.dev_lock.acquire(PRIO_MINIMAX, release_traces_only=True):
+            t_acq = time.perf_counter()
+            out = self.vae.run(d["x"], d["rope"])
+        lock_wait_s = max(0.0, t_acq - t1)
+        dt = max(0.0, time.perf_counter() - t_acq)
+        with self.stats_lock:
+            self.v_tiles += 1
+            self.tot_vae_s += dt
+            self.tot_lock_wait_s += lock_wait_s
+            cur_vt = self.v_tiles
+        print(f"[h6-fast] vae tile {cur_vt}: S={d['x'].shape[0]} in {dt*1000:.1f} ms", flush=True)
+        if raw_v1:
+            _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, {"x": out})
+        else:
+            _send(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, _blob_of({"x": out}))
+        self._maybe_flush_stats(force=False)
+
+    def _op_vae_batch(self, conn: socket.socket, h: dict[str, Any], blob: bytes) -> None:
+        if self.vae is None:
+            _send(conn, {"ok": False, "error": "server started with --no-vae"})
+            return
+        raw_v = h.get("raw") is not None
+        if raw_v:
+            d_raw = _raw_views(h["raw"], blob)
+            n_t = int(h["n"])
+            shared_r = d_raw.get("r_shared")
+            tiles = [
+                (d_raw[f"x{i}"], shared_r if shared_r is not None else d_raw[f"r{i}"])
+                for i in range(n_t)
+            ]
+        else:
+            d = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
+            tiles = list(zip(d["xs"], d["ropes"]))
+        t1 = time.perf_counter()
+        with self.dev_lock.acquire(PRIO_MINIMAX, keep_vae_trace=True, release_traces_only=True):
+            t_acq = time.perf_counter()
+            outs = self.vae.run_batch(tiles)
+        lock_wait_s = max(0.0, t_acq - t1)
+        dt = max(0.0, time.perf_counter() - t_acq)
+        with self.stats_lock:
+            self.v_tiles += len(tiles)
+            self.tot_vae_s += dt
+            self.tot_lock_wait_s += lock_wait_s
+        print(
+            f"[h6-fast] vae_batch ({len(tiles)} tiles DP={self.a.tp}, raw={raw_v}): {dt:.2f}s "
+            f"({dt*1000/max(1, len(tiles)):.1f} ms/tile eff!)",
+            flush=True,
+        )
+        if raw_v:
+            _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s, "n": len(outs)}, {f"o{i}": o for i, o in enumerate(outs)})
+        else:
+            _send(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, _blob_of({"xs": outs}))
+
+    def _op_vae_batch_z(self, conn: socket.socket, h: dict[str, Any], blob: bytes) -> None:
+        if self.vae is None:
+            _send(conn, {"ok": False, "error": "server started with --no-vae"})
+            return
+        if h.get("raw") is None:
+            raise ValueError("vae_batch_z requires raw framing")
+        d_raw = _raw_views(h["raw"], blob)
+        z_packed = d_raw["z_packed"]
+        r_shared = d_raw["r_shared"]
+        n_t = int(z_packed.shape[0])
+        n_p = int(z_packed.shape[1])
+        shm_req = bool(h.get("shm"))
+        shm_acq = None
+        if shm_req:
+            try:
+                shm_acq = self.vae_shm.acquire((n_t, n_p, self.vae.out_dim))
+            except OSError as exc:
+                print(
+                    f"[h6-fast] WARN: VAE SHM acquire failed ({exc}); falling back to raw socket",
+                    flush=True,
+                )
+                shm_acq = None
+        t1 = time.perf_counter()
+        out_packed = None
+        try:
+            with self.dev_lock.acquire(PRIO_MINIMAX, keep_vae_trace=True, release_traces_only=True):
+                t_acq = time.perf_counter()
+                out_packed = self.vae.run_batch_z(
+                    z_packed, r_shared, out_packed=shm_acq[1] if shm_acq is not None else None
+                )
+        except BaseException:
+            out_packed = None
+            if shm_acq is not None:
+                shm_name = shm_acq[0]
+                shm_acq = None
+                self.vae_shm.release_writer(shm_name, unlink=True)
+            raise
+        lock_wait_s = max(0.0, t_acq - t1)
+        dt = max(0.0, time.perf_counter() - t_acq)
+        with self.stats_lock:
+            self.v_tiles += n_t
+            self.tot_vae_s += dt
+            self.tot_lock_wait_s += lock_wait_s
+        print(
+            f"[h6-fast] vae_batch_z ({n_t} tiles DP={self.a.tp} packed{' shm' if shm_acq else ''}): {dt:.2f}s "
+            f"({dt*1000/max(1, n_t):.1f} ms/tile eff!)",
+            flush=True,
+        )
+        if shm_acq is not None:
+            shm_name = shm_acq[0]
+            out_shape = list(out_packed.shape)
+            out_nbytes = out_packed.numel() * out_packed.element_size()
+            # Release tensor view + writer mmap/fd immediately before notifying client.
+            del out_packed, shm_acq
+            self.vae_shm.release_writer(shm_name, unlink=False)
+            try:
+                _send(
+                    conn,
+                    {
+                        "ok": True,
+                        "s": dt,
+                        "lock_wait_s": lock_wait_s,
+                        "n": n_t,
+                        "shm": {
+                            "name": shm_name,
+                            "shape": out_shape,
+                            "dtype": "bfloat16",
+                            "nbytes": out_nbytes,
+                            "oneshot": True,
+                        },
+                    },
+                )
+            except BaseException:
+                self.vae_shm.release_writer(shm_name, unlink=True)
+                raise
+        else:
+            _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s, "n": n_t}, {"o_packed": out_packed})
+            del out_packed, shm_acq
+        self._maybe_flush_stats(force=True)
+
+    def _op_vae_encode_batch(self, conn: socket.socket, h: dict[str, Any], blob: bytes) -> None:
+        if self.vae_enc is None:
+            _send(conn, {"ok": False, "error": "server started without VAE encoder"})
+            return
+        raw_e = h.get("raw") is not None
+        packed_e = False
+        if raw_e:
+            d_raw = _raw_views(h["raw"], blob)
+            if "t_packed" in d_raw:
+                packed_e = True
+                tiles = d_raw["t_packed"]
+                n_t = int(tiles.shape[0])
+                t_fr = int(tiles.shape[2]) if n_t else 0
+            else:
+                n_t = int(h["n"])
+                tiles = [d_raw[f"t{i}"] for i in range(n_t)]
+                t_fr = int(tiles[0].shape[2]) if tiles else 0
+        else:
+            d = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
+            tiles = d["tiles"]
+            n_t = len(tiles)
+            t_fr = int(tiles[0].shape[2]) if tiles else 0
+        t1 = time.perf_counter()
+        with self.dev_lock.acquire(PRIO_MINIMAX, release_traces_only=True):
+            t_acq = time.perf_counter()
+            moments = self.vae_enc.encode_tiles_batch(tiles)
+        lock_wait_s = max(0.0, t_acq - t1)
+        dt = max(0.0, time.perf_counter() - t_acq)
+        with self.stats_lock:
+            self.e_tiles += n_t
+            self.tot_enc_s += dt
+            self.tot_lock_wait_s += lock_wait_s
+        print(
+            f"[h6-fast] vae_encode_batch ({n_t}x{t_fr}f DP={self.a.tp}, raw={raw_e}, packed={packed_e}): {dt:.2f}s "
+            f"({dt*1000/max(1, n_t):.1f} ms/tile eff!)",
+            flush=True,
+        )
+        if packed_e:
+            m_packed = torch.cat(moments, dim=0).contiguous() if moments else torch.empty(VAE_MOMENTS_EMPTY_SHAPE)
+            _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s, "n": len(moments)}, {"m_packed": m_packed})
+        elif raw_e:
+            _send_raw(
+                conn,
+                {"ok": True, "s": dt, "lock_wait_s": lock_wait_s, "n": len(moments)},
+                {f"m{i}": m for i, m in enumerate(moments)},
+            )
+        else:
+            _send(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, _blob_of({"moments": moments}))
+        self._maybe_flush_stats(force=False)
+
+    def _op_refine_text(self, conn: socket.socket, h: dict[str, Any], blob: bytes) -> None:
+        if not self.eng.tr_w:
+            _send(conn, {"ok": False, "error": "card token_refiner not loaded"})
+            return
+        raw_tr = h.get("raw") is not None
+        d = _raw_views(h["raw"], blob) if raw_tr else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
+        x_in = d["x"]
+        t1 = time.perf_counter()
+        with self.dev_lock.acquire(PRIO_MINIMAX):
+            t_acq = time.perf_counter()
+            out = self.eng.refine_text(x_in)
+        lock_wait_s = max(0.0, t_acq - t1)
+        dt = max(0.0, time.perf_counter() - t_acq)
+        with self.stats_lock:
+            self.tot_lock_wait_s += lock_wait_s
+        print(f"[h6-fast] refine_text (L={int(x_in.shape[-2])}): {dt*1000:.1f} ms", flush=True)
+        if raw_tr:
+            _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, {"x": out})
+        else:
+            _send(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, _blob_of({"x": out}))
+
+    def _op_switch_ckpt(self, conn: socket.socket, h: dict[str, Any]) -> None:
+        want_target = str(h.get("target") or h.get("mode") or h.get("ckpt") or "").strip()
+        prev_ckpt = self.eng.ckpt
+        try:
+            target_path = _resolve_switch_ckpt_path(want_target, self.a.ckpt)
+            with self.dev_lock.acquire(PRIO_MINIMAX):
+                ack = self.eng.switch_ckpt(target_path)
+                dram_after_swap = round(self.eng.dram_free_mib(), 1)
+            if ack.get("ok") and self.eng.ckpt != prev_ckpt:
+                with self.stats_lock:
+                    self.ckpt_swaps += 1
+            with self.ready_info_lock:
+                self.ready_info["ckpt"] = self.eng.ckpt
+                self.ready_info["active_lora"] = str(getattr(self.eng, "_active_lora_id", "") or "")
+                self.ready_info["active_lora_scale"] = float(getattr(self.eng, "_active_lora_scale", DEFAULT_LORA_SCALE))
+                self.ready_info["dram_free_mib_per_card"] = dram_after_swap
+            self._flush_ready_snapshot(preserve_mtime=True)
+        except (ValueError, RuntimeError, FileNotFoundError) as exc:
+            ack = {"ok": False, "previous": prev_ckpt, "ckpt": self.eng.ckpt, "error": str(exc)}
+        print(f"[h6-fast] ckpt hot-swap (rpc): {json.dumps(ack)}", flush=True)
+        _send(conn, ack)
+
+    def _prebuild_lora_bundle(
+        self,
+        real_lora_path: str,
+        st_lora: os.stat_result,
+        scale_f: float,
+    ) -> tuple[dict[str, Any] | None, tuple[str, bool, int, int] | None]:
+        with self.dev_lock.acquire(PRIO_MINIMAX):
+            cur_ckpt_snap = os.path.realpath(self.eng.ckpt)
+            cur_lofi_snap = bool(getattr(self.eng, "_out_lofi_loaded", False))
+            cand_key = (
+                cur_ckpt_snap,
+                real_lora_path,
+                int(st_lora.st_size),
+                int(st_lora.st_mtime_ns),
+                round(scale_f, LORA_SCALE_ROUND_DIGITS),
+            )
+            lora_lru = getattr(self.eng, "_lora_host_bundles", None)
+            cache_hit = isinstance(lora_lru, dict) and cand_key in lora_lru
+            donor_snap = None
+            if not cache_hit:
+                bundles_d = getattr(self.eng, "_ckpt_host_bundles", None)
+                if isinstance(bundles_d, dict) and cur_ckpt_snap in bundles_d and self.eng._bundle_covers_live_keys(bundles_d[cur_ckpt_snap]):
+                    donor_snap = bundles_d[cur_ckpt_snap]
+                elif not getattr(self.eng, "_active_lora_path", ""):
+                    bundles_d = bundles_d if isinstance(bundles_d, dict) else {}
+                    self.eng._ckpt_host_bundles = bundles_d
+                    bundles_d[cur_ckpt_snap] = self.eng._snapshot_active_bundle()
+                    donor_snap = bundles_d[cur_ckpt_snap]
+        if cache_hit or donor_snap is None:
+            return None, None
+
+        # Stream 4-block CPU merges OUTSIDE dev_lock (<3.0 GiB peak vs 36 GiB!) + brief chunk conversions
+        from h6_stack_fast import LORA_MERGE_CHUNK_BLOCKS, _trim_host_ram, prepare_lora_cpu_weights
+
+        pre_sig = (cur_ckpt_snap, cur_lofi_snap, int(st_lora.st_size), int(st_lora.st_mtime_ns))
+        w_host_acc: list[dict] = []
+        tr_host_acc: dict = {}
+        chunk_ok = True
+        for b0 in range(0, self.eng.nblocks, LORA_MERGE_CHUNK_BLOCKS):
+            b1 = min(self.eng.nblocks, b0 + LORA_MERGE_CHUNK_BLOCKS)
+            premerged_cpu = prepare_lora_cpu_weights(
+                cur_ckpt_snap,
+                real_lora_path,
+                scale_f,
+                nblocks=self.eng.nblocks,
+                tp=self.eng.tp,
+                hc=self.eng.hc,
+                hd_c=self.eng.hd_c,
+                ffn_c=self.eng.ffn_c,
+                use_halfsplit_rope=bool(getattr(self.eng, "use_halfsplit_rope", False)),
+                include_lofi=cur_lofi_snap,
+                lofi_range=(int(getattr(self.eng, "lofi_sdpa_start", 0)), int(getattr(self.eng, "lofi_sdpa_end", -1))),
+                want_tr=bool(self.eng.tr_w),
+                block_start=b0,
+                block_end=b1,
+            )
+            with self.dev_lock.acquire(PRIO_MINIMAX):
+                if (os.path.realpath(self.eng.ckpt), bool(getattr(self.eng, "_out_lofi_loaded", False))) != (cur_ckpt_snap, cur_lofi_snap):
+                    chunk_ok = False
+                else:
+                    tr_res = self.eng.convert_lora_cpu_chunk(
+                        premerged_cpu, donor_snap, w_host_acc, include_lofi=cur_lofi_snap
+                    )
+                    if tr_res is not None:
+                        tr_host_acc = tr_res
+            premerged_cpu = None
+            if not chunk_ok:
+                break
+        prebuilt_bundle = None
+        if chunk_ok and len(w_host_acc) == self.eng.nblocks:
+            prebuilt_bundle = dict(donor_snap)
+            prebuilt_bundle["W"] = w_host_acc
+            prebuilt_bundle["tr_w"] = tr_host_acc
+            prebuilt_bundle["_materialized"] = True
+        w_host_acc = []
+        _trim_host_ram()
+        return prebuilt_bundle, pre_sig
+
+    def _op_set_lora(self, conn: socket.socket, h: dict[str, Any]) -> None:
+        prev_lid = str(getattr(self.eng, "_active_lora_id", "") or "")
+        logical_id = ""
+        real_lora_path = ""
+        allowed_dirs = parse_lora_dirs()
+        premerged_cpu = None
+        prebuilt_bundle = None
+        try:
+            if self.eng.lora is not None:
+                raise ValueError("Cannot runtime-swap LoRA while static CLI --lora is active")
+            scale_f = _validate_lora_scale(h.get("scale", DEFAULT_LORA_SCALE))
+            logical_id, real_lora_path = resolve_allowed_lora_path(h.get("lora"), allowed_dirs)
+            pre_sig = None
+            if real_lora_path and scale_f != 0.0:
+                real_lora_path, st_lora = revalidate_allowed_lora_path(
+                    logical_id, allowed_dirs, expected_real_path=real_lora_path
+                )
+                prebuilt_bundle, pre_sig = self._prebuild_lora_bundle(real_lora_path, st_lora, scale_f)
+            with self.dev_lock.acquire(PRIO_MINIMAX):
+                if real_lora_path:
+                    # Re-verify containment & non-symlink regular file under dev_lock (closes TOCTOU)
+                    real_lora_path, st_now = revalidate_allowed_lora_path(
+                        logical_id, allowed_dirs, expected_real_path=real_lora_path
+                    )
+                    if prebuilt_bundle is not None:
+                        now_sig = (
+                            os.path.realpath(self.eng.ckpt),
+                            bool(getattr(self.eng, "_out_lofi_loaded", False)),
+                            int(st_now.st_size),
+                            int(st_now.st_mtime_ns),
+                        )
+                        if now_sig != pre_sig:
+                            prebuilt_bundle = None
+                ack = self.eng.set_lora(
+                    real_lora_path,
+                    scale_f,
+                    lora_id=logical_id,
+                    premerged_cpu=premerged_cpu,
+                    prebuilt_bundle=prebuilt_bundle,
+                )
+                premerged_cpu = None
+                prebuilt_bundle = None
+                dram_after_lora = round(self.eng.dram_free_mib(), 1)
+            with self.ready_info_lock:
+                self.ready_info["active_lora"] = str(getattr(self.eng, "_active_lora_id", "") or "")
+                self.ready_info["active_lora_scale"] = float(getattr(self.eng, "_active_lora_scale", DEFAULT_LORA_SCALE))
+                self.ready_info["dram_free_mib_per_card"] = dram_after_lora
+            self._flush_ready_snapshot(preserve_mtime=True)
+        except (ValueError, RuntimeError, FileNotFoundError, OSError) as exc:
+            ack = {
+                "ok": False,
+                "previous": prev_lid,
+                "active_lora": str(getattr(self.eng, "_active_lora_id", "") or ""),
+                "error": _sanitize_lora_rpc_error(
+                    exc,
+                    logical_id=logical_id,
+                    real_lora_path=real_lora_path,
+                    ckpt_path=os.path.realpath(self.eng.ckpt),
+                    allowed_dirs=allowed_dirs,
+                ),
+            }
+        finally:
+            premerged_cpu = None
+            prebuilt_bundle = None
+        print(f"[h6-fast] lora hot-swap (rpc): {json.dumps(ack)}", flush=True)
+        _send(conn, ack)
+
+    def _dispatch_client_op(
+        self,
+        conn: socket.socket,
+        h: dict[str, Any],
+        blob: bytes,
+        t_wait: float,
+        t_wire: float,
+    ) -> bool:
+        """Dispatch one framed client op; return True if server should stop."""
+        op = h.get("op")
+        try:
+            if op == "ctx":
+                self._op_ctx(conn, h, blob)
+            elif op == "octx":
+                self._op_octx(conn, h, blob)
+            elif op == "run":
+                self._op_run(conn, h, blob, t_wait, t_wire)
+            elif op == "vae":
+                self._op_vae(conn, h, blob)
+            elif op == "vae_batch":
+                self._op_vae_batch(conn, h, blob)
+            elif op == "vae_batch_z":
+                self._op_vae_batch_z(conn, h, blob)
+            elif op == "vae_encode_batch":
+                self._op_vae_encode_batch(conn, h, blob)
+            elif op == "refine_text":
+                self._op_refine_text(conn, h, blob)
+            elif op == "set_profile":
+                want = str(h.get("profile", "")).strip()
+                prev = self.eng.profile
+                try:
+                    late_sigma = float(h.get("late_sigma", 0.0))
+                    late_mode = str(h.get("late_mode", "pristine")).strip() or "pristine"
+                    with self.dev_lock.acquire(PRIO_MINIMAX):
+                        self.eng.set_profile(want, late_sigma=late_sigma, late_mode=late_mode)
+                    with self.ready_info_lock:
+                        self.ready_info["profile"] = self.eng.profile
+                        self.ready_info["pristine_hifi4"] = _precision_telemetry(self.eng, self.vae, self.img_dit, self.img_vae)["pristine_hifi4"]
+                        self.ready_info["late_sigma"] = self.eng.late_refine_sigma
+                        self.ready_info["late_mode"] = self.eng.late_refine_mode
+                    self._flush_ready_snapshot(preserve_mtime=True)
+                    ack = {
+                        "ok": True,
+                        "previous": prev,
+                        "applied": self.eng.profile,
+                        "late_sigma": self.eng.late_refine_sigma,
+                        "late_mode": self.eng.late_refine_mode,
+                    }
+                except (ValueError, TypeError) as exc:
+                    ack = {"ok": False, "previous": prev, "applied": self.eng.profile, "error": str(exc)}
+                print(f"[h6-fast] profile switch (rpc): {json.dumps(ack)}", flush=True)
+                _send(conn, ack)
+            elif op == "switch_ckpt":
+                self._op_switch_ckpt(conn, h)
+            elif op == "list_loras":
+                allowed_dirs = parse_lora_dirs()
+                _send(conn, {
+                    "ok": True,
+                    "loras": discover_allowed_loras(allowed_dirs),
+                    "active_lora": str(getattr(self.eng, "_active_lora_id", "") or ""),
+                    "active_lora_scale": float(getattr(self.eng, "_active_lora_scale", DEFAULT_LORA_SCALE)),
+                    "runtime_swap_enabled": self.eng.lora is None,
+                })
+            elif op == "set_lora":
+                self._op_set_lora(conn, h)
+            elif op in ("stat", "stats"):
+                _send(conn, self._runtime_stats_snapshot(dram_free=self._locked_dram_free()))
+            elif op == "stop":
+                _send(conn, {"ok": True})
+                self.stop_flag[0] = True
+                return True
+            else:
+                _send(conn, {"ok": False, "error": f"unknown op {op!r}"})
+        except (ConnectionError, EOFError, OSError):
+            self._drop_client(conn)
+        except Exception as exc:
+            import traceback
+
+            print(f"[h6-fast] request error (op={op!r}): {exc}\n{traceback.format_exc()}", flush=True)
+            try:
+                _send(conn, {"ok": False, "error": str(exc)})
+            except OSError:
+                self._drop_client(conn)
+        finally:
+            blob = b""
+        return False
+
+    def _serve_loop(self) -> None:
+        assert self.srv is not None and self.sel is not None
+        while not self._poll_control():
+            events = self.sel.select(timeout=SOCKET_TIMEOUT_S)
+            if not events:
+                self._maybe_flush_stats(force=False, min_interval_s=STATS_SNAPSHOT_ACTIVE_INTERVAL_S)
+                continue
+            for key, _mask in events:
+                if key.data == "accept":
+                    try:
+                        conn, _ = self.srv.accept()
+                    except OSError:
+                        continue
+                    conn.settimeout(SOCKET_TIMEOUT_S)
+                    self.clients.add(conn)
+                    self.sel.register(conn, selectors.EVENT_READ, data="client")
+                    continue
+
+                conn = key.fileobj
+                assert isinstance(conn, socket.socket)
+                try:
+                    h, blob, t_wait, t_wire = _recv(conn)
+                except socket.timeout:
+                    continue
+                except (ConnectionError, EOFError, OSError):
+                    self._drop_client(conn)
+                    continue
+                except Exception as exc:
+                    print(f"[h6-fast] malformed client frame ({exc}); dropping client", flush=True)
+                    self._drop_client(conn)
+                    continue
+
+                if self._dispatch_client_op(conn, h, blob, t_wait, t_wire):
+                    break
+                blob = b""
+
+    def start_and_serve(self) -> None:
+        self._init_optional_components()
+        self._bind_socket_and_ready()
+        self._serve_loop()
+
+    def close(self) -> None:
+        self.stop_flag[0] = True
+        for c in list(self.clients):
+            self.clients.discard(c)
+            if self.sel is not None:
+                try:
+                    self.sel.unregister(c)
+                except (KeyError, ValueError):
+                    pass
+            try:
+                c.close()
+            except OSError:
+                pass
+        if self.sel is not None:
+            try:
+                self.sel.close()
+            except Exception:
+                pass
+        try:
+            summary = self._runtime_stats_snapshot(include_seam=True)
+            _atomic_write_json(self.a.stats, summary)
+            print(f"[h6-fast] shutdown summary: {json.dumps(summary)}", flush=True)
+        except Exception as exc:
+            print(f"[h6-fast] WARN: shutdown stats write failed ({exc})", flush=True)
+        if self.srv is not None:
+            try:
+                self.srv.close()
+            except OSError:
+                pass
+        try:
+            self.vae_shm.close()
+        except Exception as exc:
+            print(f"[h6-fast] WARN: vae_shm close failed ({exc})", flush=True)
+        for p in (self.a.sock, self.a.ready):
+            try:
+                if os.path.exists(p):
+                    os.unlink(p)
+            except OSError:
+                pass
+        for label, http_srv, http_th in (
+            ("image", self.img_srv, self.img_th),
+            ("flux3", self.flux3_srv, self.flux3_th),
+            ("qwen", self.qwen_srv, self.qwen_th),
+        ):
+            if http_srv is not None:
+                try:
+                    http_srv.shutdown()
+                except Exception as exc:
+                    print(f"[h6-fast] WARN: {label} HTTP shutdown failed ({exc})", flush=True)
+                js = getattr(http_srv, "job_store", None)
+                if js is not None and callable(getattr(js, "close", None)):
+                    try:
+                        js.close()
+                    except Exception as exc:
+                        print(f"[h6-fast] WARN: {label} job_store close failed ({exc})", flush=True)
+                try:
+                    http_srv.server_close()
+                except Exception as exc:
+                    print(f"[h6-fast] WARN: {label} server_close failed ({exc})", flush=True)
+            if http_th is not None:
+                http_th.join(timeout=HTTP_JOIN_TIMEOUT_S)
+        # Signal PriorityDeviceLock closed BEFORE joining warmup / closing hardware so no waking
+        # thread can touch MeshDevice after eng.close()!
+        self.dev_lock.mark_closed()
+        if self.warmup_th is not None and self.warmup_th.is_alive():
+            self.warmup_th.join(timeout=WARMUP_JOIN_TIMEOUT_S)
+        with self.dev_lock.acquire(PRIO_MINIMAX, run_hooks=False, allow_when_closed=True):
+            for label, comp in (
+                ("img_vae", self.img_vae),
+                ("img_dit", self.img_dit),
+                ("flux3", self.flux3),
+                ("qwen", self.qwen),
+                ("vae_enc", self.vae_enc),
+                ("vae", self.vae),
+                ("eng", self.eng),
+            ):
+                if comp is not None:
+                    try:
+                        comp.close()
+                    except Exception as exc:
+                        print(f"[h6-fast] WARN: {label}.close() failed ({exc})", flush=True)
+
+
+def main() -> None:
+    a = _parse_server_args()
     vit_dev_hint = (
         ("card" if a.tp >= TP4_THRESHOLD else "cpu") if a.qwen3vl_vit_device == "auto" else a.qwen3vl_vit_device
     )
@@ -1098,1125 +2334,11 @@ def main() -> None:
         if os.path.exists(p):
             os.unlink(p)
 
-    trace_bytes = a.trace_region_bytes
-    if trace_bytes <= 0 and a.flux3_model_dir and not a.flux3_no_trace:
-        trace_bytes = DEFAULT_FLUX3_TRACE_BYTES
-    elif trace_bytes <= 0 and a.image_ckpt:
-        trace_bytes = DEFAULT_IMAGE_TRACE_BYTES
-
-    lora_obj = None
-    if a.lora:
-        from h18_lora_merge import TurboLoRA
-
-        print(f"[h6-fast] loading TurboLoRA from {a.lora} (scale={a.lora_scale}) ...", flush=True)
-        lora_obj = TurboLoRA(a.lora, scale=float(a.lora_scale))
-
-    t0 = time.perf_counter()
-    print(f"[h6-fast] loading 50-block H3 DiT ({a.profile}) from {a.ckpt} ...", flush=True)
-    eng = H3FastStack(
-        a.ckpt,
-        tp=a.tp,
-        blocks=a.blocks,
-        profile=a.profile,
-        oncard=a.oncard,
-        rs_num_links=a.num_links,
-        sdpa_q_chunk=a.sdpa_q_chunk,
-        sdpa_k_chunk=a.sdpa_k_chunk,
-        lora=lora_obj,
-        trace_region_size=trace_bytes,
-    )
-    if a.alt_ckpt and lora_obj is None:
-        alt_resolved = _resolve_switch_ckpt_path(a.alt_ckpt, a.ckpt)
-        dt_alt = eng.preload_alt_ckpt(alt_resolved)
-        print(f"[h6-fast] preloaded alt ckpt {os.path.basename(alt_resolved)} into host RAM in {dt_alt:.2f}s", flush=True)
-    dev_lock = PriorityDeviceLock()
-    vae = None
-    vae_enc = None
-    qwen = None
-    qwen_srv = None
-    qwen_th = None
-    flux3 = None
-    flux3_srv = None
-    flux3_th = None
-    img_dit = None
-    img_vae = None
-    img_eng = None
-    img_srv = None
-    img_th = None
-    qwen_port = (a.qwen3vl_port or DEFAULT_QWEN3VL_PORT) if a.qwen3vl_ckpt else None
-    flux3_port = (a.flux3_port or DEFAULT_FLUX3_PORT) if a.flux3_model_dir else None
-    image_port = (a.image_port or DEFAULT_IMAGE_PORT) if a.image_ckpt else None
-    use_ram_swap, dram_mode, image_profile = _resolve_image_coresidency(a.profile, a.image_ckpt, a.dit_ram_swap)
-    vit_dev = ("card" if a.tp >= TP4_THRESHOLD else "cpu") if a.qwen3vl_vit_device == "auto" else a.qwen3vl_vit_device
-    vae_shm = _VaeShmPool()
-    srv = None
-    sel = None
-    clients: set[socket.socket] = set()
-    stats_lock = threading.Lock()
-    ready_info_lock = threading.Lock()
-    warmup_th: threading.Thread | None = None
-    server_start_mono = time.monotonic()
-    steps, tot_dit_s = 0, 0.0
-    v_tiles, tot_vae_s = 0, 0.0
-    e_tiles, tot_enc_s = 0, 0.0
-    tot_lock_wait_s = 0.0
-    ckpt_swaps = 0
-    seam: collections.deque[dict[str, Any]] = collections.deque(maxlen=MAX_SEAM_ENTRIES)
-    load_s = 0.0
-    ready_info: dict[str, Any] = {}
-    last_stats_write = 0.0
-    last_stats_sig: tuple[int, int, int, int, int] = (-1, -1, -1, -1, -1)
-
-    def _qwen_stats_pair() -> tuple[int, float]:
-        if qwen_srv is not None and hasattr(qwen_srv, "qwen_stats_snapshot"):
-            try:
-                qs = qwen_srv.qwen_stats_snapshot()
-                if isinstance(qs, dict):
-                    return int(qs.get("requests", 0) or 0), float(qs.get("total_s", 0.0) or 0.0)
-            except Exception:
-                pass
-        return 0, 0.0
-
-    def _runtime_stats_snapshot(*, dram_free: float | None = None, include_seam: bool = False) -> dict[str, Any]:
-        with stats_lock:
-            cur_steps = steps
-            cur_dit_s = tot_dit_s
-            cur_vt = v_tiles
-            cur_vs = tot_vae_s
-            cur_et = e_tiles
-            cur_es = tot_enc_s
-            cur_lw = tot_lock_wait_s
-            cur_sw = ckpt_swaps
-            cur_load_s = load_s
-            seam_copy = list(seam) if include_seam else None
-        q_reqs, q_tot_s = _qwen_stats_pair()
-        mean_step = round(cur_dit_s / cur_steps, ROUND_SUMMARY_DIGITS) if cur_steps else None
-        out: dict[str, Any] = {
-            "ok": True,
-            "engine": "h6_stack_fast_081",
-            "uptime_s": round(time.monotonic() - server_start_mono, WARMUP_ROUND_DIGITS),
-            "profile": eng.profile,
-            "late_sigma": getattr(eng, "late_refine_sigma", 0.0),
-            "late_mode": getattr(eng, "late_refine_mode", "pristine"),
-            "ckpt": eng.ckpt,
-            "active_lora": str(getattr(eng, "_active_lora_id", "") or ""),
-            "active_lora_scale": float(getattr(eng, "_active_lora_scale", DEFAULT_LORA_SCALE)),
-            "hot_swap_ckpt": eng.lora is None,
-            "cached_ckpts": eng.cached_ckpts() if hasattr(eng, "cached_ckpts") else [],
-            "dit_steps": cur_steps,
-            "steps": cur_steps,
-            "total_dit_s": round(cur_dit_s, ROUND_SUMMARY_DIGITS),
-            "total_s": cur_dit_s,
-            "mean_step_s": mean_step,
-            "mean_s": cur_dit_s / cur_steps if cur_steps else None,
-            "vae_tiles": cur_vt,
-            "vae_total_s": round(cur_vs, ROUND_SUMMARY_DIGITS),
-            "vae_enc_tiles": cur_et,
-            "vae_enc_total_s": round(cur_es, ROUND_SUMMARY_DIGITS),
-            "qwen_requests": q_reqs,
-            "qwen_total_s": round(q_tot_s, ROUND_SUMMARY_DIGITS),
-            "total_lock_wait_s": round(cur_lw, ROUND_SUMMARY_DIGITS),
-            "ckpt_swaps": cur_sw,
-            "load_s": round(cur_load_s, WARMUP_ROUND_DIGITS),
-            **_precision_telemetry(eng, vae, img_dit, img_vae),
-        }
-        if dram_free is not None:
-            out["dram_free_mib_per_card"] = round(dram_free, 1)
-        if seam_copy is not None:
-            out["seam"] = seam_copy
-        return out
-
-    def _maybe_flush_stats(*, force: bool = False, min_interval_s: float = STATS_SNAPSHOT_ACTIVE_INTERVAL_S) -> None:
-        nonlocal last_stats_write, last_stats_sig
-        now_mono = time.monotonic()
-        q_reqs, _ = _qwen_stats_pair()
-        cur_sig = (steps, v_tiles, e_tiles, ckpt_swaps, q_reqs)
-        if cur_sig != last_stats_sig and (force or (now_mono - last_stats_write) >= min_interval_s):
-            try:
-                _atomic_write_json(a.stats, _runtime_stats_snapshot(include_seam=False))
-                last_stats_write = now_mono
-                last_stats_sig = cur_sig
-            except OSError as exc:
-                print(f"[h6-fast] WARN: stats snapshot write failed ({exc})", flush=True)
+    rt = _H6ServerRuntime(a, stop_flag)
     try:
-        if not a.no_vae:
-            print(f"[h6-fast] loading 36-block DP={a.tp} Video VAE Decoder from {a.vae_ckpt} ...", flush=True)
-            vae = H3FastVAEDecoder(a.vae_ckpt, tp=a.tp, mesh=eng.mesh)
-            if not a.no_vae_enc:
-                print(f"[h6-fast] loading DP={a.tp} Video VAE Encoder (1f+17f) from {a.vae_ckpt} ...", flush=True)
-                vae_enc = H3FastVAEEncoder(a.vae_ckpt, mesh=eng.mesh, load_video_encoder=True)
-        if a.qwen3vl_ckpt:
-            from h3_qwen3vl_card2 import OnCardMiniMaxQwen3VL, start_http_background
-
-            use_gqa = (a.tp >= TP4_THRESHOLD) and (not a.qwen3vl_no_fused_gqa)
-            print(
-                f"[h6-fast] loading TP={a.tp} Qwen3-VL-32B (vit={vit_dev}, gqa={use_gqa}) from {a.qwen3vl_ckpt} ...",
-                flush=True,
-            )
-            qwen = OnCardMiniMaxQwen3VL(
-                eng.mesh,
-                ckpt_path=a.qwen3vl_ckpt,
-                tokenizer_dir=a.qwen3vl_tokenizer_dir,
-                vit_device=vit_dev,
-                tp=a.tp,
-                use_fused_add_rmsnorm=a.qwen3vl_fused_add_rmsnorm,
-                use_fused_gqa_qkv_nrs=use_gqa,
-            )
-            qwen_srv, qwen_th = start_http_background(qwen, a.qwen3vl_host, qwen_port, dev_lock, prio=PRIO_MINIMAX)
-        if a.flux3_model_dir:
-            from h3_flux3_tp4 import CoResidentFlux3Engine, start_flux3_http_background
-
-            pup_bfp4 = FLUX3_PUP_BFP4_MID_RANGE if a.flux3_bfp4_pup else None
-            print(
-                f"[h6-fast] loading TP={a.tp} co-resident FLUX 3 (pup={'off' if a.flux3_no_pup else a.flux3_pup_dir}) ...",
-                flush=True,
-            )
-            flux3 = CoResidentFlux3Engine(
-                eng.mesh,
-                model_dir=a.flux3_model_dir,
-                pup_dir=a.flux3_pup_dir,
-                load_pup=bool(a.flux3_pup_dir and not a.flux3_no_pup),
-                tp=a.tp,
-                num_links=eng.rs_num_links,
-                pup_bfp4_range=pup_bfp4,
-                use_trace=not a.flux3_no_trace,
-            )
-            if a.flux3_warmup:
-                with dev_lock.acquire(PRIO_FLUX3):
-                    flux3.warmup_default_traces()
-            dev_lock.add_trace_release(flux3.release_traces, skip_priority=PRIO_FLUX3)
-            flux3_srv, flux3_th = start_flux3_http_background(
-                flux3, a.flux3_host, flux3_port, dev_lock, prio=PRIO_FLUX3
-            )
-        if a.image_ckpt:
-            from h3_image_engine import MiniMaxH3ImageEngine, start_image_http_background
-
-            if qwen is None or vae_enc is None:
-                raise RuntimeError("--image-ckpt requires --qwen3vl-ckpt and VAE encoder on shared MeshDevice")
-            print(
-                f"[h6-fast] loading TP={a.tp} co-resident MiniMax-H3-Image DiT ({dram_mode}, profile={image_profile}) from {a.image_ckpt} ...",
-                flush=True,
-            )
-            img_dit = H3FastStack(
-                a.image_ckpt,
-                tp=a.tp,
-                blocks=a.blocks,
-                profile=image_profile,
-                oncard=a.oncard,
-                rs_num_links=a.num_links,
-                mesh=eng.mesh,
-                allow_env_hifi4=False,
-            )
-            print(f"[h6-fast] loading 24-block DP={a.tp} Image VAE Decoder from {a.image_vae_ckpt} ...", flush=True)
-            img_vae = H3FastVAEDecoder(a.image_vae_ckpt, tp=a.tp, mesh=eng.mesh)
-            def _on_before_img_dit() -> None:
-                # Evict stale large (>=32k) Video SP CCL buffers & VAE enc staging before Image DiT runs
-                if hasattr(eng, "evict_large_ccl_bufs"):
-                    eng.evict_large_ccl_bufs()
-                if vae_enc is not None and hasattr(vae_enc, "release_caches"):
-                    vae_enc.release_caches()
-                if use_ram_swap and not img_dit._blocks_on_device:
-                    if eng._blocks_on_device:
-                        eng.offload_blocks_to_host()
-                    img_dit.load_blocks_from_host()
-
-            if use_ram_swap:
-                dt_off = img_dit.offload_blocks_to_host()
-                print(
-                    f"[h6-fast] Mode B ({f'auto {a.profile}' if a.profile in BF16_WEIGHT_PROFILES else '--dit-ram-swap'}): "
-                    f"offloaded Image DiT ({image_profile}) to pinned host RAM in {dt_off:.2f}s",
-                    flush=True,
-                )
-
-            prev_hook = dev_lock._on_acquire.get(PRIO_MINIMAX)
-
-            def _minimax_hook() -> None:
-                if prev_hook is not None:
-                    prev_hook()
-                if hasattr(img_dit, "evict_large_ccl_bufs"):
-                    img_dit.evict_large_ccl_bufs()
-                if vae_enc is not None and hasattr(vae_enc, "release_caches"):
-                    vae_enc.release_caches()
-                if use_ram_swap and not eng._blocks_on_device:
-                    if img_dit._blocks_on_device:
-                        img_dit.offload_blocks_to_host()
-                    eng.load_blocks_from_host()
-
-            dev_lock.set_on_acquire(PRIO_MINIMAX, _minimax_hook)
-
-            def _img_metrics_provider() -> dict[str, Any]:
-                with ready_info_lock:
-                    ri = dict(ready_info)
-                ckpt_s = str(ri.get("ckpt") or eng.ckpt or "")
-                snap = _runtime_stats_snapshot()
-                return {
-                    "active_ckpt": os.path.basename(ckpt_s) if ckpt_s else None,
-                    "active_profile": ri.get("profile") or eng.profile,
-                    "warmed_shapes": list(ri.get("warmed_shapes") or ()),
-                    "dram_free_mib_per_card": ri.get("dram_free_mib_per_card"),
-                    "fabric_pkt_bytes": ri.get("fabric_pkt_bytes"),
-                    "alt_ckpt_materialized": bool(ri.get("alt_ckpt_materialized", False)),
-                    "alt_ckpt_materialize_s": ri.get("alt_ckpt_materialize_s"),
-                    "warmup_elapsed_s": ri.get("warmup_elapsed_s"),
-                    "uptime_s": snap["uptime_s"],
-                    "dit_steps": snap["dit_steps"],
-                    "mean_step_s": snap["mean_step_s"],
-                    "vae_tiles": snap["vae_tiles"],
-                    "total_lock_wait_s": snap["total_lock_wait_s"],
-                    "ckpt_swaps": snap["ckpt_swaps"],
-                    "pristine_hifi4": snap["pristine_hifi4"],
-                    "image_profile": snap["image_profile"],
-                    "video_vae_hi_prec": snap["video_vae_hi_prec"],
-                    "image_vae_hi_prec": snap["image_vae_hi_prec"],
-                    "image_vae_bf16_act": snap["image_vae_bf16_act"],
-                    "image_vae_hifi4": snap["image_vae_hifi4"],
-                }
-
-            img_eng = MiniMaxH3ImageEngine(
-                img_dit, img_vae, vae_enc, qwen, on_before_dit=_on_before_img_dit
-            )
-            img_srv, img_th = start_image_http_background(
-                img_eng,
-                a.image_host,
-                image_port,
-                dev_lock,
-                prio=PRIO_IMAGE,
-                dram_mode=dram_mode,
-                metrics_provider=_img_metrics_provider,
-            )
-
-        if vae is not None and hasattr(vae, "release_traces"):
-            dev_lock.set_vae_trace_release(vae.release_traces)
-        if img_vae is not None and hasattr(img_vae, "release_traces"):
-            dev_lock.add_trace_release(img_vae.release_traces, skip_priority=PRIO_IMAGE)
-        if img_dit is not None and hasattr(img_dit, "release_traces"):
-            dev_lock.add_trace_release(img_dit.release_traces, skip_priority=PRIO_IMAGE)
-        if qwen is not None and hasattr(qwen, "release_traces"):
-            dev_lock.set_qwen_trace_release(qwen.release_traces)
-        load_s = time.perf_counter() - t0
-        with dev_lock.acquire(PRIO_MINIMAX, run_hooks=False):
-            dram_free_mib = eng.dram_free_mib()
-        prec_tel = _precision_telemetry(eng, vae, img_dit, img_vae)
-        dp_tag = f"DP={a.tp}"
-        img_vae_tag = (
-            f"hi={prec_tel['image_vae_hi_prec']},bf16={prec_tel['image_vae_bf16_act']},hifi4={prec_tel['image_vae_hifi4']}"
-            if img_vae
-            else "off"
-        )
-        print(
-            f"[h6-fast] READY in {load_s:.1f}s | tp={a.tp} | profile={eng.profile} | "
-            f"pristine_hifi4={prec_tel['pristine_hifi4']} | "
-            f"vae_dec={dp_tag if vae else 'off'} | vae_enc={f'{dp_tag}(1f+17f)' if vae_enc else 'off'} | "
-            f"qwen3vl={f':{qwen_port}({vit_dev})' if qwen else 'off'} | "
-            f"flux3={f':{flux3_port}' if flux3 else 'off'} | "
-            f"h3_image={f':{image_port}({dram_mode},{image_profile},vae:{img_vae_tag})' if img_eng else 'off'} | "
-            f"DRAM free/card={dram_free_mib:.0f} MiB",
-            flush=True,
-        )
-
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(a.sock)
-        os.chmod(a.sock, SOCKET_PERMS)
-        srv.listen(SOCKET_BACKLOG)
-        srv.settimeout(SOCKET_TIMEOUT_S)
-
-        with ready_info_lock:
-            ready_info.update({
-                "engine": "h6_stack_fast_081",
-                "load_s": round(load_s, 2),
-                "tp": a.tp,
-                "blocks": a.blocks,
-                "profile": eng.profile,
-                "ckpt": eng.ckpt,
-                "hot_swap_ckpt": lora_obj is None,
-                "alt_ckpt_materialized": False,
-                "fabric_pkt_bytes": getattr(eng, "fabric_pkt_bytes", None),
-                "lora": a.lora,
-                "active_lora": "",
-                "active_lora_scale": float(DEFAULT_LORA_SCALE),
-                "vae": f"dp{a.tp}_bf16" if vae else None,
-                "image_vae": f"dp{a.tp}_24l" if img_vae else None,
-                "vae_enc": f"dp{a.tp}_bf16_1f_17f" if vae_enc else None,
-                "qwen3vl_port": qwen_port,
-                "qwen3vl_vit_device": vit_dev if qwen else None,
-                "flux3_port": flux3_port,
-                "image_port": image_port,
-                "dram_mode": dram_mode if img_eng else None,
-                "dram_free_mib_per_card": round(dram_free_mib, 1),
-                "wire": eng.wire,
-                "frame": "raw",
-                "oncard": eng.oc_level,
-                "token_refiner": bool(eng.tr_w),
-                **prec_tel,
-            })
-            _atomic_write_json(a.ready, dict(ready_info))
-        print(f"[h6-fast] listening on {a.sock}", flush=True)
-        if a.warmup_h3_shapes or a.warmup_extended or (a.alt_ckpt and lora_obj is None):
-            warmup_th = threading.Thread(
-                target=_run_h3_background_warmup,
-                args=(eng, img_eng, dev_lock, stop_flag, a.ready, ready_info),
-                kwargs={
-                    "ready_info_lock": ready_info_lock,
-                    "run_shape_warmup": bool(a.warmup_h3_shapes or a.warmup_extended),
-                    "materialize_alt": bool(a.alt_ckpt and lora_obj is None),
-                    "warmup_extended": bool(a.warmup_extended),
-                },
-                name="h6-bg-warmup",
-                daemon=True,
-            )
-            warmup_th.start()
-
-        stem = os.path.splitext(a.sock)[0]
-        stop_file = stem + ".stop"
-        profile_file = stem + ".profile"
-        profile_out = stem + "_profile.json"
-        for f in (stop_file, profile_file, profile_out):
-            if os.path.exists(f):
-                os.unlink(f)
-
-        hb_t0 = [time.monotonic()]
-        hb_seen = [False]
-
-        def _heartbeat_dead() -> bool:
-            if not a.heartbeat:
-                return False
-            now_mono = time.monotonic()
-            try:
-                age = time.time() - os.stat(a.heartbeat).st_mtime
-            except OSError:
-                if hb_seen[0]:
-                    return (now_mono - hb_t0[0]) > a.heartbeat_timeout
-                return (now_mono - hb_t0[0]) > a.heartbeat_grace
-            hb_seen[0] = True
-            hb_t0[0] = now_mono
-            return age > a.heartbeat_timeout
-
-        def _poll_control() -> bool:
-            if stop_flag[0]:
-                return True
-            if os.path.exists(stop_file):
-                try:
-                    os.unlink(stop_file)
-                except FileNotFoundError:
-                    pass
-                print("[h6-fast] stop file seen; releasing", flush=True)
-                return True
-            if _heartbeat_dead():
-                print("[h6-fast] heartbeat stale; releasing", flush=True)
-                return True
-            if os.path.exists(profile_file):
-                want = ""
-                try:
-                    with open(profile_file, encoding="utf-8") as pf:
-                        want = (pf.read() or "").strip()
-                    os.unlink(profile_file)
-                except FileNotFoundError:
-                    want = ""
-                if want:
-                    prev = eng.profile
-                    try:
-                        with dev_lock.acquire(PRIO_MINIMAX):
-                            eng.set_profile(want)
-                        with ready_info_lock:
-                            ready_info["profile"] = eng.profile
-                            ready_info["pristine_hifi4"] = _precision_telemetry(eng, vae, img_dit, img_vae)["pristine_hifi4"]
-                            ready_info["late_sigma"] = getattr(eng, "late_refine_sigma", 0.0)
-                            ready_info["late_mode"] = getattr(eng, "late_refine_mode", "pristine")
-                            ready_snap = dict(ready_info)
-                        _atomic_write_json(a.ready, ready_snap, preserve_mtime=True)
-                        ack = {
-                            "ok": True,
-                            "previous": prev,
-                            "applied": eng.profile,
-                            "late_sigma": getattr(eng, "late_refine_sigma", 0.0),
-                            "late_mode": getattr(eng, "late_refine_mode", "pristine"),
-                        }
-                    except ValueError as exc:
-                        ack = {"ok": False, "previous": prev, "applied": eng.profile, "error": str(exc)}
-                    _atomic_write_json(profile_out, ack)
-                    print(f"[h6-fast] profile switch: {json.dumps(ack)}", flush=True)
-            return False
-
-        sel = selectors.DefaultSelector()
-        sel.register(srv, selectors.EVENT_READ, data="accept")
-
-        def _drop_client(c: socket.socket) -> None:
-            clients.discard(c)
-            if sel is not None:
-                try:
-                    sel.unregister(c)
-                except (KeyError, ValueError):
-                    pass
-            try:
-                c.close()
-            except OSError:
-                pass
-            print("[h6-fast] client disconnected; ready for next", flush=True)
-
-        def _locked_dram_free() -> float:
-            with dev_lock.acquire(PRIO_MINIMAX, run_hooks=False):
-                return eng.dram_free_mib()
-
-        while not _poll_control():
-            events = sel.select(timeout=SOCKET_TIMEOUT_S)
-            if not events:
-                _maybe_flush_stats(force=False, min_interval_s=STATS_SNAPSHOT_ACTIVE_INTERVAL_S)
-                continue
-            for key, _mask in events:
-                if key.data == "accept":
-                    try:
-                        conn, _ = srv.accept()
-                    except OSError:
-                        continue
-                    conn.settimeout(SOCKET_TIMEOUT_S)
-                    clients.add(conn)
-                    sel.register(conn, selectors.EVENT_READ, data="client")
-                    continue
-
-                conn = key.fileobj
-                assert isinstance(conn, socket.socket)
-                try:
-                    h, blob, t_wait, t_wire = _recv(conn)
-                except socket.timeout:
-                    continue
-                except (ConnectionError, EOFError, OSError):
-                    _drop_client(conn)
-                    continue
-                except Exception as exc:
-                    print(f"[h6-fast] malformed client frame ({exc}); dropping client", flush=True)
-                    _drop_client(conn)
-                    continue
-
-                op = h.get("op")
-                try:
-                    if op == "ctx":
-                        if h.get("raw") is not None:
-                            d_raw = _raw_views(h["raw"], blob) if h["raw"] else {}
-                            rope_t = d_raw.get("rope")
-                            segs_in = [tuple(s) for s in h["segs"]]
-                            n_rows_in = int(h["n_rows"])
-                            s_in = int(h["S"])
-                            rope_hash_in = str(h.get("rope_hash") or "")
-                        else:
-                            d = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
-                            rope_t = d["rope"]
-                            segs_in = [tuple(s) for s in d["segs"]]
-                            n_rows_in = int(d["n_rows"])
-                            s_in = int(d["S"])
-                            rope_hash_in = str(h.get("rope_hash") or d.get("rope_hash") or "")
-                        try:
-                            with dev_lock.acquire(PRIO_MINIMAX):
-                                if qwen is not None and s_in >= HEAVY_VIDEO_QWEN_KV_EVICT_S and hasattr(qwen, "release_traces"):
-                                    qwen.release_traces(drop_large_kv=True, max_retain_len=HEAVY_VIDEO_QWEN_KV_RETAIN_MAX)
-                                if vae_enc is not None and s_in >= HEAVY_VIDEO_QWEN_KV_EVICT_S and hasattr(vae_enc, "release_caches"):
-                                    vae_enc.release_caches()
-                                eng.set_context(rope_t, segs_in, n_rows_in, s_in, rope_hash=rope_hash_in)
-                        except ValueError as exc:
-                            _send(conn, {"ok": False, "error": str(exc)})
-                            continue
-                        rp = eng.sparse_plan
-                        rp_str = (
-                            f"n_k={rp['n_k']} n_q={rp['q_num_chunks']} K={rp['k_early']}/{rp['k_mid']}"
-                            if rp else "none"
-                        )
-                        print(
-                            f"[h6-fast] ctx: S={eng.S} (tile={eng.S_tile}, pad={eng.S_pad}) "
-                            f"n_rows={eng.n_rows} tilerow={eng.use_tilerow} sdpa={eng.sdpa_chunks} sparse=({rp_str})",
-                            flush=True,
-                        )
-                        _send(
-                            conn,
-                            {
-                                "ok": True,
-                                "wire": eng.wire,
-                                "frame": "raw",
-                                "ctx_raw": True,
-                                "oncard": eng.oc_level,
-                                "ctx_lru": CTX_CACHE_MAX,
-                                "txt_key": True,
-                                "vae_batch": bool(vae),
-                                "vae_batch_z": bool(vae),
-                                "vae_encode_batch": bool(vae_enc),
-                                "token_refiner": bool(eng.tr_w),
-                            },
-                        )
-                    elif op == "octx":
-                        if h.get("info") is not None:
-                            d = h["info"]
-                        else:
-                            d = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
-                        try:
-                            s_exp = int(h["S"]) if "S" in h else eng.S
-                            with dev_lock.acquire(PRIO_MINIMAX):
-                                eng.set_oncard(d, s_exp)
-                            rp = eng.sparse_plan
-                            rp_str = (
-                                f"imgs={rp['n_img_segs']} vids={rp['n_vid_segs']} quota={rp['img_quota']} K={rp['k_early']}/{rp['k_mid']}"
-                                if rp else "none"
-                            )
-                            print(
-                                f"[h6-fast] octx: kinds={len(eng.oc_kinds or [])} "
-                                f"vseg={eng.oc_vseg} aseg={eng.oc_aseg} (oncard={eng.oc_level}, {rp_str})",
-                                flush=True,
-                            )
-                            _send(conn, {"ok": True, "oncard": eng.oc_level})
-                        except ValueError as exc:
-                            _send(conn, {"ok": False, "error": str(exc)})
-                    elif op == "run":
-                        t2 = time.perf_counter()
-                        raw = h.get("raw") is not None
-                        io_mode = h.get("io")
-                        sigma_raw = h.get("sigma_v")
-                        sigma_v = float(sigma_raw) if sigma_raw is not None else None
-                        txt_key = h.get("txt_key")
-                        d = _raw_views(h["raw"], blob) if raw else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
-                        t_deser = time.perf_counter() - t2
-                        t1 = time.perf_counter()
-                        t_acq = t1
-                        try:
-                            with dev_lock.acquire(PRIO_MINIMAX):
-                                t_acq = time.perf_counter()
-                                out_dict = (
-                                    eng.run_io(d, io_mode, sigma_v=sigma_v, txt_key=txt_key)
-                                    if io_mode
-                                    else {"x": eng.run(d["x"], d["t_emb"], sigma_v=sigma_v)}
-                                )
-                        except ValueError as exc:
-                            _send(conn, {"ok": False, "error": str(exc)})
-                            continue
-                        lock_wait_s = max(0.0, t_acq - t1)
-                        dt = max(0.0, time.perf_counter() - t_acq)
-                        with stats_lock:
-                            steps += 1
-                            tot_dit_s += dt
-                            tot_lock_wait_s += lock_wait_s
-                        t3 = time.perf_counter()
-                        if raw:
-                            n_out = _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, out_dict)
-                        else:
-                            ob = _blob_of(out_dict)
-                            _send(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, ob)
-                            n_out = len(ob)
-                        t_send = time.perf_counter() - t3
-                        if getattr(eng, "last_step_dense_early", False):
-                            mode_tag = f"{eng.profile}/dense"
-                        else:
-                            mode_tag = eng.profile
-                        sig_tag = f" σ={sigma_v:.3f}" if sigma_v is not None else ""
-                        with stats_lock:
-                            seam.append({
-                                "step": steps, "profile": mode_tag, "io": io_mode or "host",
-                                "sigma_v": round(sigma_v, ROUND_SEAM_DIGITS) if sigma_v is not None else None,
-                                "eng_s": round(dt, ROUND_SEAM_DIGITS),
-                                "lock_wait_s": round(lock_wait_s, ROUND_SEAM_DIGITS),
-                                "wait_s": round(t_wait, ROUND_SEAM_DIGITS), "wire_in_s": round(t_wire, ROUND_SEAM_DIGITS),
-                                "deser_s": round(t_deser, ROUND_SEAM_DIGITS), "wire_out_s": round(t_send, ROUND_SEAM_DIGITS),
-                                "S": eng.S,
-                            })
-                        print(
-                            f"[h6-fast] step {steps} ({mode_tag}{sig_tag}, io={io_mode or 'host'}): 50 blocks in {dt:.2f}s "
-                            f"(mean {tot_dit_s / steps:.2f}s) | wire {t_wire:.2f}/{t_send:.2f}s | "
-                            f"{len(blob) / GIB_DIV:.3f} GiB in {n_out / GIB_DIV:.3f} GiB out",
-                            flush=True,
-                        )
-                        _maybe_flush_stats(force=False)
-                    elif op == "vae":
-                        if vae is None:
-                            _send(conn, {"ok": False, "error": "server started with --no-vae"})
-                            continue
-                        raw_v1 = h.get("raw") is not None
-                        d = _raw_views(h["raw"], blob) if raw_v1 else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
-                        t1 = time.perf_counter()
-                        with dev_lock.acquire(PRIO_MINIMAX, release_traces_only=True):
-                            t_acq = time.perf_counter()
-                            out = vae.run(d["x"], d["rope"])
-                        lock_wait_s = max(0.0, t_acq - t1)
-                        dt = max(0.0, time.perf_counter() - t_acq)
-                        with stats_lock:
-                            v_tiles += 1
-                            tot_vae_s += dt
-                            tot_lock_wait_s += lock_wait_s
-                        print(f"[h6-fast] vae tile {v_tiles}: S={d['x'].shape[0]} in {dt*1000:.1f} ms", flush=True)
-                        if raw_v1:
-                            _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, {"x": out})
-                        else:
-                            _send(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, _blob_of({"x": out}))
-                        _maybe_flush_stats(force=False)
-                    elif op == "vae_batch":
-                        if vae is None:
-                            _send(conn, {"ok": False, "error": "server started with --no-vae"})
-                            continue
-                        raw_v = h.get("raw") is not None
-                        if raw_v:
-                            d_raw = _raw_views(h["raw"], blob)
-                            n_t = int(h["n"])
-                            shared_r = d_raw.get("r_shared")
-                            tiles = [
-                                (d_raw[f"x{i}"], shared_r if shared_r is not None else d_raw[f"r{i}"])
-                                for i in range(n_t)
-                            ]
-                        else:
-                            d = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
-                            tiles = list(zip(d["xs"], d["ropes"]))
-                        t1 = time.perf_counter()
-                        with dev_lock.acquire(PRIO_MINIMAX, keep_vae_trace=True, release_traces_only=True):
-                            t_acq = time.perf_counter()
-                            outs = vae.run_batch(tiles)
-                        lock_wait_s = max(0.0, t_acq - t1)
-                        dt = max(0.0, time.perf_counter() - t_acq)
-                        with stats_lock:
-                            v_tiles += len(tiles)
-                            tot_vae_s += dt
-                            tot_lock_wait_s += lock_wait_s
-                        print(
-                            f"[h6-fast] vae_batch ({len(tiles)} tiles DP={a.tp}, raw={raw_v}): {dt:.2f}s "
-                            f"({dt*1000/max(1, len(tiles)):.1f} ms/tile eff!)",
-                            flush=True,
-                        )
-                        if raw_v:
-                            _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s, "n": len(outs)}, {f"o{i}": o for i, o in enumerate(outs)})
-                        else:
-                            _send(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, _blob_of({"xs": outs}))
-                    elif op == "vae_batch_z":
-                        if vae is None:
-                            _send(conn, {"ok": False, "error": "server started with --no-vae"})
-                            continue
-                        if h.get("raw") is None:
-                            raise ValueError("vae_batch_z requires raw framing")
-                        d_raw = _raw_views(h["raw"], blob)
-                        z_packed = d_raw["z_packed"]
-                        r_shared = d_raw["r_shared"]
-                        n_t = int(z_packed.shape[0])
-                        n_p = int(z_packed.shape[1])
-                        shm_req = bool(h.get("shm"))
-                        shm_acq = None
-                        if shm_req:
-                            try:
-                                shm_acq = vae_shm.acquire((n_t, n_p, vae.out_dim))
-                            except OSError as exc:
-                                print(
-                                    f"[h6-fast] WARN: VAE SHM acquire failed ({exc}); falling back to raw socket",
-                                    flush=True,
-                                )
-                                shm_acq = None
-                        t1 = time.perf_counter()
-                        out_packed = None
-                        try:
-                            with dev_lock.acquire(PRIO_MINIMAX, keep_vae_trace=True, release_traces_only=True):
-                                t_acq = time.perf_counter()
-                                out_packed = vae.run_batch_z(
-                                    z_packed, r_shared, out_packed=shm_acq[1] if shm_acq is not None else None
-                                )
-                        except BaseException:
-                            out_packed = None
-                            if shm_acq is not None:
-                                shm_name = shm_acq[0]
-                                shm_acq = None
-                                vae_shm.release_writer(shm_name, unlink=True)
-                            raise
-                        lock_wait_s = max(0.0, t_acq - t1)
-                        dt = max(0.0, time.perf_counter() - t_acq)
-                        with stats_lock:
-                            v_tiles += n_t
-                            tot_vae_s += dt
-                            tot_lock_wait_s += lock_wait_s
-                        print(
-                            f"[h6-fast] vae_batch_z ({n_t} tiles DP={a.tp} packed{' shm' if shm_acq else ''}): {dt:.2f}s "
-                            f"({dt*1000/max(1, n_t):.1f} ms/tile eff!)",
-                            flush=True,
-                        )
-                        if shm_acq is not None:
-                            shm_name = shm_acq[0]
-                            out_shape = list(out_packed.shape)
-                            out_nbytes = out_packed.numel() * out_packed.element_size()
-                            # Release tensor view + writer mmap/fd immediately before notifying client.
-                            del out_packed, shm_acq
-                            vae_shm.release_writer(shm_name, unlink=False)
-                            try:
-                                _send(
-                                    conn,
-                                    {
-                                        "ok": True,
-                                        "s": dt,
-                                        "lock_wait_s": lock_wait_s,
-                                        "n": n_t,
-                                        "shm": {
-                                            "name": shm_name,
-                                            "shape": out_shape,
-                                            "dtype": "bfloat16",
-                                            "nbytes": out_nbytes,
-                                            "oneshot": True,
-                                        },
-                                    },
-                                )
-                            except BaseException:
-                                vae_shm.release_writer(shm_name, unlink=True)
-                                raise
-                        else:
-                            _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s, "n": n_t}, {"o_packed": out_packed})
-                            del out_packed, shm_acq
-                        _maybe_flush_stats(force=True)
-                    elif op == "vae_encode_batch":
-                        if vae_enc is None:
-                            _send(conn, {"ok": False, "error": "server started without VAE encoder"})
-                            continue
-                        raw_e = h.get("raw") is not None
-                        packed_e = False
-                        if raw_e:
-                            d_raw = _raw_views(h["raw"], blob)
-                            if "t_packed" in d_raw:
-                                packed_e = True
-                                tiles = d_raw["t_packed"]
-                                n_t = int(tiles.shape[0])
-                                t_fr = int(tiles.shape[2]) if n_t else 0
-                            else:
-                                n_t = int(h["n"])
-                                tiles = [d_raw[f"t{i}"] for i in range(n_t)]
-                                t_fr = int(tiles[0].shape[2]) if tiles else 0
-                        else:
-                            d = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
-                            tiles = d["tiles"]
-                            n_t = len(tiles)
-                            t_fr = int(tiles[0].shape[2]) if tiles else 0
-                        t1 = time.perf_counter()
-                        with dev_lock.acquire(PRIO_MINIMAX, release_traces_only=True):
-                            t_acq = time.perf_counter()
-                            moments = vae_enc.encode_tiles_batch(tiles)
-                        lock_wait_s = max(0.0, t_acq - t1)
-                        dt = max(0.0, time.perf_counter() - t_acq)
-                        with stats_lock:
-                            e_tiles += n_t
-                            tot_enc_s += dt
-                            tot_lock_wait_s += lock_wait_s
-                        print(
-                            f"[h6-fast] vae_encode_batch ({n_t}x{t_fr}f DP={a.tp}, raw={raw_e}, packed={packed_e}): {dt:.2f}s "
-                            f"({dt*1000/max(1, n_t):.1f} ms/tile eff!)",
-                            flush=True,
-                        )
-                        if packed_e:
-                            m_packed = torch.cat(moments, dim=0).contiguous() if moments else torch.empty(VAE_MOMENTS_EMPTY_SHAPE)
-                            _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s, "n": len(moments)}, {"m_packed": m_packed})
-                        elif raw_e:
-                            _send_raw(
-                                conn,
-                                {"ok": True, "s": dt, "lock_wait_s": lock_wait_s, "n": len(moments)},
-                                {f"m{i}": m for i, m in enumerate(moments)},
-                            )
-                        else:
-                            _send(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, _blob_of({"moments": moments}))
-                        _maybe_flush_stats(force=False)
-                    elif op == "refine_text":
-                        if not eng.tr_w:
-                            _send(conn, {"ok": False, "error": "card token_refiner not loaded"})
-                            continue
-                        raw_tr = h.get("raw") is not None
-                        d = _raw_views(h["raw"], blob) if raw_tr else torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
-                        x_in = d["x"]
-                        t1 = time.perf_counter()
-                        with dev_lock.acquire(PRIO_MINIMAX):
-                            t_acq = time.perf_counter()
-                            out = eng.refine_text(x_in)
-                        lock_wait_s = max(0.0, t_acq - t1)
-                        dt = max(0.0, time.perf_counter() - t_acq)
-                        with stats_lock:
-                            tot_lock_wait_s += lock_wait_s
-                        print(f"[h6-fast] refine_text (L={int(x_in.shape[-2])}): {dt*1000:.1f} ms", flush=True)
-                        if raw_tr:
-                            _send_raw(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, {"x": out})
-                        else:
-                            _send(conn, {"ok": True, "s": dt, "lock_wait_s": lock_wait_s}, _blob_of({"x": out}))
-                    elif op == "set_profile":
-                        want = str(h.get("profile", "")).strip()
-                        prev = eng.profile
-                        try:
-                            late_sigma = float(h.get("late_sigma", 0.0))
-                            late_mode = str(h.get("late_mode", "pristine")).strip() or "pristine"
-                            with dev_lock.acquire(PRIO_MINIMAX):
-                                eng.set_profile(want, late_sigma=late_sigma, late_mode=late_mode)
-                            with ready_info_lock:
-                                ready_info["profile"] = eng.profile
-                                ready_info["pristine_hifi4"] = _precision_telemetry(eng, vae, img_dit, img_vae)["pristine_hifi4"]
-                                ready_info["late_sigma"] = eng.late_refine_sigma
-                                ready_info["late_mode"] = eng.late_refine_mode
-                                _atomic_write_json(a.ready, dict(ready_info), preserve_mtime=True)
-                            ack = {
-                                "ok": True,
-                                "previous": prev,
-                                "applied": eng.profile,
-                                "late_sigma": eng.late_refine_sigma,
-                                "late_mode": eng.late_refine_mode,
-                            }
-                        except (ValueError, TypeError) as exc:
-                            ack = {"ok": False, "previous": prev, "applied": eng.profile, "error": str(exc)}
-                        print(f"[h6-fast] profile switch (rpc): {json.dumps(ack)}", flush=True)
-                        _send(conn, ack)
-                    elif op == "switch_ckpt":
-                        want_target = str(h.get("target") or h.get("mode") or h.get("ckpt") or "").strip()
-                        prev_ckpt = eng.ckpt
-                        try:
-                            target_path = _resolve_switch_ckpt_path(want_target, a.ckpt)
-                            with dev_lock.acquire(PRIO_MINIMAX):
-                                ack = eng.switch_ckpt(target_path)
-                                dram_after_swap = round(eng.dram_free_mib(), 1)
-                            if ack.get("ok") and eng.ckpt != prev_ckpt:
-                                with stats_lock:
-                                    ckpt_swaps += 1
-                            with ready_info_lock:
-                                ready_info["ckpt"] = eng.ckpt
-                                ready_info["active_lora"] = str(getattr(eng, "_active_lora_id", "") or "")
-                                ready_info["active_lora_scale"] = float(getattr(eng, "_active_lora_scale", DEFAULT_LORA_SCALE))
-                                ready_info["dram_free_mib_per_card"] = dram_after_swap
-                                _atomic_write_json(a.ready, dict(ready_info), preserve_mtime=True)
-                        except (ValueError, RuntimeError, FileNotFoundError) as exc:
-                            ack = {"ok": False, "previous": prev_ckpt, "ckpt": eng.ckpt, "error": str(exc)}
-                        print(f"[h6-fast] ckpt hot-swap (rpc): {json.dumps(ack)}", flush=True)
-                        _send(conn, ack)
-                    elif op == "list_loras":
-                        allowed_dirs = parse_lora_dirs()
-                        _send(conn, {
-                            "ok": True,
-                            "loras": discover_allowed_loras(allowed_dirs),
-                            "active_lora": str(getattr(eng, "_active_lora_id", "") or ""),
-                            "active_lora_scale": float(getattr(eng, "_active_lora_scale", DEFAULT_LORA_SCALE)),
-                            "runtime_swap_enabled": eng.lora is None,
-                        })
-                    elif op == "set_lora":
-                        prev_lid = str(getattr(eng, "_active_lora_id", "") or "")
-                        logical_id = ""
-                        real_lora_path = ""
-                        allowed_dirs = parse_lora_dirs()
-                        premerged_cpu = None
-                        prebuilt_bundle = None
-                        try:
-                            if eng.lora is not None:
-                                raise ValueError("Cannot runtime-swap LoRA while static CLI --lora is active")
-                            scale_f = _validate_lora_scale(h.get("scale", DEFAULT_LORA_SCALE))
-                            logical_id, real_lora_path = resolve_allowed_lora_path(h.get("lora"), allowed_dirs)
-                            pre_sig = None
-                            if real_lora_path and scale_f != 0.0:
-                                real_lora_path, st_lora = revalidate_allowed_lora_path(
-                                    logical_id, allowed_dirs, expected_real_path=real_lora_path
-                                )
-                                # Snapshot ckpt/lofi/LRU hit & donor under brief dev_lock (no unsynchronized OrderedDict read!)
-                                with dev_lock.acquire(PRIO_MINIMAX):
-                                    cur_ckpt_snap = os.path.realpath(eng.ckpt)
-                                    cur_lofi_snap = bool(getattr(eng, "_out_lofi_loaded", False))
-                                    cand_key = (
-                                        cur_ckpt_snap,
-                                        real_lora_path,
-                                        int(st_lora.st_size),
-                                        int(st_lora.st_mtime_ns),
-                                        round(scale_f, LORA_SCALE_ROUND_DIGITS),
-                                    )
-                                    lora_lru = getattr(eng, "_lora_host_bundles", None)
-                                    cache_hit = isinstance(lora_lru, dict) and cand_key in lora_lru
-                                    donor_snap = None
-                                    if not cache_hit:
-                                        bundles_d = getattr(eng, "_ckpt_host_bundles", None)
-                                        if isinstance(bundles_d, dict) and cur_ckpt_snap in bundles_d and eng._bundle_covers_live_keys(bundles_d[cur_ckpt_snap]):
-                                            donor_snap = bundles_d[cur_ckpt_snap]
-                                        elif not getattr(eng, "_active_lora_path", ""):
-                                            bundles_d = bundles_d if isinstance(bundles_d, dict) else {}
-                                            eng._ckpt_host_bundles = bundles_d
-                                            bundles_d[cur_ckpt_snap] = eng._snapshot_active_bundle()
-                                            donor_snap = bundles_d[cur_ckpt_snap]
-                                if not cache_hit and donor_snap is not None:
-                                    # Stream 4-block CPU merges OUTSIDE dev_lock (<3.0 GiB peak vs 36 GiB!) + brief chunk conversions
-                                    from h6_stack_fast import LORA_MERGE_CHUNK_BLOCKS, _trim_host_ram, prepare_lora_cpu_weights
-
-                                    pre_sig = (cur_ckpt_snap, cur_lofi_snap, int(st_lora.st_size), int(st_lora.st_mtime_ns))
-                                    w_host_acc: list[dict] = []
-                                    tr_host_acc: dict = {}
-                                    chunk_ok = True
-                                    for b0 in range(0, eng.nblocks, LORA_MERGE_CHUNK_BLOCKS):
-                                        b1 = min(eng.nblocks, b0 + LORA_MERGE_CHUNK_BLOCKS)
-                                        premerged_cpu = prepare_lora_cpu_weights(
-                                            cur_ckpt_snap,
-                                            real_lora_path,
-                                            scale_f,
-                                            nblocks=eng.nblocks,
-                                            tp=eng.tp,
-                                            hc=eng.hc,
-                                            hd_c=eng.hd_c,
-                                            ffn_c=eng.ffn_c,
-                                            use_halfsplit_rope=bool(getattr(eng, "use_halfsplit_rope", False)),
-                                            include_lofi=cur_lofi_snap,
-                                            lofi_range=(int(getattr(eng, "lofi_sdpa_start", 0)), int(getattr(eng, "lofi_sdpa_end", -1))),
-                                            want_tr=bool(eng.tr_w),
-                                            block_start=b0,
-                                            block_end=b1,
-                                        )
-                                        with dev_lock.acquire(PRIO_MINIMAX):
-                                            if (os.path.realpath(eng.ckpt), bool(getattr(eng, "_out_lofi_loaded", False))) != (cur_ckpt_snap, cur_lofi_snap):
-                                                chunk_ok = False
-                                            else:
-                                                tr_res = eng.convert_lora_cpu_chunk(
-                                                    premerged_cpu, donor_snap, w_host_acc, include_lofi=cur_lofi_snap
-                                                )
-                                                if tr_res is not None:
-                                                    tr_host_acc = tr_res
-                                        premerged_cpu = None
-                                        if not chunk_ok:
-                                            break
-                                    if chunk_ok and len(w_host_acc) == eng.nblocks:
-                                        prebuilt_bundle = dict(donor_snap)
-                                        prebuilt_bundle["W"] = w_host_acc
-                                        prebuilt_bundle["tr_w"] = tr_host_acc
-                                        prebuilt_bundle["_materialized"] = True
-                                    w_host_acc = []
-                                    _trim_host_ram()
-                            with dev_lock.acquire(PRIO_MINIMAX):
-                                if real_lora_path:
-                                    # Re-verify containment & non-symlink regular file under dev_lock (closes TOCTOU)
-                                    real_lora_path, st_now = revalidate_allowed_lora_path(
-                                        logical_id, allowed_dirs, expected_real_path=real_lora_path
-                                    )
-                                    if prebuilt_bundle is not None:
-                                        now_sig = (
-                                            os.path.realpath(eng.ckpt),
-                                            bool(getattr(eng, "_out_lofi_loaded", False)),
-                                            int(st_now.st_size),
-                                            int(st_now.st_mtime_ns),
-                                        )
-                                        if now_sig != pre_sig:
-                                            prebuilt_bundle = None
-                                ack = eng.set_lora(
-                                    real_lora_path,
-                                    scale_f,
-                                    lora_id=logical_id,
-                                    premerged_cpu=premerged_cpu,
-                                    prebuilt_bundle=prebuilt_bundle,
-                                )
-                                premerged_cpu = None
-                                prebuilt_bundle = None
-                                dram_after_lora = round(eng.dram_free_mib(), 1)
-                            with ready_info_lock:
-                                ready_info["active_lora"] = str(getattr(eng, "_active_lora_id", "") or "")
-                                ready_info["active_lora_scale"] = float(getattr(eng, "_active_lora_scale", DEFAULT_LORA_SCALE))
-                                ready_info["dram_free_mib_per_card"] = dram_after_lora
-                                _atomic_write_json(a.ready, dict(ready_info), preserve_mtime=True)
-                        except (ValueError, RuntimeError, FileNotFoundError, OSError) as exc:
-                            ack = {
-                                "ok": False,
-                                "previous": prev_lid,
-                                "active_lora": str(getattr(eng, "_active_lora_id", "") or ""),
-                                "error": _sanitize_lora_rpc_error(
-                                    exc,
-                                    logical_id=logical_id,
-                                    real_lora_path=real_lora_path,
-                                    ckpt_path=os.path.realpath(eng.ckpt),
-                                    allowed_dirs=allowed_dirs,
-                                ),
-                            }
-                        finally:
-                            premerged_cpu = None
-                            prebuilt_bundle = None
-                        print(f"[h6-fast] lora hot-swap (rpc): {json.dumps(ack)}", flush=True)
-                        _send(conn, ack)
-                    elif op in ("stat", "stats"):
-                        _send(conn, _runtime_stats_snapshot(dram_free=_locked_dram_free()))
-                    elif op == "stop":
-                        _send(conn, {"ok": True})
-                        stop_flag[0] = True
-                        break
-                    else:
-                        _send(conn, {"ok": False, "error": f"unknown op {op!r}"})
-                except (ConnectionError, EOFError, OSError):
-                    _drop_client(conn)
-                except Exception as exc:
-                    import traceback
-                    print(f"[h6-fast] request error (op={op!r}): {exc}\n{traceback.format_exc()}", flush=True)
-                    try:
-                        _send(conn, {"ok": False, "error": str(exc)})
-                    except OSError:
-                        _drop_client(conn)
-                finally:
-                    # Drop heavy request/response tensors before returning to idle select().
-                    blob = b""
-                    d = d_raw = tiles = moments = outs = out_dict = m_packed = out_packed = None
-                    rope_t = shared_r = z_packed = r_shared = x_in = out = None
-                    premerged_cpu = prebuilt_bundle = None
+        rt.start_and_serve()
     finally:
-        stop_flag[0] = True
-        for c in list(clients):
-            clients.discard(c)
-            if sel is not None:
-                try:
-                    sel.unregister(c)
-                except (KeyError, ValueError):
-                    pass
-            try:
-                c.close()
-            except OSError:
-                pass
-        if sel is not None:
-            try:
-                sel.close()
-            except Exception:
-                pass
-        try:
-            summary = _runtime_stats_snapshot(include_seam=True)
-            _atomic_write_json(a.stats, summary)
-            print(f"[h6-fast] shutdown summary: {json.dumps(summary)}", flush=True)
-        except Exception as exc:
-            print(f"[h6-fast] WARN: shutdown stats write failed ({exc})", flush=True)
-        if srv is not None:
-            try:
-                srv.close()
-            except OSError:
-                pass
-        try:
-            vae_shm.close()
-        except Exception as exc:
-            print(f"[h6-fast] WARN: vae_shm close failed ({exc})", flush=True)
-        for p in (a.sock, a.ready):
-            try:
-                if os.path.exists(p):
-                    os.unlink(p)
-            except OSError:
-                pass
-        for label, http_srv, http_th in (
-            ("image", img_srv, img_th),
-            ("flux3", flux3_srv, flux3_th),
-            ("qwen", qwen_srv, qwen_th),
-        ):
-            if http_srv is not None:
-                try:
-                    http_srv.shutdown()
-                except Exception as exc:
-                    print(f"[h6-fast] WARN: {label} HTTP shutdown failed ({exc})", flush=True)
-                js = getattr(http_srv, "job_store", None)
-                if js is not None and callable(getattr(js, "close", None)):
-                    try:
-                        js.close()
-                    except Exception as exc:
-                        print(f"[h6-fast] WARN: {label} job_store close failed ({exc})", flush=True)
-                try:
-                    http_srv.server_close()
-                except Exception as exc:
-                    print(f"[h6-fast] WARN: {label} server_close failed ({exc})", flush=True)
-            if http_th is not None:
-                http_th.join(timeout=HTTP_JOIN_TIMEOUT_S)
-        # Signal PriorityDeviceLock closed BEFORE joining warmup / closing hardware so no waking
-        # thread can touch MeshDevice after eng.close()!
-        dev_lock.mark_closed()
-        if warmup_th is not None and warmup_th.is_alive():
-            warmup_th.join(timeout=WARMUP_JOIN_TIMEOUT_S)
-        with dev_lock.acquire(PRIO_MINIMAX, run_hooks=False, allow_when_closed=True):
-            for label, comp in (
-                ("img_vae", img_vae),
-                ("img_dit", img_dit),
-                ("flux3", flux3),
-                ("qwen", qwen),
-                ("vae_enc", vae_enc),
-                ("vae", vae),
-                ("eng", eng),
-            ):
-                if comp is not None:
-                    try:
-                        comp.close()
-                    except Exception as exc:
-                        print(f"[h6-fast] WARN: {label}.close() failed ({exc})", flush=True)
+        rt.close()
 
 
 if __name__ == "__main__":

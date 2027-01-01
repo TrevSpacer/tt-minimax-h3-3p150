@@ -7,11 +7,15 @@ from __future__ import annotations
 from collections import deque
 import contextlib
 import dataclasses
+import hashlib
 import json
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import numpy as np
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
@@ -298,7 +302,7 @@ def probe_video_meta(up_mod: Any, clip_path) -> dict[str, Any]:
 
 
 def _md5_file(up_mod: Any, path) -> str:
-    h = up_mod.hashlib.md5()
+    h = hashlib.md5()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(up_mod.MD5_CHUNK_BYTES), b""):
             h.update(chunk)

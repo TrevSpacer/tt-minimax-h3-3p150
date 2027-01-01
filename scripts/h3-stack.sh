@@ -1382,10 +1382,23 @@ cmd_verify_deploy() {
     fail=1
   fi
   local _forb_f _forb_p
-  for _forb_f in h3_queue_scheduler.py h3_queue_archive.py video_usdu.py; do
+  for _forb_f in h3_queue_scheduler.py h3_queue_archive.py video_usdu.py h3_3card_vae_fast.py h3_3card_ref_cond.py; do
     _forb_p="${FRIEND_DIR}/custom_nodes/tt_minimax_h3/${_forb_f}"
     if [ -e "$_forb_p" ] || [ -L "$_forb_p" ] || sudo -n test -e "$_forb_p" -o -L "$_forb_p" 2>/dev/null; then
       _record_chk "FAIL" "forbidden_remote_client_${_forb_f%.py}" "forbidden local-only module present in remote-client (${_forb_p})"
+      fail=1
+    fi
+  done
+  local _leaf3_f _leaf3_stale _leaf3_friend
+  for _leaf3_f in h3_3card_vae_fast.py h3_3card_ref_cond.py; do
+    _leaf3_stale="${COMFY_DIR}/custom_nodes/${_leaf3_f}"
+    if [ -e "$_leaf3_stale" ] || [ -L "$_leaf3_stale" ]; then
+      _record_chk "FAIL" "stale_custom_nodes_${_leaf3_f%.py}" "stale top-level ${_leaf3_stale} causes ComfyUI boot skip warning (canonical: ${H3_DIR}/${_leaf3_f})"
+      fail=1
+    fi
+    _leaf3_friend="${FRIEND_DIR}/custom_nodes/${_leaf3_f}"
+    if [ -e "$_leaf3_friend" ] || [ -L "$_leaf3_friend" ] || sudo -n test -e "$_leaf3_friend" -o -L "$_leaf3_friend" 2>/dev/null; then
+      _record_chk "FAIL" "forbidden_remote_client_top_${_leaf3_f%.py}" "forbidden local-only module present in remote-client (${_leaf3_friend})"
       fail=1
     fi
   done
@@ -1397,7 +1410,7 @@ cmd_verify_deploy() {
     fi
   done
   local _single_f _single_p _single_msg
-  for _single_f in h3_safetensors_mmap.py h3_video_api_client.py h3_video_api_store.py h3_image_codec.py h3_image_http.py; do
+  for _single_f in h3_safetensors_mmap.py h3_video_api_client.py h3_video_api_store.py h3_image_codec.py h3_image_http.py h3_3card_vae_fast.py h3_3card_ref_cond.py; do
     _single_p="${H3_DIR}/${_single_f}"
     if [ "$H3_DIR" = "./tt_minimax_h3" ] || [ -e "$_single_p" ] || [ -L "$_single_p" ]; then
       if _single_msg="$(python3 - "$_single_p" <<'PY'

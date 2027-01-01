@@ -247,26 +247,6 @@ def check_seedvr2_cards_idle(
     return True
 
 
-def wait_for_seedvr2_cards_idle(
-    check_fn: Callable[[], bool],
-    *,
-    timeout_s: float = SEEDVR2_IDLE_WAIT_DEFAULT_S,
-    poll_s: float = SEEDVR2_IDLE_POLL_S,
-    cancel_event: threading.Event | None = None,
-    sleep_fn: Callable[[float], None] = time.sleep,
-) -> bool:
-    """Wait cooperatively until host cards are idle, honouring cancel_event and timeout."""
-    deadline = time.monotonic() + max(1.0, float(timeout_s))
-    while True:
-        if cancel_event is not None and cancel_event.is_set():
-            raise SeedVR2CancelledError("SeedVR2 cancelled while waiting for cards")
-        if check_fn():
-            return True
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"Timed out waiting {timeout_s:.0f}s for host cards to become idle for SeedVR2")
-        sleep_fn(poll_s)
-
-
 def sweep_orphan_workdirs(
     work_root: Path,
     *,
@@ -1517,55 +1497,51 @@ def _run_spooled_ffmpeg_popen(
     io_fn: Callable[[subprocess.Popen[bytes]], Any],
 ) -> tuple[int, bytes, Any]:
     """Run an ffmpeg Popen with SpooledTemporaryFile stderr and guaranteed cancel/reap cleanup."""
-    err_f = tempfile.SpooledTemporaryFile(max_size=up.STDERR_SPOOL_BYTES)
     proc: subprocess.Popen[bytes] | None = None
-    try:
-        proc = subprocess.Popen(list(cmd), stderr=err_f, **popen_kwargs)
-        io_result = io_fn(proc)
-        rc = proc.wait(timeout=FFMPEG_WAIT_TIMEOUT_S)
-        err_f.seek(0)
-        err_b = err_f.read()
-        return rc, err_b, io_result
-    except SeedVR2CancelledError:
-        if proc is not None:
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-                proc.stdout = None
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=SEEDVR2_HTTP_PROBE_TIMEOUT_S)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=SEEDVR2_HTTP_PROBE_TIMEOUT_S)
-        raise
-    finally:
-        if proc is not None:
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-                proc.stdout = None
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=SEEDVR2_HTTP_PROBE_TIMEOUT_S)
-                except Exception:
-                    pass
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-                proc.stdin = None
+    with tempfile.SpooledTemporaryFile(max_size=up.STDERR_SPOOL_BYTES) as err_f:
         try:
-            err_f.close()
-        except OSError:
-            pass
+            proc = subprocess.Popen(list(cmd), stderr=err_f, **popen_kwargs)
+            io_result = io_fn(proc)
+            rc = proc.wait(timeout=FFMPEG_WAIT_TIMEOUT_S)
+            err_f.seek(0)
+            err_b = err_f.read()
+            return rc, err_b, io_result
+        except SeedVR2CancelledError:
+            if proc is not None:
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+                    proc.stdout = None
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=SEEDVR2_HTTP_PROBE_TIMEOUT_S)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=SEEDVR2_HTTP_PROBE_TIMEOUT_S)
+            raise
+        finally:
+            if proc is not None:
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+                    proc.stdout = None
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=SEEDVR2_HTTP_PROBE_TIMEOUT_S)
+                    except Exception:
+                        pass
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                    proc.stdin = None
 
 
 def _pad_tt_usdu_frames(frames: int) -> int:

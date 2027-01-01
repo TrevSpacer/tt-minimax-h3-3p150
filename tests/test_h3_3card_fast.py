@@ -1973,7 +1973,10 @@ def test_floor5_wave4_rust_fast_media_nodes_wiring():
     from pathlib import Path
     import h3_3card_nodes as nodes
 
-    src = (Path(TOOLS_DIR) / "h3_3card_nodes.py").read_text(encoding="utf-8")
+    src = (
+        (Path(TOOLS_DIR) / "h3_3card_nodes.py").read_text(encoding="utf-8")
+        + (Path(ENGINE_DIR) / "h3_3card_vae_fast.py").read_text(encoding="utf-8")
+    )
     assert hasattr(nodes, "_try_import_fast_media")
     assert "unpatchify_and_stitch_ptr" in src
     assert "frames_f32_to_yuv420p_ptr" in src
@@ -2553,3 +2556,76 @@ def test_floor13_vae_weights_skip_lean_loader_guard_and_lazy_encoder_fallback(tm
     assert float((toy.encoder.conv_in.bias - 0.25).abs().max().item()) == 0.0
     out_enc = toy.encoder(torch.ones((1, 3, 1, 1, 1)))
     assert out_enc.shape == (1, 4, 1, 1, 1)
+
+
+def test_polish_h3_3card_nodes_split_proxy_and_exports(monkeypatch) -> None:
+    """Wave 3 red-first: h3_3card_nodes splits cleanly into h3_3card_{vae_fast,ref_cond}, works under spec_from_file_location, and propagates monkeypatches."""
+    import importlib.util
+    from pathlib import Path
+
+    pytest.importorskip("torch")
+    import h3_3card_nodes as n3
+
+    # Both leaf modules exist and are imported cleanly via facade without circular cross-imports
+    import h3_3card_vae_fast as vae_mod
+    import h3_3card_ref_cond as ref_mod
+
+    assert not hasattr(vae_mod, "h3_3card_ref_cond")
+    assert not hasattr(ref_mod, "h3_3card_vae_fast")
+
+    # Key extracted classes/functions stay exported on facade h3_3card_nodes
+    for sym in (
+        "_CpuThreadCap",
+        "_StreamH264Pipe",
+        "_try_import_fast_media",
+        "_stitch_decoded_tiles_fast",
+        "TTMiniMaxH3FastVAE",
+        "_install_fast_video_save",
+        "_read_safetensors_header",
+        "_lean_h3_video_vae_sd",
+        "_reload_lean_vae_patcher",
+        "_stitch_encoded_tiles",
+        "_batch_encode_ref_images",
+        "_batch_encode_ref_videos",
+        "_encode_ref_audio_cached",
+        "_install_parallel_ref_conditioning",
+        "_install_async_gaussian_noise_prefetch",
+    ):
+        assert hasattr(n3, sym), f"Missing facade export: {sym}"
+
+    # Loading h3_3card_nodes via spec_from_file_location WITHOUT sys.modules registration must not raise KeyError
+    nodes_path = Path(TOOLS_DIR) / "h3_3card_nodes.py"
+    spec = importlib.util.spec_from_file_location("_test_h3_3card_isolated", str(nodes_path))
+    assert spec is not None and spec.loader is not None
+    iso = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(iso)
+    assert "_test_h3_3card_isolated" not in sys.modules
+    assert hasattr(iso, "TTMiniMaxH3FastVAE") and hasattr(iso, "_StreamH264Pipe")
+
+    # Monkeypatching _try_import_fast_media on facade reaches thin _StreamH264Pipe subclass
+    seen = []
+
+    def _spy_fm():
+        seen.append(1)
+        return None
+
+    monkeypatch.setattr(n3, "_try_import_fast_media", _spy_fm)
+    cap_obj = n3._CpuThreadCap(2)
+    assert cap_obj is not None
+    pipe = n3._StreamH264Pipe(4, 32, 32)
+    assert pipe._n3_mod is not None
+    assert len(seen) == 1
+    assert pipe._n3_mod._try_import_fast_media() is None and len(seen) == 2
+
+    # VULN-1: loading a second isolated copy under the same module name "h3_3card_nodes" must NOT alias sys.modules["h3_3card_nodes"]
+    spec_same = importlib.util.spec_from_file_location("h3_3card_nodes", str(nodes_path))
+    assert spec_same is not None and spec_same.loader is not None
+    dup = importlib.util.module_from_spec(spec_same)
+    spec_same.loader.exec_module(dup)
+    orig_tried = n3._FAST_MEDIA_TRIED
+    dup._FAST_MEDIA_TRIED = not orig_tried
+    assert dup._FACADE._FAST_MEDIA_TRIED == (not orig_tried)
+    dup._FACADE._FAST_MEDIA_TRIED = not orig_tried
+    assert n3._FAST_MEDIA_TRIED == orig_tried
+    assert dup._FAST_MEDIA_TRIED == (not orig_tried)
+

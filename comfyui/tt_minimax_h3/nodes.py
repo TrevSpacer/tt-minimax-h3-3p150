@@ -1924,6 +1924,7 @@ make_feather_mask = _nodes_upscale.make_feather_mask
 blend_usdu_tiles = _nodes_upscale.blend_usdu_tiles
 _composite_seam_tiles = _nodes_upscale._composite_seam_tiles
 _decode_usdu_tile_b64 = _nodes_upscale._decode_usdu_tile_b64
+_encode_usdu_tile_png_bytes = _nodes_upscale._encode_usdu_tile_png_bytes
 TTMiniMaxH3UltimateUpscale = _nodes_upscale.TTMiniMaxH3UltimateUpscale
 USDU_TAG_HEX_CHARS = _nodes_upscale.USDU_TAG_HEX_CHARS
 VUSDU_DEFAULT_W = _nodes_upscale.VUSDU_DEFAULT_W

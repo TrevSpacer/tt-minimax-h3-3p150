@@ -658,18 +658,42 @@ def _parse_bool_flag(raw: Any, label: str) -> bool:
     raise BadRequestError(f"Invalid boolean flag {label}: {raw!r}")
 
 
-def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
-    if not isinstance(payload, dict):
-        raise BadRequestError("JSON body must be an object")
+def _parse_opt_audio_text(payload: dict[str, Any], key: str) -> str | None:
+    raw_v = payload.get(key)
+    if raw_v is None:
+        return None
+    if not isinstance(raw_v, str):
+        raise BadRequestError(f"{key} must be a string")
+    cleaned = raw_v.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_CUSTOM_AUDIO_PROMPT_CHARS:
+        raise BadRequestError(f"{key} exceeds {MAX_CUSTOM_AUDIO_PROMPT_CHARS} chars")
+    return cleaned
 
+
+def _parse_upscale_dim(raw: Any, default: int, max_side: int, label: str) -> int:
+    if isinstance(raw, bool):
+        raise BadRequestError(f"Invalid dimension {label}: {raw!r}")
+    try:
+        val = int(raw) if raw is not None else default
+    except (TypeError, ValueError) as exc:
+        raise BadRequestError(f"Invalid dimension {label}: {raw!r}") from exc
+    if val < MIN_DIM_PX or val > max_side:
+        raise BadRequestError(f"Dimension {label}={val} out of bounds [{MIN_DIM_PX}, {max_side}]")
+    snapped = (val // CANVAS_MULTIPLE) * CANVAS_MULTIPLE
+    if snapped < MIN_DIM_PX:
+        raise BadRequestError(f"Dimension {label}={val} below minimum {MIN_DIM_PX} after {CANVAS_MULTIPLE}px alignment")
+    return snapped
+
+
+def _validate_generate_core_fields(payload: dict[str, Any]) -> dict[str, Any]:
     mode = str(payload.get("mode", "fl2va")).strip().lower()
     if mode not in VALID_MODES:
         raise BadRequestError(f"Unsupported mode {mode!r}; expected one of {sorted(VALID_MODES)}")
-
     profile = str(payload.get("profile", DEFAULT_PROFILE)).strip()
     if profile not in VALID_PROFILES:
         raise BadRequestError(f"Unsupported profile {profile!r}; expected one of {sorted(VALID_PROFILES)}")
-
     tier = str(payload.get("tier", DEFAULT_TIER)).strip()
     if tier not in VALID_TIERS:
         raise BadRequestError(f"Unsupported tier {tier!r}; expected one of {sorted(VALID_TIERS)}")
@@ -707,6 +731,7 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
     audio_mode = str(payload.get("audio_mode", DEFAULT_AUDIO_MODE)).strip().lower()
     if audio_mode not in VALID_AUDIO_MODES:
         raise BadRequestError(f"Unsupported audio_mode {audio_mode!r}; expected one of {sorted(VALID_AUDIO_MODES)}")
+
     raw_lufs = payload.get("normalize_lufs")
     if raw_lufs is None:
         norm_lufs = 0.0
@@ -726,27 +751,29 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
                 f"{mode} normalize_lufs must be 0.0 (off) or in [{MIN_NORMALIZE_LUFS}, {SEEDVR2_LOUDNORM_MAX_LUFS}] "
                 f"(loudnorm requires target <= -5.0), got {raw_lufs!r}"
             )
-    eta_ov = _parse_float_bounded(payload.get("eta_override"), -1.0, MIN_ETA_OVERRIDE, MAX_ETA_OVERRIDE, "eta_override")
-    shift_v_ov = _parse_float_bounded(
-        payload.get("shift_video_override"), 0.0, 0.0, MAX_SHIFT_VIDEO_OVERRIDE, "shift_video_override"
-    )
+    return {
+        "mode": mode,
+        "profile": profile,
+        "tier": tier,
+        "positive_prompt": pos.strip(),
+        "negative_prompt": neg.strip(),
+        "ref_image_size": ref_img_size,
+        "seed": seed,
+        "steps_override": steps_ov,
+        "cfg_video_override": cfg_ov,
+        "cfg_audio_override": cfg_a_ov,
+        "audio_mode": audio_mode,
+        "normalize_lufs": norm_lufs,
+        "eta_override": _parse_float_bounded(payload.get("eta_override"), -1.0, MIN_ETA_OVERRIDE, MAX_ETA_OVERRIDE, "eta_override"),
+        "shift_video_override": _parse_float_bounded(
+            payload.get("shift_video_override"), 0.0, 0.0, MAX_SHIFT_VIDEO_OVERRIDE, "shift_video_override"
+        ),
+        "soundscape": _parse_opt_audio_text(payload, "soundscape"),
+        "music": _parse_opt_audio_text(payload, "music"),
+    }
 
-    def _opt_audio_text(key: str) -> str | None:
-        raw_v = payload.get(key)
-        if raw_v is None:
-            return None
-        if not isinstance(raw_v, str):
-            raise BadRequestError(f"{key} must be a string")
-        cleaned = raw_v.strip()
-        if not cleaned:
-            return None
-        if len(cleaned) > MAX_CUSTOM_AUDIO_PROMPT_CHARS:
-            raise BadRequestError(f"{key} exceeds {MAX_CUSTOM_AUDIO_PROMPT_CHARS} chars")
-        return cleaned
 
-    soundscape_opt = _opt_audio_text("soundscape")
-    music_opt = _opt_audio_text("music")
-
+def _validate_generate_canvas_and_gate(payload: dict[str, Any], mode: str) -> dict[str, Any]:
     width = _snap_dim(payload.get("width"), DEFAULT_W)
     height = _snap_dim(payload.get("height"), DEFAULT_H)
     resolution_preset = "custom"
@@ -762,21 +789,6 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
                 raise BadRequestError(
                     f"Unsupported resolution_preset {raw_rp!r}; expected one of {sorted(UPSCALE_PRESET_KEY_TO_LABEL)}"
                 )
-
-        def _parse_upscale_dim(raw: Any, default: int, max_side: int, label: str) -> int:
-            if isinstance(raw, bool):
-                raise BadRequestError(f"Invalid dimension {label}: {raw!r}")
-            try:
-                val = int(raw) if raw is not None else default
-            except (TypeError, ValueError) as exc:
-                raise BadRequestError(f"Invalid dimension {label}: {raw!r}") from exc
-            if val < MIN_DIM_PX or val > max_side:
-                raise BadRequestError(f"Dimension {label}={val} out of bounds [{MIN_DIM_PX}, {max_side}]")
-            snapped = (val // CANVAS_MULTIPLE) * CANVAS_MULTIPLE
-            if snapped < MIN_DIM_PX:
-                raise BadRequestError(f"Dimension {label}={val} below minimum {MIN_DIM_PX} after {CANVAS_MULTIPLE}px alignment")
-            return snapped
-
         max_side = VUSDU_MAX_SIDE if mode == "video_usdu" else SEEDVR2_MAX_SIDE
         max_area = VUSDU_MAX_AREA if mode == "video_usdu" else SEEDVR2_MAX_AREA
         def_w = VUSDU_DEFAULT_W if mode == "video_usdu" else SEEDVR2_DEFAULT_W
@@ -795,7 +807,6 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
                     f"Upscale dimensions {width}x{height} ({width * height} px) exceed max area {max_area} px"
                 )
     length = _snap_frames(payload.get("length"))
-
     raw_qg = payload.get("quality_gate")
     quality_gate = (
         False if mode in ("video_usdu", "seedvr2_7b") else (length >= QUALITY_GATE_MIN_FRAMES)
@@ -813,8 +824,39 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
     if max_retries < 0 or max_retries > MAX_QUALITY_GATE_RETRIES:
         raise BadRequestError(f"max_retries must be in [0, {MAX_QUALITY_GATE_RETRIES}], got {max_retries}")
     raw_rej = payload.get("reject_on_gate_fail")
-    reject_on_gate_fail = False if raw_rej is None else _parse_bool_flag(raw_rej, "reject_on_gate_fail")
+    return {
+        "width": width,
+        "height": height,
+        "resolution_preset": resolution_preset,
+        "length": length,
+        "quality_gate": quality_gate,
+        "max_retries": max_retries,
+        "reject_on_gate_fail": False if raw_rej is None else _parse_bool_flag(raw_rej, "reject_on_gate_fail"),
+    }
 
+
+def _decode_media_b64_list(payload: dict[str, Any], key: str, max_count: int, max_bytes: int, kind: str) -> tuple[bytes, ...]:
+    items = payload.get(key)
+    if items is None:
+        return ()
+    if not isinstance(items, list):
+        raise BadRequestError(f"{key} must be a list")
+    if len(items) > max_count:
+        raise BadRequestError(f"{key} has {len(items)} items (max {max_count})")
+    out: list[bytes] = []
+    for idx, item in enumerate(items, 1):
+        blob = _decode_b64_blob(item, f"{key}[{idx}]", max_bytes)
+        if kind == "image":
+            _check_image_magic(blob, f"{key}[{idx}]")
+        elif kind == "video":
+            _check_video_magic(blob, f"{key}[{idx}]")
+        elif kind == "audio":
+            _check_audio_magic(blob, f"{key}[{idx}]")
+        out.append(blob)
+    return tuple(out)
+
+
+def _validate_generate_media_and_upscale(payload: dict[str, Any], mode: str) -> dict[str, Any]:
     first_frame = (
         _check_image_magic(_decode_b64_blob(payload["first_frame_b64"], "first_frame_b64", MAX_IMAGE_BYTES), "first_frame_b64")
         if payload.get("first_frame_b64")
@@ -825,31 +867,9 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
         if payload.get("last_frame_b64")
         else None
     )
-
-    def _decode_list(key: str, max_count: int, max_bytes: int, kind: str) -> tuple[bytes, ...]:
-        items = payload.get(key)
-        if items is None:
-            return ()
-        if not isinstance(items, list):
-            raise BadRequestError(f"{key} must be a list")
-        if len(items) > max_count:
-            raise BadRequestError(f"{key} has {len(items)} items (max {max_count})")
-        out: list[bytes] = []
-        for idx, item in enumerate(items, 1):
-            blob = _decode_b64_blob(item, f"{key}[{idx}]", max_bytes)
-            if kind == "image":
-                _check_image_magic(blob, f"{key}[{idx}]")
-            elif kind == "video":
-                _check_video_magic(blob, f"{key}[{idx}]")
-            elif kind == "audio":
-                _check_audio_magic(blob, f"{key}[{idx}]")
-            out.append(blob)
-        return tuple(out)
-
-    ref_images = _decode_list("ref_images_b64", MAX_REF_IMAGES, MAX_IMAGE_BYTES, "image")
-    ref_videos = _decode_list("ref_videos_b64", MAX_REF_VIDEOS, MAX_VIDEO_BYTES, "video")
-    ref_audios = _decode_list("ref_audios_b64", MAX_REF_AUDIOS, MAX_AUDIO_BYTES, "audio")
-
+    ref_images = _decode_media_b64_list(payload, "ref_images_b64", MAX_REF_IMAGES, MAX_IMAGE_BYTES, "image")
+    ref_videos = _decode_media_b64_list(payload, "ref_videos_b64", MAX_REF_VIDEOS, MAX_VIDEO_BYTES, "video")
+    ref_audios = _decode_media_b64_list(payload, "ref_audios_b64", MAX_REF_AUDIOS, MAX_AUDIO_BYTES, "audio")
     source_video = (
         _check_video_magic(_decode_b64_blob(payload["source_video_b64"], "source_video_b64", MAX_VIDEO_BYTES), "source_video_b64")
         if payload.get("source_video_b64")
@@ -902,28 +922,51 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
             raise BadRequestError("Invalid caller_prompt_id format")
         caller_pid = raw_cpid.strip()
 
+    has_key_or_ref = first_frame is not None or last_frame is not None or bool(ref_images or ref_videos or ref_audios)
     if mode == "video_usdu":
         if source_video is None:
             raise BadRequestError("video_usdu mode requires source_video_b64")
-        if first_frame is not None or last_frame is not None or ref_images or ref_videos or ref_audios:
+        if has_key_or_ref:
             raise BadRequestError("video_usdu mode only accepts source_video_b64, not keyframes or ref media")
         if tile_padding >= (min(tile_w, tile_h) // 2):
             raise BadRequestError(f"tile_padding ({tile_padding}) must be < min(tile_w, tile_h)//2 ({min(tile_w, tile_h) // 2})")
     elif mode == "seedvr2_7b":
         if source_video is None:
             raise BadRequestError("seedvr2_7b mode requires source_video_b64")
-        if first_frame is not None or last_frame is not None or ref_images or ref_videos or ref_audios:
+        if has_key_or_ref:
             raise BadRequestError("seedvr2_7b mode only accepts source_video_b64, not keyframes or ref media")
     elif source_video is not None:
         raise BadRequestError("source_video_b64 is only supported for mode='video_usdu' or mode='seedvr2_7b'")
 
-    if mode == "t2va" and (first_frame is not None or last_frame is not None or ref_images or ref_videos or ref_audios):
+    if mode == "t2va" and has_key_or_ref:
         raise BadRequestError("t2va mode does not accept first/last frames or reference media; use fl2va or ref2va")
     if mode == "fl2va" and (ref_images or ref_videos or ref_audios):
         raise BadRequestError("fl2va mode does not accept ref_images_b64/ref_videos_b64/ref_audios_b64; use ref2va")
     if mode == "ref2va" and (first_frame is not None or last_frame is not None):
         raise BadRequestError("ref2va mode does not accept first_frame_b64/last_frame_b64; use fl2va or ref_images_b64")
+    return {
+        "first_frame": first_frame,
+        "last_frame": last_frame,
+        "ref_images": ref_images,
+        "ref_videos": ref_videos,
+        "ref_audios": ref_audios,
+        "source_video": source_video,
+        "tile_w": tile_w,
+        "tile_h": tile_h,
+        "tile_padding": tile_padding,
+        "denoise": usdu_denoise,
+        "usdu_steps": usdu_steps,
+        "usdu_cfg_video": usdu_cfg_video,
+        "usdu_shift_video": usdu_shift_video,
+        "seam_fix": seam_fix,
+        "seedvr2_fusion": sv2_fusion,
+        "seedvr2_bit_depth": sv2_bit_depth,
+        "seedvr2_grain_sigma": sv2_grain,
+        "caller_prompt_id": caller_pid,
+    }
 
+
+def _validate_generate_lora_fields(payload: dict[str, Any], mode: str) -> tuple[str, float]:
     raw_lora_scale = payload.get("lora_scale", DEFAULT_LORA_SCALE)
     if raw_lora_scale is None:
         lora_scale_val = float(DEFAULT_LORA_SCALE)
@@ -959,55 +1002,26 @@ def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
         raise BadRequestError(f"{mode} mode does not support runtime LoRA adapters; pass lora_name='' or '{DEFAULT_LORA_NONE_LABEL}'")
     if not lora_name_clean:
         lora_scale_val = float(DEFAULT_LORA_SCALE)
+    return lora_name_clean, lora_scale_val
 
-    stack_mode = "ref2va" if mode == "ref2va" else "fl2va"
+
+def validate_generate_payload(payload: dict[str, Any]) -> GenerateRequest:
+    if not isinstance(payload, dict):
+        raise BadRequestError("JSON body must be an object")
+    core = _validate_generate_core_fields(payload)
+    mode = core["mode"]
+    canvas = _validate_generate_canvas_and_gate(payload, mode)
+    media = _validate_generate_media_and_upscale(payload, mode)
+    lora_name_clean, lora_scale_val = _validate_generate_lora_fields(payload, mode)
     return GenerateRequest(
-        mode=mode,
-        stack_mode=stack_mode,
-        profile=profile,
-        tier=tier,
-        width=width,
-        height=height,
-        length=length,
-        seed=seed,
-        positive_prompt=pos.strip(),
-        negative_prompt=neg.strip(),
-        ref_image_size=ref_img_size,
-        steps_override=steps_ov,
-        cfg_video_override=cfg_ov,
-        cfg_audio_override=cfg_a_ov,
-        audio_mode=audio_mode,
-        normalize_lufs=norm_lufs,
-        eta_override=eta_ov,
-        first_frame=first_frame,
-        last_frame=last_frame,
-        ref_images=ref_images,
-        ref_videos=ref_videos,
-        ref_audios=ref_audios,
-        quality_gate=quality_gate,
-        max_retries=max_retries,
-        reject_on_gate_fail=reject_on_gate_fail,
-        shift_video_override=shift_v_ov,
-        soundscape=soundscape_opt,
-        music=music_opt,
+        stack_mode="ref2va" if mode == "ref2va" else "fl2va",
         batch_id=_parse_opt_sched_tag(payload.get("batch_id"), "batch_id"),
         atomic_group=_parse_opt_sched_tag(payload.get("atomic_group"), "atomic_group"),
-        source_video=source_video,
-        tile_w=tile_w,
-        tile_h=tile_h,
-        tile_padding=tile_padding,
-        denoise=usdu_denoise,
-        usdu_steps=usdu_steps,
-        usdu_cfg_video=usdu_cfg_video,
-        usdu_shift_video=usdu_shift_video,
-        seam_fix=seam_fix,
-        seedvr2_fusion=sv2_fusion,
-        seedvr2_bit_depth=sv2_bit_depth,
-        seedvr2_grain_sigma=sv2_grain,
-        resolution_preset=resolution_preset,
-        caller_prompt_id=caller_pid,
         lora_name=lora_name_clean,
         lora_scale=lora_scale_val,
+        **core,
+        **canvas,
+        **media,
     )
 
 
@@ -2173,6 +2187,298 @@ def _stage_request_inputs(
     return staged_paths, staged_names, slim_req
 
 
+def _clone_request_with_seed(req: GenerateRequest, seed: int) -> GenerateRequest:
+    if int(seed) == int(req.seed):
+        return req
+    return GenerateRequest(
+        mode=req.mode,
+        stack_mode=req.stack_mode,
+        profile=req.profile,
+        tier=req.tier,
+        width=req.width,
+        height=req.height,
+        length=req.length,
+        seed=int(seed),
+        positive_prompt=req.positive_prompt,
+        negative_prompt=req.negative_prompt,
+        ref_image_size=req.ref_image_size,
+        steps_override=req.steps_override,
+        cfg_video_override=req.cfg_video_override,
+        cfg_audio_override=req.cfg_audio_override,
+        audio_mode=req.audio_mode,
+        normalize_lufs=req.normalize_lufs,
+        eta_override=req.eta_override,
+        first_frame=req.first_frame,
+        last_frame=req.last_frame,
+        ref_images=req.ref_images,
+        ref_videos=req.ref_videos,
+        ref_audios=req.ref_audios,
+        quality_gate=req.quality_gate,
+        max_retries=req.max_retries,
+        reject_on_gate_fail=req.reject_on_gate_fail,
+        shift_video_override=req.shift_video_override,
+        soundscape=req.soundscape,
+        music=req.music,
+        batch_id=req.batch_id,
+        atomic_group=req.atomic_group,
+        source_video=None,
+        tile_w=req.tile_w,
+        tile_h=req.tile_h,
+        tile_padding=req.tile_padding,
+        denoise=req.denoise,
+        usdu_steps=req.usdu_steps,
+        usdu_cfg_video=req.usdu_cfg_video,
+        usdu_shift_video=req.usdu_shift_video,
+        seam_fix=req.seam_fix,
+        seedvr2_fusion=req.seedvr2_fusion,
+        seedvr2_bit_depth=req.seedvr2_bit_depth,
+        seedvr2_grain_sigma=req.seedvr2_grain_sigma,
+        resolution_preset=req.resolution_preset,
+        caller_prompt_id=req.caller_prompt_id,
+        lora_name=req.lora_name,
+        lora_scale=req.lora_scale,
+    )
+
+
+def _build_comfy_extra_data(att_req: GenerateRequest, owner: str, source: str | None) -> dict[str, Any]:
+    if att_req.mode == "video_usdu" and (att_req.width <= 0 or att_req.height <= 0):
+        dim_lbl = str(att_req.resolution_preset or "auto_1_5x")
+    else:
+        dim_lbl = f"{att_req.width}x{att_req.height}"
+    extra_data: dict[str, Any] = {
+        _sched.H3_TENANT_KEY: owner,
+        _sched.H3_SOURCE_KEY: source or ("friend-ui" if owner == _sched.DEFAULT_FRIEND else "video-api"),
+        _sched.H3_SUMMARY_KEY: f"{att_req.mode} {att_req.length}f {dim_lbl}",
+    }
+    p_prev = _sched.clean_text(att_req.positive_prompt, _sched.MAX_PROMPT_PREVIEW_CHARS)
+    if p_prev:
+        extra_data[_sched.H3_PROMPT_PREVIEW_KEY] = p_prev
+    if att_req.batch_id:
+        extra_data[_sched.H3_BATCH_KEY] = att_req.batch_id
+    if att_req.atomic_group:
+        extra_data[_sched.H3_ATOMIC_GROUP_KEY] = att_req.atomic_group
+    return extra_data
+
+
+def _record_render_elapsed(render_time_out: list[float] | None, render_started_at: float | None, t_submit: float) -> None:
+    if render_time_out is not None:
+        r0 = render_started_at if render_started_at is not None else t_submit
+        render_time_out.append(max(0.0, time.perf_counter() - r0))
+
+
+def _sleep_poll_retry_or_cancel(
+    base: str,
+    prompt_id: str,
+    sleep_s: float,
+    cancel_event: threading.Event | None,
+) -> None:
+    if cancel_event is not None:
+        if cancel_event.wait(timeout=sleep_s):
+            _api_attr("_cancel_comfy_prompt", _cancel_comfy_prompt)(base, prompt_id)
+            raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
+    else:
+        time.sleep(sleep_s)
+
+
+def _fetch_final_history_entry(
+    base: str,
+    prompt_id: str,
+    render_time_out: list[float] | None,
+    render_started_at: float | None,
+    t_submit: float,
+) -> dict[str, Any] | None:
+    try:
+        hist_end = _api_attr("_http_get_json")(f"{base}/api/history/{urllib.parse.quote(prompt_id)}", HEALTH_TIMEOUT_S)
+        if prompt_id in hist_end:
+            _record_render_elapsed(render_time_out, render_started_at, t_submit)
+            return hist_end[prompt_id]
+    except Exception:
+        pass
+    return None
+
+
+def _handle_comfy_deadline_reached(
+    base: str,
+    prompt_id: str,
+    now_pc: float,
+    t_submit: float,
+    render_started_at: float | None,
+    render_budget_s: float,
+    wait_cap_deadline: float,
+    eff_deadline: float,
+    first_poll_err_t: float | None,
+    cancel_event: threading.Event | None,
+    render_time_out: list[float] | None,
+) -> tuple[str, dict[str, Any] | None, float | None, float, float | None]:
+    """Handle rush-safe queue/render deadline check; returns (action='continue'|'proceed'|'break', entry, ...)."""
+    if not (render_started_at is None and now_pc < wait_cap_deadline):
+        entry = _fetch_final_history_entry(base, prompt_id, render_time_out, render_started_at, t_submit)
+        return "break", entry, render_started_at, eff_deadline, first_poll_err_t
+
+    in_pending = False
+    in_running = False
+    q_check_failed = False
+    q_check_4xx = False
+    try:
+        q_chk = _api_attr("_http_get_json")(f"{base}/api/queue", HEALTH_TIMEOUT_S)
+        first_poll_err_t = None
+        in_pending = any(
+            isinstance(it, (list, tuple)) and len(it) >= 2 and str(it[1]) == prompt_id
+            for it in (q_chk.get("queue_pending") or ())
+        )
+        in_running = any(
+            isinstance(it, (list, tuple)) and len(it) >= 2 and str(it[1]) == prompt_id
+            for it in (q_chk.get("queue_running") or ())
+        )
+    except urllib.error.HTTPError as exc:
+        q_check_failed = True
+        if HTTP_BAD_REQUEST <= exc.code < HTTP_INTERNAL_ERROR:
+            q_check_4xx = True
+    except Exception:
+        q_check_failed = True
+
+    if q_check_failed:
+        if cancel_event is not None and cancel_event.is_set():
+            _api_attr("_cancel_comfy_prompt", _cancel_comfy_prompt)(base, prompt_id)
+            raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
+        if q_check_4xx:
+            return "break", None, render_started_at, eff_deadline, first_poll_err_t
+        now_err = time.monotonic()
+        if first_poll_err_t is None:
+            first_poll_err_t = now_err
+        retry_cap_s = min(HISTORY_POLL_MAX_RETRY_S, max(0.0, render_budget_s))
+        rem_retry_s = retry_cap_s - (now_err - first_poll_err_t)
+        if rem_retry_s > 0.0:
+            _sleep_poll_retry_or_cancel(base, prompt_id, min(HISTORY_POLL_RETRY_SLEEP_S, rem_retry_s), cancel_event)
+            return "continue", None, render_started_at, eff_deadline, first_poll_err_t
+        return "break", None, render_started_at, eff_deadline, first_poll_err_t
+
+    if in_pending:
+        return "proceed", None, render_started_at, min(wait_cap_deadline, now_pc + render_budget_s), first_poll_err_t
+    if in_running:
+        return "proceed", None, now_pc, now_pc + render_budget_s, first_poll_err_t
+    entry = _fetch_final_history_entry(base, prompt_id, render_time_out, render_started_at, t_submit)
+    return "break", entry, render_started_at, eff_deadline, first_poll_err_t
+
+
+def _poll_comfy_prompt_until_done(
+    cfg: GatewayConfig,
+    base: str,
+    prompt_id: str,
+    ws_mon: _ComfyWsProgressMonitor | None,
+    ws_wakeup: threading.Event,
+    ws_interrupted: list[bool],
+    ws_started_render: list[bool],
+    cancel_event: threading.Event | None,
+    deadline: float | None,
+    render_budget_override_s: float | None,
+    render_time_out: list[float] | None,
+) -> dict[str, Any] | None:
+    t_submit = time.perf_counter()
+    render_budget_s = max(1.0, float(cfg.job_timeout_s if render_budget_override_s is None else render_budget_override_s))
+    eff_deadline = deadline if deadline is not None else (t_submit + render_budget_s)
+    wait_cap_deadline = t_submit + max(render_budget_s, float(cfg.queue_wait_timeout_s))
+    render_started_at: float | None = None
+    first_poll_err_t: float | None = None
+    last_queue_check_t = time.monotonic()
+    missing_queue_probes = 0
+    while True:
+        now_pc = time.perf_counter()
+        if render_started_at is None and ws_started_render[0]:
+            render_started_at = now_pc
+            eff_deadline = render_started_at + render_budget_s
+        if now_pc >= eff_deadline:
+            action, entry_end, render_started_at, eff_deadline, first_poll_err_t = _handle_comfy_deadline_reached(
+                base, prompt_id, now_pc, t_submit, render_started_at, render_budget_s,
+                wait_cap_deadline, eff_deadline, first_poll_err_t, cancel_event, render_time_out,
+            )
+            if action == "continue":
+                continue
+            if action == "break":
+                return entry_end
+        if cancel_event is not None and cancel_event.is_set():
+            _api_attr("_cancel_comfy_prompt", _cancel_comfy_prompt)(base, prompt_id)
+            raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
+        if ws_interrupted[0]:
+            raise _JobCancelledError(f"MiniMax H3 render interrupted on ComfyUI (prompt_id={prompt_id})")
+        try:
+            hist = _api_attr("_http_get_json")(f"{base}/api/history/{urllib.parse.quote(prompt_id)}", HTTP_CLIENT_TIMEOUT_S)
+            first_poll_err_t = None
+        except Exception as poll_exc:
+            if isinstance(poll_exc, urllib.error.HTTPError) and HTTP_BAD_REQUEST <= poll_exc.code < HTTP_INTERNAL_ERROR:
+                _api_attr("_cancel_comfy_prompt", _cancel_comfy_prompt)(base, prompt_id, interrupt_if_queue_unavailable=True)
+                raise RuntimeError(
+                    f"ComfyUI /api/history returned HTTP {poll_exc.code} (prompt_id={prompt_id}): {poll_exc}"
+                ) from poll_exc
+            retry_cap_s = min(HISTORY_POLL_MAX_RETRY_S, max(0.0, render_budget_s))
+            now_err = time.monotonic()
+            if first_poll_err_t is None:
+                first_poll_err_t = now_err
+            rem_retry_s = retry_cap_s - (now_err - first_poll_err_t)
+            if rem_retry_s <= 0.0:
+                _api_attr("_cancel_comfy_prompt", _cancel_comfy_prompt)(base, prompt_id, interrupt_if_queue_unavailable=True)
+                raise RuntimeError(
+                    f"Lost contact with ComfyUI /api/history for {retry_cap_s:.0f}s (prompt_id={prompt_id}): {poll_exc}"
+                ) from poll_exc
+            _sleep_poll_retry_or_cancel(base, prompt_id, min(HISTORY_POLL_RETRY_SLEEP_S, rem_retry_s), cancel_event)
+            continue
+        if prompt_id in hist:
+            _record_render_elapsed(render_time_out, render_started_at, t_submit)
+            return hist[prompt_id]
+
+        now_m = time.monotonic()
+        if (now_m - last_queue_check_t) >= QUEUE_LIVENESS_CHECK_INTERVAL_S:
+            last_queue_check_t = now_m
+            try:
+                q_obj = _api_attr("_http_get_json")(f"{base}/api/queue", HEALTH_TIMEOUT_S)
+                if _prompt_in_comfy_queue(q_obj, prompt_id):
+                    missing_queue_probes = 0
+                    if render_started_at is None and any(
+                        isinstance(it, (list, tuple)) and len(it) >= 2 and str(it[1]) == prompt_id
+                        for it in (q_obj.get("queue_running") or ())
+                    ):
+                        render_started_at = time.perf_counter()
+                        eff_deadline = render_started_at + render_budget_s
+                else:
+                    hist2 = _api_attr("_http_get_json")(f"{base}/api/history/{urllib.parse.quote(prompt_id)}", HEALTH_TIMEOUT_S)
+                    if prompt_id in hist2:
+                        _record_render_elapsed(render_time_out, render_started_at, t_submit)
+                        return hist2[prompt_id]
+                    missing_queue_probes += 1
+                    if missing_queue_probes >= QUEUE_MISSING_FAIL_PROBES:
+                        raise RuntimeError(
+                            f"ComfyUI lost prompt {prompt_id} (absent from /api/queue and /api/history; comfy.service may have restarted)"
+                        )
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+        if ws_mon is not None and ws_mon.is_connected:
+            ws_wakeup.wait(timeout=WS_ACTIVE_POLL_INTERVAL_S)
+            ws_wakeup.clear()
+        else:
+            time.sleep(cfg.poll_interval_s)
+
+
+def _extract_comfy_output_meta(entry: dict[str, Any], prompt_id: str, cancel_event: threading.Event | None) -> tuple[str, str, str]:
+    status = entry.get("status", {})
+    if status.get("status_str") != "success":
+        msgs = status.get("messages")
+        is_interrupted = status.get("status_str") == "interrupted" or (
+            isinstance(msgs, list)
+            and any(isinstance(item, (list, tuple)) and len(item) >= 1 and item[0] == "execution_interrupted" for item in msgs)
+        )
+        if is_interrupted or (cancel_event is not None and cancel_event.is_set()):
+            raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
+        raise RuntimeError(f"ComfyUI H3 execution failed: {_format_comfy_execution_error(msgs)}")
+    save_out = entry.get("outputs", {}).get("11", {})
+    items = save_out.get("images") or save_out.get("videos") or []
+    if not items:
+        raise RuntimeError(f"SaveVideo produced no output entry: {save_out}")
+    meta = items[0]
+    return str(meta["filename"]), str(meta.get("subfolder") or ""), str(meta.get("type") or "output")
+
+
 def _run_comfy_attempt(
     cfg: GatewayConfig,
     req: GenerateRequest,
@@ -2195,65 +2501,12 @@ def _run_comfy_attempt(
     out_filename = ""
     ws_mon: _ComfyWsProgressMonitor | None = None
     ws_wakeup = threading.Event()
-    prompt_id: str | None = None
     try:
         if cancel_event is not None and cancel_event.is_set():
             raise _JobCancelledError("Job cancelled before ComfyUI submission")
-        att_req = (
-            req
-            if int(seed) == int(req.seed)
-            else GenerateRequest(
-                mode=req.mode,
-                stack_mode=req.stack_mode,
-                profile=req.profile,
-                tier=req.tier,
-                width=req.width,
-                height=req.height,
-                length=req.length,
-                seed=int(seed),
-                positive_prompt=req.positive_prompt,
-                negative_prompt=req.negative_prompt,
-                ref_image_size=req.ref_image_size,
-                steps_override=req.steps_override,
-                cfg_video_override=req.cfg_video_override,
-                cfg_audio_override=req.cfg_audio_override,
-                audio_mode=req.audio_mode,
-                normalize_lufs=req.normalize_lufs,
-                eta_override=req.eta_override,
-                first_frame=req.first_frame,
-                last_frame=req.last_frame,
-                ref_images=req.ref_images,
-                ref_videos=req.ref_videos,
-                ref_audios=req.ref_audios,
-                quality_gate=req.quality_gate,
-                max_retries=req.max_retries,
-                reject_on_gate_fail=req.reject_on_gate_fail,
-                shift_video_override=req.shift_video_override,
-                soundscape=req.soundscape,
-                music=req.music,
-                batch_id=req.batch_id,
-                atomic_group=req.atomic_group,
-                source_video=None,
-                tile_w=req.tile_w,
-                tile_h=req.tile_h,
-                tile_padding=req.tile_padding,
-                denoise=req.denoise,
-                usdu_steps=req.usdu_steps,
-                usdu_cfg_video=req.usdu_cfg_video,
-                usdu_shift_video=req.usdu_shift_video,
-                seam_fix=req.seam_fix,
-                seedvr2_fusion=req.seedvr2_fusion,
-                seedvr2_bit_depth=req.seedvr2_bit_depth,
-                seedvr2_grain_sigma=req.seedvr2_grain_sigma,
-                resolution_preset=req.resolution_preset,
-                caller_prompt_id=req.caller_prompt_id,
-                lora_name=req.lora_name,
-                lora_scale=req.lora_scale,
-            )
-        )
+        att_req = _clone_request_with_seed(req, seed)
         suffix = "" if attempt_idx == 0 else f"_a{attempt_idx}"
-        output_prefix = f"video/{TEMP_PREFIX}{job_id}{suffix}"
-        graph = build_comfy_graph(att_req, staged_names, output_prefix, cfg.allow_ckpt_switch)
+        graph = build_comfy_graph(att_req, staged_names, f"video/{TEMP_PREFIX}{job_id}{suffix}", cfg.allow_ckpt_switch)
         base = cfg.comfy_url.rstrip("/")
         client_id = f"h3api_{job_id}_{attempt_idx}"
         ws_interrupted = [False]
@@ -2268,22 +2521,7 @@ def _run_comfy_attempt(
 
             ws_mon = _ComfyWsProgressMonitor(base, client_id, _ws_cb, wakeup_event=ws_wakeup)
             ws_mon.start()
-        if att_req.mode == "video_usdu" and (att_req.width <= 0 or att_req.height <= 0):
-            dim_lbl = str(att_req.resolution_preset or "auto_1_5x")
-        else:
-            dim_lbl = f"{att_req.width}x{att_req.height}"
-        extra_data: dict[str, Any] = {
-            _sched.H3_TENANT_KEY: owner,
-            _sched.H3_SOURCE_KEY: source or ("friend-ui" if owner == _sched.DEFAULT_FRIEND else "video-api"),
-            _sched.H3_SUMMARY_KEY: f"{att_req.mode} {att_req.length}f {dim_lbl}",
-        }
-        p_prev = _sched.clean_text(att_req.positive_prompt, _sched.MAX_PROMPT_PREVIEW_CHARS)
-        if p_prev:
-            extra_data[_sched.H3_PROMPT_PREVIEW_KEY] = p_prev
-        if att_req.batch_id:
-            extra_data[_sched.H3_BATCH_KEY] = att_req.batch_id
-        if att_req.atomic_group:
-            extra_data[_sched.H3_ATOMIC_GROUP_KEY] = att_req.atomic_group
+        extra_data = _build_comfy_extra_data(att_req, owner, source)
         queued = _api_attr("_http_post_json")(
             f"{base}/api/prompt",
             {"prompt": graph, "client_id": client_id, "extra_data": extra_data},
@@ -2297,203 +2535,19 @@ def _run_comfy_attempt(
         if on_prompt_id is not None:
             on_prompt_id(prompt_id)
 
-        t_submit = time.perf_counter()
-        render_budget_s = max(1.0, float(cfg.job_timeout_s if render_budget_override_s is None else render_budget_override_s))
-        eff_deadline = deadline if deadline is not None else (t_submit + render_budget_s)
-        wait_cap_deadline = t_submit + max(render_budget_s, float(cfg.queue_wait_timeout_s))
-        render_started_at: float | None = None
-        entry: dict[str, Any] | None = None
-        first_poll_err_t: float | None = None
-        last_queue_check_t = time.monotonic()
-        missing_queue_probes = 0
-        while True:
-            now_pc = time.perf_counter()
-            if render_started_at is None and ws_started_render[0]:
-                render_started_at = now_pc
-                eff_deadline = render_started_at + render_budget_s
-            if now_pc >= eff_deadline:
-                # Rush-safe timeout: queue_pending time uses wait_cap_deadline; first sighting in queue_running starts the render clock.
-                if render_started_at is None and now_pc < wait_cap_deadline:
-                    in_pending = False
-                    in_running = False
-                    q_check_failed = False
-                    q_check_4xx = False
-                    try:
-                        q_chk = _api_attr("_http_get_json")(f"{base}/api/queue", HEALTH_TIMEOUT_S)
-                        first_poll_err_t = None
-                        in_pending = any(
-                            isinstance(it, (list, tuple)) and len(it) >= 2 and str(it[1]) == prompt_id
-                            for it in (q_chk.get("queue_pending") or ())
-                        )
-                        in_running = any(
-                            isinstance(it, (list, tuple)) and len(it) >= 2 and str(it[1]) == prompt_id
-                            for it in (q_chk.get("queue_running") or ())
-                        )
-                    except urllib.error.HTTPError as exc:
-                        q_check_failed = True
-                        if HTTP_BAD_REQUEST <= exc.code < HTTP_INTERNAL_ERROR:
-                            q_check_4xx = True
-                    except Exception:
-                        q_check_failed = True
-                    if q_check_failed:
-                        if cancel_event is not None and cancel_event.is_set():
-                            _api_attr("_cancel_comfy_prompt", _cancel_comfy_prompt)(base, prompt_id)
-                            raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
-                        if q_check_4xx:
-                            break
-                        now_err = time.monotonic()
-                        if first_poll_err_t is None:
-                            first_poll_err_t = now_err
-                        retry_cap_s = min(HISTORY_POLL_MAX_RETRY_S, max(0.0, render_budget_s))
-                        rem_retry_s = retry_cap_s - (now_err - first_poll_err_t)
-                        if rem_retry_s > 0.0:
-                            sleep_s = min(HISTORY_POLL_RETRY_SLEEP_S, rem_retry_s)
-                            if cancel_event is not None:
-                                if cancel_event.wait(timeout=sleep_s):
-                                    _api_attr("_cancel_comfy_prompt", _cancel_comfy_prompt)(base, prompt_id)
-                                    raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
-                            else:
-                                time.sleep(sleep_s)
-                            continue
-                        break
-                    if in_pending:
-                        eff_deadline = min(wait_cap_deadline, now_pc + render_budget_s)
-                    elif in_running:
-                        render_started_at = now_pc
-                        eff_deadline = render_started_at + render_budget_s
-                    else:
-                        try:
-                            hist_end = _api_attr("_http_get_json")(
-                                f"{base}/api/history/{urllib.parse.quote(prompt_id)}", HEALTH_TIMEOUT_S
-                            )
-                            if prompt_id in hist_end:
-                                entry = hist_end[prompt_id]
-                                if render_time_out is not None:
-                                    r0 = render_started_at if render_started_at is not None else t_submit
-                                    render_time_out.append(max(0.0, time.perf_counter() - r0))
-                        except Exception:
-                            pass
-                        break
-                else:
-                    try:
-                        hist_end = _api_attr("_http_get_json")(
-                            f"{base}/api/history/{urllib.parse.quote(prompt_id)}", HEALTH_TIMEOUT_S
-                        )
-                        if prompt_id in hist_end:
-                            entry = hist_end[prompt_id]
-                            if render_time_out is not None:
-                                r0 = render_started_at if render_started_at is not None else t_submit
-                                render_time_out.append(max(0.0, time.perf_counter() - r0))
-                    except Exception:
-                        pass
-                    break
-            if cancel_event is not None and cancel_event.is_set():
-                _api_attr("_cancel_comfy_prompt", _cancel_comfy_prompt)(base, prompt_id)
-                raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
-            if ws_interrupted[0]:
-                raise _JobCancelledError(f"MiniMax H3 render interrupted on ComfyUI (prompt_id={prompt_id})")
-            try:
-                hist = _api_attr("_http_get_json")(f"{base}/api/history/{urllib.parse.quote(prompt_id)}", HTTP_CLIENT_TIMEOUT_S)
-                first_poll_err_t = None
-            except Exception as poll_exc:
-                if (
-                    isinstance(poll_exc, urllib.error.HTTPError)
-                    and HTTP_BAD_REQUEST <= poll_exc.code < HTTP_INTERNAL_ERROR
-                ):
-                    _api_attr("_cancel_comfy_prompt", _cancel_comfy_prompt)(base, prompt_id, interrupt_if_queue_unavailable=True)
-                    raise RuntimeError(
-                        f"ComfyUI /api/history returned HTTP {poll_exc.code} (prompt_id={prompt_id}): {poll_exc}"
-                    ) from poll_exc
-                retry_cap_s = min(HISTORY_POLL_MAX_RETRY_S, max(0.0, render_budget_s))
-                now_err = time.monotonic()
-                if first_poll_err_t is None:
-                    first_poll_err_t = now_err
-                rem_retry_s = retry_cap_s - (now_err - first_poll_err_t)
-                if rem_retry_s <= 0.0:
-                    _api_attr("_cancel_comfy_prompt", _cancel_comfy_prompt)(base, prompt_id, interrupt_if_queue_unavailable=True)
-                    raise RuntimeError(
-                        f"Lost contact with ComfyUI /api/history for {retry_cap_s:.0f}s "
-                        f"(prompt_id={prompt_id}): {poll_exc}"
-                    ) from poll_exc
-                sleep_s = min(HISTORY_POLL_RETRY_SLEEP_S, rem_retry_s)
-                if cancel_event is not None:
-                    if cancel_event.wait(timeout=sleep_s):
-                        _api_attr("_cancel_comfy_prompt", _cancel_comfy_prompt)(base, prompt_id)
-                        raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
-                else:
-                    time.sleep(sleep_s)
-                continue
-            if prompt_id in hist:
-                entry = hist[prompt_id]
-                if render_time_out is not None:
-                    r0 = render_started_at if render_started_at is not None else t_submit
-                    render_time_out.append(max(0.0, time.perf_counter() - r0))
-                break
-            now_m = time.monotonic()
-            if (now_m - last_queue_check_t) >= QUEUE_LIVENESS_CHECK_INTERVAL_S:
-                last_queue_check_t = now_m
-                try:
-                    q_obj = _api_attr("_http_get_json")(f"{base}/api/queue", HEALTH_TIMEOUT_S)
-                    if _prompt_in_comfy_queue(q_obj, prompt_id):
-                        missing_queue_probes = 0
-                        if render_started_at is None and any(
-                            isinstance(it, (list, tuple)) and len(it) >= 2 and str(it[1]) == prompt_id
-                            for it in (q_obj.get("queue_running") or ())
-                        ):
-                            render_started_at = time.perf_counter()
-                            eff_deadline = render_started_at + render_budget_s
-                    else:
-                        hist2 = _api_attr("_http_get_json")(f"{base}/api/history/{urllib.parse.quote(prompt_id)}", HEALTH_TIMEOUT_S)
-                        if prompt_id in hist2:
-                            entry = hist2[prompt_id]
-                            if render_time_out is not None:
-                                r0 = render_started_at if render_started_at is not None else t_submit
-                                render_time_out.append(max(0.0, time.perf_counter() - r0))
-                            break
-                        missing_queue_probes += 1
-                        if missing_queue_probes >= QUEUE_MISSING_FAIL_PROBES:
-                            raise RuntimeError(
-                                f"ComfyUI lost prompt {prompt_id} (absent from /api/queue and /api/history; "
-                                "comfy.service may have restarted)"
-                            )
-                except RuntimeError:
-                    raise
-                except Exception:
-                    pass
-            if ws_mon is not None and ws_mon.is_connected:
-                ws_wakeup.wait(timeout=WS_ACTIVE_POLL_INTERVAL_S)
-                ws_wakeup.clear()
-            else:
-                time.sleep(cfg.poll_interval_s)
-
+        entry = _poll_comfy_prompt_until_done(
+            cfg, base, prompt_id, ws_mon, ws_wakeup, ws_interrupted, ws_started_render,
+            cancel_event, deadline, render_budget_override_s, render_time_out,
+        )
         if entry is None:
             _api_attr("_cancel_comfy_prompt", _cancel_comfy_prompt)(base, prompt_id, interrupt_if_queue_unavailable=True)
             eff_t = float(render_budget_override_s) if render_budget_override_s is not None else float(cfg.job_timeout_s)
-            raise TimeoutError(f"MiniMax H3 render timed out after {eff_t:.0f}s active budget / {cfg.queue_wait_timeout_s:.0f}s queue limit (prompt_id={prompt_id})")
-
-        status = entry.get("status", {})
-        if status.get("status_str") != "success":
-            msgs = status.get("messages")
-            is_interrupted = status.get("status_str") == "interrupted" or (
-                isinstance(msgs, list)
-                and any(
-                    isinstance(item, (list, tuple)) and len(item) >= 1 and item[0] == "execution_interrupted"
-                    for item in msgs
-                )
+            raise TimeoutError(
+                f"MiniMax H3 render timed out after {eff_t:.0f}s active budget / "
+                f"{cfg.queue_wait_timeout_s:.0f}s queue limit (prompt_id={prompt_id})"
             )
-            if is_interrupted or (cancel_event is not None and cancel_event.is_set()):
-                raise _JobCancelledError(f"MiniMax H3 render cancelled (prompt_id={prompt_id})")
-            raise RuntimeError(f"ComfyUI H3 execution failed: {_format_comfy_execution_error(msgs)}")
 
-        save_out = entry.get("outputs", {}).get("11", {})
-        items = save_out.get("images") or save_out.get("videos") or []
-        if not items:
-            raise RuntimeError(f"SaveVideo produced no output entry: {save_out}")
-        meta = items[0]
-        out_filename = str(meta["filename"])
-        out_subfolder = str(meta.get("subfolder") or "")
-        out_type = str(meta.get("type") or "output")
-
+        out_filename, out_subfolder, out_type = _extract_comfy_output_meta(entry, prompt_id, cancel_event)
         mp4_bytes = _safe_read_under(cfg.comfy_output_dir, out_subfolder, out_filename) if out_type == "output" else None
         if mp4_bytes is None:
             qs = urllib.parse.urlencode({"filename": out_filename, "subfolder": out_subfolder, "type": out_type})

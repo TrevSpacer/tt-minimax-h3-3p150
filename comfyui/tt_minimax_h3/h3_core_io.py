@@ -477,6 +477,7 @@ def ffprobe_json(
     select_streams: str | None = None,
     show_streams: bool = False,
     show_format: bool = False,
+    count_packets: bool = False,
     timeout_s: float = DEFAULT_FFPROBE_TIMEOUT_S,
     check_output_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
@@ -484,6 +485,8 @@ def ffprobe_json(
     cmd = ["ffprobe", "-v", "error"]
     if select_streams is not None:
         cmd.extend(["-select_streams", select_streams])
+    if count_packets:
+        cmd.append("-count_packets")
     if show_entries is not None:
         cmd.extend(["-show_entries", show_entries])
     if show_streams:

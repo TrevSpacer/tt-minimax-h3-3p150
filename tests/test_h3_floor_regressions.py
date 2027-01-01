@@ -178,7 +178,11 @@ def test_wave2g_sync_prefolded_mod_dev_zero_contention_and_quality_gate():
 
     eng_dir = Path(ENGINE_DIR) if "ENGINE_DIR" in globals() else Path(TOOLS_DIR)
     stack_src = (eng_dir / "h6_stack_fast.py").read_text(encoding="utf-8")
-    nodes_src = (Path(TOOLS_DIR) / "h3_3card_nodes.py").read_text(encoding="utf-8")
+    nodes_src = (
+        (Path(TOOLS_DIR) / "h3_3card_nodes.py").read_text(encoding="utf-8")
+        + (eng_dir / "h3_3card_vae_fast.py").read_text(encoding="utf-8")
+        + (eng_dir / "h3_3card_ref_cond.py").read_text(encoding="utf-8")
+    )
 
     # 1. Revert gates: no TF32 oncard_mod_dev AND no _mod_prep_pool OpenMP contention during run_io
     assert "H6_ONCARD_MOD_DEV" not in stack_src
@@ -333,7 +337,10 @@ def test_floor3_wave3_h3_dit_vae_audio_and_host_push():
     stack_src = (eng_dir / "h6_stack_fast.py").read_text(encoding="utf-8")
     vae_src = (eng_dir / "h7_vae_fast.py").read_text(encoding="utf-8")
     enc_src = (eng_dir / "h7_vae_enc_fast.py").read_text(encoding="utf-8")
-    nodes_src = (Path(TOOLS_DIR) / "h3_3card_nodes.py").read_text(encoding="utf-8")
+    nodes_src = (
+        (Path(TOOLS_DIR) / "h3_3card_nodes.py").read_text(encoding="utf-8")
+        + (eng_dir / "h3_3card_vae_fast.py").read_text(encoding="utf-8")
+    )
 
     # 1. h3_bh_kernels: L1 db pin + single-tile L1-acc variance + noc_async_writes_flushed + parallel RM mod expander
     assert bhk.FUSED_PIN_DB_TILES >= 124
@@ -1337,7 +1344,10 @@ def test_floor19_silicon_cache_nodes_api_and_ops_hardening(tmp_path: Path) -> No
     lru.put("a", 1)
     assert lru.pop("a") == 1 and lru.pop("a", "miss") == "miss"
 
-    c3_src = (Path(TOOLS_DIR) / "h3_3card_nodes.py").read_text(encoding="utf-8")
+    c3_src = (
+        (Path(TOOLS_DIR) / "h3_3card_nodes.py").read_text(encoding="utf-8")
+        + (Path(ENGINE_DIR) / "h3_3card_vae_fast.py").read_text(encoding="utf-8")
+    )
     assert "if strict and (missing or unexpected):" in c3_src and "raise RuntimeError(" in c3_src
 
     dm_src = (Path(TOOLS_DIR) / "h6_nodes.py").read_text(encoding="utf-8")
